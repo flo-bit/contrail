@@ -867,6 +867,9 @@ export async function loadAlluviumExport(
         skipFeedFanout: !hasExportedFollowCollection,
         authoritativeSourceObservation: true,
         freshBulkLoad: true,
+        // A resumable bootstrap can wait: retry `excludeRepos.pds` lookups with
+        // backoff instead of admitting authors during a resolver hiccup.
+        exclusionLookup: { patient: true },
         trailingStatements: [saveStateStatement(db, nextState)],
       });
       state = nextState;

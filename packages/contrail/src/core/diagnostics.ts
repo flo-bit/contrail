@@ -8,6 +8,7 @@ export const INGEST_DIAGNOSTIC_CATEGORIES = [
   "cid_encoding",
   "missing_cid",
   "record_filter",
+  "excluded_repository",
   "unknown_actor",
   "unknown_subject",
   "superseded",

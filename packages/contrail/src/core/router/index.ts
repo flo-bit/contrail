@@ -5,6 +5,7 @@ import { normalizeProfileConfig } from "../types";
 import { backfillUser } from "../backfill";
 import { attachRecordLabels, selectAcceptedLabelers } from "../labels";
 import { resolveActor } from "../identity";
+import { decideRepository } from "../exclusion";
 import { getStatusOverview, registerCursorRoute } from "./diagnostics";
 import { registerCollectionRoutes } from "./collection";
 import { registerFeedRoutes } from "./feed";
@@ -187,6 +188,9 @@ export function createRouterApp(
     if (!did) return c.json({ error: "Could not resolve actor" }, 400);
 
     if (await isAccountHidden(db, did)) return c.json({ error: "Profile not found" }, 404);
+    if (await decideRepository(db, config, did, { deadline: Date.now() + 3_000 }) === "excluded") {
+      return c.json({ error: "Profile not found" }, 404);
+    }
     const profilesToLoad = (config.profiles ?? []).map(normalizeProfileConfig);
     const hiddenUris = await hiddenProfileUris(db, config, [did]);
     if (profilesToLoad.length && profilesToLoad.every((p) =>

@@ -32,6 +32,7 @@ import {
 } from "../moderation";
 import { getMetaValues, setMeta } from "./meta";
 import { populateVirtualFtsStatements } from "./projections";
+import { ensureRepoHostsTable, REPO_HOSTS_KEY } from "../exclusion";
 import { ensureRepositoryScopes, seedRepositoryBackfills, REPOSITORY_SCOPES_KEY } from "../repository-scope";
 
 export const CONTRAIL_SCHEMA_VERSION = 17;
@@ -918,6 +919,7 @@ export async function initSchema(
     MODERATION_CTS_UNIT_KEY,
     REPOSITORY_SCOPES_KEY,
     MODERATION_SOURCES_KEY,
+    REPO_HOSTS_KEY,
   ]);
   const storedFingerprint = meta.get(SCHEMA_FINGERPRINT_KEY) ?? null;
   const storedFtsRaw = meta.get(FTS_FINGERPRINTS_KEY);
@@ -932,6 +934,7 @@ export async function initSchema(
   const applyRepositoryScopes = async () => {
     await ensureRepositoryScopes(db, config, meta.get(REPOSITORY_SCOPES_KEY));
     await seedRepositoryBackfills(db, config);
+    await ensureRepoHostsTable(db, config, meta.get(REPO_HOSTS_KEY), dialect.bigintType, (statement) => runIdempotentDdl(db, statement));
   };
   const stampDecoupledMarkers = async () => {
     if (storedFtsRaw !== expectedFtsJson) {

@@ -3,9 +3,10 @@ import type { Database, ContrailConfig, IngestEvent } from "../types";
 import type { ServiceAuthGate } from "../service-auth";
 import { shortNameForNsid, repositoryAllowed } from "../types";
 import { lookupExistingRecords } from "../db/records";
+import { cachedRepositoryDecision, pdsExcluded, saveRepositoryHost } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
 import { runGatedFeedPrune } from "../maintenance";
-import { getPDS } from "../client";
+import { getPDSUnchecked } from "../client";
 import type { Did, Nsid } from "@atcute/lexicons";
 import { parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
 import { resolveRequestDb, type DatabaseResolver } from "./index";
@@ -144,7 +145,7 @@ export async function processNotifyUris(
   const errors: string[] = [];
 
   // Validate and parse all URIs first
-  const validUris: { uri: string; parsed: { did: string; collection: string; rkey: string } }[] = [];
+  const candidates: { uri: string; parsed: { did: string; collection: string; rkey: string } }[] = [];
   for (const uri of uris) {
     const parsed = parseAtUri(uri);
     if (!parsed) {
@@ -160,8 +161,16 @@ export async function processNotifyUris(
       errors.push(`repository outside configured scope: ${parsed.did}/${parsed.collection}`);
       continue;
     }
-    validUris.push({ uri, parsed });
+    candidates.push({ uri, parsed });
   }
+  // Excluded repositories are refused before any request when already
+  // decided; otherwise the one PDS resolution below decides.
+  const excludedMessage = (did: string) => `repository excluded from this index: ${did}`;
+  const validUris = candidates.filter(({ parsed }) => {
+    if (cachedRepositoryDecision(config, parsed.did) !== "excluded") return true;
+    errors.push(excludedMessage(parsed.did));
+    return false;
+  });
 
   // Single batch lookup for existing CIDs (record JSON is not needed here;
   // ingestRecords reloads authoritative predecessor state inside its retry loop).
@@ -192,9 +201,14 @@ export async function processNotifyUris(
       let result: RecordFetchResult;
       try {
         const pds = await abortable(
-          getPDS(parsed.did as Did, db, config, controller.signal),
+          getPDSUnchecked(parsed.did as Did, db, config, controller.signal),
           controller.signal,
         );
+        if (pds && pdsExcluded(config, pds)) {
+          await saveRepositoryHost(db, config, parsed.did, pds);
+          outcomes[index] = { kind: "error", message: excludedMessage(parsed.did) };
+          continue;
+        }
         if (!pds) {
           outcomes[index] = {
             kind: "error",

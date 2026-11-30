@@ -16,6 +16,7 @@ import {
   shortNameForNsid,
 } from "../types";
 import { resolveActor } from "../identity";
+import { decideRepository } from "../exclusion";
 import { backfillUser } from "../backfill";
 import { pruneActorFeed } from "../db/records";
 import { runPipeline } from "./collection";
@@ -263,6 +264,9 @@ export function registerFeedRoutes(
     }
 
     if (await isAccountHidden(resolvedDb, did)) return c.json({ records: [] });
+    if (await decideRepository(resolvedDb, config, did, { deadline: Date.now() + 3_000 }) === "excluded") {
+      return c.json({ records: [] });
+    }
     await maybeBackfillFeed(c, resolvedDb, config, did, feedName, feedConfig);
 
     const targets = feedConfig.targets.map(normalizeFeedTarget);
