@@ -3,6 +3,7 @@ import type { Database, ContrailConfig, IngestEvent } from "../types";
 import type { ServiceAuthGate } from "../service-auth";
 import { shortNameForNsid, repositoryAllowed } from "../types";
 import { lookupExistingRecords } from "../db/records";
+import { findExcludedRepositories } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
 import { runGatedFeedPrune } from "../maintenance";
 import { getPDS } from "../client";
@@ -144,7 +145,7 @@ export async function processNotifyUris(
   const errors: string[] = [];
 
   // Validate and parse all URIs first
-  const validUris: { uri: string; parsed: { did: string; collection: string; rkey: string } }[] = [];
+  const candidates: { uri: string; parsed: { did: string; collection: string; rkey: string } }[] = [];
   for (const uri of uris) {
     const parsed = parseAtUri(uri);
     if (!parsed) {
@@ -160,8 +161,17 @@ export async function processNotifyUris(
       errors.push(`repository outside configured scope: ${parsed.did}/${parsed.collection}`);
       continue;
     }
-    validUris.push({ uri, parsed });
+    candidates.push({ uri, parsed });
   }
+  // Excluded repositories are refused before any PDS request.
+  const { excluded } = config.excludeRepos
+    ? await findExcludedRepositories(db, config, new Set(candidates.map(({ parsed }) => parsed.did)))
+    : { excluded: new Set<string>() };
+  const validUris = candidates.filter(({ parsed }) => {
+    if (!excluded.has(parsed.did)) return true;
+    errors.push(`repository excluded from this index: ${parsed.did}`);
+    return false;
+  });
 
   // Single batch lookup for existing CIDs (record JSON is not needed here;
   // ingestRecords reloads authoritative predecessor state inside its retry loop).

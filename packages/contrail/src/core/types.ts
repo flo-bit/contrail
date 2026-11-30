@@ -297,11 +297,37 @@ export interface AtprotoServiceAuthConfig {
   resolver?: import("@atcute/identity-resolver").DidDocumentResolver;
 }
 
+/** Repositories whose records are never stored, in any collection. */
+export interface ExcludeReposConfig {
+  /** Repositories excluded by DID. Checked in memory, so tens of thousands
+   *  of entries are fine. */
+  dids?: readonly string[];
+  /** Exclude every repository hosted on these PDSes, given as an origin
+   *  (`https://atproto.brid.gy`) or a bare host. Each author's PDS is resolved
+   *  once, with one network lookup, and cached in the `repo_hosts` table.
+   *  An author whose PDS cannot be resolved is admitted, not dropped, and
+   *  looked up again on a later record (after a five-minute backoff). */
+  pds?: readonly string[];
+}
+
+/** Host of a PDS given as an origin URL or a bare host. Throws when invalid. */
+export function pdsHost(pds: string): string {
+  const host = new URL(pds.includes("://") ? pds : `https://${pds}`).host;
+  if (!host) throw new TypeError(`Invalid PDS: ${pds}`);
+  return host;
+}
+
 export interface ContrailConfig {
   namespace: string;
   /** Collections to index, keyed by short name. Short names become endpoint URL segments
    *  (`<namespace>.<short>.listRecords`) and table suffixes (`records_<short>`). */
   collections: Record<string, CollectionConfig>;
+  /** Keep named repositories, or every repository on a PDS, out of the index.
+   *  Applied before anything is stored by live ingest, PDS backfill, the
+   *  Alluvium bootstrap and `notify`; a rejected record writes no row and is
+   *  counted as `excluded_repository` in the ingest diagnostics. It is an
+   *  admission rule only: changing it does not remove or backfill rows. */
+  excludeRepos?: ExcludeReposConfig;
   /** Optional shared runtime Lexicon and CID validation. When configured,
    * every create/update from every source passes through it before projection. */
   validation?: IngestValidationConfig;
@@ -513,6 +539,23 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
   const profiles = (config.profiles ?? DEFAULT_PROFILES).map(
     normalizeProfileConfig
   );
+  const exclude = config.excludeRepos;
+  if (exclude !== undefined) {
+    const { dids = [], pds = [] } = exclude;
+    if (!Array.isArray(dids) || !dids.every((did) => typeof did === "string" && isDid(did))) {
+      throw new TypeError("excludeRepos.dids must be a list of DIDs");
+    }
+    const validPds = (value: unknown) => {
+      try {
+        return typeof value === "string" && pdsHost(value) !== "";
+      } catch {
+        return false;
+      }
+    };
+    if (!Array.isArray(pds) || !pds.every(validPds)) {
+      throw new TypeError("excludeRepos.pds must be a list of PDS origins or hosts");
+    }
+  }
   const collections: Record<string, CollectionConfig> = {};
 
   // Normalize an omitted `collection` (NSID-keyed config) to the map key, then

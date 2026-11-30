@@ -16,6 +16,7 @@ import { getLastCursor, saveCursor } from "./db";
 import { seedRepositoryBackfills } from "./repository-scope";
 import { getMeta, setMeta } from "./db/meta";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "./ingest";
+import { findExcludedRepositories } from "./exclusion";
 import {
   ingestDiagnosticsStatement,
   type IngestDiagnosticCounts,
@@ -249,6 +250,30 @@ export interface BackfillOptions {
   aggregateDiagnostics?: IngestDiagnosticCounts;
 }
 
+/** Drop queued work for `excludeRepos` repositories before they are resolved
+ * or fetched. Returns the excluded DIDs. An author whose PDS cannot be
+ * resolved stays queued; ingest decides again for each record. */
+async function retireExcludedBackfills(
+  db: Database,
+  config: ContrailConfig,
+  dids: string[],
+): Promise<Set<string>> {
+  if (!config.excludeRepos || dids.length === 0) return new Set();
+  const { excluded } = await findExcludedRepositories(db, config, dids);
+  const list = [...excluded];
+  for (let index = 0; index < list.length; index += 100) {
+    const chunk = list.slice(index, index + 100);
+    await db
+      .prepare(`DELETE FROM backfills WHERE did IN (${chunk.map(() => "?").join(",")})`)
+      .bind(...chunk)
+      .run();
+  }
+  if (list.length > 0) {
+    (config.logger ?? console).log(`[backfill] skipped ${list.length} excluded repositories`);
+  }
+  return excluded;
+}
+
 interface BackfillUserAttempt {
   records: number;
   completed: boolean;
@@ -266,6 +291,9 @@ async function backfillUserAttempt(
   if (!repositoryAllowed(config, collection, did)) {
     // Retire stale/manual work rather than leaving it perpetually pending.
     await db.prepare("DELETE FROM backfills WHERE did = ? AND collection = ?").bind(did, collection).run();
+    return { records: 0, completed: true, failed: false };
+  }
+  if ((await retireExcludedBackfills(db, config, [did])).has(did)) {
     return { records: 0, completed: true, failed: false };
   }
   if (Date.now() >= deadline) {
@@ -623,7 +651,9 @@ async function backfillPendingWork(
       failed: boolean;
     };
     const byDid = new Map<string, CollectionWork[]>();
+    const excluded = await retireExcludedBackfills(db, config, [...new Set(rows.map((row) => row.did))]);
     for (const row of rows) {
+      if (excluded.has(row.did)) continue;
       if (!repositoryAllowed(config, row.collection, row.did)) {
         await db.prepare("DELETE FROM backfills WHERE did = ? AND collection = ?").bind(row.did, row.collection).run();
         continue;
@@ -853,6 +883,7 @@ export async function retryPendingBackfills(
 
     for (const { did } of due.results ?? []) {
       if (Date.now() >= deadline) break;
+      if ((await retireExcludedBackfills(db, config, [did])).has(did)) continue;
       attempted++;
       const pending = await db
         .prepare(
