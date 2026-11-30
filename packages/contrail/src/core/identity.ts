@@ -1,7 +1,8 @@
 import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
-import { resolvePDS } from "./client";
+import { resolveIdentityOnce } from "./client";
+import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -13,7 +14,16 @@ export interface Identity {
   resolved_at: number;
 }
 
+/** Whether `excludeRepos` keeps this identity out of the index. No I/O. */
+function identityExcluded(identity: { did: string; pds: string | null }, config?: ContrailConfig): boolean {
+  if (!config?.excludeRepos) return false;
+  if (identity.pds) rememberRepositoryHost(config, identity.did, identity.pds);
+  return repositoryExcludedByDid(config, identity.did) || pdsExcluded(config, identity.pds);
+}
+
 async function saveIdentity(db: Database, identity: Identity, config?: ContrailConfig): Promise<void> {
+  // An excluded repository leaves no identity (nor label backfill) behind.
+  if (identityExcluded(identity, config)) return;
   const statement = db
     .prepare(
       // COALESCE so a null handle/pds from a partial resolution never clobbers
@@ -38,7 +48,7 @@ async function fetchAndSave(
   cached?: Identity | null,
   config?: ContrailConfig,
 ): Promise<Identity> {
-  const resolved = await resolvePDS(identifier, config);
+  const resolved = await resolveIdentityOnce(identifier, config);
   const identity: Identity = {
     did: resolved?.did ?? identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
@@ -117,7 +127,7 @@ export async function resolveActor(
   if (cached && !isStale(cached.resolved_at)) return cached.did;
 
   // Resolve via slingshot
-  const resolved = await resolvePDS(actor, config);
+  const resolved = await resolveIdentityOnce(actor, config);
   if (!resolved?.did || !isDid(resolved.did)) return null;
 
   await saveIdentity(db, {

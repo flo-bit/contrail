@@ -38,6 +38,8 @@ import {
 } from "../src/index";
 import { loadAlluviumExport } from "../src/adapters/alluvium";
 import { __resetPdsCachesForTests } from "../src/core/client";
+import { __resetExclusionStateForTests } from "../src/core/exclusion";
+import { discoverDIDs } from "../src/core/backfill";
 import { loadKnownActorDids } from "../src/core/db/records";
 import { createTestDb, makeEvent } from "./helpers";
 
@@ -54,6 +56,8 @@ const HOSTS: Record<string, string> = {
   [SEEDED]: BRIDGY,
   [BULK]: "https://pds.good.test",
 };
+
+const HANDLES: Record<string, string> = { "bridged.brid.gy": BRIDGED, "bulk.test": BULK };
 
 function config(excludeRepos: ContrailConfig["excludeRepos"] = { dids: [BULK, SEEDED], pds: [BRIDGY] }) {
   return resolveConfig({
@@ -81,11 +85,15 @@ function network() {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.hostname === "slingshot.microcosm.blue") {
-      const did = url.searchParams.get("identifier")!;
-      lookups.push(did);
+      const identifier = url.searchParams.get("identifier")!;
+      const did = HANDLES[identifier] ?? identifier;
+      lookups.push(identifier);
       return HOSTS[did]
         ? Response.json({ did, handle: `${did.split(":").pop()}.test`, pds: HOSTS[did] })
         : new Response("not found", { status: 404 });
+    }
+    if (url.pathname.endsWith("listReposByCollection")) {
+      return Response.json({ repos: [GOOD, BULK, BRIDGED].map((did) => ({ did })) });
     }
     if (url.hostname === "plc.directory") return new Response("not found", { status: 404 });
     pdsRequests.push(url);
@@ -120,7 +128,7 @@ async function diagnostic(db: Database, category: string) {
 }
 
 beforeEach(() => { source.events = []; });
-afterEach(() => { vi.restoreAllMocks(); __resetPdsCachesForTests(); });
+afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); __resetPdsCachesForTests(); });
 
 describe("excludeRepos", () => {
   it.each([
@@ -129,15 +137,39 @@ describe("excludeRepos", () => {
     expect(() => config(exclude as ContrailConfig["excludeRepos"])).toThrow(/excludeRepos/);
   });
 
-  it("creates the PDS cache only for a configuration with a PDS rule", async () => {
+  it("creates the PDS cache only for a configuration with a PDS rule, without changing the schema fingerprint", async () => {
     const exists = async (db: Database) =>
       db.prepare("SELECT 1 FROM repo_hosts LIMIT 1").first().then(() => true, () => false);
+    const fingerprint = async (db: Database) =>
+      (await db.prepare("SELECT value FROM _contrail_meta WHERE key = 'schema_fingerprint'").first<{ value: string }>())?.value;
+    const plain = createTestDb();
+    await initSchema(plain, config(undefined));
     const byDid = config({ dids: [BULK] });
     const db = await setup(byDid);
     expect(await exists(db)).toBe(false);
+    expect(await fingerprint(db)).toBe(await fingerprint(plain));
     await initSchema(db, config());
     expect(await exists(db)).toBe(true);
-    await initSchema(db, config());
+    expect(await fingerprint(db)).toBe(await fingerprint(plain));
+    await Promise.all([initSchema(db, config()), initSchema(db, config())]);
+  });
+
+  it.each([
+    ["ftp://atproto.brid.gy"], ["https://atproto.brid.gy/path"], ["https://u:p@atproto.brid.gy"], ["https://atproto.brid.gy?x=1"],
+  ])("rejects a PDS that is not a plain origin: %s", (pds) => {
+    expect(() => config({ pds: [pds] })).toThrow(/excludeRepos/);
+  });
+
+  it("rejects excludeRepos: null and overlaps with repos or moderators", () => {
+    expect(() => config(null as never)).toThrow(/excludeRepos/);
+    expect(() => resolveConfig({
+      namespace: "com.example", excludeRepos: { dids: [BULK] },
+      collections: { event: { collection: EVENT, repos: [BULK] } },
+    })).toThrow(/repos/);
+    expect(() => resolveConfig({
+      namespace: "com.example", excludeRepos: { dids: [BULK] }, moderation: { moderators: [BULK] },
+      collections: { event: { collection: EVENT } },
+    })).toThrow(/moderator/);
   });
 
   it("drops a named repository's creates, updates and deletes without a lookup or a row", async () => {
@@ -184,30 +216,62 @@ describe("excludeRepos", () => {
     expect(lookups).toEqual([]);
   });
 
-  it("admits an author whose PDS cannot be resolved, and decides again on a later record", async () => {
+  it("admits an author whose PDS cannot be resolved, and decides again after the backoff", async () => {
     const resolved = config();
     const db = await setup(resolved);
     let outage = true;
     const lookups: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      const did = url.searchParams.get("identifier") ?? url.pathname.slice(1);
-      lookups.push(did);
+      lookups.push(url.searchParams.get("identifier") ?? url.pathname);
       if (outage) throw new TypeError("network down");
-      return Response.json({ did, handle: "someone.brid.gy", pds: BRIDGY });
+      return Response.json({ did: GONE, handle: "someone.brid.gy", pds: BRIDGY });
     });
     const first = await ingestRecords(db, [event(GONE)], resolved);
     expect(first.accepted).toHaveLength(1);
     expect(first.dropped.excludedRepository).toBe(0);
     expect((await stored(db)).records).toEqual([GONE]);
-    // The failure is not a decision: once the resolver answers (here in a new
-    // process, past the per-process backoff), the next record is excluded.
+    const failedLookups = lookups.length;
+    // Within the backoff the author is admitted without another lookup.
     outage = false;
-    const later = await ingestRecords(db, [event(GONE, "two")], config());
+    expect((await ingestRecords(db, [event(GONE, "two")], resolved)).accepted).toHaveLength(1);
+    expect(lookups).toHaveLength(failedLookups);
+    // After it, the same process looks up again and excludes the author.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 5 * 60 * 1000 + 1 });
+    const later = await ingestRecords(db, [event(GONE, "three")], resolved);
     expect(later.accepted).toEqual([]);
     expect(later.dropped.excludedRepository).toBe(1);
     expect(await diagnostic(db, "excluded_repository")).toBe(1);
     expect((await stored(db)).records).toEqual([GONE]);
+  });
+
+  it("pauses lookups across small batches during an outage, then recovers", async () => {
+    const resolved = config();
+    const db = await setup(resolved);
+    let outage = true;
+    let calls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      calls++;
+      if (outage) throw new TypeError("network down");
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const did = url.searchParams.get("identifier")!;
+      return Response.json({ did, handle: null, pds: BRIDGY });
+    });
+    // Twenty batches of two new authors: the breaker trips after 16 failures.
+    for (let batch = 0; batch < 20; batch++) {
+      const authors = [`did:plc:outage${batch}a`, `did:plc:outage${batch}b`];
+      const result = await ingestRecords(db, authors.map((did) => event(did)), resolved);
+      expect(result.accepted).toHaveLength(2);
+    }
+    const tripped = calls;
+    expect(tripped).toBeLessThan(40 * 2);
+    await ingestRecords(db, [event("did:plc:duringpause")], resolved);
+    expect(calls).toBe(tripped);
+    // After the pause, lookups resume and decide.
+    outage = false;
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 61_000 });
+    const after = await ingestRecords(db, [event("did:plc:afterpause")], resolved);
+    expect(after.dropped.excludedRepository).toBe(1);
   });
 
   it("stops looking up for the rest of a batch during a resolver outage", async () => {
@@ -281,6 +345,7 @@ describe("excludeRepos", () => {
     expect(await diagnostic(db, "excluded_repository")).toBe(3);
     const summary = JSON.parse(lines.find((line) => line.includes("cycle summary"))!.split("cycle summary ")[1]!);
     expect(summary).toMatchObject({ excluded_repository: 3, projected_mutations_accepted: 1 });
+    expect(lines.find((line) => line.includes("cycle summary"))).toContain('"retained_candidates":2');
   });
 
   it("the persistent consumer stores nothing for excluded repositories", async () => {
@@ -310,6 +375,7 @@ describe("excludeRepos", () => {
     });
     await vi.waitFor(async () => expect((await stored(db)).records).toEqual([GOOD]), { timeout: 3_000 });
     await vi.waitFor(async () => expect(await diagnostic(db, "excluded_repository")).toBe(2));
+    // The listed DID never reached the buffer, so it cost no lookup.
     controller.abort();
     await running;
     expect(await stored(db)).toMatchObject({ records: [GOOD], versions: [GOOD] });
@@ -347,44 +413,106 @@ describe("excludeRepos", () => {
     expect(lookups.sort()).toEqual([BRIDGED, GOOD].sort());
   });
 
-  it("PDS backfill retires excluded repositories without resolving or fetching them", async () => {
+  it("PDS backfill retires excluded repositories, resolving each author once and fetching none", async () => {
     const resolved = config();
     for (const run of [backfillPending, retryPendingBackfills]) {
+      __resetExclusionStateForTests(resolved);
       const db = await setup(resolved);
-      const { pdsRequests } = network();
+      const { lookups, pdsRequests } = network();
       for (const did of [GOOD, BULK, BRIDGED, SEEDED]) {
         await db.prepare("INSERT INTO backfills (did, collection, completed) VALUES (?, ?, 0)").bind(did, EVENT).run();
       }
       await run(db, resolved);
       expect(pdsRequests.map((url) => url.searchParams.get("repo"))).toEqual([GOOD]);
+      // Listed DIDs are never resolved; the others exactly once.
+      expect(lookups.sort()).toEqual([BRIDGED, GOOD].sort());
       expect(await stored(db)).toEqual({ records: [GOOD], versions: [GOOD], identities: [GOOD], backfills: [GOOD] });
+      expect((await db.prepare("SELECT did FROM repo_hosts").all<{ did: string }>()).results.map((row) => row.did)).toEqual([BRIDGED]);
       vi.restoreAllMocks();
       __resetPdsCachesForTests();
     }
   });
 
+  it("discovery never queues listed repositories", async () => {
+    const resolved = config();
+    const db = await setup(resolved);
+    network();
+    const found = await discoverDIDs(db, resolved, Date.now() + 5_000);
+    expect(found.sort()).toEqual([BRIDGED, GOOD].sort());
+    expect((await stored(db)).backfills).toEqual([BRIDGED, GOOD].sort());
+  });
+
   it("actor read-through and single-repository backfill skip excluded repositories", async () => {
     const resolved = config();
     const db = await setup(resolved);
-    const { pdsRequests } = network();
+    const { lookups, pdsRequests } = network();
     expect(await backfillUser(db, BULK, EVENT, Infinity, resolved)).toBe(0);
     expect(await backfillUser(db, BRIDGED, EVENT, Infinity, resolved)).toBe(0);
-    const response = await createApp(db, resolved).request(`/xrpc/com.example.event.listRecords?actor=${BRIDGED}`);
-    expect((await response.json<{ records: unknown[] }>()).records).toEqual([]);
+    expect(lookups).toEqual([BRIDGED]);
+    const app = createApp(db, resolved);
+    for (const actor of [BRIDGED, "bridged.brid.gy", BULK, "bulk.test"]) {
+      const response = await app.request(`/xrpc/com.example.event.listRecords?actor=${actor}`);
+      expect((await response.json<{ records: unknown[] }>()).records).toEqual([]);
+    }
     expect(pdsRequests).toEqual([]);
     expect(await stored(db)).toEqual({ records: [], versions: [], identities: [], backfills: [] });
   });
 
-  it("notify refuses excluded repositories before any PDS request and says so", async () => {
-    const resolved = config();
+  it("getProfile and getFeed store nothing for excluded repositories", async () => {
+    const resolved = resolveConfig({
+      namespace: "com.example", constellation: false, relays: [],
+      excludeRepos: { dids: [BULK], pds: [BRIDGY] },
+      labels: { sources: [{ did: "did:plc:labeler", endpoint: "https://labels.test", subjects: "known" }] },
+      collections: {
+        event: { collection: EVENT },
+        follow: { collection: "app.bsky.graph.follow", discover: false, subjectField: "subject" },
+      },
+      feeds: { network: { follow: "follow", targets: ["event"] } },
+    });
     const db = await setup(resolved);
     const { pdsRequests } = network();
+    const app = createApp(db, resolved);
+    for (const actor of [BULK, BRIDGED, "bridged.brid.gy"]) {
+      const profile = await app.request(`/xrpc/com.example.getProfile?actor=${actor}`);
+      expect(profile.status).toBe(404);
+      const feed = await app.request(`/xrpc/com.example.getFeed?feed=network&actor=${actor}`);
+      expect((await feed.json<{ records: unknown[] }>()).records).toEqual([]);
+    }
+    expect(pdsRequests).toEqual([]);
+    const count = async (table: string) =>
+      Number((await db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).first<{ c: number }>())!.c);
+    for (const table of ["identities", "label_backfill_queue", "feed_backfills", "backfills", "account_state"]) {
+      expect([table, await count(table)]).toEqual([table, 0]);
+    }
+    expect(await count("_contrail_meta WHERE key LIKE 'profile-miss:%'")).toBe(0);
+  });
+
+  it("network-wide deletes and unknown dependent records cost no lookup", async () => {
+    const resolved = config();
+    const db = await setup(resolved);
+    const { lookups } = network();
+    const follow = (did: string, operation: "create" | "delete") => makeEvent({
+      did, rkey: "f", operation, uri: `at://${did}/app.bsky.graph.follow/f`, collection: "app.bsky.graph.follow",
+      record: operation === "delete" ? null : { $type: "app.bsky.graph.follow", subject: GOOD, createdAt: "2026-01-01T00:00:00Z" },
+    });
+    await ingestRecords(db, [
+      follow("did:plc:stranger1", "delete"), follow("did:plc:stranger2", "create"), event("did:plc:stranger3", "x", "delete"),
+    ], resolved, { knownDids: new Set() });
+    expect(lookups).toEqual([]);
+    expect(Number((await db.prepare("SELECT COUNT(*) AS c FROM repo_hosts").first<{ c: number }>())!.c)).toBe(0);
+  });
+
+  it("notify refuses excluded repositories before any record fetch and says so", async () => {
+    const resolved = config();
+    const db = await setup(resolved);
+    const { lookups, pdsRequests } = network();
     const result = await processNotifyUris(db, resolved, [event(BULK).uri, event(BRIDGED).uri, event(GOOD).uri]);
     expect(result.errors).toEqual([
       `repository excluded from this index: ${BULK}`,
       `repository excluded from this index: ${BRIDGED}`,
     ]);
     expect(pdsRequests.map((url) => url.searchParams.get("repo"))).toEqual([GOOD]);
-    expect(await stored(db)).toMatchObject({ records: [GOOD], versions: [GOOD] });
+    expect(lookups.sort()).toEqual([BRIDGED, GOOD].sort());
+    expect(await stored(db)).toMatchObject({ records: [GOOD], versions: [GOOD], identities: [GOOD] });
   });
 });

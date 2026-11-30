@@ -310,11 +310,18 @@ export interface ExcludeReposConfig {
   pds?: readonly string[];
 }
 
-/** Host of a PDS given as an origin URL or a bare host. Throws when invalid. */
+/** Host of a PDS given as an http(s) origin or a bare host. Throws when
+ *  invalid, including for a path, query, fragment or credentials. */
 export function pdsHost(pds: string): string {
-  const host = new URL(pds.includes("://") ? pds : `https://${pds}`).host;
-  if (!host) throw new TypeError(`Invalid PDS: ${pds}`);
-  return host;
+  const url = new URL(pds.includes("://") ? pds : `https://${pds}`);
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    !url.host || url.username || url.password || url.search || url.hash ||
+    (url.pathname !== "" && url.pathname !== "/")
+  ) {
+    throw new TypeError(`Invalid PDS: ${pds}`);
+  }
+  return url.host;
 }
 
 export interface ContrailConfig {
@@ -473,6 +480,11 @@ export interface ResolvedContrailConfig extends ContrailConfig {
  * Resolve config: apply defaults, auto-add profile collections, compute queryable maps.
  */
 export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
+  // Before moderation setup, so the overlap is reported as the cause.
+  const excludedModerator = Array.isArray(config.excludeRepos?.dids)
+    ? config.moderation?.moderators?.find((did) => config.excludeRepos!.dids!.includes(did))
+    : undefined;
+  if (excludedModerator) throw new TypeError(`excludeRepos.dids cannot name a moderator: ${excludedModerator}`);
   if (
     config.orderedSource &&
     (!config.orderedSource.source.trim() || !config.orderedSource.epoch.trim())
@@ -541,6 +553,9 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
   );
   const exclude = config.excludeRepos;
   if (exclude !== undefined) {
+    if (typeof exclude !== "object" || exclude === null || Array.isArray(exclude)) {
+      throw new TypeError("excludeRepos must be an object with dids and/or pds");
+    }
     const { dids = [], pds = [] } = exclude;
     if (!Array.isArray(dids) || !dids.every((did) => typeof did === "string" && isDid(did))) {
       throw new TypeError("excludeRepos.dids must be a list of DIDs");
@@ -644,6 +659,13 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
       throw new TypeError("Moderation action repository scope is managed by moderation.moderators, not repos");
     }
     collections[actionKey] = { collection: "tools.atmo.moderation.action", methods: [], discover: false };
+  }
+  if (config.excludeRepos?.dids?.length) {
+    const excluded = new Set(config.excludeRepos.dids);
+    for (const [short, collection] of Object.entries(collections)) {
+      const scoped = collection.repos?.find((did) => excluded.has(did));
+      if (scoped) throw new TypeError(`excludeRepos.dids cannot name a repository in ${short}.repos: ${scoped}`);
+    }
   }
   const scopedNsids = new Set(Object.values(collections).filter((c) => c.repos !== undefined).map((c) => c.collection));
   for (const nsid of scopedNsids) {

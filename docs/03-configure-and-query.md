@@ -91,23 +91,26 @@ Each item in `records` has `uri`, `cid`, `value` (the raw record body), plus any
 
 ## Excluding repositories
 
-`excludeRepos` (top level, beside `collections`) keeps named accounts out of the index in every collection. Their records are dropped before anything is stored, on every admission path: Jetstream ingest, the persistent consumer, PDS backfill, the Alluvium bootstrap and `notify`. A dropped record writes no row (no tombstone) and is counted as `excluded_repository` in the ingest diagnostics and the Jetstream cycle summary.
+`excludeRepos` (top level, beside `collections`) keeps named accounts out of the index in every collection. Their records are never stored by any admission path: Jetstream ingest, the persistent consumer, PDS backfill, the Alluvium bootstrap, `notify` and actor read-through. Nothing is written for them, not even a tombstone, an identity or a backfill row.
 
 ```ts
 excludeRepos: {
   // Checked in memory; tens of thousands of DIDs are fine.
   dids: ["did:plc:oql6ds5vnff4ugar6rruliwd", "did:plc:e24okfpxr7ctcbmruijop5gp"],
-  // Every account hosted on these PDSes (origin or bare host), e.g. Bridgy Fed.
+  // Every account hosted on these PDSes (http(s) origin or bare host), e.g. Bridgy Fed.
   pds: ["https://atproto.brid.gy"],
 },
 ```
 
-- **`dids`** is a hard rule with no I/O. A PDS backfill retires queued work for these accounts without fetching them, and `notify` refuses them with `repository excluded from this index: <did>` in `errors`.
-- **`pds`** needs each author's PDS. It is resolved once per author: from memory, then the `repo_hosts` table (created only when `pds` is set) or `identities`, then one identity lookup whose result is saved in `repo_hosts`. Later records from that author cost nothing. Only authors with something to store are looked up, so the first pass over a large Alluvium snapshot does one lookup per new author. Listing known DIDs in `dids` as well (for Bridgy Fed, from `com.atproto.sync.listRepos` on its PDS) skips those lookups.
-- If the PDS cannot be resolved (lookup fails or times out), the author is **admitted**, not dropped, and looked up again on a later record after a backoff. Live sources do not redeliver, so a lookup outage must not lose records; a few excluded records slipping through is the cheaper failure. After a run of failures, lookups pause for a minute.
-- The saved PDS is not refreshed: an account that later moves onto or off an excluded PDS keeps its first decision. Clear its `repo_hosts` row to decide again.
+- **`dids`** is a strict in-memory rule with no I/O. Live sources drop these commits before buffering, discovery never queues them, and a PDS backfill retires their queued work without resolving them. A DID cannot be both excluded and listed in a collection's `repos` or in `moderation.moderators`.
+- **`pds`** needs each author's PDS. It is resolved once per author: from memory, then the newest of `repo_hosts` (created only when `pds` is set) and `identities`, then one identity lookup saved in `repo_hosts`. A later PDS fetch for an admitted author reuses that lookup. Only authors with something to store are looked up: deletes, and dependent-collection records from accounts the index does not know (network-wide profile and follow traffic), are decided from saved state only. A scheduled ingest cycle makes at most 100 lookups. Listing known DIDs in `dids` as well (for Bridgy Fed, from `com.atproto.sync.listRepos` on its PDS) skips their lookups.
+- **Resolver failure.** In live ingest, `notify` and read-through, an author whose PDS cannot be resolved is **admitted**. It is looked up again on a later record after five minutes. Live sources do not redeliver, so an outage must not lose records; a few excluded records slipping through is the cheaper failure. After 16 consecutive failures, lookups pause for a minute. The Alluvium bootstrap instead waits out a run of failures (rate limit or outage) with backoff for up to ten minutes per batch before admitting.
+- **Diagnostics.** Records dropped by ingest are counted as `excluded_repository` in the ingest diagnostics and in the Jetstream cycle summary. A PDS backfill retires excluded work without counting records (it never fetches them), and `notify` reports `repository excluded from this index: <did>` in `errors`.
+- **Interaction with `recordFilter`.** A record that fails `recordFilter` is counted as `record_filter`, not `excluded_repository`, unless the author is in `dids`. `recordFilter` runs first, so a rejected record costs no lookup.
 
-**Changing the list on a populated database.** `excludeRepos` is an admission rule only. Adding an account stops new records from being stored; existing rows stay until you delete them. Removing an account admits its new records, but its history is not backfilled; queue a targeted backfill if you need it. No rebuild is needed either way. Records in other accounts that point at an excluded account's records (likes, recommends, subscriptions) are still stored and counted.
+**Changing the list on a populated database.** `excludeRepos` is an admission rule only, so no rebuild is needed. Adding an account stops new records from being stored; existing rows stay until you delete them. Removing an account admits its new records, but its history is not backfilled; queue a targeted backfill if you need it. A saved PDS decision is refreshed when the account's `identities` row is (identities are refreshed daily for active authors). To force a new decision, delete its `repo_hosts` row and restart the process (the decision is also held in memory).
+
+**Dependent records.** Records in other accounts that point at an excluded account's records (likes, recommends, subscriptions) are still stored and counted. The exception is a `discover: false` collection with a `subjectField`: its records pointing at an excluded account are dropped as `unknown_subject`, because that account is never known.
 
 ## Profiles & custom queries
 

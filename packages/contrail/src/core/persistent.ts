@@ -19,6 +19,8 @@ import {
 } from "./db";
 import { ingestRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
+import { repositoryExcludedByDid } from "./exclusion";
+import { ingestDiagnosticsStatement } from "./diagnostics";
 import { backfillFollowersFromConstellation } from "./constellation";
 import { createIngestState } from "./jetstream";
 import {
@@ -228,6 +230,15 @@ async function streamAndFlush(
   // events, so a commit-quiet stream still advances and does not replay global
   // identity traffic forever after restart.
   let pendingCursor: number | null = null;
+  // Commits from `excludeRepos.dids` dropped before buffering, counted in the
+  // diagnostics with the next checkpoint.
+  let pendingExcluded = 0;
+  const takeExcludedDiagnostics = () => {
+    const count = pendingExcluded;
+    pendingExcluded = 0;
+    const statement = count ? ingestDiagnosticsStatement(db, { excluded_repository: count }) : null;
+    return { count, statements: statement ? [statement] : [] };
+  };
   // Serializes the periodic timer flush and main-loop flushes (the timer is a
   // second entry point on another tick). Chaining rather than skipping means
   // the final flush always runs after any in-flight one.
@@ -258,11 +269,13 @@ async function streamAndFlush(
         ...batch.map((event) => Number(event.source?.cursor)),
       );
       let ingestResult: Awaited<ReturnType<typeof ingestRecords>>;
+      const early = takeExcludedDiagnostics();
       try {
         const accounts = await relevantAccounts(accountBatch, batch);
         ingestResult = await ingestRecords(db, batch, config, {
           knownDids,
           trailingStatements: [
+            ...early.statements,
             ...accountUpdateStatements(db, accounts, config),
             ...jetstreamCheckpointStatements(db, config, lastCursor),
           ],
@@ -271,6 +284,7 @@ async function streamAndFlush(
         // The cursor transaction failed, so keep this exact batch at the front
         // for the timer's next attempt rather than losing it in memory.
         buffer.unshift(...batch);
+        pendingExcluded += early.count;
         if (flushingKnownDids && pendingKnownDids) {
           for (const did of flushingKnownDids) pendingKnownDids.add(did);
         }
@@ -350,10 +364,12 @@ async function streamAndFlush(
         await flushIdentities(identityEntries);
       }
       if (checkpoint !== null) {
+        const early = takeExcludedDiagnostics();
         try {
-          await db.batch(jetstreamCheckpointStatements(db, config, checkpoint));
+          await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint)]);
         } catch (error) {
           pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
+          pendingExcluded += early.count;
           throw error;
         }
       }
@@ -436,7 +452,9 @@ async function streamAndFlush(
       if (result.done) break;
       const event = result.value;
 
-      if (event.kind === "commit" && repositoryAllowed(config, event.commit.collection, event.did)) {
+      if (event.kind === "commit" && repositoryExcludedByDid(config, event.did)) {
+        pendingExcluded++;
+      } else if (event.kind === "commit" && repositoryAllowed(config, event.commit.collection, event.did)) {
         const { commit } = event;
         if (
           commit.collection === MODERATION_ACTION_NSID &&

@@ -934,7 +934,7 @@ export async function initSchema(
   const applyRepositoryScopes = async () => {
     await ensureRepositoryScopes(db, config, meta.get(REPOSITORY_SCOPES_KEY));
     await seedRepositoryBackfills(db, config);
-    await ensureRepoHostsTable(db, config, meta.get(REPO_HOSTS_KEY), dialect.bigintType);
+    await ensureRepoHostsTable(db, config, meta.get(REPO_HOSTS_KEY), dialect.bigintType, (statement) => runIdempotentDdl(db, statement));
   };
   const stampDecoupledMarkers = async () => {
     if (storedFtsRaw !== expectedFtsJson) {
