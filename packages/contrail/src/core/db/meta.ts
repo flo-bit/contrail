@@ -24,19 +24,35 @@ export async function getMeta(db: Database, key: string): Promise<string | null>
 }
 
 /** Read several keys in one query. Tolerant like `getMeta`: any failure
- * resolves to an empty map. */
+ * resolves to an empty map.
+ *
+ * One primary-key lookup per key, as scalar subqueries of a single row,
+ * rather than `key IN (…)`: this runs on every `init`, and the table also
+ * holds one row per cached profile miss. With planner statistics from when it
+ * was small, SQLite answers a long IN list by scanning the whole table
+ * (measured on D1: 600 rows read per init for 8 keys). An equality on the
+ * primary key is always a lookup. Not a UNION ALL of lookups: D1 allows five
+ * terms in a compound SELECT. */
 export async function getMetaValues(
   db: Database,
   keys: string[]
 ): Promise<Map<string, string>> {
+  if (keys.length === 0) return new Map();
   try {
-    const rows = await db
+    const row = await db
       .prepare(
-        `SELECT key, value FROM _contrail_meta WHERE key IN (${keys.map(() => "?").join(", ")})`
+        `SELECT ${keys
+          .map((_, i) => `(SELECT value FROM _contrail_meta WHERE key = ?) AS v${i}`)
+          .join(", ")}`
       )
       .bind(...keys)
-      .all<{ key: string; value: string }>();
-    return new Map(rows.results.map((r) => [r.key, r.value]));
+      .first<Record<string, string | null>>();
+    const values = new Map<string, string>();
+    keys.forEach((key, i) => {
+      const value = row?.[`v${i}`];
+      if (value !== null && value !== undefined) values.set(key, value);
+    });
+    return values;
   } catch {
     return new Map();
   }
