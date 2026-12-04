@@ -46,6 +46,7 @@ export default {
 | --- | --- | --- |
 | `queryable: { mode: {} }` | `mode` | Exact match; indexed on `(field, time_us DESC, uri ASC)` |
 | `queryable: { startsAt: { type: "range" } }` | `startsAtMin`, `startsAtMax` | Single-field range index |
+| `queryable: { startsAt: { type: "range", actorIndex: true } }` | same | Also indexes `(did, field, time_us DESC, uri ASC)`, for lists of one actor's records filtered or sorted by the field |
 | `searchable: ["name", ...]` | `search` | Full-text search (D1, PostgreSQL, SQLite with FTS5) |
 | `relations.rsvps` | `rsvpsCountMin`, `hydrateRsvps` | Counts and hydrates child records pointing at this record |
 | `groups.going` | `rsvpsGoingCountMin` | Count filter for one grouped relation value |
