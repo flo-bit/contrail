@@ -20,6 +20,19 @@ export interface Statement {
 
 export interface QueryableField {
   type?: "range";
+  /** Also index this field within each author: `(did, field, time_us DESC, uri ASC)`.
+   *
+   * Set it on a field that lists of one actor's records are filtered or sorted
+   * by (`actor=…&startsAtMin=…&sort=startsAt`). Without it such a list reads
+   * every record of the actor and sorts them, which is fine for a person and
+   * slow for an account with tens of thousands of records. With it, an
+   * ascending list is read in index order and stops at the page; a descending
+   * one only orders records that tie on the field.
+   *
+   * Costs one more index entry per record. Turning it on for an existing
+   * database builds the index on the next `init`; removing it leaves the index
+   * in place (drop `idx_<collection>_did_<field>` by hand). */
+  actorIndex?: boolean;
 }
 
 export interface RelationConfig {
@@ -828,8 +841,21 @@ export function validateConfig(config: ContrailConfig): void {
       colConfig.collection === undefined || colConfig.collection === short;
     if (!nsidKeyed) validateShortName(short);
 
-    for (const field of Object.keys(colConfig.queryable ?? {})) {
+    const queryableFields = Object.keys(colConfig.queryable ?? {});
+    const indexKey = (field: string) => field.replace(/[^a-zA-Z0-9]/g, "_");
+    for (const field of queryableFields) {
       validateFieldName(field);
+      if (!colConfig.queryable![field]!.actorIndex) continue;
+      // Index names are derived from field names; `did_x` and the per-actor
+      // index of `x` would be one name for two different indexes.
+      const clash = queryableFields.find(
+        (other) => indexKey(other) === `did_${indexKey(field)}`,
+      );
+      if (clash) {
+        throw new Error(
+          `Queryable field "${field}" in "${short}" cannot use actorIndex while "${clash}" is queryable: both would name their index idx_${indexKey(short)}_did_${indexKey(field)}`,
+        );
+      }
     }
     for (const [, rel] of Object.entries(colConfig.relations ?? {})) {
       if (rel.field) validateFieldName(rel.field);

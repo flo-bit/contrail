@@ -205,6 +205,13 @@ function queryableIndexName(collection: string, field: string): string {
   return `idx_${sanitizeName(collection)}_${sanitizeName(field)}`;
 }
 
+/** `idx_<collection>_did_<field>`. A queryable field literally named
+ * `did_<field>` would claim the same name for its own index, which
+ * `validateConfig` refuses. */
+export function actorIndexName(collection: string, field: string): string {
+  return queryableIndexName(collection, `did_${field}`);
+}
+
 function equalityIndexNames(config: ContrailConfig): Set<string> {
   const resolved = getResolved(config);
   return new Set(Object.entries(config.collections).flatMap(([collection, colConfig]) =>
@@ -265,6 +272,13 @@ export function buildDynamicIndexes(
       indexes.push(
         `CREATE INDEX IF NOT EXISTS ${name} ON ${table}(${expression}${ordered ? ", time_us DESC, uri ASC" : ""})`,
       );
+      if (fieldConfig.actorIndex) {
+        // The column order is the keyset order of an ascending list, so that
+        // list needs no sort; `did` leads because the actor is an equality.
+        indexes.push(
+          `CREATE INDEX IF NOT EXISTS ${actorIndexName(collection, field)} ON ${table}(did, ${expression}, time_us DESC, uri ASC)`,
+        );
+      }
     }
 
     for (const relation of Object.values(colConfig.relations ?? {})) {
