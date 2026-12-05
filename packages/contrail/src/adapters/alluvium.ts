@@ -724,8 +724,9 @@ export async function loadAlluviumExport(
   };
 
   // Exports come as the stored zstd frames, decoded here one frame at a
-  // time: `fetch` in Node and Workers cannot be trusted with a multi-frame
-  // zstd content coding. Without a built-in zstd, uncompressed lines.
+  // time: `fetch` in workerd and in Node before 24.22 / 26.10 cannot be
+  // trusted with a multi-frame zstd content coding. Without a built-in zstd,
+  // uncompressed lines.
   const decompress =
     options.zstd === false ? undefined : (options.zstd ?? builtinZstdDecompress());
   const open = async (url: URL, accept: string): Promise<Response> => {

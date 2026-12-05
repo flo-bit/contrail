@@ -1,10 +1,12 @@
 /**
  * Decoding a stream of many zstd frames, frame by frame.
  *
- * Alluvium stores exports as runs of independent zstd frames. Node's and
- * Workers' `fetch` and `zlib` streams are not reliable on such a stream:
- * depending on the version they stop after the first frame, or partway,
- * without an error. So the adapter asks for the frames as the body
+ * Alluvium stores exports as runs of independent zstd frames. Built-in
+ * decoders are not reliable on such a stream: Node's `zlib` and `fetch`
+ * before 24.22 / 26.10 stop after the first frame, Node 22's `fetch` does
+ * not decode zstd at all, and workerd's `fetch` stops partway, all without
+ * an error. Walking the frames here also bounds memory per frame and
+ * detects a cut-off stream. So the adapter asks for the frames as the body
  * (`Accept: application/zstd`), finds each frame's end from the zstd format
  * itself (RFC 8878: frame header, block headers with their sizes, optional
  * checksum; skippable frames) and decodes one whole frame at a time with

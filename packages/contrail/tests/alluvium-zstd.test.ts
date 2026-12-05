@@ -63,8 +63,6 @@ function sha256(data: Uint8Array): string {
 
 describe("zstd frame walker", () => {
   it("splits a real multi-frame export, however the bytes arrive", async () => {
-    // Node's own stream decoder stops after the first frame.
-    expect(zstdDecompressSync(FIXTURE).length).toBeLessThan(10_000);
     for (const sizes of [[FIXTURE.length], [1], [7, 3, 4096], [65_536], [1 << 20]]) {
       const frames = await collect(zstdFrames(chunked(FIXTURE, sizes)));
       expect(frames).toHaveLength(FIXTURE_FRAMES);
