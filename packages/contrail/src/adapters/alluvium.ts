@@ -12,6 +12,12 @@ import {
 } from "../core/db/records";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../core/ingest";
 import {
+  builtinZstdDecompress,
+  zstdFrames,
+  ZstdTruncatedError,
+  type ZstdDecompress,
+} from "./zstd-frames";
+import {
   DEFAULT_FOLLOW_SHORT,
   getDependentNsids,
   getDiscoverableNsids,
@@ -155,6 +161,10 @@ export interface LoadAlluviumExportOptions {
   /** Optional progress callback invoked on every committed batch / rebuild chunk. */
   onProgress?: (progress: AlluviumProgress) => void;
   fetch?: typeof fetch;
+  /** How to decode the stored zstd frames: the runtime's built-in zstd by
+   * default (Node 22.15+, Workers with `nodejs_compat`), a function that
+   * decodes one whole frame, or `false` for uncompressed lines. */
+  zstd?: ZstdDecompress | false;
   /** Permit HTTP to a non-loopback host. Loopback endpoints never need it.
    * Default: false. */
   allowInsecureHttp?: boolean;
@@ -497,43 +507,91 @@ function parseJsonLine(text: string, maxLineCharacters: number): Record<string, 
   return value;
 }
 
+/** The response body's bytes, as an async iterable. */
+async function* bodyChunks(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  for (;;) {
+    signal?.throwIfAborted();
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw new AlluviumExportInterruptedError("Alluvium export connection failed", {
+        cause: error,
+      });
+    }
+    if (chunk.done) return;
+    yield chunk.value;
+  }
+}
+
+/** Decodes a body of zstd frames one whole frame at a time. */
+async function* decodeFrames(
+  chunks: AsyncIterable<Uint8Array>,
+  decompress: ZstdDecompress,
+): AsyncGenerator<Uint8Array> {
+  try {
+    for await (const frame of zstdFrames(chunks)) {
+      yield decompress(frame);
+    }
+  } catch (error) {
+    if (error instanceof ZstdTruncatedError) {
+      throw new AlluviumExportInterruptedError("Alluvium export ended inside a zstd frame", {
+        cause: error,
+      });
+    }
+    if (error instanceof AlluviumExportInterruptedError) throw error;
+    throw new AlluviumExportInvalidError(
+      `Alluvium export is not valid zstd: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 async function* readJsonLines(
   response: Response,
   maxLineCharacters: number,
+  decompress: ZstdDecompress | undefined,
   signal?: AbortSignal,
 ): AsyncGenerator<Record<string, unknown>> {
   if (!response.body) {
     throw new AlluviumExportInterruptedError("Alluvium export has no body");
   }
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  // Frames as the body come only when asked for (`Accept: application/zstd`);
+  // a server that ignores that sends lines.
+  const framed = (response.headers.get("content-type") ?? "")
+    .toLowerCase()
+    .startsWith("application/zstd");
+  if (framed && !decompress) {
+    throw new AlluviumExportInvalidError("Alluvium sent zstd this runtime cannot decode");
+  }
+  const reader = response.body.getReader();
+  const bytes = bodyChunks(reader, signal);
+  const text = new TextDecoder();
   let buffered = "";
   try {
-    for (;;) {
+    for await (const chunk of framed ? decodeFrames(bytes, decompress!) : bytes) {
       signal?.throwIfAborted();
-      let chunk: ReadableStreamReadResult<string>;
-      try {
-        chunk = await reader.read();
-      } catch (error) {
-        signal?.throwIfAborted();
-        throw new AlluviumExportInterruptedError("Alluvium export connection failed", {
-          cause: error,
-        });
-      }
-      if (chunk.done) break;
-      buffered += chunk.value;
+      const decoded = text.decode(chunk, { stream: true });
+      buffered = buffered ? buffered + decoded : decoded;
+      let from = 0;
       let newline = buffered.indexOf("\n");
       while (newline >= 0) {
-        const text = buffered.slice(0, newline);
-        buffered = buffered.slice(newline + 1);
-        if (text) yield parseJsonLine(text, maxLineCharacters);
-        newline = buffered.indexOf("\n");
+        if (newline > from) {
+          yield parseJsonLine(buffered.slice(from, newline), maxLineCharacters);
+        }
+        from = newline + 1;
+        newline = buffered.indexOf("\n", from);
       }
+      buffered = buffered.slice(from);
       if (buffered.length > maxLineCharacters) {
         throw new TypeError("Alluvium export line exceeds the configured limit");
       }
     }
     // A final line without a newline means the stream was cut mid-line.
-    if (buffered) {
+    if (buffered || text.decode().length > 0) {
       throw new AlluviumExportInterruptedError("Alluvium export ended mid-line");
     }
   } finally {
@@ -665,12 +723,13 @@ export async function loadAlluviumExport(
     }
   };
 
-  const open = async (url: URL): Promise<Response> => {
-    // Keep the default Accept-Encoding (gzip); Node's fetch decodes only the
-    // first frame of multi-frame zstd streams.
-    const headers = new Headers({
-      accept: "application/json, application/x-ndjson",
-    });
+  // Exports come as the stored zstd frames, decoded here one frame at a
+  // time: `fetch` in Node and Workers cannot be trusted with a multi-frame
+  // zstd content coding. Without a built-in zstd, uncompressed lines.
+  const decompress =
+    options.zstd === false ? undefined : (options.zstd ?? builtinZstdDecompress());
+  const open = async (url: URL, accept: string): Promise<Response> => {
+    const headers = new Headers({ accept });
     if (token) headers.set("authorization", `Bearer ${token}`);
     const timeout = new AbortController();
     const timer = setTimeout(
@@ -710,7 +769,7 @@ export async function loadAlluviumExport(
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       await backoff(attempt, signal);
       try {
-        const body: unknown = await (await open(url)).json();
+        const body: unknown = await (await open(url, "application/json")).json();
         if (!object(body)) throw new TypeError("Alluvium head must be an object");
         const excludes = Array.isArray(body.excludes) ? body.excludes : [];
         return {
@@ -901,7 +960,10 @@ export async function loadAlluviumExport(
 
       let lines: AsyncGenerator<Record<string, unknown>>;
       try {
-        const response = await open(url);
+        const response = await open(
+          url,
+          decompress ? "application/zstd, application/x-ndjson;q=0.5" : "application/x-ndjson",
+        );
         // Live ingestion replays from the pinned snapshot's time, so an export
         // of an older snapshot (rollback or lagging replica) would leave a gap.
         const header = response.headers.get("alluvium-time-us");
@@ -918,7 +980,7 @@ export async function loadAlluviumExport(
               : "Alluvium served an export older than the snapshot this bootstrap pinned",
           );
         }
-        lines = readJsonLines(response, maxLineCharacters, signal);
+        lines = readJsonLines(response, maxLineCharacters, decompress, signal);
       } catch (error) {
         signal?.throwIfAborted();
         lastError = error;
