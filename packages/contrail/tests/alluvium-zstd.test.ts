@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 import { loadAlluviumExport } from "../src/adapters/alluvium";
 import { createSqliteDatabase } from "../src/adapters/sqlite";
 import {
+  builtinZstdDecompress,
+  MAX_FRAME_BYTES,
   ZstdFormatError,
   ZstdTruncatedError,
   zstdFrames,
@@ -99,6 +101,21 @@ describe("zstd frame walker", () => {
     }
     const text = new TextEncoder().encode('{"uri":"at://x"}\n');
     await expect(collect(zstdFrames(chunked(text, [64])))).rejects.toThrow(ZstdFormatError);
+  });
+
+  it("bounds frame size and decoded size", async () => {
+    // A skippable frame that claims 4 GiB is refused from its header alone.
+    const huge = new Uint8Array([0x50, 0x2a, 0x4d, 0x18, 0xff, 0xff, 0xff, 0xff]);
+    await expect(collect(zstdFrames(chunked(huge, [8])))).rejects.toThrow(/larger than allowed/);
+    // A frame of raw blocks past the cap is refused before it is buffered whole.
+    const noise = new Uint8Array(randomBytes(MAX_FRAME_BYTES + 256 * 1024));
+    const big = new Uint8Array(zstdCompressSync(noise));
+    await expect(collect(zstdFrames(chunked(big, [1 << 20])))).rejects.toThrow(/larger than allowed/);
+    // A small frame that decodes to more than 64 MiB is refused by the decoder.
+    const bomb = new Uint8Array(zstdCompressSync(new Uint8Array(80 * 1024 * 1024)));
+    expect(bomb.length).toBeLessThan(MAX_FRAME_BYTES);
+    const [frame] = await collect(zstdFrames(chunked(bomb, [bomb.length])));
+    expect(() => builtinZstdDecompress()!(frame!)).toThrow();
   });
 });
 

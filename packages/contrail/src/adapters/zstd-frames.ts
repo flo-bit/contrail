@@ -15,6 +15,11 @@ const ZSTD_MAGIC = 0xfd2fb528;
 const SKIPPABLE_MASK = 0xfffffff0;
 const SKIPPABLE_MAGIC = 0x184d2a50;
 const MAX_BLOCK_SIZE = 128 * 1024;
+/** Alluvium's frames hold at most 4 MiB of lines; anything far larger is a
+ * broken or hostile stream. */
+export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+/** Decoded bytes allowed per frame, against compression bombs. */
+export const MAX_FRAME_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 /** Thrown for bytes that are not a zstd frame. */
 export class ZstdFormatError extends Error {
@@ -44,11 +49,16 @@ export function builtinZstdDecompress(): ZstdDecompress | undefined {
       process?: { getBuiltinModule?: (id: string) => unknown };
     }).process;
     const zlib = runtime?.getBuiltinModule?.("node:zlib") as
-      | { zstdDecompressSync?: (data: Uint8Array) => Uint8Array }
+      | {
+          zstdDecompressSync?: (
+            data: Uint8Array,
+            options?: { maxOutputLength?: number },
+          ) => Uint8Array;
+        }
       | undefined;
     const decompress = zlib?.zstdDecompressSync;
     if (typeof decompress !== "function") return undefined;
-    return (frame) => decompress(frame);
+    return (frame) => decompress(frame, { maxOutputLength: MAX_FRAME_OUTPUT_BYTES });
   } catch {
     return undefined;
   }
@@ -75,6 +85,7 @@ export function frameLength(
   if (((magic & SKIPPABLE_MASK) >>> 0) === SKIPPABLE_MAGIC) {
     if (end - start < 8) return incomplete;
     const length = 8 + u32(buf, start + 4);
+    if (length > MAX_FRAME_BYTES) throw new ZstdFormatError("zstd frame larger than allowed");
     return { length: end - start >= length ? length : -1, skippable: true };
   }
   if (magic !== ZSTD_MAGIC) {
@@ -100,6 +111,7 @@ export function frameLength(
     // A raw block holds `size` bytes, an RLE block one byte repeated
     // `size` times, a compressed block `size` bytes of compressed data.
     at += 3 + (type === 1 ? 1 : size);
+    if (at - start > MAX_FRAME_BYTES) throw new ZstdFormatError("zstd frame larger than allowed");
     if (last) break;
   }
   at += checksum * 4;
