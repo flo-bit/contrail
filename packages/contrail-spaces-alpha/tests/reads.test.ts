@@ -1,0 +1,512 @@
+import { P256Keypair } from "@atproto/crypto";
+import {
+  bindRecordValidationLexicons,
+  createIngestEvent,
+  ingestRecords,
+  resolveConfig,
+} from "@atmo-dev/contrail";
+import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createHash } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import { createIsolatedProjection } from "../src/isolated-projection";
+import {
+  ensureSpaceWatch,
+  initSpacesStorage,
+  saveAccessLease,
+  saveCredential,
+  saveRepoStateStatement,
+} from "../src/storage";
+import { spaceProjectionKey } from "../src/uri";
+import { createSpacesWorker } from "../src/worker";
+
+const owner = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
+const guest = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+const outsider = "did:plc:cccccccccccccccccccccccc";
+const type = "garden.atmo.circle";
+const space = `at:space/${owner}/${type}/one`;
+const otherSpace = `at:space/${owner}/${type}/two`;
+const collection = "garden.atmo.circle.note";
+const uri = `${space}/${owner}/${collection}/one`;
+const encryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const picture = new TextEncoder().encode("not really a picture");
+const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
+
+/** CIDv1, raw codec, sha-256, base32: what a PDS gives an uploaded blob. */
+function rawCid(bytes: Uint8Array): string {
+  const digest = createHash("sha256").update(bytes).digest();
+  const cid = Uint8Array.from([0x01, 0x55, 0x12, 0x20, ...digest]);
+  let bits = "";
+  for (const byte of cid) bits += byte.toString(2).padStart(8, "0");
+  let out = "b";
+  for (let index = 0; index < bits.length; index += 5)
+    out += BASE32[parseInt(bits.slice(index, index + 5).padEnd(5, "0"), 2)];
+  return out;
+}
+const pictureCid = rawCid(picture);
+
+const lexicons = [
+  {
+    lexicon: 1,
+    id: collection,
+    defs: {
+      main: {
+        type: "record",
+        key: "any",
+        record: {
+          type: "object",
+          required: ["text"],
+          properties: {
+            text: { type: "string" },
+            image: { type: "blob", accept: ["image/*"] },
+          },
+        },
+      },
+    },
+  },
+];
+
+type Fetch = (url: URL, request: Request) => Response | Promise<Response>;
+
+async function fixture(
+  upstream: Fetch = () => new Response("unexpected", { status: 500 }),
+  extra: Partial<Parameters<typeof createSpacesWorker>[0]> = {},
+) {
+  const projection = resolveConfig({
+    namespace: type,
+    profiles: [],
+    collections: { note: { collection, validate: true } },
+    validation: { verifyCid: false },
+  });
+  bindRecordValidationLexicons(projection, lexicons);
+  const db = createSqliteDatabase(":memory:");
+  await initSpacesStorage(db, projection);
+  for (const spaceUri of [space, otherSpace])
+    await ensureSpaceWatch(db, { spaceUri });
+  await saveAccessLease(db, {
+    userDid: guest,
+    spaceUri: space,
+    generation: 1,
+    expiresAt: Date.now() + 60_000,
+  });
+  const key = await P256Keypair.create({ exportable: true });
+  await saveCredential(db, {
+    spaceUri: space,
+    generation: 1,
+    viewerDid: guest,
+    encryptionKey,
+    credential: {
+      format: "http-signature-v1",
+      token: "sync-credential",
+      privateKey: Buffer.from(await key.export()).toString("base64"),
+      expiresAt: Date.now() + 60_000,
+    },
+  });
+  await db.batch([
+    saveRepoStateStatement(db, {
+      spaceUri: space,
+      spaceGeneration: 1,
+      repoDid: owner,
+      pdsUrl: "https://pds.example",
+      visibleWriterGeneration: 1,
+      rev: "3kaaaaaaaaaaa",
+      ltHash: new Uint8Array(4),
+      commitHash: new Uint8Array(4),
+    }),
+  ]);
+  await ingestRecords(
+    db,
+    [
+      createIngestEvent({
+        uri,
+        did: owner,
+        collection,
+        rkey: "one",
+        operation: "create",
+        cid: "test-cid",
+        value: {
+          $type: collection,
+          text: "private",
+          image: {
+            $type: "blob",
+            ref: { $link: pictureCid },
+            mimeType: "image/png",
+            size: picture.byteLength,
+          },
+        },
+        timeUs: 1_000_000,
+      }),
+    ],
+    projection,
+    {
+      projection: createIsolatedProjection({
+        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
+        partition: owner,
+        generation: 1,
+        activate: true,
+      }),
+      skipDiagnostics: true,
+    },
+  );
+  const requests: URL[] = [];
+  const worker = createSpacesWorker({
+    projection,
+    lexicons,
+    service: {
+      endpoint: "https://provider.example",
+      audience: "did:web:provider.example#spaces",
+    },
+    spaceTypes: {
+      [type]: {
+        collections: [collection],
+        policy: { $type: "com.atproto.memberspace.policy" },
+      },
+    },
+    protocol: {
+      async fetch(input, init) {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        requests.push(url);
+        if (url.hostname === "plc.directory") {
+          const did = decodeURIComponent(url.pathname.slice(1));
+          return Response.json({
+            id: did,
+            alsoKnownAs: [`at://${did.slice(-4)}.example`],
+            service: [
+              {
+                id: "#atproto_pds",
+                type: "AtprotoPersonalDataServer",
+                serviceEndpoint: "https://pds.example",
+              },
+            ],
+          });
+        }
+        return upstream(url, request);
+      },
+    },
+    ...extra,
+  } as never);
+  const runtime = worker.integrated(
+    { DB: db, SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey },
+    { waitUntil() {} } as unknown as ExecutionContext,
+  );
+  return { db, runtime, requests };
+}
+
+describe("read grants", () => {
+  it("reports and revokes one user's grant without touching others", async () => {
+    const { db, runtime } = await fixture();
+    await saveAccessLease(db, {
+      userDid: outsider,
+      spaceUri: space,
+      generation: 1,
+      expiresAt: Date.now() + 60_000,
+    });
+    const access = await runtime.getAccess({ userDid: guest, space });
+    expect(access.read).toBe(true);
+    expect(Date.parse(access.grantedAt!)).toBeLessThanOrEqual(Date.now());
+    expect(Date.parse(access.expiresAt!)).toBeGreaterThan(Date.now());
+    // The owner reads without a lease.
+    expect(await runtime.getAccess({ userDid: owner, space })).toEqual({
+      read: true,
+    });
+
+    await runtime.revokeAccess({ userDid: guest, space });
+    expect(await runtime.getAccess({ userDid: guest, space })).toEqual({
+      read: false,
+    });
+    await expect(
+      runtime.listSpaceRecords({ userDid: guest, space, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect((await runtime.getAccess({ userDid: outsider, space })).read).toBe(
+      true,
+    );
+  });
+
+  it("stops serving when the grant lapses, and lists the Space only as lapsed", async () => {
+    const { db, runtime } = await fixture();
+    await saveAccessLease(db, {
+      userDid: guest,
+      spaceUri: space,
+      generation: 1,
+      expiresAt: Date.now() - 1,
+    });
+    await expect(
+      runtime.listSpaceRecords({ userDid: guest, space, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect((await runtime.listSpaces({ userDid: guest })).spaces).toEqual([]);
+    expect(
+      (await runtime.listSpaces({ userDid: guest, includeLapsed: true }))
+        .spaces,
+    ).toEqual([{ uri: space, authorityDid: owner, type, read: false }]);
+    // Someone never granted anything learns of no Space.
+    expect(
+      (await runtime.listSpaces({ userDid: outsider, includeLapsed: true }))
+        .spaces,
+    ).toEqual([]);
+    // The owner's own Spaces are always listed as readable.
+    expect(
+      (await runtime.listSpaces({ userDid: owner, spaceType: type })).spaces,
+    ).toEqual([
+      { uri: space, authorityDid: owner, type, read: true },
+      { uri: otherSpace, authorityDid: owner, type, read: true },
+    ]);
+    await expect(
+      runtime.listSpaces({ userDid: owner, spaceType: "garden.atmo.other" }),
+    ).rejects.toThrow("unknown Space type");
+  });
+
+  it("reports sync progress to readers only", async () => {
+    const { runtime } = await fixture();
+    expect(await runtime.getSpaceState({ userDid: guest, space })).toEqual({
+      writers: [owner],
+      failedWriters: [],
+    });
+    await expect(
+      runtime.getSpaceState({ userDid: outsider, space }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+  });
+});
+
+describe("member lists", () => {
+  const session = (did: string, pages: unknown[][]) => {
+    const handle = vi.fn(async (path: string) => {
+      const url = new URL(path, "https://pds.example");
+      expect(url.pathname).toBe("/xrpc/com.atproto.memberspace.listMembers");
+      expect(url.searchParams.get("space")).toBe(space);
+      const index = Number(url.searchParams.get("cursor") ?? 0);
+      return Response.json({
+        members: pages[index],
+        ...(index + 1 < pages.length ? { cursor: String(index + 1) } : {}),
+      });
+    });
+    return { did, handle };
+  };
+
+  it("serves the owner's list from a short-lived copy", async () => {
+    const { runtime } = await fixture();
+    const ownerSession = session(owner, [
+      [{ did: guest, read: true, write: true }, { did: "nonsense" }],
+      [{ did: outsider, read: true, write: false }],
+    ]);
+    const first = await runtime.listSpaceMembers({ session: ownerSession, space });
+    expect(first.members).toEqual([
+      { did: guest, read: true, write: true },
+      { did: outsider, read: true, write: false },
+    ]);
+    expect(first.capped).toBe(false);
+    expect(ownerSession.handle).toHaveBeenCalledTimes(2);
+    await runtime.listSpaceMembers({ session: ownerSession, space });
+    expect(ownerSession.handle).toHaveBeenCalledTimes(2);
+    await runtime.listSpaceMembers({ session: ownerSession, space, maxAgeMs: 0 });
+    expect(ownerSession.handle).toHaveBeenCalledTimes(4);
+  });
+
+  it("never serves it to anyone else, stored or not", async () => {
+    const { runtime } = await fixture();
+    await runtime.listSpaceMembers({
+      session: session(owner, [[{ did: guest, read: true, write: true }]]),
+      space,
+    });
+    const guestSession = session(guest, [[]]);
+    await expect(
+      runtime.listSpaceMembers({ session: guestSession, space }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect(guestSession.handle).not.toHaveBeenCalled();
+  });
+
+  it("passes on the PDS's refusal", async () => {
+    const { runtime } = await fixture();
+    await expect(
+      runtime.listSpaceMembers({
+        session: {
+          did: owner,
+          handle: async () =>
+            Response.json({ error: "PolicyMismatch" }, { status: 400 }),
+        },
+        space,
+      }),
+    ).rejects.toMatchObject({ code: "PolicyMismatch" });
+  });
+});
+
+describe("blobs cited by private records", () => {
+  const blobHost =
+    (body: Uint8Array | Response): Fetch =>
+    (url, request) => {
+      expect(url.origin).toBe("https://pds.example");
+      expect(url.pathname).toBe("/xrpc/com.atproto.space.getBlob");
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        space,
+        repo: owner,
+        cid: pictureCid,
+      });
+      expect(request.headers.get("authorization")).toBe(
+        "Atproto-Space-Credential sync-credential",
+      );
+      return body instanceof Response ? body : new Response(body);
+    };
+
+  it("returns the verified bytes with the record's media type", async () => {
+    const { runtime } = await fixture(blobHost(picture));
+    for (const userDid of [guest, owner]) {
+      const blob = await runtime.getSpaceBlob({
+        userDid,
+        space,
+        uri,
+        cid: pictureCid,
+      });
+      expect(blob.mimeType).toBe("image/png");
+      expect(Buffer.from(blob.bytes).equals(Buffer.from(picture))).toBe(true);
+    }
+  });
+
+  it("refuses someone without a grant before asking any host", async () => {
+    const { runtime, requests } = await fixture(blobHost(picture));
+    await expect(
+      runtime.getSpaceBlob({ userDid: outsider, space, uri, cid: pictureCid }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect(requests).toEqual([]);
+  });
+
+  it("serves only a CID the projected record cites", async () => {
+    const { runtime, requests } = await fixture(blobHost(picture));
+    const other = rawCid(new TextEncoder().encode("another blob"));
+    await expect(
+      runtime.getSpaceBlob({ userDid: guest, space, uri, cid: other }),
+    ).rejects.toMatchObject({ code: "BlobNotFound" });
+    await expect(
+      runtime.getSpaceBlob({
+        userDid: guest,
+        space,
+        uri: `${space}/${owner}/${collection}/missing`,
+        cid: pictureCid,
+      }),
+    ).rejects.toMatchObject({ code: "BlobNotFound" });
+    await expect(
+      runtime.getSpaceBlob({
+        userDid: guest,
+        space,
+        uri: `${otherSpace}/${owner}/${collection}/one`,
+        cid: pictureCid,
+      }),
+    ).rejects.toThrow("record is not in this Space");
+    expect(requests).toEqual([]);
+  });
+
+  it("rejects bytes that do not hash to the CID, and oversized blobs", async () => {
+    const tampered = await fixture(
+      blobHost(new TextEncoder().encode("something else")),
+    );
+    await expect(
+      tampered.runtime.getSpaceBlob({
+        userDid: guest,
+        space,
+        uri,
+        cid: pictureCid,
+      }),
+    ).rejects.toMatchObject({ code: "InvalidResponse" });
+    const small = await fixture(blobHost(picture));
+    await expect(
+      small.runtime.getSpaceBlob({
+        userDid: guest,
+        space,
+        uri,
+        cid: pictureCid,
+        maxBytes: 4,
+      }),
+    ).rejects.toMatchObject({ code: "BlobTooLarge" });
+    expect(small.requests).toEqual([]);
+  });
+
+  it("reports a blob its host no longer has as not found", async () => {
+    const { runtime } = await fixture(
+      blobHost(Response.json({ error: "BlobNotFound" }, { status: 400 })),
+    );
+    await expect(
+      runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
+    ).rejects.toMatchObject({ code: "BlobNotFound" });
+  });
+});
+
+describe("naming people", () => {
+  const profileHost: Fetch = (url) => {
+    if (url.pathname === "/xrpc/com.atproto.repo.getRecord") {
+      expect(url.searchParams.get("collection")).toBe("app.bsky.actor.profile");
+      return url.searchParams.get("repo") === guest
+        ? Response.json({
+            value: {
+              displayName: " Bob ",
+              avatar: {
+                $type: "blob",
+                ref: { $link: pictureCid },
+                mimeType: "image/jpeg",
+                size: 3,
+              },
+            },
+          })
+        : Response.json({ error: "RecordNotFound" }, { status: 400 });
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+
+  it("uses the app's own names first, then each person's public profile", async () => {
+    const lookup = vi.fn(async () => ({
+      [owner]: { handle: "alice.example", displayName: "Alice" },
+    }));
+    // The DID document claims `<last four>.example`; only bob's resolves back.
+    const resolveHandle = vi.fn(async (handle: string) =>
+      handle === "bbbb.example" ? guest : "did:plc:someoneelse",
+    );
+    const { db, runtime, requests } = await fixture(profileHost, {
+      people: { lookup, resolveHandle },
+    });
+    const people = await runtime.namePeople([owner, guest, outsider, guest]);
+    expect(people).toEqual({
+      [owner]: { did: owner, handle: "alice.example", displayName: "Alice" },
+      [guest]: {
+        did: guest,
+        handle: "bbbb.example",
+        displayName: "Bob",
+        avatar: { cid: pictureCid, mimeType: "image/jpeg" },
+      },
+      // A handle that does not point back is not shown.
+      [outsider]: { did: outsider },
+    });
+    expect(lookup).toHaveBeenCalledWith(
+      [owner, guest, outsider],
+      expect.objectContaining({ env: expect.anything() }),
+    );
+    // Only public endpoints were asked, and never for the known person.
+    expect(requests.some((url) => url.href.includes(owner))).toBe(false);
+    expect(
+      requests.every(
+        (url) =>
+          url.hostname === "plc.directory" ||
+          url.pathname === "/xrpc/com.atproto.repo.getRecord",
+      ),
+    ).toBe(true);
+
+    // Named people come from storage next time; the unnamed one is retried.
+    requests.length = 0;
+    lookup.mockClear();
+    await runtime.namePeople([owner, guest, outsider]);
+    expect(lookup).toHaveBeenCalledWith([outsider], expect.anything());
+    expect(requests.some((url) => url.href.includes(guest))).toBe(false);
+    const tables = await db
+      .prepare(`SELECT name FROM sqlite_master WHERE name LIKE '%identit%'`)
+      .all<{ name: string }>();
+    expect(tables.results).toEqual([]);
+  });
+
+  it("answers with DIDs when nothing can be found", async () => {
+    const { runtime } = await fixture(
+      () => {
+        throw new Error("offline");
+      },
+      { people: { resolveHandle: async () => null } },
+    );
+    expect(await runtime.namePeople([guest, "not-a-did"])).toEqual({
+      [guest]: { did: guest },
+    });
+  });
+});

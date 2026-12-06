@@ -1,5 +1,6 @@
 export * from "./crypto";
 export * from "./isolated-projection";
+export type { SpacePeopleOptions, SpacePerson } from "./people";
 export * from "./protocol";
 export * from "./policy";
 export * from "./storage";
@@ -16,6 +17,7 @@ export {
   createSpacesWorker,
 } from "./worker";
 export type {
+  IntegratedSpacesRuntime,
   SpaceAuthorizationInput,
   SpacesWorkerEnv,
   SpacesWorkerOptions,

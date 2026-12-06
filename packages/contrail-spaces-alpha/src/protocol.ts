@@ -5,6 +5,7 @@ import {
   type DidDocument,
 } from "@atproto/common-web";
 import { P256Keypair, formatDidKey, parseMultikey } from "@atproto/crypto";
+import { isCidForBytes, parseCid } from "@atproto/lex-data";
 import { jsonToLex } from "@atproto/lex-json";
 import {
   COMMIT_MAC_PROFILE,
@@ -56,6 +57,9 @@ export class SpaceProtocolError extends Error {
         "InvalidClientAttestation",
         "AuthRequired",
         "CredentialRevoked",
+        // A group host's name for a session whose scope does not cover the
+        // Space (bluesky-social/group-host).
+        "ScopeMissing",
       ].includes(this.code) ||
       this.status === 401 ||
       this.status === 403
@@ -118,6 +122,21 @@ export class SpaceIdentityResolver {
     // rotated key is picked up without waiting for this to expire.
     this.cache.set(did, { document, expiresAt: Date.now() + 5 * 60_000 });
     return document;
+  }
+  /** The PDS and the handle a DID document claims. The handle is a claim
+   * only: verify that it resolves back to the DID before showing it. */
+  async resolveIdentity(
+    did: string,
+    forceRefresh = false,
+  ): Promise<{ pds: string; claimedHandle: string | null }> {
+    const document = await this.resolveDid(did, forceRefresh);
+    const alias = document.alsoKnownAs?.find((value) =>
+      value.startsWith("at://"),
+    );
+    return {
+      pds: await this.resolvePds(did),
+      claimedHandle: alias ? alias.slice("at://".length).toLowerCase() : null,
+    };
   }
   async resolvePds(did: string, forceRefresh = false): Promise<string> {
     const endpoint = getPdsEndpoint(await this.resolveDid(did, forceRefresh));
@@ -366,6 +385,50 @@ async function query<T>(
   );
 }
 
+/** One record read live from its writer's host, with the record MAC, exact
+ * URI and CID verified. Null when the host says the record is not there. */
+export async function getVerifiedSpaceRecord(
+  transport: SpaceCredentialTransport,
+  writerPds: string,
+  input: { space: string; repo: string; collection: string; rkey: string },
+  options: { kemDidKey: string },
+): Promise<{ uri: string; cid: string; value: SpaceRecord } | null> {
+  const uri = formatSpaceRecordUri({
+    spaceUri: input.space,
+    writerDid: input.repo,
+    collection: input.collection,
+    rkey: input.rkey,
+  });
+  const { keyShare, sharedSecret } = await encapsulate(
+    options.kemDidKey as DidString,
+  );
+  const response = await transport.fetch(
+    xrpcUrl(writerPds, "com.atproto.space.getRecord", input),
+    {
+      headers: {
+        accept: "application/json",
+        "accept-signature": formatMacRequest(RECORD_MAC_PROFILE, keyShare),
+      },
+    },
+    input.repo,
+  );
+  let record: { uri: string; cid: string; value: SpaceRecord };
+  try {
+    record = await assertResponse(response);
+  } catch (error) {
+    if (error instanceof SpaceProtocolError && error.code === "RecordNotFound")
+      return null;
+    throw error;
+  }
+  await verifyRecord(record, {
+    uri,
+    keyShare,
+    sharedSecret,
+    headers: response.headers,
+  });
+  return { uri, cid: String(record.cid), value: record.value };
+}
+
 /** Only the authority's published copy is authoritative. Never use getSpace
  * here: that method requires owner OAuth, not a Space credential. */
 export async function getPublishedSpacePolicy(
@@ -374,48 +437,84 @@ export async function getPublishedSpacePolicy(
   spaceUri: string,
   options: { kemDidKey: string },
 ): Promise<unknown> {
-  const repo = parseSpaceUri(spaceUri).authorityDid;
   const collection = "com.atproto.space.policy";
-  const rkey = "self";
-  const uri = formatSpaceRecordUri({
-    spaceUri,
-    writerDid: repo,
-    collection,
-    rkey,
-  });
-  const { keyShare, sharedSecret } = await encapsulate(
-    options.kemDidKey as DidString,
-  );
-  const response = await transport.fetch(
-    xrpcUrl(authorityPds, "com.atproto.space.getRecord", {
-      space: spaceUri,
-      repo,
-      collection,
-      rkey,
-    }),
+  const record = await getVerifiedSpaceRecord(
+    transport,
+    authorityPds,
     {
-      headers: {
-        accept: "application/json",
-        "accept-signature": formatMacRequest(RECORD_MAC_PROFILE, keyShare),
-      },
+      space: spaceUri,
+      repo: parseSpaceUri(spaceUri).authorityDid,
+      collection,
+      rkey: "self",
     },
-    repo,
+    options,
   );
-  const record = await assertResponse<{
-    uri: string;
-    cid: string;
-    value: SpaceRecord;
-  }>(response);
-  await verifyRecord(record, {
-    uri,
-    keyShare,
-    sharedSecret,
-    headers: response.headers,
-  });
+  if (!record) throw new SpaceProtocolError(400, "RecordNotFound");
   if (record.value.$type !== collection) {
     throw new Error("Published policy record verification failed");
   }
   return record.value.policy;
+}
+
+/** A blob cited by a record in a writer's Space repo, at most `maxBytes`,
+ * checked against its CID. Null when the host says it is not there. */
+export async function getSpaceBlob(
+  transport: SpaceCredentialTransport,
+  writerPds: string,
+  input: { space: string; repo: string; cid: string; maxBytes: number },
+): Promise<Uint8Array | null> {
+  const cid = parseCid(input.cid);
+  const response = await transport.fetch(
+    xrpcUrl(writerPds, "com.atproto.space.getBlob", {
+      space: input.space,
+      repo: input.repo,
+      cid: input.cid,
+    }),
+    { headers: { accept: "*/*" } },
+    input.repo,
+  );
+  if (!response.ok) {
+    if (response.status === 404) {
+      await response.body?.cancel();
+      return null;
+    }
+    try {
+      await assertResponse(response);
+    } catch (error) {
+      if (error instanceof SpaceProtocolError && error.code === "BlobNotFound")
+        return null;
+      throw error;
+    }
+  }
+  if (Number(response.headers.get("content-length")) > input.maxBytes) {
+    await response.body?.cancel();
+    throw new SpaceProtocolError(413, "BlobTooLarge");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new SpaceProtocolError(502, "InvalidResponse");
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.length;
+    if (length > input.maxBytes) {
+      void reader.cancel().catch(() => {});
+      throw new SpaceProtocolError(413, "BlobTooLarge");
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  // The host is not trusted for content: the bytes must hash to the CID the
+  // verified record cites.
+  if (!(await isCidForBytes(cid, bytes)))
+    throw new SpaceProtocolError(502, "InvalidResponse", "Blob CID mismatch");
+  return bytes;
 }
 
 export interface ListedWriterWrite {

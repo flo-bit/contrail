@@ -352,6 +352,7 @@ describe("Spaces Worker private query boundary", () => {
           uri: space,
           authorityDid: issuer,
           type: "garden.atmo.circle",
+          read: true,
         },
       ],
       truncated: false,
@@ -429,7 +430,7 @@ describe("Spaces Worker private query boundary", () => {
         "com.atproto.space.confirmRegistration",
         "com.atproto.space.notifySpaceUpdate",
       ],
-      spacesAlpha: "0.0.0-spaces-alpha-20261124235736",
+      spaces: "0.1.0",
     });
     const removed = await worker.fetch!(
       new Request(

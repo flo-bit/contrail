@@ -30,6 +30,7 @@ import {
   authorizeSpaceSync,
   getPublishedSpacePolicy,
   getRepoStar,
+  getSpaceBlob,
   listRepoOps,
   listWriters,
   SpaceCredentialTransport,
@@ -363,6 +364,36 @@ export class SpacesSyncEngine {
       ),
       encryptedValue: stored.encryptedValue,
     };
+  }
+
+  /** A blob from its writer's host, read with the Space's sync credential and
+   * checked against its CID. The caller authorizes the user and confirms that
+   * a projected record cites the blob. */
+  async readBlob(
+    watch: SpaceWatch,
+    input: { repo: string; cid: string; maxBytes: number },
+  ): Promise<Uint8Array | null> {
+    let transport: SpaceCredentialTransport;
+    if (this.config.renewCredential) {
+      transport = (await this.transport(watch)).transport;
+    } else {
+      // A read must not pause the Space for want of a credential.
+      const stored = await loadCredential(this.db, {
+        spaceUri: watch.spaceUri,
+        generation: watch.generation,
+        encryptionKey: this.config.credentialEncryptionKey,
+      });
+      if (!stored) throw new SpaceProtocolError(401, "CredentialExpired");
+      transport = await SpaceCredentialTransport.restore(
+        stored.credential,
+        this.config.protocol?.fetch,
+      );
+    }
+    return getSpaceBlob(
+      transport,
+      await this.identities.resolvePds(input.repo),
+      { space: watch.spaceUri, ...input },
+    );
   }
 
   /** Exchange an application-minted delegation for a new sync credential

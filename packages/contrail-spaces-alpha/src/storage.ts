@@ -125,6 +125,24 @@ export async function initSpacesStorage(
       updated_at ${bigint} NOT NULL,
       PRIMARY KEY (space_uri, space_generation)
     )`,
+    // Public names of people seen in private Spaces. Kept beside the private
+    // projection so that naming a member never writes to a public index.
+    `CREATE TABLE IF NOT EXISTS spaces_people (
+      did TEXT PRIMARY KEY,
+      handle TEXT,
+      display_name TEXT,
+      avatar_cid TEXT,
+      avatar_mime TEXT,
+      fetched_at ${bigint} NOT NULL
+    )`,
+    // The owner's copy of a memberspace's member list, as last read with the
+    // owner's own session. Served to the owner only.
+    `CREATE TABLE IF NOT EXISTS spaces_member_lists (
+      space_uri TEXT PRIMARY KEY,
+      members TEXT NOT NULL,
+      capped INTEGER NOT NULL,
+      fetched_at ${bigint} NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS spaces_sync_leases (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -264,18 +282,33 @@ export async function rediscoverSpace(
   return watch;
 }
 
+/** Spaces a user owns or was granted read access to in the watch's current
+ * generation. With `includeLapsed`, a grant that has expired still lists its
+ * Space: it is a candidate to authorize again, never a permission to read. */
 export async function listConnectedSpaceWatches(
   db: Database,
-  input: { userDid: string; cursor?: string; limit: number; now?: number },
-): Promise<SpaceWatch[]> {
+  input: {
+    userDid: string;
+    cursor?: string;
+    limit: number;
+    now?: number;
+    includeLapsed?: boolean;
+    spaceType?: string;
+  },
+): Promise<Array<SpaceWatch & { leaseExpiresAt: number | null }>> {
   const limit = Math.max(1, Math.min(201, Math.trunc(input.limit)));
   const rows = await db
     .prepare(
       `SELECT space_uri, authority_did, space_type, generation, status,
             registration_expires_at, registration_pds_url, next_reconcile_at, last_reconciled_at, last_error,
-            space_rev, consecutive_failures, last_full_reconcile_at
+            space_rev, consecutive_failures, last_full_reconcile_at,
+            (SELECT MAX(access.expires_at) FROM spaces_access_leases access
+             WHERE access.space_uri = watch.space_uri
+               AND access.space_generation = watch.generation
+               AND access.user_did = ?) AS lease_expires_at
      FROM spaces_watches watch
      WHERE watch.status = 'active' AND watch.space_uri > ?
+       AND (? = '' OR watch.space_type = ?)
        AND (
          watch.authority_did = ?
          OR EXISTS (
@@ -289,14 +322,21 @@ export async function listConnectedSpaceWatches(
      LIMIT ?`,
     )
     .bind(
+      input.userDid,
       input.cursor ?? "",
+      input.spaceType ?? "",
+      input.spaceType ?? "",
       input.userDid,
       input.userDid,
-      input.now ?? Date.now(),
+      input.includeLapsed ? 0 : (input.now ?? Date.now()),
       limit,
     )
     .all<Record<string, unknown>>();
-  return (rows.results ?? []).map(rowToWatch);
+  return (rows.results ?? []).map((row) => ({
+    ...rowToWatch(row),
+    leaseExpiresAt:
+      row.lease_expires_at == null ? null : Number(row.lease_expires_at),
+  }));
 }
 
 export async function listDueWatches(
@@ -580,10 +620,10 @@ export async function loadAccessLease(
     generation: number;
     now?: number;
   },
-): Promise<{ evidence: string; expiresAt: number } | null> {
+): Promise<{ evidence: string; expiresAt: number; grantedAt: number } | null> {
   const row = await db
     .prepare(
-      `SELECT evidence, expires_at FROM spaces_access_leases
+      `SELECT evidence, expires_at, created_at FROM spaces_access_leases
      WHERE user_did = ? AND space_uri = ? AND space_generation = ? AND expires_at > ?`,
     )
     .bind(
@@ -592,9 +632,13 @@ export async function loadAccessLease(
       input.generation,
       input.now ?? Date.now(),
     )
-    .first<{ evidence: string; expires_at: number }>();
+    .first<{ evidence: string; expires_at: number; created_at: number }>();
   return row
-    ? { evidence: row.evidence, expiresAt: Number(row.expires_at) }
+    ? {
+        evidence: row.evidence,
+        expiresAt: Number(row.expires_at),
+        grantedAt: Number(row.created_at),
+      }
     : null;
 }
 
@@ -627,6 +671,144 @@ export async function invalidateAccessLease(
     )
     .bind(input.userDid, input.spaceUri, input.generation, input.evidence)
     .run();
+}
+
+/** Drop a user's read grants for a Space, in every generation. For an
+ * application that just removed the member itself and need not wait for the
+ * grant to lapse. */
+export async function deleteAccessLeases(
+  db: Database,
+  input: { userDid: string; spaceUri: string },
+): Promise<void> {
+  await db
+    .prepare(
+      `DELETE FROM spaces_access_leases WHERE user_did = ? AND space_uri = ?`,
+    )
+    .bind(input.userDid, input.spaceUri)
+    .run();
+}
+
+export interface StoredMemberList {
+  members: Array<{ did: string; read: boolean; write: boolean }>;
+  capped: boolean;
+  fetchedAt: number;
+}
+
+export async function loadMemberList(
+  db: Database,
+  spaceUri: string,
+): Promise<StoredMemberList | null> {
+  const row = await db
+    .prepare(
+      `SELECT members, capped, fetched_at FROM spaces_member_lists WHERE space_uri = ?`,
+    )
+    .bind(spaceUri)
+    .first<{ members: string; capped: number; fetched_at: number }>();
+  return row
+    ? {
+        members: JSON.parse(row.members) as StoredMemberList["members"],
+        capped: Boolean(row.capped),
+        fetchedAt: Number(row.fetched_at),
+      }
+    : null;
+}
+
+export async function saveMemberList(
+  db: Database,
+  spaceUri: string,
+  list: StoredMemberList,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO spaces_member_lists (space_uri, members, capped, fetched_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(space_uri) DO UPDATE SET members = excluded.members,
+       capped = excluded.capped, fetched_at = excluded.fetched_at`,
+    )
+    .bind(
+      spaceUri,
+      JSON.stringify(list.members),
+      list.capped ? 1 : 0,
+      list.fetchedAt,
+    )
+    .run();
+}
+
+export async function deleteMemberList(
+  db: Database,
+  spaceUri: string,
+): Promise<void> {
+  await db
+    .prepare(`DELETE FROM spaces_member_lists WHERE space_uri = ?`)
+    .bind(spaceUri)
+    .run();
+}
+
+export interface StoredSpacePerson {
+  did: string;
+  handle: string | null;
+  displayName: string | null;
+  avatarCid: string | null;
+  avatarMime: string | null;
+  fetchedAt: number;
+}
+
+export async function loadSpacePeople(
+  db: Database,
+  dids: readonly string[],
+): Promise<Map<string, StoredSpacePerson>> {
+  const found = new Map<string, StoredSpacePerson>();
+  for (let offset = 0; offset < dids.length; offset += 90) {
+    const chunk = dids.slice(offset, offset + 90);
+    const rows = await db
+      .prepare(
+        `SELECT did, handle, display_name, avatar_cid, avatar_mime, fetched_at
+       FROM spaces_people WHERE did IN (${chunk.map(() => "?").join(", ")})`,
+      )
+      .bind(...chunk)
+      .all<Record<string, unknown>>();
+    for (const row of rows.results ?? []) {
+      const text = (value: unknown) => (value == null ? null : String(value));
+      found.set(String(row.did), {
+        did: String(row.did),
+        handle: text(row.handle),
+        displayName: text(row.display_name),
+        avatarCid: text(row.avatar_cid),
+        avatarMime: text(row.avatar_mime),
+        fetchedAt: Number(row.fetched_at),
+      });
+    }
+  }
+  return found;
+}
+
+export async function saveSpacePeople(
+  db: Database,
+  people: readonly StoredSpacePerson[],
+): Promise<void> {
+  if (!people.length) return;
+  await db.batch(
+    people.map((person) =>
+      db
+        .prepare(
+          `INSERT INTO spaces_people
+           (did, handle, display_name, avatar_cid, avatar_mime, fetched_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(did) DO UPDATE SET
+           handle = excluded.handle, display_name = excluded.display_name,
+           avatar_cid = excluded.avatar_cid, avatar_mime = excluded.avatar_mime,
+           fetched_at = excluded.fetched_at`,
+        )
+        .bind(
+          person.did,
+          person.handle,
+          person.displayName,
+          person.avatarCid,
+          person.avatarMime,
+          person.fetchedAt,
+        ),
+    ),
+  );
 }
 
 function asBytes(value: unknown, name: string): Uint8Array {
@@ -1052,6 +1234,9 @@ export async function hideDeletedSpace(
        WHERE space_uri = ? AND space_generation = ?`,
       )
       .bind(watch.spaceUri, watch.generation),
+    db
+      .prepare(`DELETE FROM spaces_member_lists WHERE space_uri = ?`)
+      .bind(watch.spaceUri),
     db
       .prepare(
         `DELETE FROM spaces_sync_leases

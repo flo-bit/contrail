@@ -7,7 +7,13 @@ import {
   type ContrailConfig,
   type Database,
 } from "@atmo-dev/contrail";
+import type { AuthenticatedPdsSession } from "./consumer";
 import { queryIsolatedRecords } from "./isolated-projection";
+import {
+  nameSpacePeople,
+  type SpacePeopleOptions,
+  type SpacePerson,
+} from "./people";
 import { delegationFailure, type DelegationFailure } from "./crypto";
 import {
   authorizeSpaceSync,
@@ -15,9 +21,14 @@ import {
   type NotifyRegistration,
 } from "./protocol";
 import {
+  deleteAccessLeases,
   ensureSpaceWatch,
+  getRepoState,
   getSpaceWatch,
   hasAccessLease,
+  listRepoStates,
+  loadMemberList,
+  saveMemberList,
   hideDeletedSpace,
   initSpacesStorage,
   invalidateAccessLease,
@@ -42,7 +53,7 @@ import {
   type SpacesSyncBudgetOptions,
   type SpaceTypeConfig,
 } from "./sync";
-import { parseSpaceUri, spaceProjectionKey } from "./uri";
+import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
 import { isAuthorityDecidedPolicy, isSyncedSpacePolicy } from "./policy";
 
@@ -73,21 +84,88 @@ export interface IntegratedSpacesRuntime {
     space: string;
     delegation: string;
     rediscover?: boolean;
+    /** Finish the reconciliation this call starts before returning, so the
+     * first read after connecting a Space is not empty. */
+    wait?: boolean;
   }): Promise<{ space: string; generation: number; accessExpiresAt: string }>;
+  /** The user's current read grant for one Space, from local state only.
+   * `grantedAt` is when the authority last confirmed it; an application that
+   * wants a shorter window than the lease for some page compares it itself
+   * and calls `authorizeSpace` again. */
+  getAccess(input: { userDid: string; space: string }): Promise<{
+    read: boolean;
+    grantedAt?: string;
+    expiresAt?: string;
+  }>;
+  /** Drop a user's read grant now. For an application that removed the
+   * member itself; a removal made elsewhere takes effect when the grant
+   * lapses or the user's next `authorizeSpace` is refused. */
+  revokeAccess(input: { userDid: string; space: string }): Promise<void>;
   syncSpace(input: {
     userDid: string;
     space: string;
     repo?: string;
+    /** Run the reconciliation before returning instead of in the background,
+     * for reading one's own write straight back. */
+    wait?: boolean;
   }): Promise<{ queued: boolean }>;
+  /** Sync progress for a Space the user can read. */
+  getSpaceState(input: { userDid: string; space: string }): Promise<{
+    lastSyncedAt?: string;
+    spaceRev?: string;
+    writers: string[];
+    /** Writers whose host failed; their records may be stale or missing. */
+    failedWriters: string[];
+    error?: string;
+  }>;
   listSpaces(input: {
     userDid: string;
     cursor?: string;
     limit?: number;
+    /** Only Spaces of this type. */
+    spaceType?: string;
+    /** Also list Spaces whose read grant has lapsed (`read: false`). They
+     * are candidates to authorize again, for a "your spaces" page, never
+     * permission to read. Not applied to managed Space types. */
+    includeLapsed?: boolean;
   }): Promise<{
-    spaces: Array<{ uri: string; authorityDid: string; type: string }>;
+    spaces: Array<{
+      uri: string;
+      authorityDid: string;
+      type: string;
+      read: boolean;
+    }>;
     cursor?: string;
     truncated: boolean;
   }>;
+  /** The member list of a memberspace, for its owner only. A PDS shows the
+   * list to nobody else, so this is how a host sees members who have not
+   * written yet. Read with the owner's own session and kept for `maxAgeMs`
+   * (default one minute); pass 0 after changing members. */
+  listSpaceMembers(input: {
+    session: AuthenticatedPdsSession;
+    space: string;
+    maxAgeMs?: number;
+  }): Promise<{
+    members: Array<{ did: string; read: boolean; write: boolean }>;
+    /** The list stopped at 1000 members. */
+    capped: boolean;
+    fetchedAt: string;
+  }>;
+  /** A blob cited by a projected record, read from its writer's host with
+   * the Space's sync credential after the same per-user check as a record
+   * read, and verified against its CID. The media type is the record's. */
+  getSpaceBlob(input: {
+    userDid: string;
+    space: string;
+    /** The citing record. */
+    uri: string;
+    cid: string;
+    /** Default and maximum 10 MiB. */
+    maxBytes?: number;
+  }): Promise<{ bytes: Uint8Array; mimeType: string; size: number }>;
+  /** Public names for DIDs found in private records. See `people`. */
+  namePeople(dids: readonly string[]): Promise<Record<string, SpacePerson>>;
   subscribeSpace(input: {
     userDid: string;
     space: string;
@@ -160,7 +238,13 @@ export interface SpacesWorkerOptions<
       context: { env: Env; db: Database },
     ): readonly string[] | Promise<readonly string[]>;
   };
+  /** How long a user keeps reading the projection after the Space's
+   * authority last accepted their delegation (default 15 minutes, never past
+   * the credential's own expiry, at most one hour). This bounds how long a
+   * removed member can still read. */
   accessLeaseMs?: number;
+  /** How names for DIDs in private records are found (`namePeople`). */
+  people?: SpacePeopleOptions<{ env: Env }>;
   reconcileIntervalMs?: number;
   /** How often reconciliation lists every writer rather than only those
    * updated since the last processed space revision (default one hour). */
@@ -517,6 +601,32 @@ function parsedRecord(row: Record<string, unknown>): Record<string, unknown> {
     value: typeof record === "string" ? JSON.parse(record) : record,
     record: undefined,
   };
+}
+
+const MAX_BLOB_BYTES = 10 * 1024 * 1024;
+const MEMBER_LIST_PAGES = 10;
+
+/** The blob reference for `cid` inside a projected record, if it cites one. */
+function citedBlob(
+  value: unknown,
+  cid: string,
+  depth = 0,
+): { mimeType: string; size: number } | null {
+  if (!value || typeof value !== "object" || depth > 32) return null;
+  const object = value as Record<string, unknown>;
+  if (object.$type === "blob") {
+    const link = (object.ref as { $link?: unknown } | undefined)?.$link;
+    return link === cid &&
+      typeof object.mimeType === "string" &&
+      typeof object.size === "number"
+      ? { mimeType: object.mimeType, size: object.size }
+      : null;
+  }
+  for (const child of Array.isArray(value) ? value : Object.values(object)) {
+    const found = citedBlob(child, cid, depth + 1);
+    if (found) return found;
+  }
+  return null;
 }
 
 function buildProviderLexicons(
@@ -1239,12 +1349,14 @@ export function createSpacesWorker<
           expectedGeneration: watch.generation,
         });
         if (!alreadyCaughtUp) {
-          await enqueue(
-            env,
-            ctx,
-            { kind: "reconcile", space: parsed.uri },
-            () => engine.reconcileSpace(parsed.uri),
-          );
+          if (input.wait) await engine.reconcileSpace(parsed.uri);
+          else
+            await enqueue(
+              env,
+              ctx,
+              { kind: "reconcile", space: parsed.uri },
+              () => engine.reconcileSpace(parsed.uri),
+            );
         }
         return {
           space: parsed.uri,
@@ -1265,6 +1377,10 @@ export function createSpacesWorker<
           throw new TypeError("invalid repo DID");
         }
         const preferredRepo = validDid(input.repo) ? input.repo : undefined;
+        if (input.wait) {
+          await engine.reconcileSpace(parsed.uri, { preferredRepo });
+          return { queued: false };
+        }
         await enqueue(
           env,
           ctx,
@@ -1272,6 +1388,202 @@ export function createSpacesWorker<
           () => engine.reconcileSpace(parsed.uri, { preferredRepo }),
         );
         return { queued: true };
+      },
+
+      async getAccess(input) {
+        await ready();
+        const parsed = parseSpaceUri(input.space);
+        const watch = await getSpaceWatch(db, parsed.uri);
+        if (!watch || watch.status !== "active") return { read: false };
+        const read = await accessAllowed(env, db, watch, {
+          userDid: input.userDid,
+          spaceUri: parsed.uri,
+          action: "read",
+          method: `${namespace}.getAccess`,
+        });
+        const lease = await loadAccessLease(db, {
+          userDid: input.userDid,
+          spaceUri: parsed.uri,
+          generation: watch.generation,
+        });
+        return {
+          read,
+          ...(read && lease
+            ? {
+                grantedAt: new Date(lease.grantedAt).toISOString(),
+                expiresAt: new Date(lease.expiresAt).toISOString(),
+              }
+            : {}),
+        };
+      },
+
+      async revokeAccess(input) {
+        await ready();
+        if (!validDid(input.userDid)) throw new TypeError("invalid user DID");
+        await deleteAccessLeases(db, {
+          userDid: input.userDid,
+          spaceUri: parseSpaceUri(input.space).uri,
+        });
+      },
+
+      async getSpaceState(input) {
+        await ready();
+        const { watch } = await activeWatch(
+          input.userDid,
+          input.space,
+          `${namespace}.getSpaceState`,
+        );
+        const [states, failures] = await Promise.all([
+          listRepoStates(db, watch),
+          listRepoFailures(db, watch),
+        ]);
+        return {
+          ...(watch.lastReconciledAt !== null
+            ? { lastSyncedAt: new Date(watch.lastReconciledAt).toISOString() }
+            : {}),
+          ...(watch.spaceRev ? { spaceRev: watch.spaceRev } : {}),
+          writers: states.map((state) => state.repoDid).sort(),
+          failedWriters: failures.map((failure) => failure.repoDid).sort(),
+          ...(watch.lastError ? { error: watch.lastError } : {}),
+        };
+      },
+
+      async listSpaceMembers(input) {
+        await ready();
+        const parsed = parseSpaceUri(input.space);
+        const type = options.spaceTypes[parsed.type];
+        if (!type) {
+          throw new SpacesRuntimeError(
+            "UnsupportedSpace",
+            400,
+            "Unsupported Space",
+          );
+        }
+        if (type.policy.$type !== "com.atproto.memberspace.policy") {
+          throw new TypeError("Only a memberspace has a member list");
+        }
+        // The PDS answers listMembers for the owner alone; so does this.
+        if (input.session.did !== parsed.authorityDid) {
+          throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+        }
+        const maxAge = input.maxAgeMs ?? 60_000;
+        const cached = await loadMemberList(db, parsed.uri);
+        if (cached && Date.now() - cached.fetchedAt < maxAge) {
+          return {
+            members: cached.members,
+            capped: cached.capped,
+            fetchedAt: new Date(cached.fetchedAt).toISOString(),
+          };
+        }
+        const members: Array<{ did: string; read: boolean; write: boolean }> =
+          [];
+        let cursor: string | undefined;
+        let capped = true;
+        for (let page = 0; page < MEMBER_LIST_PAGES; page++) {
+          const query = new URLSearchParams({ space: parsed.uri, limit: "100" });
+          if (cursor) query.set("cursor", cursor);
+          const response = await input.session.handle(
+            `/xrpc/com.atproto.memberspace.listMembers?${query}`,
+            { headers: { accept: "application/json" } },
+          );
+          const body = (await response.json().catch(() => ({}))) as {
+            members?: unknown;
+            cursor?: unknown;
+            error?: unknown;
+            message?: unknown;
+          };
+          if (!response.ok) {
+            throw new SpaceProtocolError(
+              response.status,
+              typeof body.error === "string" ? body.error : "UpstreamFailure",
+              typeof body.message === "string" ? body.message : undefined,
+            );
+          }
+          const listed = Array.isArray(body.members) ? body.members : [];
+          for (const entry of listed) {
+            const member = entry as Record<string, unknown> | null;
+            if (validDid(member?.did)) {
+              members.push({
+                did: member!.did as string,
+                read: member!.read === true,
+                write: member!.write === true,
+              });
+            }
+          }
+          cursor = typeof body.cursor === "string" ? body.cursor : undefined;
+          if (!cursor || listed.length === 0) {
+            capped = false;
+            break;
+          }
+        }
+        const fetchedAt = Date.now();
+        await saveMemberList(db, parsed.uri, { members, capped, fetchedAt });
+        return {
+          members,
+          capped,
+          fetchedAt: new Date(fetchedAt).toISOString(),
+        };
+      },
+
+      async getSpaceBlob(input) {
+        await ready();
+        const record = parseSpaceRecordUri(input.uri);
+        const { parsed, watch } = await activeWatch(
+          input.userDid,
+          input.space,
+          `${namespace}.getSpaceBlob`,
+        );
+        if (record.spaceUri !== parsed.uri)
+          throw new TypeError("record is not in this Space");
+        assertCollectionForSpace(watch, record.collection);
+        const maxBytes = input.maxBytes ?? MAX_BLOB_BYTES;
+        if (
+          !Number.isSafeInteger(maxBytes) ||
+          maxBytes < 1 ||
+          maxBytes > MAX_BLOB_BYTES
+        ) {
+          throw new TypeError("invalid maxBytes");
+        }
+        const found = await queryIsolatedRecords(db, projection, {
+          scope: {
+            kind: "isolated",
+            key: spaceProjectionKey(parsed.uri, watch.generation),
+          },
+          collection: record.collection,
+          uri: record.uri,
+          limit: 1,
+        });
+        const row = found.records[0];
+        // One answer for a missing record, an uncited CID and a missing
+        // blob, so a caller cannot probe which blobs a writer holds.
+        const missing = () => new SpacesRuntimeError("BlobNotFound", 404);
+        if (!row?.record) throw missing();
+        const cited = citedBlob(
+          typeof row.record === "string" ? JSON.parse(row.record) : row.record,
+          input.cid,
+        );
+        if (!cited) throw missing();
+        if (cited.size > maxBytes)
+          throw new SpacesRuntimeError("BlobTooLarge", 413);
+        // The writer may have been removed since the record was read.
+        if (!(await getRepoState(db, watch, record.writerDid))) throw missing();
+        const bytes = await engine.readBlob(watch, {
+          repo: record.writerDid,
+          cid: input.cid,
+          maxBytes,
+        });
+        if (!bytes) throw missing();
+        return { bytes, mimeType: cited.mimeType, size: bytes.byteLength };
+      },
+
+      async namePeople(dids) {
+        await ready();
+        return nameSpacePeople(dids, options.people ?? {}, {
+          db,
+          identities: engine.identities,
+          protocol: options.protocol,
+          context: { env },
+        });
       },
 
       async listSpaces(input) {
@@ -1285,7 +1597,11 @@ export function createSpacesWorker<
         ) {
           throw new TypeError("invalid list options");
         }
+        if (input.spaceType !== undefined && !options.spaceTypes[input.spaceType])
+          throw new TypeError("unknown Space type");
         const watches = new Map<string, SpaceWatch>();
+        const lapsed = new Set<string>();
+        const now = Date.now();
         const mayList = (watch: SpaceWatch) =>
           accessAllowed(env, db, watch, {
             userDid: input.userDid,
@@ -1302,9 +1618,25 @@ export function createSpacesWorker<
             userDid: input.userDid,
             cursor: indexedCursor,
             limit: limit + 1,
+            spaceType: input.spaceType,
+            includeLapsed: input.includeLapsed,
+            now,
           });
           for (const watch of indexed) {
-            if (await mayList(watch)) watches.set(watch.spaceUri, watch);
+            const managed =
+              options.spaceTypes[watch.spaceType]?.policy.$type ===
+              "com.atproto.managedspace.policy";
+            if (
+              !managed &&
+              watch.authorityDid !== input.userDid &&
+              (watch.leaseExpiresAt ?? 0) <= now
+            ) {
+              // Only reachable with includeLapsed: a past grant, not access.
+              lapsed.add(watch.spaceUri);
+              watches.set(watch.spaceUri, watch);
+            } else if (await mayList(watch)) {
+              watches.set(watch.spaceUri, watch);
+            }
           }
           if (indexed.length < limit + 1) break;
           indexedCursor = indexed.at(-1)!.spaceUri;
@@ -1329,6 +1661,8 @@ export function createSpacesWorker<
             }
             const watch = await getSpaceWatch(db, spaceUri);
             if (!watch || watch.status !== "active") continue;
+            if (input.spaceType && watch.spaceType !== input.spaceType)
+              continue;
             if (!watches.has(spaceUri) && (await mayList(watch)))
               watches.set(spaceUri, watch);
           }
@@ -1347,6 +1681,7 @@ export function createSpacesWorker<
             uri: watch.spaceUri,
             authorityDid: watch.authorityDid,
             type: watch.spaceType,
+            read: !lapsed.has(watch.spaceUri),
           })),
           truncated,
           ...(truncated && page.length
@@ -1557,7 +1892,7 @@ export function createSpacesWorker<
         ...(providerLexicons.length
           ? { lexicons: new URL("/lexicons", options.service.endpoint).href }
           : {}),
-        spacesAlpha: "0.0.0-spaces-alpha-20261124235736",
+        spaces: "0.1.0",
       });
     }
 

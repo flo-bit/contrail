@@ -258,6 +258,30 @@ export function listSpaceMembers(
   });
 }
 
+/** Spaces the account's own PDS lists for it: those it is the authority for
+ * or has written in. It misses Spaces the account was added to and has not
+ * written in yet, and keeps ones it was removed from. */
+export function listAccountSpaces(
+  session: AuthenticatedPdsSession,
+  input: {
+    spaceType?: string;
+    /** Only Spaces with this authority. */
+    authority?: string;
+    cursor?: string;
+    limit?: number;
+  } = {},
+): Promise<{
+  spaces: Array<{ space: string; repoRev?: string; spaceRev?: string }>;
+  cursor?: string;
+}> {
+  return pdsQuery(session, "com.atproto.space.listSpaces", {
+    ...(input.spaceType ? { spaceType: input.spaceType } : {}),
+    ...(input.authority ? { spaceDid: input.authority } : {}),
+    ...(input.cursor ? { cursor: input.cursor } : {}),
+    ...(input.limit ? { limit: String(input.limit) } : {}),
+  });
+}
+
 export function createSpaceRecord(
   session: AuthenticatedPdsSession,
   input: {
