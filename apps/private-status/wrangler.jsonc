@@ -1,0 +1,29 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "contrail-private-status",
+	"compatibility_date": "2026-11-12",
+	"compatibility_flags": ["nodejs_compat"],
+	"workers_dev": true,
+	"preview_urls": false,
+	"observability": { "enabled": true },
+	// Placeholder IDs: nothing is deployed. They differ, so the two stay separate databases
+	// locally too. See the README before deploying.
+	"d1_databases": [
+		{
+			// The private projection: plaintext statuses, who was let into which circle, encrypted
+			// sync credentials. Nothing public is stored here.
+			"binding": "DB",
+			"database_name": "private-status",
+			"database_id": "00000000-0000-0000-0000-000000000000"
+		},
+		{
+			// Sign-in sessions (refresh tokens) and nothing else.
+			"binding": "OAUTH_DB",
+			"database_name": "private-status-oauth",
+			"database_id": "00000000-0000-0000-0000-000000000001",
+			"migrations_dir": "migrations/oauth"
+		}
+	],
+	// Background sync and credential renewal. Runs only once deployed.
+	"triggers": { "crons": ["* * * * *"] }
+}

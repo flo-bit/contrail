@@ -1,0 +1,41 @@
+{
+	"name": "contrail-private-status",
+	"version": "0.0.1",
+	"private": true,
+	"type": "module",
+	"imports": {
+		"#lib/*": "./src/lib/*"
+	},
+	"scripts": {
+		"dev": "vite dev",
+		"build": "vite build && node scripts/build-worker.mjs",
+		"migrate:local": "wrangler d1 migrations apply OAUTH_DB --local",
+		"prepare": "svelte-kit sync || echo ''",
+		"typecheck": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"test": "vitest run",
+		"setup": "node scripts/setup.mjs"
+	},
+	"dependencies": {
+		"@atcute/atproto": "^4.0.4",
+		"@atcute/identity-resolver": "^2.0.3",
+		"@atmo-dev/contrail": "workspace:*",
+		"@atmo-dev/contrail-spaces-alpha": "workspace:*",
+		"@atmo-dev/kit": "^0.33.0",
+		"@svelte-atproto/oauth": "^0.6.0"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^5.20260804.1",
+		"@sveltejs/adapter-cloudflare": "^9.0.1",
+		"@sveltejs/kit": "^3.2.0",
+		"@sveltejs/vite-plugin-svelte": "^7.3.1",
+		"@tailwindcss/vite": "^4.3.5",
+		"@types/node": "^26.1.2",
+		"svelte": "^5.57.3",
+		"svelte-check": "^4.7.8",
+		"tailwindcss": "^4.3.5",
+		"typescript": "^6.0.3",
+		"vite": "^8.3.8",
+		"vitest": "^4.1.10",
+		"wrangler": "^4.162.0"
+	}
+}

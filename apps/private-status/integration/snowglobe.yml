@@ -1,0 +1,67 @@
+# A local-only network for one run of the private status demo: two PDSes and a private PLC
+# directory. `node run.mjs` copies this under a random name with its own state and removes
+# it afterwards. `node run.mjs dev` keeps one under the name below for manual use.
+globe: privatestatus
+
+pds:
+  # The released PDS: @atproto/pds 0.6.0 with @atproto/space 0.1.0 (image of November 30, 2026).
+  # Pinned by digest. arm64 and amd64.
+  - name: owner
+    image: &pds ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
+  - name: guest
+    image: *pds
+
+services:
+  # Snowglobe requires its relay with more than one PDS. The demo never reads it: private
+  # records do not travel through public ingestion.
+  relay: auto
+  jetstream: false
+  slingshot: false
+  pdsls: false
+  cdn: false
+
+# The demo's record lexicon and space declaration, published to this network's own authority
+# only. Sign-in resolves the space declaration, also on a local network.
+lexicons:
+  authority: owner
+  publish: ../lexicons
+
+# Real accounts on these private PDSes. The passwords are public on purpose and exist only here.
+accounts:
+  - name: alice
+    pds: owner
+    handle: alice.test
+    password: pass
+  - name: bob
+    pds: guest
+    handle: bob.test
+    password: pass
+  - name: carol
+    pds: guest
+    handle: carol.test
+    password: pass
+
+apps:
+  - name: status
+    env:
+      ORIGIN: ''
+      STATUS_NETWORK: snowglobe
+      STATUS_DOMAIN: ${domain}
+      STATUS_PLC_URL: ${services.plc.url}
+      STATUS_PDS_URLS: ${pds.owner.url},${pds.guest.url}
+      STATUS_HANDLES: alice.test=${pds.owner.url},bob.test=${pds.guest.url},carol.test=${pds.guest.url}
+  - name: tests
+    env:
+      STATUS_DOMAIN: ${domain}
+      STATUS_PLC_URL: ${services.plc.url}
+      STATUS_OWNER_PDS: ${pds.owner.url}
+      STATUS_GUEST_PDS: ${pds.guest.url}
+      ALICE_HANDLE: ${accounts.alice.handle}
+      ALICE_DID: ${accounts.alice.did}
+      ALICE_PASSWORD: ${accounts.alice.password}
+      BOB_HANDLE: ${accounts.bob.handle}
+      BOB_DID: ${accounts.bob.did}
+      BOB_PASSWORD: ${accounts.bob.password}
+      CAROL_HANDLE: ${accounts.carol.handle}
+      CAROL_DID: ${accounts.carol.did}
+      CAROL_PASSWORD: ${accounts.carol.password}

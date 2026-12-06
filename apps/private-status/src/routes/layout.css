@@ -1,0 +1,6 @@
+@import 'tailwindcss';
+@import '@atmo-dev/kit/theme.css';
+
+body {
+	@apply bg-base-50 text-base-900 dark:bg-base-950 dark:text-base-100;
+}

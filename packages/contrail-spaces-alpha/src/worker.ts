@@ -98,6 +98,10 @@ export interface IntegratedSpacesRuntime {
     grantedAt?: string;
     expiresAt?: string;
   }>;
+  /** Ask the Space's authority whether it deleted the Space, and purge the
+   * local copy only if it says so. For an application that just deleted the
+   * Space itself and need not wait for a notification or the next sync. */
+  confirmSpaceDeleted(input: { space: string }): Promise<{ deleted: boolean }>;
   /** Drop a user's read grant now. For an application that removed the
    * member itself; a removal made elsewhere takes effect when the grant
    * lapses or the user's next `authorizeSpace` is refused. */
@@ -1422,6 +1426,12 @@ export function createSpacesWorker<
               }
             : {}),
         };
+      },
+
+      async confirmSpaceDeleted(input) {
+        await ready();
+        const parsed = parseSpaceUri(input.space);
+        return { deleted: await engine.confirmSpaceDeletion(parsed.uri) };
       },
 
       async revokeAccess(input) {

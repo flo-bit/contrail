@@ -1,0 +1,15 @@
+{
+	"name": "contrail-private-status-snowglobe",
+	"private": true,
+	"type": "module",
+	"packageManager": "pnpm@10.30.1",
+	"description": "The private status demo against real PDSes on this machine, with real sign-in. Not part of the workspace.",
+	"scripts": {
+		"test": "node run.mjs"
+	},
+	"devDependencies": {
+		"@openmeet/snowglobe": "0.6.0",
+		"@playwright/test": "1.62.1",
+		"yaml": "^2.9.1"
+	}
+}

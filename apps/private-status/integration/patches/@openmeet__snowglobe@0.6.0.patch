@@ -1,0 +1,225 @@
+diff --git a/lib/commands/account.mjs b/lib/commands/account.mjs
+index 5dc6e41..eb1a8a3 100644
+--- a/lib/commands/account.mjs
++++ b/lib/commands/account.mjs
+@@ -11,6 +11,7 @@ import { randomBytes } from 'node:crypto';
+ import { ROOT, UsageError, envGet, envPut, globeFacts, loginsFile, paths } from '../env.mjs';
+ import { session } from '../state.mjs';
+ import { mintInvite, why, xrpc } from '../xrpc.mjs';
++import { fixtureAccount } from '../fixture-account.mjs';
+ 
+ const LABEL_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+ // The authority's own account, which snowglobe up makes under this prefix. Its name is one the
+@@ -35,7 +36,7 @@ export async function run({ positionals: [name, prefix, pds] }) {
+  * with the kept password and finds the account; a PDS that takes invite codes is sent one
+  * (SG_INVITE_CODE, else a single-use code minted for this account), the others none.
+  */
+-export async function account({ name, prefix, pds, file, root = ROOT, state, env = process.env, log = () => {} }) {
++export async function account({ name, prefix, pds, fixture, file, root = ROOT, state, env = process.env, log = () => {} }) {
+   if (!LABEL_RE.test(name ?? '')) throw new UsageError(`<name> must be one lowercase DNS label: ${name}`);
+   if (!/^[A-Z_][A-Z0-9_]*$/.test(prefix ?? '')) throw new UsageError(`<PREFIX> must be an env var prefix (A-Z, 0-9, _): ${prefix}`);
+   const g = globeFacts({ root, state, env });
+@@ -50,6 +51,10 @@ export async function account({ name, prefix, pds, file, root = ROOT, state, env
+   const pdsUrl = `https://${where}.${g.domain}`;
+   const accounts = loginsFile(file || env.ACCOUNTS_FILE || paths(root, state).accounts);
+   const opts = { root, state, env };
++  if (fixture) return fixtureAccount({
++    name, prefix, pdsUrl, legacyHandle: handle, file: accounts, ...fixture,
++    inviteRequired: g.invites.includes(where), opts, log,
++  });
+ 
+   const save = (did, password) =>
+     envPut(accounts, new RegExp(`^${prefix}_(HANDLE|DID|PASSWORD|PDS)=`), [
+diff --git a/lib/config.mjs b/lib/config.mjs
+index 2f8c234..a21d0ed 100644
+--- a/lib/config.mjs
++++ b/lib/config.mjs
+@@ -354,8 +354,18 @@ export function checkGlobe(doc, { baseDir } = {}) {
+       doc.accounts.forEach((a, i) => {
+         const at = `accounts[${i}]`;
+         const m = typeof a === 'string' ? /^([^@]+)@([^@]+)$/.exec(a) : null;
+-        if (!m) return err(at, `${show(a)} must be <name>@<pds>, such as alice@alpha`);
+-        const [, name, on] = m;
++        const fixture = isMap(a) ? a : null;
++        if (!m && !fixture) return err(at, 'must be <name>@<pds> or a local fixture map');
++        if (fixture) {
++          unknownKeys(fixture, ['name', 'pds', 'handle', 'password'], at, err);
++          if (!D.endsWith('.local.snowglobe.at')) err(at, 'custom fixtures require a local.snowglobe.at network');
++          if (typeof fixture.handle !== 'string' || !/^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.test$/.test(fixture.handle))
++            err(`${at}.handle`, 'must be a single-label .test handle');
++          if (typeof fixture.password !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(fixture.password))
++            err(`${at}.password`, 'must be 1-128 printable, non-space ASCII characters');
++        }
++        const name = fixture ? fixture.name : m[1];
++        const on = fixture ? fixture.pds : m[2];
+         label(name, at, err);
+         const host = pds.find((p) => p.name === on);
+         if (!host) return err(at, `"${on}" is not a PDS in this file (${pdsNames.join(', ')})`);
+@@ -363,14 +373,14 @@ export function checkGlobe(doc, { baseDir } = {}) {
+         // A bare handle is <name>.<domain>, the same space as the network's own names.
+         if (host.bare_handles && (RESERVED.includes(name) || names.has(name)))
+           err(at, `"${name}.${D}" would be the address of ${names.get(name) ?? 'the network itself'}`);
+-        const handle = host.bare_handles ? `${name}.${D}` : `${name}.${on}.${D}`;
++        const handle = typeof fixture?.handle === 'string' ? fixture.handle : (host.bare_handles ? `${name}.${D}` : `${name}.${on}.${D}`);
+         fits(handle, at);
+         if (seen.has(handle)) err(at, `${handle} is listed twice`);
+         // Logins are kept by name (ALICE_PASSWORD), and apps[].env names an account by it.
+         else if (byName.has(name)) err(at, `"${name}" is already ${byName.get(name)}; an account's name must be unique in the file`);
+         seen.add(handle);
+         if (!byName.has(name)) byName.set(name, `${a} (accounts[${i}])`);
+-        accounts.push({ name, pds: on, handle });
++        accounts.push({ name, pds: on, handle, ...(fixture ? { fixture: { handle, password: fixture.password } } : {}) });
+       });
+     }
+   }
+diff --git a/lib/env.mjs b/lib/env.mjs
+index 52cd4cd..e80e3c2 100644
+--- a/lib/env.mjs
++++ b/lib/env.mjs
+@@ -281,7 +281,7 @@ export function resolveBind({ root = ROOT, state, env = process.env } = {}) {
+ 
+ // The ports a snowglobe publishes on its address: nginx, and the tools (each can be moved with its SG_..._PORT).
+ // Tap's is probed whether or not this globe runs Tap: an address another globe's Tap answers on is not free.
+-const PUBLISHED = [['', 443], ['SG_PROXY_PORT', 1080], ['SG_MAILDEV_WEB_PORT', 1081], ['SG_MAILDEV_SMTP_PORT', 1026], ['SG_PLC_PORT', 2582], ['SG_JETSTREAM_PORT', 6008], ['SG_JETSTREAM_METRICS_PORT', 6009], ['SG_TAP_PORT', 2480]];
++const PUBLISHED = [['SG_HTTPS_PORT', 443], ['SG_PROXY_PORT', 1080], ['SG_MAILDEV_WEB_PORT', 1081], ['SG_MAILDEV_SMTP_PORT', 1026], ['SG_PLC_PORT', 2582], ['SG_JETSTREAM_PORT', 6008], ['SG_JETSTREAM_METRICS_PORT', 6009], ['SG_TAP_PORT', 2480]];
+ 
+ // Whether something already answers on any port a snowglobe would publish on a loopback address.
+ export async function addressBusy(address, { root = ROOT, env = process.env } = {}) {
+@@ -523,6 +523,9 @@ export function snowglobeRequest(url, { method = 'GET', headers = {}, body, root
+   const options = { method, headers };
+   if (!pub) {
+     const bind = resolveBind({ root, state, env });
++    // App-scoped patch: the host port nginx is published on, when 443 is taken.
++    const published = Number(setting('SG_HTTPS_PORT', { root, env }) || 443);
++    if (published !== 443 && !new URL(url).port) options.port = published;
+     options.ca = readFileSync(paths(root, state).ca);
+     options.lookup = (_host, opts, cb) =>
+       opts?.all ? cb(null, [{ address: bind, family: 4 }]) : cb(null, bind, 4);
+diff --git a/lib/fixture-account.mjs b/lib/fixture-account.mjs
+new file mode 100644
+index 0000000..44c9b1b
+--- /dev/null
++++ b/lib/fixture-account.mjs
+@@ -0,0 +1,71 @@
++// App-scoped patch: real, local .test fixtures, migrated without recreating DIDs.
++import { adminPassword, envGet, envPut } from './env.mjs';
++import { mintInvite, xrpc } from './xrpc.mjs';
++
++export async function fixtureAccount({
++  name, prefix, pdsUrl, legacyHandle, file, handle, password,
++  inviteRequired = false, opts, log = () => {}, request = xrpc,
++}) {
++  const url = new URL(pdsUrl);
++  if (opts.env?.SG_PUBLIC === '1' || url.protocol !== 'https:' ||
++      !url.hostname.endsWith('.local.snowglobe.at') || url.origin !== pdsUrl ||
++      !/^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.test$/.test(handle) ||
++      typeof password !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(password))
++    throw new Error('Custom fixtures require local HTTPS PDSes, .test handles and explicit passwords');
++  const keptPds = envGet(`${prefix}_PDS`, file);
++  if (keptPds && keptPds !== pdsUrl) throw new Error(`Fixture ${name} belongs to another PDS`);
++  const did = envGet(`${prefix}_DID`, file);
++  const savedPassword = envGet(`${prefix}_PASSWORD`, file);
++  const save = (accountDid, accountPassword) => envPut(file, new RegExp(`^${prefix}_(HANDLE|DID|PASSWORD|PDS)=`), [
++    `${prefix}_HANDLE=${handle}`, `${prefix}_DID=${accountDid}`,
++    `${prefix}_PASSWORD=${accountPassword}`, `${prefix}_PDS=${pdsUrl}`,
++  ]);
++  // Do not print server bodies, headers, passwords or tokens, even on failure.
++  const checked = async (method, options) => {
++    const result = await request(pdsUrl, method, { ...opts, ...options });
++    if (!result.ok) throw new Error(`Fixture ${name}: ${method} failed (HTTP ${result.status})`);
++    return result.json;
++  };
++  if (!did) {
++    // Missing partial metadata must not accidentally create a replacement identity.
++    if (savedPassword || envGet(`${prefix}_HANDLE`, file))
++      throw new Error(`Fixture ${name} has incomplete saved credentials; repair them before continuing`);
++    const inviteCode = inviteRequired ? opts.env?.SG_INVITE_CODE || await mintInvite(pdsUrl, 1, opts) : undefined;
++    const created = await checked('com.atproto.server.createAccount', {
++      body: { handle, password, email: `${name}@${legacyHandle.slice(name.length + 1)}`, ...(inviteCode ? { inviteCode } : {}) },
++    });
++    if (typeof created.did !== 'string' || !created.did.startsWith('did:plc:'))
++      throw new Error(`Fixture ${name}: createAccount returned no PLC DID`);
++    save(created.did, password);
++    log(`Created ${handle} on ${pdsUrl} -> ${created.did}`);
++    return created.did;
++  }
++
++  const secret = adminPassword(opts);
++  if (!secret) throw new Error('No local PDS admin password; run snowglobe up first');
++  const auth = `Basic ${Buffer.from(`admin:${secret}`).toString('base64')}`;
++  const account = await checked('com.atproto.admin.getAccountInfo', { query: { did }, auth });
++  if (account.did !== did || ![legacyHandle, handle].includes(account.handle))
++    throw new Error(`Fixture ${name}: saved DID is not the expected local account; refusing to replace it`);
++  if (account.handle !== handle) {
++    await checked('com.atproto.admin.updateAccountHandle', { body: { did, handle }, auth });
++    // Save each successful migration step, so interrupted startup can resume safely.
++    if (savedPassword) save(did, savedPassword);
++  }
++  const login = () => request(pdsUrl, 'com.atproto.server.createSession', {
++    ...opts, body: { identifier: did, password },
++  });
++  let session = await login();
++  if (!session.ok) {
++    // A server/network failure is not evidence that the password needs changing.
++    if (session.status !== 401) throw new Error(`Fixture ${name}: password check failed (HTTP ${session.status})`);
++    await checked('com.atproto.admin.updateAccountPassword', { body: { did, password }, auth });
++    save(did, password);
++    session = await login();
++  }
++  if (!session.ok || session.json.did !== did)
++    throw new Error(`Fixture ${name}: could not verify the migrated login`);
++  save(did, password);
++  log(`Found ${handle} -> ${did}`);
++  return did;
++}
+diff --git a/lib/render.mjs b/lib/render.mjs
+index d0e7a78..7d929be 100644
+--- a/lib/render.mjs
++++ b/lib/render.mjs
+@@ -94,6 +94,7 @@ export function renderGlobe(globe, base, { stateDir, globeDir = join(stateDir ??
+   const host = (p) => `${p.name}.${D}`;
+   const handleDomain = (p) => (p.bare_handles ? `.${D}` : `.${p.name}.${D}`);
+   const handleWildcard = (p) => `*${handleDomain(p)}`;
++  const serviceDomains = (p) => [handleDomain(p), ...(globe.accounts.some((a) => a.pds === p.name && a.fixture) ? ['.test'] : [])].join(',');
+   // A group host is <name>.<domain>, and its groups' handles are <group>.<name>.<domain>.
+   const ghSvc = (g) => `grouphost-${g.name}`;
+   const ghUrl = (g) => `http://${ghSvc(g)}:${GROUPHOST_PORT}`;
+@@ -145,8 +146,8 @@ export function renderGlobe(globe, base, { stateDir, globeDir = join(stateDir ??
+         PDS_PORT: String(PDS_PORT),
+         PDS_HOSTNAME: host(p),
+         PDS_SERVICE_DID: `did:web:${host(p)}`,
+-        PDS_SERVICE_HANDLE_DOMAINS: handleDomain(p),
+-        PDS_HANDLE_DOMAINS: handleDomain(p),
++        PDS_SERVICE_HANDLE_DOMAINS: serviceDomains(p),
++        PDS_HANDLE_DOMAINS: serviceDomains(p),
+         PDS_INVITE_REQUIRED: p.invites === 'required' ? 'true' : 'false',
+         PDS_EMAIL_SMTP_URL: 'smtp://maildev:1025',
+         PDS_EMAIL_FROM_ADDRESS: `noreply@${D}`,
+@@ -355,7 +356,7 @@ export function renderGlobe(globe, base, { stateDir, globeDir = join(stateDir ??
+     image: 'nginx:1.30-alpine',
+     restart: 'unless-stopped',
+     depends_on: { plc: healthy, ...Object.fromEntries(globe.pds.map((p) => [svc(p), healthy])) },
+-    ports: ['${SG_BIND:-127.0.0.1}:443:443'],
++    ports: ['${SG_BIND:-127.0.0.1}:${SG_HTTPS_PORT:-443}:443'],
+     extra_hosts: [
+       // This machine, where an app registered with bin/snowglobe.mjs app listens.
+       'host.docker.internal:host-gateway',
+diff --git a/lib/up.mjs b/lib/up.mjs
+index fd3f9e5..2b46b08 100644
+--- a/lib/up.mjs
++++ b/lib/up.mjs
+@@ -32,12 +32,12 @@ export function mergeRoutes(routes, fileApps) {
+  */
+ export function accountPrefixes(accounts, home) {
+   const seen = new Map();
+-  return accounts.map(({ name, pds }) => {
++  return accounts.map(({ name, pds, fixture }) => {
+     const v = pds === home ? envName(name) : `${envName(name)}_${envName(pds)}`;
+     const prefix = /^[0-9]/.test(v) ? `_${v}` : v;
+     if (seen.has(prefix)) throw new Error(`${name}@${pds} and ${seen.get(prefix)} would both keep their logins as ${prefix}_*; rename one`);
+     seen.set(prefix, `${name}@${pds}`);
+-    return { name, pds, prefix };
++    return { name, pds, prefix, ...(fixture ? { fixture } : {}) };
+   });
+ }
+ 

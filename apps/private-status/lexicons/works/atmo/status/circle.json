@@ -1,0 +1,13 @@
+{
+	"lexicon": 1,
+	"id": "works.atmo.status.circle",
+	"defs": {
+		"main": {
+			"type": "space",
+			"key": "any",
+			"title": "Status circle",
+			"description": "A small private group whose members share a status emoji with each other.",
+			"collections": ["works.atmo.status.current"]
+		}
+	}
+}
