@@ -251,9 +251,10 @@ export interface SpacesWorkerOptions<
     ): readonly string[] | Promise<readonly string[]>;
   };
   /** How long a user keeps reading the projection after the Space's
-   * authority last accepted their delegation (default 15 minutes, never past
-   * the credential's own expiry, at most one hour). This bounds how long a
-   * removed member can still read. */
+   * authority last accepted their delegation (default 15 minutes, and never
+   * past the expiry of the credential that exchange returned: 10 minutes
+   * from the reference PDS). This bounds how long a member removed by
+   * another application can still read. */
   accessLeaseMs?: number;
   /** How names for DIDs in private records are found (`namePeople`). */
   people?: SpacePeopleOptions<{ env: Env }>;

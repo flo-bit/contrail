@@ -125,16 +125,27 @@ const appCommand = (port) => [
 async function persistent() {
 	docker();
 	env.SG_FILE = resolve(root, 'snowglobe.yml');
+	// Without -v: the network's accounts and circles are kept.
 	if (mode === 'down') return run(...snowglobe('down'));
 	// An ordinary browser reaches the network's sign-in pages only on port 443.
-	if (await taken(443))
-		try {
-			execFileSync('docker', ['port', 'privatestatus-nginx-1', '443/tcp'], { stdio: 'ignore' });
-		} catch {
+	let httpsPort = argument('--https-port') ?? '443';
+	if (!/^\d{3,5}$/.test(httpsPort)) throw new Error('--https-port takes a port number.');
+	try {
+		// Follow a network that is already up to the port it is on.
+		const published = execFileSync('docker', ['port', 'privatestatus-nginx-1', '443/tcp'], {
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore']
+		});
+		httpsPort = published.trim().split(':').pop() || httpsPort;
+	} catch {
+		if (httpsPort === '443' && (await taken(443)))
 			throw new Error(
-				'Port 443 is in use by something else (another Snowglobe network, or `tailscale serve`). Stop it first.'
+				'Port 443 is in use by something else (another Snowglobe network, or `tailscale serve`).\n' +
+					'Free it to sign in from an ordinary browser. `--https-port <port>` starts the network on\n' +
+					'another port, which the app follows but an ordinary browser cannot.'
 			);
-		}
+	}
+	env.SG_HTTPS_PORT = httpsPort;
 	await run(...snowglobe('up'));
 	const port = 5273;
 	console.log(
@@ -142,7 +153,7 @@ async function persistent() {
 			'Accounts: alice.test, bob.test, carol.test. Password: pass (local fixtures only).\n' +
 			'Stop the network with `node run.mjs down`; it keeps its accounts and circles.\n'
 	);
-	await run(...appCommand(port), { extra: { STATUS_PORT: String(port), SG_HTTPS_PORT: '443' } });
+	await run(...appCommand(port), { extra: { STATUS_PORT: String(port) } });
 }
 
 async function disposable() {
