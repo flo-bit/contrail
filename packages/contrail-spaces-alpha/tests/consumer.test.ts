@@ -13,7 +13,6 @@ import {
   removeSpaceMember,
   removeSpaceMembers,
   removeSpaceWriter,
-  spacesConsumerOAuthScopes,
   spacesIntegratedOAuthScopes,
   updateSpacePolicy,
   type AuthenticatedPdsSession,
@@ -23,7 +22,7 @@ import {
 const space = "at:space/did:plc:alice/garden.atmo.circle/self";
 
 describe("consumer scopes", () => {
-  it("requests Space writes and only exact provider methods", () => {
+  it("requests Space writes and no service-auth methods", () => {
     const permission = formatSpacePermissionScope({
       type: "garden.atmo.circle",
       skey: "self",
@@ -31,18 +30,6 @@ describe("consumer scopes", () => {
     });
     expect(permission).toContain("space:garden.atmo.circle?");
     expect(permission).toContain("collection=garden.atmo.circle.note");
-    const scopes = spacesConsumerOAuthScopes({
-      audience: "did:web:spaces.atmo.garden#spaces",
-      namespace: "garden.atmo.circle",
-      collections: ["garden.atmo.circle.note"],
-      spaceType: "garden.atmo.circle",
-      skey: "self",
-    });
-    expect(scopes[2]).toContain("aud=did:web:spaces.atmo.garden%23spaces");
-    expect(scopes[2]).toContain("garden.atmo.circle.note.listSpaceRecords");
-    expect(scopes[2]).toContain("garden.atmo.circle.listSpaces");
-    expect(scopes[2]).toContain("garden.atmo.circle.subscribeSpace");
-    expect(scopes[2]).not.toContain("notifySpaceUpdate");
     const integrated = spacesIntegratedOAuthScopes({
       collections: ["garden.atmo.circle.note"],
       spaceType: "garden.atmo.circle",

@@ -59,7 +59,6 @@ import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
 import { isAuthorityDecidedPolicy, isSyncedSpacePolicy } from "./policy";
 
-export const AUTHORIZE_SPACE_METHOD = "authorizeSpace";
 export const SYNC_SPACE_METHOD = "syncSpace";
 export const SUBSCRIBE_SPACE_METHOD = "subscribeSpace";
 export const LIST_SPACES_METHOD = "listSpaces";
@@ -214,7 +213,7 @@ export interface SpacesWorkerHandler<
   Env extends SpacesWorkerEnv = SpacesWorkerEnv,
 > extends ExportedHandler<Env, SyncMessage> {
   /** Trusted in-process API for an application that already authenticated the
-   * user. This avoids minting service-auth JWTs for calls inside one Worker. */
+   * user. It is the only way to read: there is no HTTP route for it. */
   integrated(env: Env, ctx: ExecutionContext): IntegratedSpacesRuntime;
 }
 
@@ -230,9 +229,6 @@ export interface SpacesWorkerOptions<
     /** Optional DID resolver for private networks and deterministic tests. */
     resolver?: NonNullable<ContrailConfig["serviceAuth"]>["resolver"];
   };
-  /** Expose user-facing query/sync methods through exact AT service auth.
-   * Integrated applications should use `handler.integrated(...)` instead. */
-  standaloneUserApi?: boolean;
   bindings?: {
     database?: string;
     credentialEncryptionKey?: string;
@@ -335,8 +331,8 @@ interface SubscriptionTicket {
 }
 
 /** Hibernating Cloudflare WebSocket fan-out, keyed by Space URI through its
- * Durable Object ID. Tickets are issued only by the authenticated Worker XRPC
- * route and consumed once during the browser upgrade. */
+ * Durable Object ID. Tickets are issued only by `subscribeSpace` on the
+ * integrated runtime and consumed once during the browser upgrade. */
 export class SpaceSubscriptionHub {
   constructor(private readonly state: DurableObjectState) {}
 
@@ -638,221 +634,6 @@ function citedBlob(
   return null;
 }
 
-function buildProviderLexicons(
-  config: ContrailConfig,
-  subscriptions: boolean,
-): object[] {
-  const namespace = config.namespace;
-  const recordOutput = {
-    type: "object",
-    required: ["records", "references"],
-    properties: {
-      records: { type: "array", items: { type: "unknown" } },
-      cursor: { type: "string" },
-      references: { type: "unknown" },
-    },
-  };
-  return [
-    {
-      lexicon: 1,
-      id: `${namespace}.${AUTHORIZE_SPACE_METHOD}`,
-      defs: {
-        main: {
-          type: "procedure",
-          input: {
-            encoding: "application/json",
-            schema: {
-              type: "object",
-              required: ["space", "delegation"],
-              properties: {
-                space: { type: "string", format: "uri" },
-                delegation: { type: "string" },
-                rediscover: { type: "boolean" },
-              },
-            },
-          },
-          output: {
-            encoding: "application/json",
-            schema: {
-              type: "object",
-              required: ["space", "generation", "accessExpiresAt"],
-              properties: {
-                space: { type: "string", format: "uri" },
-                generation: { type: "integer", minimum: 0 },
-                accessExpiresAt: { type: "string", format: "datetime" },
-              },
-            },
-          },
-        },
-      },
-    },
-    {
-      lexicon: 1,
-      id: `${namespace}.${SYNC_SPACE_METHOD}`,
-      defs: {
-        main: {
-          type: "procedure",
-          input: {
-            encoding: "application/json",
-            schema: {
-              type: "object",
-              required: ["space"],
-              properties: {
-                space: { type: "string", format: "uri" },
-                repo: { type: "string", format: "did" },
-              },
-            },
-          },
-          output: {
-            encoding: "application/json",
-            schema: {
-              type: "object",
-              required: ["queued"],
-              properties: {
-                queued: { type: "boolean" },
-              },
-            },
-          },
-        },
-      },
-    },
-    ...(subscriptions
-      ? [
-          {
-            lexicon: 1,
-            id: `${namespace}.${SUBSCRIBE_SPACE_METHOD}`,
-            defs: {
-              main: {
-                type: "procedure",
-                input: {
-                  encoding: "application/json",
-                  schema: {
-                    type: "object",
-                    required: ["space"],
-                    properties: {
-                      space: { type: "string", format: "uri" },
-                    },
-                  },
-                },
-                output: {
-                  encoding: "application/json",
-                  schema: {
-                    type: "object",
-                    required: ["url", "expiresAt"],
-                    properties: {
-                      url: { type: "string", format: "uri" },
-                      expiresAt: { type: "string", format: "datetime" },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        ]
-      : []),
-    {
-      lexicon: 1,
-      id: `${namespace}.${LIST_SPACES_METHOD}`,
-      defs: {
-        main: {
-          type: "query",
-          description:
-            "Lists active Spaces this provider has connected for the caller; this is not global protocol membership discovery.",
-          parameters: {
-            type: "params",
-            properties: {
-              cursor: { type: "string" },
-              limit: { type: "integer", minimum: 1, maximum: 200 },
-            },
-          },
-          output: {
-            encoding: "application/json",
-            schema: {
-              type: "object",
-              required: ["spaces", "truncated"],
-              properties: {
-                spaces: {
-                  type: "array",
-                  items: {
-                    type: "object",
-                    required: ["uri", "authorityDid", "type"],
-                    properties: {
-                      uri: { type: "string", format: "uri" },
-                      authorityDid: { type: "string", format: "did" },
-                      type: { type: "string", format: "nsid" },
-                    },
-                  },
-                },
-                cursor: { type: "string" },
-                truncated: { type: "boolean" },
-              },
-            },
-          },
-        },
-      },
-    },
-    ...Object.entries(config.collections).flatMap(([short, collection]) => {
-      const parameters: Record<string, unknown> = {
-        space: { type: "string", format: "uri" },
-        did: { type: "string", format: "did" },
-        limit: { type: "integer", minimum: 1, maximum: 200 },
-        cursor: { type: "string" },
-        search: { type: "string" },
-      };
-      for (const field of Object.keys(collection.queryable ?? {})) {
-        parameters[field] = { type: "string" };
-        parameters[`${field}Min`] = { type: "string" };
-        parameters[`${field}Max`] = { type: "string" };
-      }
-      return [
-        {
-          lexicon: 1,
-          id: collectionMethod(namespace, short, LIST_SPACE_RECORDS_METHOD),
-          defs: {
-            main: {
-              type: "query",
-              parameters: {
-                type: "params",
-                required: ["space"],
-                properties: parameters,
-              },
-              output: { encoding: "application/json", schema: recordOutput },
-            },
-          },
-        },
-        {
-          lexicon: 1,
-          id: collectionMethod(namespace, short, GET_SPACE_RECORD_METHOD),
-          defs: {
-            main: {
-              type: "query",
-              parameters: {
-                type: "params",
-                required: ["space", "uri"],
-                properties: {
-                  space: { type: "string", format: "uri" },
-                  uri: { type: "string", format: "uri" },
-                },
-              },
-              output: {
-                encoding: "application/json",
-                schema: {
-                  type: "object",
-                  required: ["record", "references"],
-                  properties: {
-                    record: { type: "unknown" },
-                    references: { type: "unknown" },
-                  },
-                },
-              },
-            },
-          },
-        },
-      ];
-    }),
-  ];
-}
-
 function databaseFrom<Env extends SpacesWorkerEnv>(
   env: Env,
   binding: string,
@@ -990,30 +771,14 @@ export function createSpacesWorker<
     "SPACES_CREDENTIAL_ENCRYPTION_KEY";
   const queueBinding = options.bindings?.queue ?? "SPACES_QUEUE";
   const subscriptionsEnabled = options.subscriptions !== undefined;
-  const standaloneUserApi = options.standaloneUserApi ?? false;
   const subscriptionBinding =
     options.subscriptions?.binding ?? "SPACE_SUBSCRIPTIONS";
   const subscriptionTicketTtlMs = options.subscriptions?.ticketTtlMs ?? 30_000;
-  const providerLexicons = standaloneUserApi
-    ? buildProviderLexicons(projection, subscriptionsEnabled)
+  // Only a managing app is called with service auth; people are authenticated
+  // by the embedding application.
+  const exactMethods = managingAppEnabled
+    ? ["com.atproto.managedspace.checkAccess"]
     : [];
-  const exactMethods = [
-    ...(standaloneUserApi
-      ? [
-          `${namespace}.${AUTHORIZE_SPACE_METHOD}`,
-          `${namespace}.${SYNC_SPACE_METHOD}`,
-          `${namespace}.${LIST_SPACES_METHOD}`,
-          ...(subscriptionsEnabled
-            ? [`${namespace}.${SUBSCRIBE_SPACE_METHOD}`]
-            : []),
-          ...Object.keys(projection.collections).flatMap((short) => [
-            collectionMethod(namespace, short, LIST_SPACE_RECORDS_METHOD),
-            collectionMethod(namespace, short, GET_SPACE_RECORD_METHOD),
-          ]),
-        ]
-      : []),
-    ...(managingAppEnabled ? ["com.atproto.managedspace.checkAccess"] : []),
-  ];
   const notificationMethods = [
     "com.atproto.space.confirmRegistration",
     "com.atproto.space.notifySpaceUpdate",
@@ -1905,11 +1670,6 @@ export function createSpacesWorker<
         ],
       });
     }
-    if (url.pathname === "/lexicons" && request.method === "GET") {
-      return json(providerLexicons, 200, {
-        "cache-control": "public, max-age=300",
-      });
-    }
     if (
       url.pathname === "/.well-known/contrail-spaces-alpha" &&
       request.method === "GET"
@@ -1922,99 +1682,19 @@ export function createSpacesWorker<
         namespace,
         methods: exactMethods,
         notificationMethods,
-        ...(providerLexicons.length
-          ? { lexicons: new URL("/lexicons", options.service.endpoint).href }
-          : {}),
         spaces: "0.1.0",
       });
     }
 
     const method = xrpcMethod(url.pathname);
     if (!method) return json({ error: "NotFound" }, 404);
-    if (!standaloneUserApi && method.startsWith(`${namespace}.`)) {
+    // People's reads have no HTTP route: the embedding application calls
+    // `integrated(env, ctx)` for a person it authenticated itself.
+    if (![...notificationMethods, ...exactMethods].includes(method)) {
       return json({ error: "MethodNotFound" }, 404);
     }
     const { db, init, engine } = runtime(env);
     await init;
-
-    if (
-      standaloneUserApi &&
-      method === `${namespace}.${AUTHORIZE_SPACE_METHOD}` &&
-      request.method === "POST"
-    ) {
-      const verified = await authorizeRequest(request, method);
-      if (verified.response) return verified.response;
-      const body = await boundedJsonBody<{
-        space?: unknown;
-        delegation?: unknown;
-        rediscover?: unknown;
-      }>(request);
-      if (typeof body.delegation !== "string") {
-        return privateJson(
-          { error: "InvalidRequest", message: "delegation is required" },
-          400,
-        );
-      }
-      return privateJson(
-        await integrated(env, ctx).authorizeSpace({
-          userDid: verified.did!,
-          space: String(body.space ?? ""),
-          delegation: body.delegation,
-          rediscover: body.rediscover === true,
-        }),
-      );
-    }
-
-    if (
-      standaloneUserApi &&
-      method === `${namespace}.${SYNC_SPACE_METHOD}` &&
-      request.method === "POST"
-    ) {
-      const verified = await authorizeRequest(request, method);
-      if (verified.response) return verified.response;
-      const body = await boundedJsonBody<{ space?: unknown; repo?: unknown }>(
-        request,
-      );
-      const result = await integrated(env, ctx).syncSpace({
-        userDid: verified.did!,
-        space: String(body.space ?? ""),
-        ...(body.repo === undefined ? {} : { repo: String(body.repo) }),
-      });
-      return privateJson(result, 202);
-    }
-
-    if (
-      standaloneUserApi &&
-      method === `${namespace}.${LIST_SPACES_METHOD}` &&
-      request.method === "GET"
-    ) {
-      const verified = await authorizeRequest(request, method);
-      if (verified.response) return verified.response;
-      return privateJson(
-        await integrated(env, ctx).listSpaces({
-          userDid: verified.did!,
-          cursor: url.searchParams.get("cursor") ?? undefined,
-          limit: Number(url.searchParams.get("limit") ?? 100),
-        }),
-      );
-    }
-
-    if (
-      standaloneUserApi &&
-      subscriptionsEnabled &&
-      method === `${namespace}.${SUBSCRIBE_SPACE_METHOD}` &&
-      request.method === "POST"
-    ) {
-      const verified = await authorizeRequest(request, method);
-      if (verified.response) return verified.response;
-      const body = await boundedJsonBody<{ space?: unknown }>(request);
-      return privateJson(
-        await integrated(env, ctx).subscribeSpace({
-          userDid: verified.did!,
-          space: String(body.space ?? ""),
-        }),
-      );
-    }
 
     if (
       method === "com.atproto.space.confirmRegistration" &&
@@ -2276,67 +1956,6 @@ export function createSpacesWorker<
       const [read, write] = await Promise.all([check("read"), check("write")]);
       return json({ read, write });
     }
-
-    if (standaloneUserApi)
-      for (const [short, collection] of Object.entries(
-        projection.collections,
-      )) {
-        const listMethod = collectionMethod(
-          namespace,
-          short,
-          LIST_SPACE_RECORDS_METHOD,
-        );
-        const getMethod = collectionMethod(
-          namespace,
-          short,
-          GET_SPACE_RECORD_METHOD,
-        );
-        if (method !== listMethod && method !== getMethod) continue;
-        if (request.method !== "GET")
-          return json({ error: "MethodNotAllowed" }, 405);
-        const verified = await authorizeRequest(request, method);
-        if (verified.response) return verified.response;
-        const space = url.searchParams.get("space") ?? "";
-        if (method === getMethod) {
-          const uri = url.searchParams.get("uri");
-          if (!uri)
-            return privateJson(
-              { error: "InvalidRequest", message: "uri is required" },
-              400,
-            );
-          return privateJson(
-            await integrated(env, ctx).getSpaceRecord({
-              userDid: verified.did!,
-              space,
-              collection: collection.collection!,
-              uri,
-            }),
-          );
-        }
-        const filters: Record<string, string> = {};
-        const rangeFilters: Record<string, { min?: string; max?: string }> = {};
-        for (const field of Object.keys(collection.queryable ?? {})) {
-          const exact = url.searchParams.get(field);
-          if (exact !== null) filters[field] = exact;
-          const min = url.searchParams.get(`${field}Min`) ?? undefined;
-          const max = url.searchParams.get(`${field}Max`) ?? undefined;
-          if (min !== undefined || max !== undefined)
-            rangeFilters[field] = { min, max };
-        }
-        return privateJson(
-          await integrated(env, ctx).listSpaceRecords({
-            userDid: verified.did!,
-            space,
-            collection: collection.collection!,
-            limit: Number(url.searchParams.get("limit") ?? 50),
-            cursor: url.searchParams.get("cursor") ?? undefined,
-            search: url.searchParams.get("search") ?? undefined,
-            did: url.searchParams.get("did") ?? undefined,
-            filters,
-            rangeFilters,
-          }),
-        );
-      }
 
     return json({ error: "MethodNotFound" }, 404);
   };

@@ -239,7 +239,7 @@ describe("Spaces Worker private query boundary", () => {
     ).rejects.toThrow(/not allowed for Space type/);
   });
 
-  it("requires a method token and returns only the named Space", async () => {
+  it("serves a person's reads through the integrated runtime only", async () => {
     const db = createSqliteDatabase(":memory:");
     bindRecordValidationLexicons(projection, lexicons);
     await initSpacesStorage(db, projection);
@@ -292,7 +292,6 @@ describe("Spaces Worker private query boundary", () => {
           },
         },
       },
-      standaloneUserApi: true,
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
@@ -305,8 +304,6 @@ describe("Spaces Worker private query boundary", () => {
       },
       authorization: { authorize: () => true },
     });
-    const method = "garden.atmo.circle.note.listSpaceRecords";
-    const url = `https://spaces.atmo.garden/xrpc/${method}?space=${encodeURIComponent(space)}`;
     const queued: unknown[] = [];
     const env = {
       DB: db,
@@ -318,45 +315,22 @@ describe("Spaces Worker private query boundary", () => {
       },
     } as never;
 
-    const anonymous = await worker.fetch!(
-      new Request(url) as never,
-      env,
-      context(),
-    );
-    expect(anonymous.status).toBe(401);
-
-    const request = new Request(url, {
-      headers: { authorization: `Bearer ${await token(method)}` },
-    });
-    const response = await worker.fetch!(request as never, env, context());
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as {
-      records: Array<{ value: { text: string } }>;
-    };
-    expect(body.records.map((record) => record.value.text)).toEqual([
-      "private hello",
-    ]);
-
-    const listSpacesMethod = "garden.atmo.circle.listSpaces";
-    const listSpaces = await worker.fetch!(
-      new Request(`https://spaces.atmo.garden/xrpc/${listSpacesMethod}`, {
-        headers: { authorization: `Bearer ${await token(listSpacesMethod)}` },
-      }) as never,
-      env,
-      context(),
-    );
-    expect(listSpaces.status).toBe(200);
-    expect(await listSpaces.json()).toEqual({
-      spaces: [
-        {
-          uri: space,
-          authorityDid: issuer,
-          type: "garden.atmo.circle",
-          read: true,
-        },
-      ],
-      truncated: false,
-    });
+    // There is no HTTP route for a person's reads, with or without a token.
+    const method = "garden.atmo.circle.note.listSpaceRecords";
+    const url = `https://spaces.atmo.garden/xrpc/${method}?space=${encodeURIComponent(space)}`;
+    const attempts: Array<Record<string, string>> = [
+      {},
+      { authorization: `Bearer ${await token(method)}` },
+    ];
+    for (const headers of attempts) {
+      const response = await worker.fetch!(
+        new Request(url, { headers }) as never,
+        env,
+        context(),
+      );
+      expect(response.status).toBe(404);
+      expect(await response.text()).not.toContain("private hello");
+    }
 
     const integrated = worker.integrated(env, context());
     expect(
@@ -368,31 +342,25 @@ describe("Spaces Worker private query boundary", () => {
         })
       ).records.map((record) => record.value.text),
     ).toEqual(["private hello"]);
-
-    const wrongMethod = new Request(url, {
-      headers: {
-        authorization: `Bearer ${await token("garden.atmo.circle.syncSpace")}`,
-      },
-    });
-    expect(
-      (await worker.fetch!(wrongMethod as never, env, context())).status,
-    ).toBe(401);
-
-    const syncMethod = "garden.atmo.circle.syncSpace";
-    const targetedSync = new Request(
-      `https://spaces.atmo.garden/xrpc/${syncMethod}`,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${await token(syncMethod)}`,
-          "content-type": "application/json",
+    expect(await integrated.listSpaces({ userDid: issuer })).toEqual({
+      spaces: [
+        {
+          uri: space,
+          authorityDid: issuer,
+          type: "garden.atmo.circle",
+          read: true,
         },
-        body: JSON.stringify({ space, repo: "did:plc:unadvertised" }),
-      },
-    );
+      ],
+      truncated: false,
+    });
+
     expect(
-      (await worker.fetch!(targetedSync as never, env, context())).status,
-    ).toBe(202);
+      await integrated.syncSpace({
+        userDid: issuer,
+        space,
+        repo: "did:plc:unadvertised",
+      }),
+    ).toEqual({ queued: true });
     expect(queued).toEqual([
       {
         kind: "reconcile",
@@ -402,7 +370,7 @@ describe("Spaces Worker private query boundary", () => {
     ]);
   });
 
-  it("defaults to integrated user APIs and exposes token-authenticated notification methods", async () => {
+  it("has no user-facing HTTP methods and exposes token-authenticated notification methods", async () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
