@@ -59,11 +59,11 @@ import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
 import { isAuthorityDecidedPolicy, isSyncedSpacePolicy } from "./policy";
 
-export const SYNC_SPACE_METHOD = "syncSpace";
-export const SUBSCRIBE_SPACE_METHOD = "subscribeSpace";
-export const LIST_SPACES_METHOD = "listSpaces";
-export const LIST_SPACE_RECORDS_METHOD = "listSpaceRecords";
-export const GET_SPACE_RECORD_METHOD = "getSpaceRecord";
+const SYNC_SPACE_METHOD = "syncSpace";
+const SUBSCRIBE_SPACE_METHOD = "subscribeSpace";
+const LIST_SPACES_METHOD = "listSpaces";
+const LIST_SPACE_RECORDS_METHOD = "listSpaceRecords";
+const GET_SPACE_RECORD_METHOD = "getSpaceRecord";
 
 export interface SpaceAuthorizationInput {
   /** Undefined when a managing-app `checkAccess` call has no `repo`
@@ -488,7 +488,9 @@ async function boundedJsonBody<T>(
   }
 }
 
-class SpacesRuntimeError extends Error {
+/** Thrown by the integrated runtime. `code` and `status` are stable; map
+ * `SpaceUnavailable` to "not found" without saying more. */
+export class SpacesRuntimeError extends Error {
   constructor(
     readonly code: string,
     readonly status: number,

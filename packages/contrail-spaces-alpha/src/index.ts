@@ -1,23 +1,56 @@
-export * from "./crypto";
-export * from "./isolated-projection";
-export type { SpacePeopleOptions, SpacePerson } from "./people";
-export * from "./protocol";
-export * from "./policy";
-export * from "./storage";
-export * from "./sync";
-export * from "./uri";
-export {
-  GET_SPACE_RECORD_METHOD,
-  LIST_SPACE_RECORDS_METHOD,
-  LIST_SPACES_METHOD,
-  SUBSCRIBE_SPACE_METHOD,
-  SYNC_SPACE_METHOD,
-  SpaceSubscriptionHub,
-  createSpacesWorker,
-} from "./worker";
+// The package root: what an application embedding the extension needs.
+// Storage, the sync engine and the isolated projection are internal. They
+// write grants and purge data without any access check, so they are not
+// exported. Reads for a person go through `createSpacesWorker(...).integrated`.
+export { SpaceSubscriptionHub, SpacesRuntimeError, createSpacesWorker } from "./worker";
 export type {
   IntegratedSpacesRuntime,
   SpaceAuthorizationInput,
   SpacesWorkerEnv,
+  SpacesWorkerHandler,
   SpacesWorkerOptions,
 } from "./worker";
+export type {
+  CredentialRenewal,
+  NotificationRegistrationMode,
+  SpaceTypeConfig,
+  SpacesSyncBudgetOptions,
+} from "./sync";
+export type { SpacePeopleOptions, SpacePerson } from "./people";
+export type {
+  AuthorityDecidedPolicy,
+  ManagedspacePolicy,
+  MemberspacePolicy,
+  SpacePolicy,
+  SpaceTypePolicy,
+  SyncedSpacePolicy,
+} from "./policy";
+export {
+  formatSpaceRecordUri,
+  formatSpaceUri,
+  parseSpaceRecordUri,
+  parseSpaceUri,
+} from "./uri";
+export type { ParsedSpaceRecordUri, ParsedSpaceUri } from "./uri";
+export { generateCredentialEncryptionKey } from "./crypto";
+
+// Live reads from a PDS with a Space credential, outside the projection. The
+// PDS enforces access: a credential is issued only for a person's own
+// delegation. Each call verifies what it returns (record MAC, URI, CID).
+export {
+  SpaceCredentialTransport,
+  SpaceIdentityResolver,
+  SpaceProtocolError,
+  authorizeSpaceSync,
+  getPublishedSpacePolicy,
+  getSpaceBlob,
+  getVerifiedSpaceRecord,
+  listWriters,
+} from "./protocol";
+export type {
+  ListWritersOutput,
+  ListedWriter,
+  NotifyRegistration,
+  ProtocolOptions,
+  StoredSpaceCredential,
+} from "./protocol";
