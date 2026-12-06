@@ -17,12 +17,14 @@ import {
 import { delegationFailure, type DelegationFailure } from "./crypto";
 import {
   authorizeSpaceSync,
+  describeFailure,
   SpaceProtocolError,
   type NotifyRegistration,
   type ProtocolOptions,
 } from "./protocol";
 import {
   deleteAccessLeases,
+  deleteExpiredAccessLeases,
   ensureSpaceWatch,
   getRepoState,
   getSpaceWatch,
@@ -289,7 +291,18 @@ export interface SpacesWorkerOptions<
     ticketTtlMs?: number;
   };
   onInvalidate?: (spaceUri: string, env: Env) => void | Promise<void>;
+  /** How many due Spaces one scheduled run reconciles (default 5, at most
+   * 50), within its 25-second budget. Each Space wants a pass every
+   * `reconcileIntervalMs`, so one run a minute keeps up with about
+   * `limit × interval in minutes` Spaces. */
+  scheduledReconcileLimit?: number;
+  /** Where the package's own log lines go (default `console`). They name an
+   * operation, an error code or class and counts, never a person, a Space or
+   * a record. */
+  logger?: SpacesLogger;
 }
+
+export type SpacesLogger = Pick<Console, "log" | "warn" | "error">;
 
 type SyncMessage =
   | { kind: "reconcile"; space: string; preferredRepo?: string }
@@ -488,8 +501,9 @@ async function boundedJsonBody<T>(
   }
 }
 
-/** Thrown by the integrated runtime. `code` and `status` are stable; map
- * `SpaceUnavailable` to "not found" without saying more. */
+/** Thrown by the integrated runtime; `code` and `status` are stable. A
+ * person who is not the Space's owner gets `Forbidden` both for a Space they
+ * may not read and for one that is not here. */
 export class SpacesRuntimeError extends Error {
   constructor(
     readonly code: string,
@@ -501,7 +515,7 @@ export class SpacesRuntimeError extends Error {
   }
 }
 
-function errorResponse(error: unknown): Response {
+function errorResponse(error: unknown, logger: SpacesLogger): Response {
   if (error instanceof SpacesRuntimeError) {
     return privateJson(
       { error: error.code, message: error.message },
@@ -528,9 +542,9 @@ function errorResponse(error: unknown): Response {
       "cache-control": "private, no-store",
     });
   }
-  const message = error instanceof Error ? error.message : "Internal error";
-  console.error("[spaces] request failed", error);
-  return json({ error: "InternalServerError", message }, 500, {
+  // Neither the log nor the caller gets the message: it can name people.
+  logger.error(`[spaces] request failed: ${describeFailure(error)}`);
+  return json({ error: "InternalServerError", message: "Internal error" }, 500, {
     "cache-control": "no-store",
   });
 }
@@ -686,6 +700,15 @@ export function createSpacesWorker<
   ) {
     throw new TypeError("credentialRenewalWindowMs must be a positive integer");
   }
+  if (
+    options.scheduledReconcileLimit !== undefined &&
+    (!Number.isSafeInteger(options.scheduledReconcileLimit) ||
+      options.scheduledReconcileLimit < 1 ||
+      options.scheduledReconcileLimit > 50)
+  ) {
+    throw new TypeError("scheduledReconcileLimit must be from 1 through 50");
+  }
+  const logger: SpacesLogger = options.logger ?? console;
   const syncBudget = resolveSpacesSyncBudget(options.syncBudget);
   if (
     options.maxRepoStarBytes !== undefined &&
@@ -826,14 +849,16 @@ export function createSpacesWorker<
           }),
         );
         if (!response.ok) {
-          console.warn(
+          logger.warn(
             `[spaces] subscription broadcast failed (${response.status})`,
           );
         }
       } catch (error) {
         // Projection commits must not roll back or be retried because a live
         // browser invalidation could not be delivered.
-        console.warn("[spaces] subscription broadcast failed", error);
+        logger.warn(
+          `[spaces] subscription broadcast failed: ${describeFailure(error)}`,
+        );
       }
     }
     await options.onInvalidate?.(spaceUri, env);
@@ -853,6 +878,7 @@ export function createSpacesWorker<
       initialized.set(db as object, init);
     }
     const engine = new SpacesSyncEngine(db, {
+      logger,
       projection,
       spaceTypes: options.spaceTypes,
       serviceAudience: options.service.audience,
@@ -937,6 +963,12 @@ export function createSpacesWorker<
       const parsed = parseSpaceUri(space);
       const watch = await getSpaceWatch(db, parsed.uri);
       if (!watch || watch.status !== "active") {
+        // Only the owner is told that their Space is not here. Anyone else
+        // gets the answer of a Space they may not read, so they cannot find
+        // out which addresses this service syncs.
+        if (userDid !== parsed.authorityDid) {
+          throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+        }
         throw new SpacesRuntimeError(
           "SpaceUnavailable",
           404,
@@ -1049,17 +1081,23 @@ export function createSpacesWorker<
             await invalidate(parsed.uri, env);
           } else if (
             error instanceof SpaceProtocolError &&
-            error.accessDenied &&
-            existingWatch &&
-            existingLease
+            error.accessDenied
           ) {
-            // A confirmed refusal supersedes this viewer's old read grant,
-            // not other viewers' grants or a newer concurrent authorization.
-            await invalidateAccessLease(db, {
+            if (existingWatch && existingLease) {
+              // A confirmed refusal supersedes this viewer's old read grant,
+              // not other viewers' grants or a newer concurrent authorization.
+              await invalidateAccessLease(db, {
+                userDid: input.userDid,
+                spaceUri: parsed.uri,
+                generation: existingWatch.generation,
+                evidence: existingLease.evidence,
+              });
+            }
+            // Grants that had already run out go too, so the Space stops
+            // being listed for this person as one to authorize again.
+            await deleteExpiredAccessLeases(db, {
               userDid: input.userDid,
               spaceUri: parsed.uri,
-              generation: existingWatch.generation,
-              evidence: existingLease.evidence,
             });
           }
           throw error;
@@ -1965,13 +2003,18 @@ export function createSpacesWorker<
   return {
     integrated,
     fetch(request, env, ctx) {
-      return handle(request, env, ctx).catch(errorResponse);
+      return handle(request, env, ctx).catch((error) =>
+        errorResponse(error, logger),
+      );
     },
     async scheduled(_controller, env, ctx) {
       const { init, engine } = runtime(env);
       await init;
       ctx.waitUntil(
-        engine.reconcileDue({ deadline: Date.now() + 25_000, limit: 5 }),
+        engine.reconcileDue({
+          deadline: Date.now() + 25_000,
+          limit: options.scheduledReconcileLimit ?? 5,
+        }),
       );
     },
     async queue(batch, env) {
@@ -2019,7 +2062,9 @@ export function createSpacesWorker<
           }
           message.ack();
         } catch (error) {
-          console.error("[spaces] queue job failed", error);
+          logger.error(
+            `[spaces] queue job failed: ${describeFailure(error)}`,
+          );
           message.retry();
         }
       }

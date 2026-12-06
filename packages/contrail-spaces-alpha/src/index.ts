@@ -6,6 +6,7 @@ export { SpaceSubscriptionHub, SpacesRuntimeError, createSpacesWorker } from "./
 export type {
   IntegratedSpacesRuntime,
   SpaceAuthorizationInput,
+  SpacesLogger,
   SpacesWorkerEnv,
   SpacesWorkerHandler,
   SpacesWorkerOptions,

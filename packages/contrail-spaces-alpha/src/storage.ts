@@ -682,6 +682,22 @@ export async function invalidateAccessLease(
     .run();
 }
 
+/** Forget grants of a user that have already run out, after the authority
+ * refused them. A grant still running, such as one from a concurrent
+ * authorization, is left alone. */
+export async function deleteExpiredAccessLeases(
+  db: Database,
+  input: { userDid: string; spaceUri: string; now?: number },
+): Promise<void> {
+  await db
+    .prepare(
+      `DELETE FROM spaces_access_leases
+     WHERE user_did = ? AND space_uri = ? AND expires_at <= ?`,
+    )
+    .bind(input.userDid, input.spaceUri, input.now ?? Date.now())
+    .run();
+}
+
 /** Drop a user's read grants for a Space, in every generation. For an
  * application that just removed the member itself and need not wait for the
  * grant to lapse. */

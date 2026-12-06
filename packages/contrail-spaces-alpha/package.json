@@ -29,7 +29,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:workerd": "node tests/workerd-smoke.mjs"
+    "test:workerd": "node tests/workerd-smoke.mjs",
+    "prepack": "node scripts/check-core-version.mjs"
   },
   "dependencies": {
     "@atmo-dev/contrail": "workspace:*",

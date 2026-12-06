@@ -1,3 +1,4 @@
+import { parseCidSafe } from "@atproto/lex-data";
 import {
   validateExternalUrl,
   type Database,
@@ -172,7 +173,13 @@ async function fetchPerson<Context>(
         person.displayName = value.displayName.trim().slice(0, 640);
       const cid = value?.avatar?.ref?.$link;
       const mimeType = value?.avatar?.mimeType;
-      if (typeof cid === "string" && typeof mimeType === "string")
+      // The CID ends up in image addresses: keep only a well-formed one.
+      if (
+        typeof cid === "string" &&
+        typeof mimeType === "string" &&
+        /^image\/[a-z0-9.+-]{1,40}$/.test(mimeType) &&
+        parseCidSafe(cid)
+      )
         person.avatar = { cid, mimeType };
     })().catch(() => {}),
   ]);

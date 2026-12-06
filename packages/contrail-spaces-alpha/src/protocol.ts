@@ -86,6 +86,24 @@ export class SpaceProtocolError extends Error {
   }
 }
 
+/** What an authenticated answer said was wrong, as opposed to an answer that
+ * never arrived. */
+export class SpaceVerificationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SpaceVerificationError";
+  }
+}
+
+/** A short description of a failure for logs: its code or class, never its
+ * message. Messages can carry DIDs, Space URIs and request URLs, and logs
+ * must not say who is in which Space. */
+export function describeFailure(error: unknown): string {
+  if (error instanceof SpaceProtocolError)
+    return `${error.code} (${error.status})`;
+  return error instanceof Error ? error.name : "unknown failure";
+}
+
 export class SpaceIdentityResolver {
   private readonly cache = new Map<
     string,
@@ -475,7 +493,9 @@ export async function getPublishedSpacePolicy(
   );
   if (!record) throw new SpaceProtocolError(400, "RecordNotFound");
   if (record.value.$type !== collection) {
-    throw new Error("Published policy record verification failed");
+    throw new SpaceVerificationError(
+      "Published policy record verification failed",
+    );
   }
   return record.value.policy;
 }

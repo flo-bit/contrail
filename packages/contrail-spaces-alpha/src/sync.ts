@@ -3,6 +3,7 @@ import { lexToJson } from "@atproto/lex-json";
 import {
   RepoCommit,
   serializeRecord,
+  SpaceError,
   verifyCommit,
   verifyRepoStarFull,
   type SpaceCommit,
@@ -28,6 +29,7 @@ import {
 import { delegationFailure } from "./crypto";
 import {
   authorizeSpaceSync,
+  describeFailure,
   getPublishedSpacePolicy,
   getRepoStar,
   getSpaceBlob,
@@ -36,6 +38,7 @@ import {
   SpaceCredentialTransport,
   SpaceIdentityResolver,
   SpaceProtocolError,
+  SpaceVerificationError,
   type ListRepoOpsOutput,
   type NotifyRegistration,
   type ProtocolOptions,
@@ -241,6 +244,12 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Sync failed";
 }
 
+/** The answer arrived and did not check out (MAC, URI, CID, record type). A
+ * connection that failed or timed out is not this. */
+function verificationFailure(error: unknown): boolean {
+  return error instanceof SpaceError || error instanceof SpaceVerificationError;
+}
+
 /** A claim about the Space or its credential, as opposed to one repo. */
 function spaceLevel(error: unknown): error is SpaceProtocolError {
   return (
@@ -323,7 +332,12 @@ export class SpacesSyncEngine {
 
   private async transport(
     watch: SpaceWatch,
-    options: { authorityPds?: string; checkNotificationRegistration?: boolean } = {},
+    options: {
+      authorityPds?: string;
+      checkNotificationRegistration?: boolean;
+      /** A read for one person must not stop the Space for everyone. */
+      keepActive?: boolean;
+    } = {},
   ): Promise<LoadedCredentialTransport> {
     const load = () =>
       loadCredential(this.db, {
@@ -350,11 +364,13 @@ export class SpacesSyncEngine {
         stored = await load();
     }
     if (!stored) {
-      await updateWatch(this.db, watch.spaceUri, {
-        status: "paused",
-        error: "No unexpired Space credential",
-        expectedGeneration: watch.generation,
-      });
+      if (!options.keepActive) {
+        await updateWatch(this.db, watch.spaceUri, {
+          status: "paused",
+          error: "No unexpired Space credential",
+          expectedGeneration: watch.generation,
+        });
+      }
       throw new SpaceProtocolError(401, "CredentialExpired");
     }
     return {
@@ -373,22 +389,9 @@ export class SpacesSyncEngine {
     watch: SpaceWatch,
     input: { repo: string; cid: string; maxBytes: number },
   ): Promise<Uint8Array | null> {
-    let transport: SpaceCredentialTransport;
-    if (this.config.renewCredential) {
-      transport = (await this.transport(watch)).transport;
-    } else {
-      // A read must not pause the Space for want of a credential.
-      const stored = await loadCredential(this.db, {
-        spaceUri: watch.spaceUri,
-        generation: watch.generation,
-        encryptionKey: this.config.credentialEncryptionKey,
-      });
-      if (!stored) throw new SpaceProtocolError(401, "CredentialExpired");
-      transport = await SpaceCredentialTransport.restore(
-        stored.credential,
-        this.config.protocol?.fetch,
-      );
-    }
+    // Renews the credential when the application can, and never pauses the
+    // Space when it cannot: that is for reconciliation to decide.
+    const { transport } = await this.transport(watch, { keepActive: true });
     return getSpaceBlob(
       transport,
       await this.identities.resolvePds(input.repo),
@@ -453,8 +456,7 @@ export class SpacesSyncEngine {
           error.code === "RegistrationNotConfirmed"
         ) {
           this.logger.warn(
-            `[spaces] webhook notification registration was not confirmed for ${watch.spaceUri}; retrying sync authorization without notify`,
-            error,
+            "[spaces] webhook notification registration was not confirmed; retrying sync authorization without notify",
           );
           // Upstream PDS consumes the single-use delegation token before calling
           // confirmRegistration, so mint a fresh delegation for the fallback.
@@ -491,8 +493,7 @@ export class SpacesSyncEngine {
       const refused = error instanceof SpaceProtocolError && error.accessDenied;
       if (required && !refused) throw error;
       this.logger.warn(
-        `[spaces] credential renewal failed for ${watch.spaceUri}`,
-        error,
+        `[spaces] credential renewal failed: ${describeFailure(error)}`,
       );
       return false;
     }
@@ -638,7 +639,9 @@ export class SpacesSyncEngine {
       try {
         policy = await read(false);
       } catch (error) {
-        if (error instanceof SpaceProtocolError) throw error;
+        // Only an answer that failed verification is worth a second try with
+        // a refreshed key. A connection failure or timeout is not a refusal.
+        if (!verificationFailure(error)) throw error;
         policy = await read(true); // KEM rotation: new key share and refreshed DID.
       }
     } catch (error) {
@@ -651,6 +654,9 @@ export class SpacesSyncEngine {
           "The owner must enable publishPolicy before connecting this Space",
         );
       }
+      // Unreachable host, reset, timeout, unresolvable DID: back off like any
+      // other outage. Pausing would hide the Space from everyone.
+      if (!verificationFailure(error)) throw error;
       throw new SpaceProtocolError(
         403,
         "PolicyVerificationFailed",
@@ -700,8 +706,7 @@ export class SpacesSyncEngine {
         completed++;
       } catch (error) {
         this.logger.error(
-          `[spaces] reconciliation failed for ${watch.spaceUri}`,
-          error,
+          `[spaces] reconciliation failed: ${describeFailure(error)}`,
         );
       }
     }
@@ -910,7 +915,7 @@ export class SpacesSyncEngine {
       if (gcStale && full && listed && !pass.unfinished && !pass.stopped) {
         if (seenActiveWriters.size === 0 && local.size > 0) {
           this.logger.warn(
-            `[spaces] skipping 72h GC prune for ${watch.spaceUri}: full writer listing returned no active writers while ${local.size} local writers exist`,
+            `[spaces] skipping 72h GC prune: full writer listing returned no active writers while ${local.size} local writers exist`,
           );
         } else {
           for (const repoDid of local.keys()) {
@@ -1307,7 +1312,7 @@ export class SpacesSyncEngine {
         retryInMs: takedown ? REPO_FAILURE_MAX_BACKOFF_MS : undefined,
       });
       this.logger.warn(
-        `[spaces] writer ${repoDid} failed in ${spaceUri} (${failure.failures}x): ${message}`,
+        `[spaces] a writer's sync failed (${failure.failures}x): ${describeFailure(error)}`,
       );
       return await settle("failed");
     } finally {
@@ -1364,8 +1369,7 @@ export class SpacesSyncEngine {
       )
         throw error;
       this.logger.warn(
-        `[spaces] incremental sync fell back to recovery for ${watch.spaceUri} ${repoDid}`,
-        error,
+        `[spaces] incremental sync fell back to recovery: ${describeFailure(error)}`,
       );
       try {
         await this.recoverRepo(watch, repoDid, transport, assertLease, fence);

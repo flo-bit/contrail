@@ -1039,6 +1039,46 @@ describe("Space policy and authorization checks", () => {
     expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
     expect((await getSpaceWatch(db, SPACE))?.generation).toBe(1);
   });
+  it.each([
+    ["a refused connection", () => new TypeError("fetch failed")],
+    ["a timeout", () => new DOMException("timed out", "TimeoutError")],
+  ])(
+    "backs off without pausing when the policy read fails with %s",
+    async (_name, failure) => {
+      const { db, engine } = await engineFor();
+      await connect(db, engine);
+      const fetchImpl = vi.fn(async () => {
+        throw failure();
+      });
+      engine.config.protocol = { fetch: fetchImpl as never };
+      const error = await engine.reconcileSpace(SPACE).then(
+        () => null,
+        (cause: unknown) => cause,
+      );
+      // The failure itself, not a 403 policy refusal.
+      expect(error).not.toMatchObject({ code: "PolicyVerificationFailed" });
+      expect(error).toBeInstanceOf(Error);
+      // Not retried as if a key had rotated.
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const after = await getSpaceWatch(db, SPACE);
+      expect(after).toMatchObject({ status: "active", consecutiveFailures: 1 });
+      expect(after!.nextReconcileAt).toBeGreaterThan(Date.now() + 30_000);
+    },
+  );
+  it("still pauses on a policy answer that fails verification", async () => {
+    const { db, engine } = await engineFor();
+    await connect(db, engine);
+    engine.config.protocol = {
+      fetch: (async (input: Request) =>
+        policyResponse(input.headers, MEMBERS_POLICY, {
+          badMac: true,
+        })) as never,
+    };
+    await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
+      code: "PolicyVerificationFailed",
+    });
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
+  });
   it("rejects unsupported policies and app allowlists, and binds managedspace to this app", async () => {
     const { engine } = await engineFor();
     for (const policy of [

@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
   ensureSpaceWatch,
+  getSpaceWatch,
   initSpacesStorage,
   saveAccessLease,
   saveCredential,
@@ -185,11 +186,32 @@ async function fixture(
     },
     ...extra,
   } as never);
-  const runtime = worker.integrated(
-    { DB: db, SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey },
-    { waitUntil() {} } as unknown as ExecutionContext,
-  );
-  return { db, runtime, requests };
+  const env = { DB: db, SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey };
+  const runtime = worker.integrated(env, {
+    waitUntil() {},
+  } as unknown as ExecutionContext);
+  return { db, runtime, requests, worker, env };
+}
+
+const part = (value: object) =>
+  Buffer.from(JSON.stringify(value)).toString("base64url");
+/** A delegation as a PDS issues one; only its claims are read locally. */
+const delegationFor = (userDid: string, spaceUri = space) =>
+  `${part({})}.${part({ iss: userDid, sub: spaceUri, exp: Date.now() / 1000 + 60 })}.signature`;
+/** Everything a logger was given, as one string. */
+function recordingLogger() {
+  const lines: string[] = [];
+  const write = (...values: unknown[]) =>
+    void lines.push(
+      values
+        .map((value) =>
+          value instanceof Error
+            ? `${value.name} ${value.message} ${value.stack}`
+            : String(value),
+        )
+        .join(" "),
+    );
+  return { logger: { log: write, warn: write, error: write }, lines };
 }
 
 describe("read grants", () => {
@@ -549,6 +571,241 @@ describe("naming people", () => {
     );
     expect(await runtime.namePeople([guest, "not-a-did"])).toEqual({
       [guest]: { did: guest },
+    });
+  });
+});
+
+describe("review fixes", () => {
+  it("forgets a refused person's lapsed grant, so the Space is no longer listed for them", async () => {
+    const { db, runtime } = await fixture((url) => {
+      expect(url.pathname).toBe("/xrpc/com.atproto.space.authorizeSpaceSync");
+      return Response.json({ error: "AccountNotAuthorized" }, { status: 400 });
+    });
+    await saveAccessLease(db, {
+      userDid: guest,
+      spaceUri: space,
+      generation: 1,
+      expiresAt: Date.now() - 1,
+    });
+    await saveAccessLease(db, {
+      userDid: outsider,
+      spaceUri: space,
+      generation: 1,
+      expiresAt: Date.now() - 1,
+    });
+    const lapsed = async (userDid: string) =>
+      (await runtime.listSpaces({ userDid, includeLapsed: true })).spaces.map(
+        (entry) => entry.uri,
+      );
+    expect(await lapsed(guest)).toEqual([space]);
+    await expect(
+      runtime.authorizeSpace({
+        userDid: guest,
+        space,
+        delegation: delegationFor(guest),
+      }),
+    ).rejects.toMatchObject({ code: "AccountNotAuthorized" });
+    expect(await lapsed(guest)).toEqual([]);
+    // Nobody else's entry is touched.
+    expect(await lapsed(outsider)).toEqual([space]);
+  });
+
+  it("keeps a lapsed entry when the authority could not be asked", async () => {
+    const { db, runtime } = await fixture(() =>
+      Response.json({ error: "UpstreamFailure" }, { status: 503 }),
+    );
+    await saveAccessLease(db, {
+      userDid: guest,
+      spaceUri: space,
+      generation: 1,
+      expiresAt: Date.now() - 1,
+    });
+    await expect(
+      runtime.authorizeSpace({
+        userDid: guest,
+        space,
+        delegation: delegationFor(guest),
+      }),
+    ).rejects.toThrow();
+    expect(
+      (await runtime.listSpaces({ userDid: guest, includeLapsed: true }))
+        .spaces,
+    ).toHaveLength(1);
+  });
+
+  it("answers a non-owner the same for a Space that is not here and one they may not read", async () => {
+    const { runtime } = await fixture();
+    const unknown = `at:space/${owner}/${type}/never-synced`;
+    const refusal = async (spaceUri: string) =>
+      runtime
+        .listSpaceRecords({ userDid: outsider, space: spaceUri, collection })
+        .then(
+          () => null,
+          (error: { code: string; status: number; message: string }) => ({
+            code: error.code,
+            status: error.status,
+            message: error.message,
+          }),
+        );
+    expect(await refusal(unknown)).toEqual(await refusal(space));
+    expect(await refusal(space)).toMatchObject({ code: "Forbidden" });
+    for (const read of [
+      runtime.getSpaceState({ userDid: outsider, space: unknown }),
+      runtime.getSpaceRecord({
+        userDid: outsider,
+        space: unknown,
+        collection,
+        uri: `${unknown}/${owner}/${collection}/one`,
+      }),
+      runtime.getSpaceBlob({
+        userDid: outsider,
+        space: unknown,
+        uri: `${unknown}/${owner}/${collection}/one`,
+        cid: pictureCid,
+      }),
+    ]) {
+      await expect(read).rejects.toMatchObject({ code: "Forbidden" });
+    }
+    // The owner is told their own Space is not here.
+    await expect(
+      runtime.listSpaceRecords({ userDid: owner, space: unknown, collection }),
+    ).rejects.toMatchObject({ code: "SpaceUnavailable" });
+  });
+
+  it("does not pause the Space when a blob read finds no credential and none can be minted", async () => {
+    const renewCredential = vi.fn(async () => null);
+    const { db, runtime } = await fixture(undefined, { renewCredential });
+    await db.prepare("DELETE FROM spaces_credentials").run();
+    await expect(
+      runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
+    ).rejects.toMatchObject({ code: "CredentialExpired" });
+    expect(renewCredential).toHaveBeenCalled();
+    expect((await getSpaceWatch(db, space))?.status).toBe("active");
+    // Everyone else still reads.
+    expect(
+      (await runtime.listSpaceRecords({ userDid: owner, space, collection }))
+        .records,
+    ).toHaveLength(1);
+  });
+
+  it("backs off without pausing when the authority cannot be reached, and logs no person or Space", async () => {
+    const { logger, lines } = recordingLogger();
+    const { db, worker, env } = await fixture(
+      () => {
+        throw new Error(`connect ECONNREFUSED while reading ${space} for ${guest}`);
+      },
+      { logger, scheduledReconcileLimit: 1 },
+    );
+    const pending: Promise<unknown>[] = [];
+    await worker.scheduled!({} as never, env as never, {
+      waitUntil: (task: Promise<unknown>) => void pending.push(task),
+    } as unknown as ExecutionContext);
+    await Promise.all(pending);
+    // One of the two due Spaces was tried (the limit), and it stays active.
+    const watches = [
+      await getSpaceWatch(db, space),
+      await getSpaceWatch(db, otherSpace),
+    ];
+    expect(watches.map((watch) => watch?.status)).toEqual(["active", "active"]);
+    expect(
+      watches.map((watch) => watch?.consecutiveFailures).sort(),
+    ).toEqual([0, 1]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toBe("[spaces] reconciliation failed: Error");
+    for (const secret of [owner, guest, space, "ECONNREFUSED"])
+      expect(lines.join("\n")).not.toContain(secret);
+  });
+
+  it("rejects an out-of-range scheduled limit", async () => {
+    await expect(
+      fixture(undefined, { scheduledReconcileLimit: 51 }),
+    ).rejects.toThrow("scheduledReconcileLimit");
+  });
+
+  it.each([
+    { accessLeaseMs: 1_000, expected: 1_000 },
+    // Never past the expiry of the credential the authority returned.
+    { accessLeaseMs: 3_600_000, expected: 600_000 },
+    // The default, 15 minutes, is also cut to the credential's 10.
+    { accessLeaseMs: undefined, expected: 600_000 },
+  ])(
+    "grants read for accessLeaseMs=$accessLeaseMs, never past the credential's expiry",
+    async ({ accessLeaseMs, expected }) => {
+      const { runtime } = await fixture(
+        async (url, request) => {
+          if (url.pathname.endsWith("listWriters"))
+            return Response.json({ repos: [] });
+          expect(url.pathname).toBe(
+            "/xrpc/com.atproto.space.authorizeSpaceSync",
+          );
+          const body = (await request.json()) as { credentialKey: string };
+          const now = Math.floor(Date.now() / 1000);
+          return Response.json({
+            credential: `${part({ typ: "atproto-space-credential+jwt", kid: "#atproto" })}.${part(
+              {
+                iss: owner,
+                sub: space,
+                iat: now,
+                exp: now + 600,
+                jti: "one",
+                cnf: { kid: body.credentialKey },
+              },
+            )}.signature`,
+          });
+        },
+        {
+          ...(accessLeaseMs === undefined ? {} : { accessLeaseMs }),
+          logger: recordingLogger().logger,
+          // The authority's own host decides: no published policy to read.
+          spaceTypes: {
+            [type]: { collections: [collection], policy: { $type: "authority" } },
+          },
+        },
+      );
+      const before = Date.now();
+      const granted = await runtime.authorizeSpace({
+        userDid: outsider,
+        space,
+        delegation: delegationFor(outsider),
+        wait: true,
+      });
+      const lasts = Date.parse(granted.accessExpiresAt) - before;
+      expect(lasts).toBeGreaterThan(expected - 2_000);
+      expect(lasts).toBeLessThanOrEqual(expected + 2_000);
+      const access = await runtime.getAccess({ userDid: outsider, space });
+      expect(access).toMatchObject({
+        read: true,
+        expiresAt: granted.accessExpiresAt,
+      });
+    },
+  );
+
+  it("keeps only a well-formed avatar reference", async () => {
+    const { runtime } = await fixture(
+      (url) =>
+        Response.json({
+          value: {
+            displayName: "Bob",
+            avatar: {
+              $type: "blob",
+              ref: {
+                $link:
+                  url.searchParams.get("repo") === guest
+                    ? "../../evil?x="
+                    : pictureCid,
+              },
+              mimeType: "image/jpeg",
+              size: 3,
+            },
+          },
+        }),
+      { people: { resolveHandle: async () => null } },
+    );
+    const people = await runtime.namePeople([guest, outsider]);
+    expect(people[guest]).toEqual({ did: guest, displayName: "Bob" });
+    expect(people[outsider].avatar).toEqual({
+      cid: pictureCid,
+      mimeType: "image/jpeg",
     });
   });
 });
