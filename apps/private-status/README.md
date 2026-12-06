@@ -77,8 +77,9 @@ On two PDSes, with sign-in through the PDS's own password and consent pages:
     empty.
 
 Last runs (December 6, 2026): Node dev server, index 32.5 ms against live 404 ms; workerd, index
-1 ms against live 163 ms, with 9 requests for a two-member circle. Both PDSes are on the same
-machine, so the live figure is a floor: real servers add a network round trip per request.
+1 ms against live 163 ms, with 9 requests for a two-member circle. workerd's clock only moves
+when a request does I/O, so its index figure is coarse. Both PDSes are on the same machine, so
+the live figure is a floor: real servers add a network round trip per request.
 
 ## Run it locally against production PDSes (not verified)
 
@@ -106,7 +107,11 @@ Whether production PDSes accept `space:` scopes for a loopback client has not be
 Nothing below has been done. Each step is visible to others or creates a resource.
 
 1. **Namespace.** The lexicons use `works.atmo.status.*`, whose authority is the domain
-   `status.atmo.works`. See "Open decisions" for the alternative that needs no DNS change.
+   `status.atmo.works` (`atmo.works` is where Poll, Notes and Slides have theirs; none of those
+   is published either, and `_lexicon.status.atmo.works` does not exist). An alternative that
+   needs no DNS change: `rsvp.atmo.dev.*`, whose `_lexicon.dev.atmo.rsvp` record already points
+   at atmo.rsvp's account. That means renaming the two ids in `lexicons/` and `src/lib/status/ids.ts`
+   and publishing from that account. A space type is in every URI, so choose before real use.
 2. **Publish the lexicons** from the account that should own the namespace:
    ```sh
    LEXICON_PDS=https://<its server> LEXICON_IDENTIFIER=<handle> LEXICON_APP_PASSWORD=<app password> \
@@ -147,6 +152,14 @@ Nothing below has been done. Each step is visible to others or creates a resourc
 - Avatars load from the public image service (`cdn.bsky.app`), as any profile page does. That
   tells it someone is looking at these people, not which circle they share.
 - Responses are `private, no-store`. Logs name operations, never people or circles.
+
+## Workers notes
+
+- `fetch_redirect_error` in `wrangler.jsonc` is needed only for the local test network: the
+  sign-in library refuses redirects there with `redirect: "error"`, which workerd rejects without
+  the flag. It is harmless in production.
+- Sessions are in D1 (`OAUTH_DB`, strongly consistent, with the library's refresh lock), sign-in
+  state in KV (`OAUTH_STATES`). In `vite dev` both are local.
 
 ## Not built
 
