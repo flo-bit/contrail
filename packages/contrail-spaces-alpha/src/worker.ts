@@ -33,6 +33,7 @@ import {
   initSpacesStorage,
   invalidateAccessLease,
   listConnectedSpaceWatches,
+  listInvitedSpaceWatches,
   listRepoFailures,
   loadAccessLease,
   purgeSpaceGeneration,
@@ -128,6 +129,12 @@ export interface IntegratedSpacesRuntime {
      * are candidates to authorize again, for a "your spaces" page, never
      * permission to read. Not applied to managed Space types. */
     includeLapsed?: boolean;
+    /** Also list Spaces whose stored member list (`listSpaceMembers`) names
+     * the user as a reader, though they never opened it here (`read: false`).
+     * A hint from the owner's last reading of the list: `authorizeSpace`
+     * decides. This is how someone added by handle finds the Space before
+     * they have written in it, which their own PDS cannot tell them. */
+    includeInvited?: boolean;
   }): Promise<{
     spaces: Array<{
       uri: string;
@@ -1640,6 +1647,24 @@ export function createSpacesWorker<
           }
           if (indexed.length < limit + 1) break;
           indexedCursor = indexed.at(-1)!.spaceUri;
+        }
+        if (input.includeInvited) {
+          const invited = await listInvitedSpaceWatches(db, {
+            did: input.userDid,
+            cursor: input.cursor,
+            limit: limit + 1,
+            spaceType: input.spaceType,
+          });
+          for (const watch of invited) {
+            if (watches.has(watch.spaceUri)) continue;
+            if (
+              options.spaceTypes[watch.spaceType]?.policy.$type !==
+              "com.atproto.memberspace.policy"
+            )
+              continue;
+            lapsed.add(watch.spaceUri);
+            watches.set(watch.spaceUri, watch);
+          }
         }
         let customTruncated = false;
         if (options.authorization?.listSpaces) {

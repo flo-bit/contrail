@@ -136,13 +136,22 @@ export async function initSpacesStorage(
       fetched_at ${bigint} NOT NULL
     )`,
     // The owner's copy of a memberspace's member list, as last read with the
-    // owner's own session. Served to the owner only.
+    // owner's own session. The whole list is served to the owner only; a
+    // member can be told of their own entry (`listSpaces({ includeInvited })`).
     `CREATE TABLE IF NOT EXISTS spaces_member_lists (
       space_uri TEXT PRIMARY KEY,
-      members TEXT NOT NULL,
       capped INTEGER NOT NULL,
       fetched_at ${bigint} NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS spaces_members (
+      space_uri TEXT NOT NULL,
+      did TEXT NOT NULL,
+      can_read INTEGER NOT NULL,
+      can_write INTEGER NOT NULL,
+      PRIMARY KEY (space_uri, did)
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_spaces_members_did
+      ON spaces_members(did, space_uri)`,
     `CREATE TABLE IF NOT EXISTS spaces_sync_leases (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -698,50 +707,90 @@ export async function loadMemberList(
   db: Database,
   spaceUri: string,
 ): Promise<StoredMemberList | null> {
-  const row = await db
+  const list = await db
     .prepare(
-      `SELECT members, capped, fetched_at FROM spaces_member_lists WHERE space_uri = ?`,
+      `SELECT capped, fetched_at FROM spaces_member_lists WHERE space_uri = ?`,
     )
     .bind(spaceUri)
-    .first<{ members: string; capped: number; fetched_at: number }>();
-  return row
-    ? {
-        members: JSON.parse(row.members) as StoredMemberList["members"],
-        capped: Boolean(row.capped),
-        fetchedAt: Number(row.fetched_at),
-      }
-    : null;
+    .first<{ capped: number; fetched_at: number }>();
+  if (!list) return null;
+  const rows = await db
+    .prepare(
+      `SELECT did, can_read, can_write FROM spaces_members
+     WHERE space_uri = ? ORDER BY did`,
+    )
+    .bind(spaceUri)
+    .all<{ did: string; can_read: number; can_write: number }>();
+  return {
+    members: (rows.results ?? []).map((row) => ({
+      did: String(row.did),
+      read: Boolean(row.can_read),
+      write: Boolean(row.can_write),
+    })),
+    capped: Boolean(list.capped),
+    fetchedAt: Number(list.fetched_at),
+  };
 }
 
+/** Replace the stored list. Chunked: a batch is atomic, the whole is not,
+ * and a reader between chunks sees a shorter list, never a wrong entry. */
 export async function saveMemberList(
   db: Database,
   spaceUri: string,
   list: StoredMemberList,
 ): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO spaces_member_lists (space_uri, members, capped, fetched_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(space_uri) DO UPDATE SET members = excluded.members,
-       capped = excluded.capped, fetched_at = excluded.fetched_at`,
-    )
-    .bind(
-      spaceUri,
-      JSON.stringify(list.members),
-      list.capped ? 1 : 0,
-      list.fetchedAt,
-    )
-    .run();
+  const insert = (member: StoredMemberList["members"][number]) =>
+    db
+      .prepare(
+        `INSERT INTO spaces_members (space_uri, did, can_read, can_write)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(space_uri, did) DO UPDATE SET
+         can_read = excluded.can_read, can_write = excluded.can_write`,
+      )
+      .bind(spaceUri, member.did, member.read ? 1 : 0, member.write ? 1 : 0);
+  const head = [
+    db.prepare(`DELETE FROM spaces_members WHERE space_uri = ?`).bind(spaceUri),
+    db
+      .prepare(
+        `INSERT INTO spaces_member_lists (space_uri, capped, fetched_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(space_uri) DO UPDATE SET
+         capped = excluded.capped, fetched_at = excluded.fetched_at`,
+      )
+      .bind(spaceUri, list.capped ? 1 : 0, list.fetchedAt),
+  ];
+  await db.batch([...head, ...list.members.slice(0, 50).map(insert)]);
+  for (let offset = 50; offset < list.members.length; offset += 50) {
+    await db.batch(list.members.slice(offset, offset + 50).map(insert));
+  }
 }
 
-export async function deleteMemberList(
+/** Active Spaces whose stored member list names this account as a reader.
+ * A hint taken from the owner's last reading of the list, not access. */
+export async function listInvitedSpaceWatches(
   db: Database,
-  spaceUri: string,
-): Promise<void> {
-  await db
-    .prepare(`DELETE FROM spaces_member_lists WHERE space_uri = ?`)
-    .bind(spaceUri)
-    .run();
+  input: { did: string; cursor?: string; limit: number; spaceType?: string },
+): Promise<SpaceWatch[]> {
+  const rows = await db
+    .prepare(
+      `SELECT watch.space_uri, authority_did, space_type, generation, status,
+            registration_expires_at, registration_pds_url, next_reconcile_at, last_reconciled_at, last_error,
+            space_rev, consecutive_failures, last_full_reconcile_at
+     FROM spaces_members member
+     JOIN spaces_watches watch ON watch.space_uri = member.space_uri
+     WHERE member.did = ? AND member.can_read = 1 AND member.space_uri > ?
+       AND watch.status = 'active' AND (? = '' OR watch.space_type = ?)
+     ORDER BY member.space_uri LIMIT ?`,
+    )
+    .bind(
+      input.did,
+      input.cursor ?? "",
+      input.spaceType ?? "",
+      input.spaceType ?? "",
+      Math.max(1, Math.min(201, Math.trunc(input.limit))),
+    )
+    .all<Record<string, unknown>>();
+  return (rows.results ?? []).map(rowToWatch);
 }
 
 export interface StoredSpacePerson {
@@ -1236,6 +1285,9 @@ export async function hideDeletedSpace(
       .bind(watch.spaceUri, watch.generation),
     db
       .prepare(`DELETE FROM spaces_member_lists WHERE space_uri = ?`)
+      .bind(watch.spaceUri),
+    db
+      .prepare(`DELETE FROM spaces_members WHERE space_uri = ?`)
       .bind(watch.spaceUri),
     db
       .prepare(

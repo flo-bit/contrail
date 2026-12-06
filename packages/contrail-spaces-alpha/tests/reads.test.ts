@@ -301,6 +301,48 @@ describe("member lists", () => {
     expect(ownerSession.handle).toHaveBeenCalledTimes(4);
   });
 
+  it("tells a member of their own entry, and nobody of anyone else's", async () => {
+    const { runtime } = await fixture();
+    await runtime.revokeAccess({ userDid: guest, space });
+    expect(
+      (await runtime.listSpaces({ userDid: guest, includeInvited: true }))
+        .spaces,
+    ).toEqual([]);
+    await runtime.listSpaceMembers({
+      session: session(owner, [
+        [
+          { did: guest, read: true, write: true },
+          { did: outsider, read: false, write: false },
+        ],
+      ]),
+      space,
+    });
+    expect(
+      (await runtime.listSpaces({ userDid: guest, includeInvited: true }))
+        .spaces,
+    ).toEqual([{ uri: space, authorityDid: owner, type, read: false }]);
+    // Listed is not readable.
+    await expect(
+      runtime.listSpaceRecords({ userDid: guest, space, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect((await runtime.listSpaces({ userDid: guest })).spaces).toEqual([]);
+    // An entry without read access is no invitation.
+    expect(
+      (await runtime.listSpaces({ userDid: outsider, includeInvited: true }))
+        .spaces,
+    ).toEqual([]);
+    // Taken off the list at the next reading.
+    await runtime.listSpaceMembers({
+      session: session(owner, [[]]),
+      space,
+      maxAgeMs: 0,
+    });
+    expect(
+      (await runtime.listSpaces({ userDid: guest, includeInvited: true }))
+        .spaces,
+    ).toEqual([]);
+  });
+
   it("never serves it to anyone else, stored or not", async () => {
     const { runtime } = await fixture();
     await runtime.listSpaceMembers({
