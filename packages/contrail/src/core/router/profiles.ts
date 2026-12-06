@@ -179,10 +179,20 @@ async function readIndexedProfiles(
   return { result, missingIdentities: [...missingIdentities], missingProfiles };
 }
 
+export interface ResolveProfilesOptions {
+  /** Answer from what is already indexed: no network request and no write.
+   *  A DID with neither an indexed profile nor a known handle is left out.
+   *  For naming people found in data that must not shape the public index,
+   *  such as members of a private space: the default read-through would
+   *  record there that someone asked about them. */
+  indexedOnly?: boolean;
+}
+
 export async function resolveProfiles(
   db: Database,
   config: ContrailConfig,
   dids: string[],
+  options: ResolveProfilesOptions = {},
 ): Promise<Record<string, ProfileEntry[]>> {
   if (dids.length === 0 || !config.profiles || config.profiles.length === 0) {
     return {};
@@ -191,6 +201,14 @@ export async function resolveProfiles(
   dids = [...new Set(dids)];
   const profileConfigs = config.profiles.map(normalizeProfileConfig);
   const indexed = await readIndexedProfiles(db, profileConfigs, dids);
+  if (options.indexedOnly) {
+    // The identity-only fallback of an unknown DID carries nothing.
+    return Object.fromEntries(
+      Object.entries(indexed.result).filter(([, entries]) =>
+        entries.some((entry) => entry.uri || entry.handle),
+      ),
+    );
+  }
   if (!indexed.missingIdentities.length && !indexed.missingProfiles.length) {
     return indexed.result;
   }

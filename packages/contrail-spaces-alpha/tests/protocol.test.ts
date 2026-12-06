@@ -255,4 +255,37 @@ describe("Spaces alpha transport", () => {
       ),
     ).rejects.toMatchObject({ code: "UpstreamTimeout" });
   });
+
+  it("lets the application choose or refuse an account's host", async () => {
+    const document = (did: string) =>
+      Response.json({
+        id: did,
+        service: [
+          {
+            id: "#atproto_pds",
+            type: "AtprotoPersonalDataServer",
+            serviceEndpoint: "https://moved.example/",
+          },
+        ],
+      });
+    const resolver = new SpaceIdentityResolver({
+      fetch: async (input) =>
+        document(decodeURIComponent(new URL(String(input)).pathname.slice(1))),
+      hostFor: (did, resolved) => {
+        expect(resolved).toBe("https://moved.example");
+        if (did === "did:plc:group") return "https://approved.example/";
+        return did === "did:plc:alice" ? resolved : null;
+      },
+    });
+    expect(await resolver.resolvePds("did:plc:alice")).toBe(
+      "https://moved.example",
+    );
+    // Pinned to the host it was approved at, whatever its document says now.
+    expect(await resolver.resolvePds("did:plc:group")).toBe(
+      "https://approved.example",
+    );
+    await expect(resolver.resolvePds("did:plc:other")).rejects.toMatchObject({
+      code: "HostNotAllowed",
+    });
+  });
 });

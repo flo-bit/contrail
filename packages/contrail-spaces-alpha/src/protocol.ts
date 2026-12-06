@@ -33,6 +33,16 @@ export interface ProtocolOptions {
   plcUrl?: string;
   fetch?: typeof globalThis.fetch;
   additionalAllowedHosts?: string[];
+  /** Decide where an account's Space requests go. Called with the PDS its DID
+   * document names; return that, another origin to use instead, or null to
+   * refuse without a request. For an application that only talks to hosts it
+   * has checked (a list of group hosts), or that pins an account to the host
+   * it was approved at, so a DID document changed since cannot move its
+   * reads. The result is not cached here. */
+  hostFor?(
+    did: string,
+    resolved: string,
+  ): string | null | Promise<string | null>;
 }
 const runtimeFetch: typeof globalThis.fetch = (input, init) =>
   globalThis.fetch(input, init);
@@ -146,7 +156,21 @@ export class SpaceIdentityResolver {
     ) {
       throw new Error(`${did} has no allowed PDS endpoint`);
     }
-    return endpoint.replace(/\/$/, "");
+    const resolved = endpoint.replace(/\/$/, "");
+    if (!this.options.hostFor) return resolved;
+    const chosen = await this.options.hostFor(did, resolved);
+    if (
+      !chosen ||
+      !validateExternalUrl(chosen, this.options.additionalAllowedHosts)
+    ) {
+      // Not a host's answer about access: nothing is paused or revoked for it.
+      throw new SpaceProtocolError(
+        400,
+        "HostNotAllowed",
+        "This account's host is not one this service asks",
+      );
+    }
+    return chosen.replace(/\/$/, "");
   }
   async resolveSigningKey(did: string, forceRefresh = false): Promise<string> {
     if (did.startsWith("did:key:")) return did;

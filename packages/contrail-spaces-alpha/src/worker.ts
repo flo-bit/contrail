@@ -19,6 +19,7 @@ import {
   authorizeSpaceSync,
   SpaceProtocolError,
   type NotifyRegistration,
+  type ProtocolOptions,
 } from "./protocol";
 import {
   deleteAccessLeases,
@@ -284,11 +285,7 @@ export interface SpacesWorkerOptions<
   /** Independent whole-repo incremental and staged-recovery work bounds. */
   syncBudget?: SpacesSyncBudgetOptions;
   maxRepoStarBytes?: number;
-  protocol?: {
-    plcUrl?: string;
-    additionalAllowedHosts?: string[];
-    fetch?: typeof globalThis.fetch;
-  };
+  protocol?: ProtocolOptions;
   /** Optional Cloudflare Durable Object fan-out for browser invalidations. */
   subscriptions?: {
     binding?: string;
