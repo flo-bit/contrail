@@ -103,8 +103,8 @@ describe("isolated projection", () => {
     const db = createTestDb();
     await initSchema(db, config);
     await initIsolatedProjection(db, config);
-    const alice = "at://did:plc:alice/space/garden.atmo.circle/self";
-    const carol = "at://did:plc:carol/space/garden.atmo.circle/self";
+    const alice = "at:space/did:plc:alice/garden.atmo.circle/self";
+    const carol = "at:space/did:plc:carol/garden.atmo.circle/self";
 
     await project(
       db,
@@ -167,7 +167,7 @@ describe("isolated projection", () => {
   it("searches when available, resolves references, and counts visible writers", async () => {
     const db = createTestDb();
     await initIsolatedProjection(db, config);
-    const space = "at://did:plc:alice/space/garden.atmo.circle/self";
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
     const note = event({ space });
     await project(
       db,
@@ -237,7 +237,7 @@ describe("isolated projection", () => {
     await initIsolatedProjection(db, initial);
     await initIsolatedProjection(db, config);
 
-    const space = "at://did:plc:alice/space/garden.atmo.circle/self";
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
     const note = event({ space });
     await project(
       db,
@@ -280,7 +280,7 @@ describe("isolated projection", () => {
   it("atomically switches a recovered writer generation", async () => {
     const db = createTestDb();
     await initIsolatedProjection(db, config);
-    const space = "at://did:plc:alice/space/garden.atmo.circle/self";
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
     await project(
       db,
       {
@@ -311,5 +311,38 @@ describe("isolated projection", () => {
     expect(JSON.parse(result.records[0].record!)).toMatchObject({
       text: "recovered",
     });
+  });
+
+  it("escapes FTS5 special characters while preserving prefix matching", async () => {
+    const db = createTestDb();
+    await initIsolatedProjection(db, config);
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
+    const note = event({ space, value: { text: 'hello "world" foo-bar:baz' } });
+    await project(
+      db,
+      {
+        scope: scope(space),
+        partition: "did:plc:alice",
+        generation: 1,
+        activate: true,
+      },
+      [note],
+    );
+
+    if (hasFts5) {
+      const searched = await queryIsolatedRecords(db, config, {
+        scope: scope(space),
+        collection: "note",
+        search: '"world" foo-bar:baz*',
+      });
+      expect(searched.records).toHaveLength(1);
+
+      const prefixed = await queryIsolatedRecords(db, config, {
+        scope: scope(space),
+        collection: "note",
+        search: "hel*",
+      });
+      expect(prefixed.records).toHaveLength(1);
+    }
   });
 });

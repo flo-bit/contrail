@@ -13,7 +13,7 @@
     "test:built": "pnpm --filter @atmo-dev/contrail test:built",
     "test:postgres": "pnpm --filter @atmo-dev/contrail test:postgres",
     "test:postgres:live": "pnpm --filter @atmo-dev/contrail test:postgres:live",
-    "test:workerd": "pnpm --filter @atmo-dev/contrail test:workerd",
+    "test:workerd": "pnpm --filter @atmo-dev/contrail test:workerd && pnpm --filter @atmo-dev/contrail-spaces-alpha test:workerd",
     "bench": "node --no-warnings --experimental-strip-types apps/benchmark/src/bench.ts",
     "bench:cost": "node --no-warnings --experimental-strip-types apps/benchmark/src/cost.ts",
     "bench:cost:ci": "pnpm bench:cost --profile ci --baseline apps/benchmark/baselines/cost-ci.json --output apps/benchmark/results/cost-ci.json",

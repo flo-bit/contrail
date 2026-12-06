@@ -967,6 +967,22 @@ function sortKind(sort?: SortOption): string {
   return "time";
 }
 
+function escapeFts5Query(raw: string): string | null {
+  const terms = raw
+    .trim()
+    .split(/\s+/)
+    .filter((term) => term.length > 0);
+  if (terms.length === 0) return null;
+  return terms
+    .map((term) => {
+      const prefix = term.length > 1 && term.endsWith("*");
+      const stem = prefix ? term.slice(0, -1) : term;
+      const escaped = `"${stem.replaceAll('"', '""')}"`;
+      return prefix ? `${escaped}*` : escaped;
+    })
+    .join(" ");
+}
+
 function isolatedSearchClause(
   db: Database,
   short: string,
@@ -1048,10 +1064,17 @@ export async function queryIsolatedRecords(
   }
 
   let searchClause: ReturnType<typeof isolatedSearchClause> | null = null;
+  let searchQuery: string | null = null;
   if (options.search && getSearchableFields(short, collection)?.length) {
-    searchClause = isolatedSearchClause(db, short);
-    conditions.push(searchClause.condition);
-    bindings.push(options.search);
+    searchQuery =
+      dialect.ftsStrategy === "virtual-table"
+        ? escapeFts5Query(options.search)
+        : options.search.trim() || null;
+    if (searchQuery !== null) {
+      searchClause = isolatedSearchClause(db, short);
+      conditions.push(searchClause.condition);
+      bindings.push(searchQuery);
+    }
   }
   const kind = options.sort
     ? sortKind(options.sort)
@@ -1096,9 +1119,9 @@ export async function queryIsolatedRecords(
         );
         if (dialect.ftsStrategy === "generated-column") {
           bindings.push(
-            options.search!,
+            searchQuery!,
             cursor.v,
-            options.search!,
+            searchQuery!,
             cursor.v,
             cursor.t,
             cursor.t,
@@ -1126,7 +1149,7 @@ export async function queryIsolatedRecords(
     ? `, ${searchClause.order} AS __search_rank`
     : "";
   if (searchClause && dialect.ftsStrategy === "generated-column") {
-    selectBindings.push(options.search!);
+    selectBindings.push(searchQuery!);
   }
 
   let orderBy = "r.time_us DESC, r.uri ASC";
@@ -1138,11 +1161,12 @@ export async function queryIsolatedRecords(
     const column = countColumnForType(config, short, options.sort.countType);
     if (!column)
       throw new TypeError(`unknown count type: ${options.sort.countType}`);
-    orderBy = `r.${column} ${options.sort.direction.toUpperCase()}, r.time_us DESC, r.uri ASC`;
+    const direction = options.sort.direction === "desc" ? "DESC" : "ASC";
+    orderBy = `r.${column} ${direction}, r.time_us DESC, r.uri ASC`;
   } else if (searchClause) {
     orderBy = `${searchClause.order} ${searchClause.direction.toUpperCase()}, r.time_us DESC, r.uri ASC`;
     if (dialect.ftsStrategy === "generated-column")
-      orderBindings.push(options.search!);
+      orderBindings.push(searchQuery!);
   }
 
   const sql = `SELECT r.uri, r.did, r.rkey, r.cid, r.record, r.time_us, r.indexed_at
@@ -1259,8 +1283,9 @@ async function loadIsolatedReferences(
         .all<Record<string, unknown>>();
       const nsid = nsidForShortName(config, short) ?? short;
       for (const row of rows.results ?? []) {
-        result[String(row.uri)] = {
-          uri: String(row.uri),
+        const targetUri = String(row.uri);
+        result[targetUri] = {
+          uri: targetUri,
           did: String(row.did),
           collection: nsid,
           rkey: String(row.rkey),

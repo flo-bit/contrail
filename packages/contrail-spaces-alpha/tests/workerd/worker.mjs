@@ -1,17 +1,17 @@
 import { P256Keypair } from "@atproto/crypto";
 import {
-  computeCommitMac,
-  computeRecordMac,
-  formatMacHeader,
-  parseWantMacHeader,
-  RECORD_MAC_TYPE,
+  COMMIT_MAC_PROFILE,
+  createCommitMacHeaders,
+  createRecordMacHeaders,
   decapsulate,
   encapsulate,
+  parseMacRequest,
+  RECORD_MAC_PROFILE,
   RepoCommit,
   serializeRecord,
-  serializeRepo,
-  verifyRepoStarFull,
   verifyCredentialSig,
+  verifyRepoStarFull,
+  writeRepoStar,
 } from "@atproto/space";
 import {
   SpaceCredentialTransport,
@@ -20,7 +20,7 @@ import {
 import { createSpacesWorker } from "../../dist/worker.js";
 
 const collection = "garden.example.note";
-const space = "at://did:plc:alice/space/garden.example.circle/self";
+const space = "at:space/did:plc:alice/garden.example.circle/self";
 const provider = createSpacesWorker({
   projection: {
     namespace: "garden.example.circle",
@@ -59,7 +59,7 @@ export default {
   async fetch(_request, env, ctx) {
     const kem = await P256Keypair.create({ exportable: true });
     const { keyShare, sharedSecret } = await encapsulate(kem.did());
-    const hostSecret = await decapsulate(kem, keyShare);
+    const hostSecret = decapsulate(kem, keyShare);
     const record = await serializeRecord(collection, "one", {
       $type: collection,
       text: "private",
@@ -69,11 +69,20 @@ export default {
       repo: "did:plc:alice",
       rev: "3h4oqw2vvxpwz",
     });
-    const verified = await verifyRepoStarFull(serializeRepo(commit, [record]), {
+    const macRequest = parseMacRequest(
+      `mac=("atproto-space-commit";sf);keyid="${keyShare}";tag="${COMMIT_MAC_PROFILE}"`,
+      COMMIT_MAC_PROFILE,
+    );
+    const { headers: commitHeaders } = createCommitMacHeaders(commit, {
+      ...macRequest,
+      sharedSecret: hostSecret,
+    });
+    const verified = await verifyRepoStarFull(writeRepoStar(commit, [record]), {
       space,
       repo: "did:plc:alice",
+      keyShare,
       sharedSecret,
-      mac: computeCommitMac(hostSecret, commit),
+      headers: new Headers(commitHeaders),
     });
     const transport = new SpaceCredentialTransport(
       "local-credential",
@@ -85,11 +94,11 @@ export default {
           kem.did(),
         );
         if (new URL(request.url).pathname.endsWith("getRecord")) {
-          const share = parseWantMacHeader(
-            request.headers.get("Atproto-Space-Want-Mac"),
-            RECORD_MAC_TYPE,
+          const parsedReq = parseMacRequest(
+            request.headers.get("accept-signature") ?? undefined,
+            RECORD_MAC_PROFILE,
           );
-          const secret = await decapsulate(kem, share);
+          const secret = decapsulate(kem, parsedReq.keyShare);
           const value = {
             $type: "com.atproto.space.policy",
             policy: {
@@ -103,16 +112,14 @@ export default {
             value,
           );
           const uri = `${space}/did:plc:alice/com.atproto.space.policy/self`;
+          const { headers: recordHeaders } = createRecordMacHeaders(
+            uri,
+            policyRecord.cid,
+            { ...parsedReq, sharedSecret: secret },
+          );
           return Response.json(
             { uri, cid: policyRecord.cid.toString(), value },
-            {
-              headers: {
-                "Atproto-Space-Mac": formatMacHeader(
-                  RECORD_MAC_TYPE,
-                  computeRecordMac(secret, uri, policyRecord.cid),
-                ),
-              },
-            },
+            { headers: recordHeaders },
           );
         }
         return Response.json({ signed: true });

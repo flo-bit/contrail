@@ -3,20 +3,24 @@ import { resolveConfig } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import { queryIsolatedRecords } from "../src/isolated-projection";
 import {
+  COMMIT_MAC_PROFILE,
+  createCommitMacHeaders,
+  createRecordMacHeaders,
+  decapsulate,
+  parseMacRequest,
+  RECORD_MAC_PROFILE,
   RepoCommit,
   serializeRecord,
-  serializeRepo,
-  COMMIT_MAC_TYPE,
-  computeCommitMac,
-  computeRecordMac,
-  RECORD_MAC_TYPE,
-  decapsulate,
-  formatMacHeader,
-  parseWantMacHeader,
+  writeRepoStar,
 } from "@atproto/space";
+import type { DidString, SpaceAtUriString, SpaceRefString, TidString } from "@atproto/syntax";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SpaceCredentialTransport } from "../src/protocol";
-import { SpacesSyncEngine, type SpacesSyncConfig } from "../src/sync";
+import {
+  SpacesSyncEngine,
+  WRITER_GC_WINDOW_MS,
+  type SpacesSyncConfig,
+} from "../src/sync";
 import {
   acquireSyncLease,
   advanceSpaceRev,
@@ -30,14 +34,21 @@ import {
   recordRepoFailure,
   releaseSyncLease,
   saveCredential,
+  updateWatch,
 } from "../src/storage";
 import { spaceProjectionKey } from "../src/uri";
 
-const ALICE = "did:plc:alice";
-const BOB = "did:plc:bob";
-const CAROL = "did:plc:carol";
-const SPACE = `at://${ALICE}/space/garden.atmo.circle/self`;
+const ALICE = "did:plc:alice" as DidString;
+const BOB = "did:plc:bob" as DidString;
+const CAROL = "did:plc:carol" as DidString;
+const SPACE = `at:space/${ALICE}/garden.atmo.circle/self` as SpaceRefString;
 const COLLECTION = "garden.atmo.circle.note";
+const T1 = "3m22222222222" as TidString;
+const T2 = "3m22222222223" as TidString;
+const T3 = "3m22222222224" as TidString;
+const T4 = "3m22222222225" as TidString;
+const T5 = "3m22222222226" as TidString;
+
 const HOSTS: Record<string, string> = {
   [ALICE]: "https://authority.test",
   [BOB]: "https://bob.test",
@@ -59,19 +70,25 @@ const xrpcError =
   () =>
     Response.json({ error }, { status });
 
-async function macSecret(request: Request, type: typeof COMMIT_MAC_TYPE) {
-  return decapsulate(
-    kem,
-    parseWantMacHeader(
-      request.headers.get("Atproto-Space-Want-Mac") ?? undefined,
-      type,
-    ),
+function commitMacHeadersFor(
+  request: Request,
+  commit: ReturnType<RepoCommit["toCommit"]>,
+): Record<string, string> {
+  const macReq = parseMacRequest(
+    request.headers.get("accept-signature") ?? undefined,
+    COMMIT_MAC_PROFILE,
   );
+  if (!macReq) throw new Error("Missing Accept-Signature for commit");
+  const sharedSecret = decapsulate(kem, macReq.keyShare);
+  return createCommitMacHeaders(commit, { ...macReq, sharedSecret }).headers;
 }
 
 /** A writer's repo host serving one repo: an archive, and an operation log
  * that reports no operations (so any change is picked up by recovery). */
-function writerHost(repo: string, state: { rev: string; notes: string[] }) {
+function writerHost(
+  repo: DidString,
+  state: { rev: TidString; notes: string[] },
+) {
   return async (url: URL, request: Request) => {
     const records = await Promise.all(
       state.notes.map((text, index) =>
@@ -80,19 +97,16 @@ function writerHost(repo: string, state: { rev: string; notes: string[] }) {
     );
     const commit = RepoCommit.fromRecords(records).toCommit({
       space: SPACE,
-      repo: repo as never,
+      repo,
       rev: state.rev,
     });
-    const mac = formatMacHeader(
-      COMMIT_MAC_TYPE,
-      computeCommitMac(await macSecret(request, COMMIT_MAC_TYPE), commit),
-    );
+    const headers = commitMacHeadersFor(request, commit);
     if (url.pathname.endsWith("getRepo")) {
       const chunks: Uint8Array[] = [];
-      for await (const chunk of serializeRepo(commit, records))
+      for await (const chunk of writeRepoStar(commit, records))
         chunks.push(chunk);
       return new Response(Buffer.concat(chunks), {
-        headers: { "Atproto-Space-Mac": mac },
+        headers: { "content-type": "application/vnd.dasl.star", ...headers },
       });
     }
     return Response.json(
@@ -106,14 +120,14 @@ function writerHost(repo: string, state: { rev: string; notes: string[] }) {
           data: { $bytes: Buffer.from(commit.data).toString("base64") },
         },
       },
-      { headers: { "Atproto-Space-Mac": mac } },
+      { headers },
     );
   };
 }
 
 async function commitHash(
-  repo: string,
-  state: { rev: string; notes: string[] },
+  repo: DidString,
+  state: { rev: TidString; notes: string[] },
 ) {
   const records = await Promise.all(
     state.notes.map((text, index) =>
@@ -122,19 +136,26 @@ async function commitHash(
   );
   return RepoCommit.fromRecords(records).toCommit({
     space: SPACE,
-    repo: repo as never,
+    repo,
     rev: state.rev,
   }).data;
 }
 
-interface Listed {
-  did: string;
-  state: { rev: string; notes: string[] };
-  spaceRev: string;
-}
+type Listed =
+  | {
+      kind?: "write";
+      did: DidString;
+      state: { rev: TidString; notes: string[] };
+      spaceRev: TidString;
+    }
+  | {
+      kind: "removed";
+      did: DidString;
+      spaceRev: TidString;
+    };
 
-/** The Space authority: published policy, registration and the writer
- * listing, ordered by space revision and filtered by cursor. */
+/** The Space authority: published policy and `listWriters` ordered by space
+ * revision and filtered by cursor. */
 function authority(listing: () => Listed[], cursors: (string | null)[] = []) {
   return async (url: URL, request: Request) => {
     if (url.pathname.endsWith("getRecord")) {
@@ -150,48 +171,48 @@ function authority(listing: () => Listed[], cursors: (string | null)[] = []) {
         "self",
         value,
       );
-      const uri = `${SPACE}/${ALICE}/com.atproto.space.policy/self`;
-      const shared = await decapsulate(
-        kem,
-        parseWantMacHeader(
-          request.headers.get("Atproto-Space-Want-Mac") ?? undefined,
-          RECORD_MAC_TYPE,
-        ),
-      );
+      const uri =
+        `${SPACE}/${ALICE}/com.atproto.space.policy/self` as SpaceAtUriString;
+      const macReq = parseMacRequest(
+        request.headers.get("accept-signature") ?? undefined,
+        RECORD_MAC_PROFILE,
+      )!;
+      const sharedSecret = decapsulate(kem, macReq.keyShare);
+      const { headers } = createRecordMacHeaders(uri, record.cid, {
+        ...macReq,
+        sharedSecret,
+      });
       return Response.json(
         { uri, cid: record.cid.toString(), value },
-        {
-          headers: {
-            "Atproto-Space-Mac": formatMacHeader(
-              RECORD_MAC_TYPE,
-              computeRecordMac(shared, uri, record.cid),
-            ),
-          },
-        },
+        { headers },
       );
     }
-    if (url.pathname.endsWith("registerNotify")) {
-      return Response.json({
-        expiresAt: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
-      });
-    }
-    if (url.pathname.endsWith("listRepos")) {
+    if (url.pathname.endsWith("listWriters")) {
       const cursor = url.searchParams.get("cursor");
       if (url.searchParams.get("limit") !== "1") cursors.push(cursor);
       const repos = await Promise.all(
         listing()
           .filter((entry) => !cursor || entry.spaceRev > cursor)
           .sort((left, right) => (left.spaceRev < right.spaceRev ? -1 : 1))
-          .map(async (entry) => ({
-            did: entry.did,
-            repoRev: entry.state.rev,
-            data: {
-              $bytes: Buffer.from(
-                await commitHash(entry.did, entry.state),
-              ).toString("base64"),
-            },
-            spaceRev: entry.spaceRev,
-          })),
+          .map(async (entry) =>
+            entry.kind === "removed"
+              ? {
+                  $type: "com.atproto.space.defs#repoRemoved",
+                  repo: entry.did,
+                  spaceRev: entry.spaceRev,
+                }
+              : {
+                  $type: "com.atproto.space.defs#repoWrite",
+                  repo: entry.did,
+                  repoRev: entry.state.rev,
+                  data: {
+                    $bytes: Buffer.from(
+                      await commitHash(entry.did, entry.state),
+                    ).toString("base64"),
+                  },
+                  spaceRev: entry.spaceRev,
+                },
+          ),
       );
       return Response.json({ repos, cursor: repos.at(-1)?.spaceRev });
     }
@@ -211,6 +232,7 @@ async function setup(config: Partial<SpacesSyncConfig> = {}) {
       },
     },
     serviceAudience: "did:web:provider.test#spaces",
+    serviceEndpoint: "https://provider.test",
     credentialEncryptionKey: KEY,
     logger: { log() {}, warn() {}, error() {} },
     ...config,
@@ -218,7 +240,9 @@ async function setup(config: Partial<SpacesSyncConfig> = {}) {
   vi.spyOn(engine.identities, "resolvePds").mockImplementation(
     async (did) => HOSTS[did],
   );
-  vi.spyOn(engine.identities, "resolveKemKey").mockResolvedValue(kem.did());
+  vi.spyOn(engine.identities, "resolveKemKey").mockResolvedValue(
+    kem.did() as DidString,
+  );
   const calls: string[] = [];
   const serve = (handlers: Record<string, Handler>) => {
     engine.config.protocol = {
@@ -273,8 +297,8 @@ describe("writer hosts are not the Space authority", () => {
     async (code, status) => {
       const { db, engine, calls, serve, connect, notes } = await setup();
       await connect();
-      const bob = { rev: "1", notes: ["from bob"] };
-      const listing = () => [{ did: BOB, state: bob, spaceRev: "1" }];
+      const bob = { rev: T1, notes: ["from bob"] };
+      const listing = () => [{ did: BOB, state: bob, spaceRev: T1 }];
       serve({ [ALICE]: authority(listing), [BOB]: writerHost(BOB, bob) });
       await engine.syncRepo(SPACE, BOB);
       expect(await notes()).toEqual(["from bob"]);
@@ -287,7 +311,7 @@ describe("writer hosts are not the Space authority", () => {
       // The claim was checked with the authority, which did not agree.
       expect(calls).toEqual([
         "bob.test:listRepoOps",
-        "authority.test:listRepos",
+        "authority.test:listWriters",
       ]);
       expect(await getSpaceWatch(db, SPACE)).toMatchObject({
         status: "active",
@@ -306,7 +330,7 @@ describe("writer hosts are not the Space authority", () => {
   it("purges only once the authority confirms deletion", async () => {
     const { db, engine, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
+    const bob = { rev: T1, notes: ["from bob"] };
     serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
     await engine.syncRepo(SPACE, BOB);
     serve({
@@ -323,10 +347,31 @@ describe("writer hosts are not the Space authority", () => {
     expect(await notes()).toEqual([]);
   });
 
+  it("confirms #spaceDeleted via authorizeSpaceSync without a delegation token", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
+    await engine.syncRepo(SPACE, BOB);
+    expect(await notes()).toEqual(["from bob"]);
+
+    // Ambiguous AccountNotAuthorized must NOT delete.
+    serve({ [ALICE]: xrpcError("AccountNotAuthorized") });
+    expect(await engine.confirmSpaceDeletion(SPACE)).toBe(false);
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("active");
+    expect(await notes()).toEqual(["from bob"]);
+
+    // Explicit SpaceDeleted from authorizeSpaceSync purges the Space.
+    serve({ [ALICE]: xrpcError("SpaceDeleted") });
+    expect(await engine.confirmSpaceDeletion(SPACE)).toBe(true);
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("hidden");
+    expect(await notes()).toEqual([]);
+  });
+
   it("drops the credential once the authority confirms revocation", async () => {
     const { db, engine, serve, connect } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
+    const bob = { rev: T1, notes: ["from bob"] };
     serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
     await engine.syncRepo(SPACE, BOB);
     serve({
@@ -353,30 +398,34 @@ describe("writer hosts are not the Space authority", () => {
   });
 });
 
-describe("per-writer failure isolation", () => {
-  it("syncs the remaining writers, backs off the failing one and retries it from the retry list", async () => {
+describe("writer set lifecycle and failure isolation", () => {
+  it("syncs the remaining writers, backs off the failing one, schedules earlier retry, and retries it", async () => {
     const { db, engine, calls, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
-    const carol = { rev: "1", notes: ["from carol"] };
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
     const cursors: (string | null)[] = [];
     const listing = () => [
-      { did: BOB, state: bob, spaceRev: "1" },
-      { did: CAROL, state: carol, spaceRev: "2" },
+      { did: BOB, state: bob, spaceRev: T1 },
+      { did: CAROL, state: carol, spaceRev: T2 },
     ];
     serve({
       [ALICE]: authority(listing, cursors),
       [BOB]: xrpcError("InternalServerError", 500),
       [CAROL]: writerHost(CAROL, carol),
     });
+    const before = Date.now();
     await engine.reconcileSpace(SPACE);
     expect(await notes()).toEqual(["from carol"]);
-    expect(await getSpaceWatch(db, SPACE)).toMatchObject({
+    const watchAfter = (await getSpaceWatch(db, SPACE))!;
+    expect(watchAfter).toMatchObject({
       status: "active",
       lastError: null,
-      spaceRev: "2",
+      spaceRev: T2,
       consecutiveFailures: 0,
     });
+    // Failed writer's 1-minute retry shortens nextReconcileAt below the 5-minute default.
+    expect(watchAfter.nextReconcileAt - before).toBeLessThan(2 * 60_000);
     expect(await listRepoFailures(db, WATCH)).toMatchObject([
       { repoDid: BOB, failures: 1 },
     ]);
@@ -386,9 +435,7 @@ describe("per-writer failure isolation", () => {
     calls.length = 0;
     await engine.reconcileSpace(SPACE);
     expect(calls.filter((call) => call.startsWith("bob.test"))).toEqual([]);
-    // The first pass listed everything (and asked once more for the end);
-    // this one starts at the checkpoint.
-    expect(cursors).toEqual([null, "2", "2"]);
+    expect(cursors).toEqual([null, T2, T2]);
 
     // Once due, it is retried even though the listing no longer names it.
     await db.prepare(`UPDATE spaces_repo_failures SET retry_after = 0`).run();
@@ -398,20 +445,176 @@ describe("per-writer failure isolation", () => {
       [CAROL]: writerHost(CAROL, carol),
     });
     await engine.reconcileSpace(SPACE);
-    expect(cursors.at(-1)).toBe("2");
+    expect(cursors.at(-1)).toBe(T2);
     expect(await notes()).toEqual(["from bob", "from carol"]);
     expect(await listRepoFailures(db, WATCH)).toEqual([]);
+  });
+
+  it("removes a writer on #repoRemoved in listWriters and re-adds it after a later write", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
+    let entries: Listed[] = [
+      { did: BOB, state: bob, spaceRev: T1 },
+      { did: CAROL, state: carol, spaceRev: T2 },
+    ];
+    serve({
+      [ALICE]: authority(() => entries),
+      [BOB]: writerHost(BOB, bob),
+      [CAROL]: writerHost(CAROL, carol),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["from bob", "from carol"]);
+
+    // Authority removes Bob from the writer set.
+    entries = [
+      { did: CAROL, state: carol, spaceRev: T2 },
+      { kind: "removed", did: BOB, spaceRev: T3 },
+    ];
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["from carol"]);
+    expect(await getRepoState(db, WATCH, BOB)).toBeNull();
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T3);
+
+    // Bob writes again later and is recovered cleanly.
+    bob.rev = T2;
+    bob.notes = ["bob returned"];
+    entries = [
+      { did: CAROL, state: carol, spaceRev: T2 },
+      { did: BOB, state: bob, spaceRev: T4 },
+    ];
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["bob returned", "from carol"]);
+  });
+
+  it("prunes missing writers after the 72-hour GC window via a full listing", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
+    let entries: Listed[] = [
+      { did: BOB, state: bob, spaceRev: T1 },
+      { did: CAROL, state: carol, spaceRev: T2 },
+    ];
+    const cursors: (string | null)[] = [];
+    serve({
+      [ALICE]: authority(() => entries, cursors),
+      [BOB]: writerHost(BOB, bob),
+      [CAROL]: writerHost(CAROL, carol),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["from bob", "from carol"]);
+
+    // Simulate >72h elapsed since last reconcile and Bob garbage-collected from listWriters.
+    entries = [{ did: CAROL, state: carol, spaceRev: T2 }];
+    await updateWatch(db, SPACE, {
+      reconciledAt: Date.now() - WRITER_GC_WINDOW_MS - 1_000,
+    });
+    cursors.length = 0;
+    await engine.reconcileSpace(SPACE);
+    expect(cursors[0]).toBeNull();
+    expect(await notes()).toEqual(["from carol"]);
+    expect(await getRepoState(db, WATCH, BOB)).toBeNull();
+  });
+
+  it("refuses to mass-prune local writers after 72h if full listWriters unexpectedly returns empty", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
+    let entries: Listed[] = [
+      { did: BOB, state: bob, spaceRev: T1 },
+      { did: CAROL, state: carol, spaceRev: T2 },
+    ];
+    serve({
+      [ALICE]: authority(() => entries),
+      [BOB]: writerHost(BOB, bob),
+      [CAROL]: writerHost(CAROL, carol),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["from bob", "from carol"]);
+
+    entries = [];
+    await updateWatch(db, SPACE, {
+      reconciledAt: Date.now() - WRITER_GC_WINDOW_MS - 1_000,
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["from bob", "from carol"]);
+    expect(await getRepoState(db, WATCH, BOB)).not.toBeNull();
+    expect(await getRepoState(db, WATCH, CAROL)).not.toBeNull();
+  });
+
+  it("treats RepoNotFound from a writer's host as an empty repo without failing", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
+    await engine.syncRepo(SPACE, BOB);
+    expect(await notes()).toEqual(["from bob"]);
+
+    // Repo GC'd after being cleared: RepoNotFound clears local state cleanly.
+    serve({ [ALICE]: authority(() => []), [BOB]: xrpcError("RepoNotFound") });
+    await expect(engine.syncRepo(SPACE, BOB)).resolves.toMatchObject({
+      outcome: "synced",
+    });
+    expect(await notes()).toEqual([]);
+    expect(await getRepoState(db, WATCH, BOB)).toBeNull();
+    expect(await listRepoFailures(db, WATCH)).toEqual([]);
+  });
+
+  it("refreshes a writer's PDS on RepoNotFound before clearing local records after PDS migration", async () => {
+    const { db, engine, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["before migration"] };
+    const migratedPds = "https://bob-migrated.test";
+    let migrated = false;
+    vi.spyOn(engine.identities, "resolvePds").mockImplementation(
+      async (did, forceRefresh = false) => {
+        if (did === BOB && migrated && forceRefresh) return migratedPds;
+        return HOSTS[did];
+      },
+    );
+    const oldHandler = writerHost(BOB, bob);
+    const bobMigrated = { rev: T2, notes: ["after migration"] };
+    const newHandler = writerHost(BOB, bobMigrated);
+    engine.config.protocol = {
+      fetch: async (input) => {
+        const request = input as Request;
+        const url = new URL(request.url);
+        if (url.origin === HOSTS[ALICE])
+          return authority(() => [])(url, request);
+        if (url.origin === HOSTS[BOB]) {
+          return migrated
+            ? Response.json({ error: "RepoNotFound" }, { status: 400 })
+            : oldHandler(url, request);
+        }
+        if (url.origin === migratedPds) return newHandler(url, request);
+        throw new Error(`No host for ${url}`);
+      },
+    };
+
+    await engine.syncRepo(SPACE, BOB);
+    expect(await notes()).toEqual(["before migration"]);
+
+    // Bob moved PDS while the old host is still cached and now answers RepoNotFound.
+    migrated = true;
+    await expect(engine.syncRepo(SPACE, BOB)).resolves.toMatchObject({
+      outcome: "synced",
+    });
+    expect(await notes()).toEqual(["after migration"]);
+    expect((await getRepoState(db, WATCH, BOB))?.pdsUrl).toBe(migratedPds);
   });
 
   it("resumes an interrupted pass immediately and from where it stopped", async () => {
     const { db, engine, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
-    const carol = { rev: "1", notes: ["from carol"] };
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
     serve({
       [ALICE]: authority(() => [
-        { did: BOB, state: bob, spaceRev: "1" },
-        { did: CAROL, state: carol, spaceRev: "2" },
+        { did: BOB, state: bob, spaceRev: T1 },
+        { did: CAROL, state: carol, spaceRev: T2 },
       ]),
       [BOB]: async (url, request) => {
         // Time runs out while the first writer is being read.
@@ -430,20 +633,20 @@ describe("per-writer failure isolation", () => {
 
     await engine.reconcileSpace(SPACE);
     expect(await notes()).toEqual(["from bob", "from carol"]);
-    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe("2");
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T2);
   });
 
   it("retries a full pass when a writer is busy instead of stamping fullReconciledAt", async () => {
     const { db, engine, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
-    const carol = { rev: "1", notes: ["from carol"] };
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
     const cursors: (string | null)[] = [];
     serve({
       [ALICE]: authority(
         () => [
-          { did: BOB, state: bob, spaceRev: "1" },
-          { did: CAROL, state: carol, spaceRev: "2" },
+          { did: BOB, state: bob, spaceRev: T1 },
+          { did: CAROL, state: carol, spaceRev: T2 },
         ],
         cursors,
       ),
@@ -452,7 +655,7 @@ describe("per-writer failure isolation", () => {
     });
 
     // Establish an earlier checkpoint so an incremental pass would skip Bob.
-    await advanceSpaceRev(db, WATCH, { spaceRev: "2" });
+    await advanceSpaceRev(db, WATCH, { spaceRev: T2 });
     await acquireSyncLease(db, {
       ...WATCH,
       repoDid: BOB,
@@ -472,7 +675,7 @@ describe("per-writer failure isolation", () => {
       owner: "other-worker",
     });
     await engine.reconcileSpace(SPACE);
-    expect(cursors).toEqual([null, "2", null, "2"]);
+    expect(cursors).toEqual([null, T2, null, T2]);
     expect(await notes()).toEqual(["from bob", "from carol"]);
     expect((await getSpaceWatch(db, SPACE))?.lastFullReconcileAt).not.toBeNull();
   });
@@ -514,8 +717,8 @@ describe("per-writer failure isolation", () => {
   it("hides a taken-down writer's records and restores them on reinstatement", async () => {
     const { db, engine, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
-    const carol = { rev: "1", notes: ["from carol"] };
+    const bob = { rev: T1, notes: ["from bob"] };
+    const carol = { rev: T1, notes: ["from carol"] };
     const hosts = {
       [ALICE]: authority(() => []),
       [BOB]: writerHost(BOB, bob),
@@ -543,7 +746,7 @@ describe("per-writer failure isolation", () => {
   it("keeps a deactivated writer's records and does not attempt recovery", async () => {
     const { engine, calls, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
+    const bob = { rev: T1, notes: ["from bob"] };
     serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
     await engine.syncRepo(SPACE, BOB);
     calls.length = 0;
@@ -563,76 +766,110 @@ describe("notification sequencing", () => {
   it("skips applied revisions, advances the checkpoint and reports gaps", async () => {
     const { db, engine, calls, serve, connect } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["from bob"] };
+    const bob = { rev: T1, notes: ["from bob"] };
     serve({
-      [ALICE]: authority(() => [{ did: BOB, state: bob, spaceRev: "1" }]),
+      [ALICE]: authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]),
       [BOB]: writerHost(BOB, bob),
     });
     await engine.reconcileSpace(SPACE);
-    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe("1");
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T1);
 
     // A duplicate of an applied revision costs no request at all.
     calls.length = 0;
     await expect(
       engine.syncRepo(SPACE, BOB, {
-        rev: "1",
+        rev: T1,
         hash: await commitHash(BOB, bob),
-        spaceRev: "2",
-        prevSpaceRev: "1",
+        spaceRev: T2,
+        prevSpaceRev: T1,
       }),
     ).resolves.toEqual({ outcome: "unchanged", catchUp: false });
     expect(calls).toEqual([]);
-    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe("2");
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T2);
 
-    // Revision 4 never arrived: the checkpoint must not skip over it.
+    // Revision T4 never arrived: the checkpoint must not skip over it.
     await expect(
       engine.syncRepo(SPACE, BOB, {
-        rev: "1",
-        spaceRev: "5",
-        prevSpaceRev: "4",
+        rev: T1,
+        spaceRev: T5,
+        prevSpaceRev: T4,
       }),
     ).resolves.toEqual({ outcome: "unchanged", catchUp: true });
-    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe("2");
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T2);
   });
 
   it("never moves the checkpoint backward", async () => {
     const { db } = await setup();
-    expect(await advanceSpaceRev(db, WATCH, { spaceRev: "5" })).toBe(true);
-    expect(await advanceSpaceRev(db, WATCH, { spaceRev: "3" })).toBe(true);
+    expect(await advanceSpaceRev(db, WATCH, { spaceRev: T5 })).toBe(true);
+    expect(await advanceSpaceRev(db, WATCH, { spaceRev: T3 })).toBe(true);
     expect(
       await advanceSpaceRev(db, WATCH, {
-        spaceRev: "4",
-        prevSpaceRev: "1",
+        spaceRev: T4,
+        prevSpaceRev: T1,
         contiguousOnly: true,
       }),
     ).toBe(true);
-    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe("5");
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T5);
   });
 
   it("re-reads a host that is behind its own notification", async () => {
     const { db, engine, calls, serve, connect, notes } = await setup();
     await connect();
-    const bob = { rev: "1", notes: ["first"] };
+    const bob = { rev: T1, notes: ["first"] };
     const host = writerHost(BOB, bob);
     let reads = 0;
     serve({
       [ALICE]: authority(() => []),
       [BOB]: (url, request) => {
         // The write lands on the host only after the first re-read.
-        if (++reads === 3) Object.assign(bob, { rev: "2", notes: ["second"] });
+        if (++reads === 3) Object.assign(bob, { rev: T2, notes: ["second"] });
         return host(url, request);
       },
     });
     await engine.syncRepo(SPACE, BOB);
     calls.length = 0;
     await expect(
-      engine.syncRepo(SPACE, BOB, { rev: "2" }),
+      engine.syncRepo(SPACE, BOB, { rev: T2 }),
     ).resolves.toMatchObject({ outcome: "synced" });
     expect(calls.filter((call) => call.endsWith("listRepoOps"))).toHaveLength(
       2,
     );
-    expect((await getRepoState(db, WATCH, BOB))?.rev).toBe("2");
+    expect((await getRepoState(db, WATCH, BOB))?.rev).toBe(T2);
     expect(await notes()).toEqual(["second"]);
+  });
+
+  it("skips a stale #repoRemoved notification when the checkpoint is already past its spaceRev", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T2, notes: ["bob re-added"] };
+    serve({
+      [ALICE]: authority(() => [{ did: BOB, state: bob, spaceRev: T3 }]),
+      [BOB]: writerHost(BOB, bob),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T3);
+    expect(await notes()).toEqual(["bob re-added"]);
+
+    // A delayed #repoRemoved from T2 arrives after Bob was re-added at T3.
+    await expect(
+      engine.handleRepoRemoved(SPACE, BOB, {
+        spaceRev: T2,
+        prevSpaceRev: T1,
+      }),
+    ).resolves.toEqual({ outcome: "unchanged", catchUp: false });
+    expect(await notes()).toEqual(["bob re-added"]);
+    expect(await getRepoState(db, WATCH, BOB)).not.toBeNull();
+
+    // A newer #repoRemoved at T4 removes Bob and advances the checkpoint.
+    await expect(
+      engine.handleRepoRemoved(SPACE, BOB, {
+        spaceRev: T4,
+        prevSpaceRev: T3,
+      }),
+    ).resolves.toEqual({ outcome: "removed", catchUp: false });
+    expect(await notes()).toEqual([]);
+    expect(await getRepoState(db, WATCH, BOB)).toBeNull();
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T4);
   });
 });
 
@@ -645,15 +882,22 @@ describe("credential renewal", () => {
       sub: SPACE,
       exp: Math.floor(Date.now() / 1000) + 60,
     })}.signature`;
-  const issuing = (inner: Handler, issued: string[]): Handler => {
+  const issuing = (
+    inner: Handler,
+    issued: Array<{ delegationToken: string; notify?: unknown }>,
+  ): Handler => {
     return async (url, request) => {
-      if (!url.pathname.endsWith("getSpaceCredential"))
+      if (!url.pathname.endsWith("authorizeSpaceSync"))
         return inner(url, request);
       const body = (await request.json()) as {
-        credentialKid: string;
+        credentialKey: string;
         delegationToken: string;
+        notify?: { endpoint: string; token: string };
       };
-      issued.push(body.delegationToken);
+      issued.push({
+        delegationToken: body.delegationToken,
+        notify: body.notify,
+      });
       const now = Math.floor(Date.now() / 1000);
       return Response.json({
         credential: `${jwt({
@@ -665,7 +909,7 @@ describe("credential renewal", () => {
           iat: now,
           exp: now + 3600,
           jti: `credential-${issued.length}`,
-          cnf: { kid: body.credentialKid },
+          cnf: { kid: body.credentialKey },
         })}.signature`,
       });
     };
@@ -677,11 +921,11 @@ describe("credential renewal", () => {
       delegation: delegation(BOB),
     }));
     const { db, engine, serve, notes } = await setup({ renewCredential });
-    const bob = { rev: "1", notes: ["from bob"] };
-    const issued: string[] = [];
+    const bob = { rev: T1, notes: ["from bob"] };
+    const issued: Array<{ delegationToken: string; notify?: unknown }> = [];
     serve({
       [ALICE]: issuing(
-        authority(() => [{ did: BOB, state: bob, spaceRev: "1" }]),
+        authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]),
         issued,
       ),
       [BOB]: writerHost(BOB, bob),
@@ -694,6 +938,7 @@ describe("credential renewal", () => {
     });
     expect(await notes()).toEqual(["from bob"]);
     expect(issued).toHaveLength(1);
+    expect(issued[0].notify).toBeUndefined();
     expect(
       (await loadCredential(db, { ...WATCH, encryptionKey: KEY }))?.viewerDid,
     ).toBe(BOB);
@@ -702,6 +947,94 @@ describe("credential renewal", () => {
     // A credential with plenty of life left is not renewed again.
     await engine.reconcileSpace(SPACE);
     expect(issued).toHaveLength(1);
+  });
+
+  it("re-registers webhook notify via authorizeSpaceSync when enabled or authority PDS changes", async () => {
+    const renewCredential = vi.fn(async () => ({
+      userDid: BOB,
+      delegation: delegation(BOB),
+    }));
+    const { db, engine, serve } = await setup({
+      renewCredential,
+      notificationRegistration: "enabled",
+    });
+    const issued: Array<{ delegationToken: string; notify?: unknown }> = [];
+    serve({
+      [ALICE]: issuing(authority(() => []), issued),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(issued).toHaveLength(1);
+    expect(issued[0].notify).toMatchObject({
+      endpoint: "https://provider.test",
+      token: expect.any(String),
+    });
+    expect((await getSpaceWatch(db, SPACE))?.registrationPdsUrl).toBe(
+      "https://authority.test",
+    );
+
+    // Reauthorizing keeps the exact same stable token.
+    await engine.reauthorizeSpace(SPACE, { spaceRev: T2 });
+    expect(issued).toHaveLength(2);
+    expect(issued[1].notify).toEqual(issued[0].notify);
+  });
+
+  it("falls back once without notify using a fresh delegation on RegistrationNotConfirmed", async () => {
+    let minted = 0;
+    const renewCredential = vi.fn(async () => ({
+      userDid: BOB,
+      delegation: `${jwt({})}.${jwt({
+        iss: BOB,
+        sub: SPACE,
+        jti: `delegation-${++minted}`,
+        exp: Math.floor(Date.now() / 1000) + 60,
+      })}.signature`,
+    }));
+    const { db, engine, serve, notes } = await setup({
+      renewCredential,
+      notificationRegistration: "enabled",
+    });
+    const bob = { rev: T1, notes: ["from bob"] };
+    const seen: Array<{ delegationToken: string; notify?: unknown }> = [];
+    const inner = issuing(
+      authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]),
+      seen,
+    );
+    serve({
+      [ALICE]: async (url, request) => {
+        if (url.pathname.endsWith("authorizeSpaceSync")) {
+          const clone = request.clone();
+          const body = (await clone.json()) as {
+            delegationToken: string;
+            notify?: unknown;
+          };
+          if (body.notify) {
+            seen.push({
+              delegationToken: body.delegationToken,
+              notify: body.notify,
+            });
+            return Response.json(
+              { error: "RegistrationNotConfirmed" },
+              { status: 400 },
+            );
+          }
+        }
+        return inner(url, request);
+      },
+      [BOB]: writerHost(BOB, bob),
+    });
+
+    await engine.reconcileSpace(SPACE);
+    expect(renewCredential).toHaveBeenCalledTimes(2);
+    expect(seen).toHaveLength(2);
+    expect(seen[0].notify).toBeDefined();
+    expect(seen[1].notify).toBeUndefined();
+    expect(seen[0].delegationToken).not.toBe(seen[1].delegationToken);
+    expect(await notes()).toEqual(["from bob"]);
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({
+      status: "active",
+      registrationExpiresAt: null,
+      registrationPdsUrl: null,
+    });
   });
 
   it("pauses when no session can mint, but not when the hook fails", async () => {
@@ -746,11 +1079,11 @@ describe("credential renewal", () => {
         Date.now() + 2 * 60_000,
       ).serialize(),
     });
-    const bob = { rev: "1", notes: ["from bob"] };
-    const inner = authority(() => [{ did: BOB, state: bob, spaceRev: "1" }]);
+    const bob = { rev: T1, notes: ["from bob"] };
+    const inner = authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]);
     serve({
       [ALICE]: (url, request) =>
-        url.pathname.endsWith("getSpaceCredential")
+        url.pathname.endsWith("authorizeSpaceSync")
           ? Response.json({ error: "SpaceNotFound" }, { status: 400 })
           : inner(url, request),
       [BOB]: writerHost(BOB, bob),

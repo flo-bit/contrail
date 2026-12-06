@@ -3,7 +3,13 @@ import {
   deleteIsolatedScope,
   initIsolatedProjection,
 } from "./isolated-projection";
-import { decryptJson, encryptJson, type EncryptedValue } from "./crypto";
+import {
+  constantTimeEqual,
+  decryptJson,
+  deriveNotifyToken,
+  encryptJson,
+  type EncryptedValue,
+} from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 
@@ -312,6 +318,8 @@ export async function listDueWatches(
   return (rows.results ?? []).map(rowToWatch);
 }
 
+/** Patch only the supplied watch columns in a single statement, avoiding
+ * read-modify-write races between concurrent authorization and reconciliation. */
 export async function updateWatch(
   db: Database,
   spaceUri: string,
@@ -319,57 +327,100 @@ export async function updateWatch(
     registrationExpiresAt?: string | null;
     registrationPdsUrl?: string | null;
     nextReconcileAt?: number;
-    reconciledAt?: number;
+    reconciledAt?: number | null;
     error?: string | null;
     status?: WatchStatus;
     consecutiveFailures?: number;
-    fullReconciledAt?: number;
+    fullReconciledAt?: number | null;
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
   },
 ): Promise<void> {
-  const current = await getSpaceWatch(db, spaceUri);
-  if (!current) return;
-  const generationGuard =
-    input.expectedGeneration === undefined ? "" : " AND generation = ?";
-  const statusGuard =
-    input.expectedStatus === undefined ? "" : " AND status = ?";
-  const statement = db
+  const sets: string[] = [];
+  const bindings: unknown[] = [];
+  if (input.registrationExpiresAt !== undefined) {
+    sets.push("registration_expires_at = ?");
+    bindings.push(input.registrationExpiresAt);
+  }
+  if (input.registrationPdsUrl !== undefined) {
+    sets.push("registration_pds_url = ?");
+    bindings.push(input.registrationPdsUrl);
+  }
+  if (input.nextReconcileAt !== undefined) {
+    sets.push("next_reconcile_at = ?");
+    bindings.push(input.nextReconcileAt);
+  }
+  if (input.reconciledAt !== undefined) {
+    sets.push("last_reconciled_at = ?");
+    bindings.push(input.reconciledAt);
+  }
+  if (input.error !== undefined) {
+    sets.push("last_error = ?");
+    bindings.push(input.error);
+  }
+  if (input.status !== undefined) {
+    sets.push("status = ?");
+    bindings.push(input.status);
+  }
+  if (input.consecutiveFailures !== undefined) {
+    sets.push("consecutive_failures = ?");
+    bindings.push(input.consecutiveFailures);
+  }
+  if (input.fullReconciledAt !== undefined) {
+    sets.push("last_full_reconcile_at = ?");
+    bindings.push(input.fullReconciledAt);
+  }
+  sets.push("updated_at = ?");
+  bindings.push(Date.now());
+  const guards = ["space_uri = ?"];
+  bindings.push(spaceUri);
+  if (input.expectedGeneration !== undefined) {
+    guards.push("generation = ?");
+    bindings.push(input.expectedGeneration);
+  }
+  if (input.expectedStatus !== undefined) {
+    guards.push("status = ?");
+    bindings.push(input.expectedStatus);
+  }
+  await db
     .prepare(
-      `UPDATE spaces_watches SET
-      registration_expires_at = ?, registration_pds_url = ?, next_reconcile_at = ?,
-      last_reconciled_at = ?, last_error = ?, status = ?,
-      consecutive_failures = ?, last_full_reconcile_at = ?, updated_at = ?
-     WHERE space_uri = ?${generationGuard}${statusGuard}`,
+      `UPDATE spaces_watches SET ${sets.join(", ")} WHERE ${guards.join(" AND ")}`,
     )
-    .bind(
-      input.registrationExpiresAt === undefined
-        ? current.registrationExpiresAt
-        : input.registrationExpiresAt,
-      input.registrationPdsUrl === undefined
-        ? current.registrationPdsUrl
-        : input.registrationPdsUrl,
-      input.nextReconcileAt ?? current.nextReconcileAt,
-      input.reconciledAt === undefined
-        ? current.lastReconciledAt
-        : input.reconciledAt,
-      input.error === undefined ? current.lastError : input.error,
-      input.status ?? current.status,
-      input.consecutiveFailures ?? current.consecutiveFailures,
-      input.fullReconciledAt ?? current.lastFullReconcileAt,
-      Date.now(),
-      spaceUri,
-      ...(input.expectedGeneration === undefined
-        ? []
-        : [input.expectedGeneration]),
-      ...(input.expectedStatus === undefined ? [] : [input.expectedStatus]),
-    );
-  await statement.run();
+    .bind(...bindings)
+    .run();
 }
 
 function credentialContext(spaceUri: string, generation: number): string {
   return `contrail-spaces-alpha:credential:${spaceProjectionKey(spaceUri, generation)}`;
+}
+
+function notifyTokenContext(spaceUri: string, generation: number): string {
+  return `contrail-spaces-alpha:notify:${spaceProjectionKey(spaceUri, generation)}`;
+}
+
+/** Derive the deterministic per-(Space, generation) webhook registration token
+ * from the encryption key without writing database rows before authorization. */
+export async function spaceNotifyToken(input: {
+  spaceUri: string;
+  generation: number;
+  encryptionKey: string;
+}): Promise<string> {
+  return deriveNotifyToken(
+    input.encryptionKey,
+    notifyTokenContext(input.spaceUri, input.generation),
+  );
+}
+
+export async function verifyNotifyToken(input: {
+  spaceUri: string;
+  generation: number;
+  token: string;
+  encryptionKey: string;
+}): Promise<boolean> {
+  if (!input.token) return false;
+  const expected = await spaceNotifyToken(input);
+  return constantTimeEqual(expected, input.token);
 }
 
 export async function saveCredential(
@@ -731,37 +782,47 @@ export async function recordRepoFailure(
   return { repoDid, failures, retryAfter, lastError };
 }
 
+export function clearRepoFailureStatement(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+  repoDid: string,
+): Statement {
+  return db
+    .prepare(
+      `DELETE FROM spaces_repo_failures
+     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
+    )
+    .bind(watch.spaceUri, watch.generation, repoDid);
+}
+
 export async function clearRepoFailure(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
 ): Promise<void> {
-  await db
-    .prepare(
-      `DELETE FROM spaces_repo_failures
-     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
-    )
-    .bind(watch.spaceUri, watch.generation, repoDid)
-    .run();
+  await clearRepoFailureStatement(db, watch, repoDid).run();
 }
 
 /** Move the processed-space-revision checkpoint forward, never backward.
  * With `prevSpaceRev` this only succeeds when the notification directly
- * follows the checkpoint; `false` means updates in between were missed and
- * the caller must catch up from the authority's writer listing. Revisions are
- * compared here rather than in SQL so database collation cannot reorder them. */
+ * follows the checkpoint; `false` means updates in between were missed (or
+ * CAS contention prevented confirming contiguity) and the caller must catch
+ * up from the authority's writer listing. Revisions are compared here rather
+ * than in SQL so database collation cannot reorder them. */
 export async function advanceSpaceRev(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   input: { spaceRev: string; prevSpaceRev?: string; contiguousOnly?: boolean },
 ): Promise<boolean> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const row = await db
+  const readCurrent = () =>
+    db
       .prepare(
         `SELECT space_rev FROM spaces_watches WHERE space_uri = ? AND generation = ?`,
       )
       .bind(watch.spaceUri, watch.generation)
       .first<{ space_rev: string | null }>();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await readCurrent();
     if (!row) return true;
     const current = row.space_rev ?? null;
     if (current !== null && !revBefore(current, input.spaceRev)) return true;
@@ -796,7 +857,9 @@ export async function advanceSpaceRev(
     );
     if (changed > 0) return true;
   }
-  return true;
+  const latest = await readCurrent();
+  if (!latest) return true;
+  return latest.space_rev !== null && !revBefore(latest.space_rev, input.spaceRev);
 }
 
 /** Revisions are TIDs: equal-length strings that sort by time. */
@@ -806,18 +869,25 @@ export function revBefore(left: string, right: string): boolean {
     : left.length < right.length;
 }
 
+export function deleteRepoStateStatement(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+  repoDid: string,
+): Statement {
+  return db
+    .prepare(
+      `DELETE FROM spaces_repo_state
+     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
+    )
+    .bind(watch.spaceUri, watch.generation, repoDid);
+}
+
 export async function deleteRepoState(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
 ): Promise<void> {
-  await db
-    .prepare(
-      `DELETE FROM spaces_repo_state
-     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
-    )
-    .bind(watch.spaceUri, watch.generation, repoDid)
-    .run();
+  await deleteRepoStateStatement(db, watch, repoDid).run();
 }
 
 export async function acquireSyncLease(

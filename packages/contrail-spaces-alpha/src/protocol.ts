@@ -7,18 +7,24 @@ import {
 import { P256Keypair, formatDidKey, parseMultikey } from "@atproto/crypto";
 import { jsonToLex } from "@atproto/lex-json";
 import {
+  COMMIT_MAC_PROFILE,
+  CLOCK_SKEW_SEC,
   createSpaceSigHeaders,
   encapsulate,
-  formatWantMacHeader,
-  parseMacHeader,
-  COMMIT_MAC_TYPE,
-  MAC_HEADER,
-  WANT_MAC_HEADER,
-  RECORD_MAC_TYPE,
+  formatMacRequest,
+  RECORD_MAC_PROFILE,
+  SPACE_CREDENTIAL_MAX_AGE_SEC,
+  SPACE_CREDENTIAL_TYP,
   verifyRecord,
-  type Commit,
+  type SpaceCommit,
   type SpaceRecord,
 } from "@atproto/space";
+import type {
+  DidString,
+  NsidString,
+  RecordKeyString,
+  SpaceRefString,
+} from "@atproto/syntax";
 import { validateExternalUrl } from "@atmo-dev/contrail";
 import { formatSpaceRecordUri, parseSpaceUri } from "./uri";
 
@@ -43,7 +49,7 @@ export class SpaceProtocolError extends Error {
     return (
       [
         "SpaceNotFound", // The authority conceals unauthorized spaces.
-        "UserNotAuthorized",
+        "AccountNotAuthorized",
         "AppNotAuthorized",
         "NotAuthorized",
         "InvalidDelegationToken",
@@ -60,6 +66,9 @@ export class SpaceProtocolError extends Error {
   }
   get notFound(): boolean {
     return this.code === "SpaceNotFound" || this.status === 404;
+  }
+  get repoNotFound(): boolean {
+    return this.code === "RepoNotFound";
   }
 }
 
@@ -126,7 +135,7 @@ export class SpaceIdentityResolver {
     if (!key) throw new Error(`${did} has no AT Protocol signing key`);
     return key;
   }
-  async resolveKemKey(did: string, forceRefresh = false): Promise<string> {
+  async resolveKemKey(did: string, forceRefresh = false): Promise<DidString> {
     const doc = await this.resolveDid(did, forceRefresh);
     const key = doc.verificationMethod?.find(
       (method) =>
@@ -142,7 +151,7 @@ export class SpaceIdentityResolver {
     }
     const parsed = parseMultikey(key.publicKeyMultibase);
     if (parsed.jwtAlg !== "ES256") throw new Error("KEM key must be P-256");
-    return formatDidKey(parsed.jwtAlg, parsed.keyBytes);
+    return formatDidKey(parsed.jwtAlg, parsed.keyBytes) as DidString;
   }
 }
 
@@ -158,6 +167,7 @@ export class SpaceCredentialTransport {
     readonly key: P256Keypair,
     readonly expiresAt: number,
     private readonly fetchImpl: typeof globalThis.fetch = runtimeFetch,
+    readonly spaceRev?: string,
   ) {}
   static async restore(
     value: StoredSpaceCredential,
@@ -196,9 +206,10 @@ export class SpaceCredentialTransport {
       redirect: "manual",
       signal: init?.signal ?? AbortSignal.timeout(20_000),
     });
-    const headers = await createSpaceSigHeaders(this.key, {
+    const { headers } = await createSpaceSigHeaders({
       authorization: `Atproto-Space-Credential ${this.token}`,
-      audience: audience as never,
+      audience: audience as DidString,
+      keypair: this.key,
     });
     for (const [name, value] of Object.entries(headers))
       request.headers.set(name, value);
@@ -238,57 +249,86 @@ function xrpcUrl(service: string, method: string, params: object = {}): URL {
     if (value !== undefined) url.searchParams.set(key, String(value));
   return url;
 }
-export async function exchangeSpaceCredential(input: {
+
+export interface NotifyRegistration {
+  endpoint: string;
+  token: string;
+}
+
+export async function authorizeSpaceSync(input: {
   authorityPds: string;
-  delegationToken: string;
   spaceUri: string;
+  delegationToken?: string;
   clientAttestation?: string;
+  notify?: NotifyRegistration;
   fetch?: typeof globalThis.fetch;
+  signal?: AbortSignal;
 }): Promise<SpaceCredentialTransport> {
-  parseSpaceUri(input.spaceUri);
+  const parsedSpace = parseSpaceUri(input.spaceUri);
   const key = await P256Keypair.create({ exportable: true });
   const response = await (input.fetch ?? runtimeFetch)(
     new Request(
-      xrpcUrl(input.authorityPds, "com.atproto.space.getSpaceCredential"),
+      xrpcUrl(input.authorityPds, "com.atproto.space.authorizeSpaceSync"),
       {
         method: "POST",
         redirect: "manual",
+        signal: input.signal ?? AbortSignal.timeout(20_000),
         headers: {
           accept: "application/json",
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          space: input.spaceUri,
-          credentialKid: key.did(),
-          delegationToken: input.delegationToken,
-          clientAttestation: input.clientAttestation,
+          space: parsedSpace.uri,
+          credentialKey: key.did(),
+          ...(input.delegationToken !== undefined
+            ? { delegationToken: input.delegationToken }
+            : {}),
+          ...(input.clientAttestation !== undefined
+            ? { clientAttestation: input.clientAttestation }
+            : {}),
+          ...(input.notify !== undefined ? { notify: input.notify } : {}),
         }),
       },
     ),
   );
-  const body = await assertResponse<{ credential: string }>(response);
+  const body = await assertResponse<{ credential: string; spaceRev?: string }>(
+    response,
+  );
   if (typeof body.credential !== "string")
     throw new SpaceProtocolError(502, "InvalidResponse");
-  const claims = JSON.parse(
-    new TextDecoder().decode(decodeBase64(body.credential.split(".")[1] ?? "")),
-  );
-  const header = JSON.parse(
-    new TextDecoder().decode(decodeBase64(body.credential.split(".")[0] ?? "")),
-  );
+  let header: Record<string, unknown>;
+  let claims: Record<string, unknown>;
+  try {
+    const parts = body.credential.split(".");
+    if (parts.length !== 3) throw new Error("expected compact JWT");
+    header = JSON.parse(new TextDecoder().decode(decodeBase64(parts[0])));
+    claims = JSON.parse(new TextDecoder().decode(decodeBase64(parts[1])));
+  } catch {
+    throw new SpaceProtocolError(
+      502,
+      "InvalidResponse",
+      "Malformed credential token",
+    );
+  }
+  const cnf = claims.cnf as { kid?: unknown } | undefined;
+  const exp = claims.exp;
+  const iat = claims.iat;
   if (
-    header.typ !== "atproto-space-credential+jwt" ||
+    header.typ !== SPACE_CREDENTIAL_TYP ||
     header.kid !== "#atproto" ||
-    claims.iss !== parseSpaceUri(input.spaceUri).authorityDid ||
-    claims.sub !== input.spaceUri ||
-    claims.cnf?.kid !== key.did() ||
+    claims.iss !== parsedSpace.authorityDid ||
+    claims.sub !== parsedSpace.uri ||
+    cnf?.kid !== key.did() ||
     typeof claims.jti !== "string" ||
     !claims.jti ||
-    !Number.isFinite(claims.exp) ||
-    !Number.isFinite(claims.iat) ||
-    claims.exp <= claims.iat ||
-    claims.exp - claims.iat > 3600 ||
-    claims.iat > Date.now() / 1000 + 5 ||
-    claims.exp * 1000 <= Date.now()
+    typeof exp !== "number" ||
+    typeof iat !== "number" ||
+    !Number.isFinite(exp) ||
+    !Number.isFinite(iat) ||
+    exp <= iat ||
+    exp - iat > SPACE_CREDENTIAL_MAX_AGE_SEC ||
+    iat > Date.now() / 1000 + CLOCK_SKEW_SEC ||
+    exp * 1000 <= Date.now()
   ) {
     throw new SpaceProtocolError(
       502,
@@ -296,13 +336,19 @@ export async function exchangeSpaceCredential(input: {
       "Invalid credential claims",
     );
   }
+  const spaceRev =
+    typeof body.spaceRev === "string" && body.spaceRev.length > 0
+      ? body.spaceRev
+      : undefined;
   return new SpaceCredentialTransport(
     body.credential,
     key,
-    claims.exp * 1000,
+    exp * 1000,
     input.fetch ?? runtimeFetch,
+    spaceRev,
   );
 }
+
 async function query<T>(
   transport: SpaceCredentialTransport,
   service: string,
@@ -319,8 +365,9 @@ async function query<T>(
     ),
   );
 }
+
 /** Only the authority's published copy is authoritative. Never use getSpace
- * here: that method now requires owner OAuth, not a Space credential. */
+ * here: that method requires owner OAuth, not a Space credential. */
 export async function getPublishedSpacePolicy(
   transport: SpaceCredentialTransport,
   authorityPds: string,
@@ -336,7 +383,9 @@ export async function getPublishedSpacePolicy(
     collection,
     rkey,
   });
-  const { keyShare, sharedSecret } = await encapsulate(options.kemDidKey);
+  const { keyShare, sharedSecret } = await encapsulate(
+    options.kemDidKey as DidString,
+  );
   const response = await transport.fetch(
     xrpcUrl(authorityPds, "com.atproto.space.getRecord", {
       space: spaceUri,
@@ -347,7 +396,7 @@ export async function getPublishedSpacePolicy(
     {
       headers: {
         accept: "application/json",
-        [WANT_MAC_HEADER]: formatWantMacHeader(RECORD_MAC_TYPE, keyShare),
+        "accept-signature": formatMacRequest(RECORD_MAC_PROFILE, keyShare),
       },
     },
     repo,
@@ -357,86 +406,91 @@ export async function getPublishedSpacePolicy(
     cid: string;
     value: SpaceRecord;
   }>(response);
-  const mac = parseMacHeader(
-    response.headers.get(MAC_HEADER) ?? undefined,
-    RECORD_MAC_TYPE,
-  );
-  if (
-    !(await verifyRecord(record, { uri, sharedSecret, mac })) ||
-    record.value.$type !== collection
-  ) {
+  await verifyRecord(record, {
+    uri,
+    keyShare,
+    sharedSecret,
+    headers: response.headers,
+  });
+  if (record.value.$type !== collection) {
     throw new Error("Published policy record verification failed");
   }
   return record.value.policy;
 }
-export interface ListedRepo {
-  did: string;
+
+export interface ListedWriterWrite {
+  $type: "com.atproto.space.defs#repoWrite";
+  repo: string;
   repoRev: string;
   data: Uint8Array;
   spaceRev: string;
 }
-export interface ListReposOutput {
-  repos: ListedRepo[];
+export interface ListedWriterRemoved {
+  $type: "com.atproto.space.defs#repoRemoved";
+  repo: string;
+  spaceRev: string;
+}
+export type ListedWriter = ListedWriterWrite | ListedWriterRemoved;
+export interface ListWritersOutput {
+  repos: ListedWriter[];
   cursor?: string;
 }
-export function listRepos(
+export function listWriters(
   transport: SpaceCredentialTransport,
   authorityPds: string,
   input: { space: string; limit?: number; cursor?: string },
-): Promise<ListReposOutput> {
-  return query(transport, authorityPds, "com.atproto.space.listRepos", input);
+): Promise<ListWritersOutput> {
+  return query(transport, authorityPds, "com.atproto.space.listWriters", input);
 }
+
 export interface RepoOp {
   rev: string;
-  collection: `${string}.${string}.${string}`;
-  rkey: string;
+  collection: NsidString;
+  rkey: RecordKeyString;
   cid: string | null;
   prev: string | null;
   value?: SpaceRecord;
 }
 export interface ListRepoOpsOutput {
   ops: RepoOp[];
-  commit?: Commit;
+  commit: SpaceCommit;
   cursor?: string;
+  keyShare: DidString;
   sharedSecret: Uint8Array;
-  mac?: Uint8Array;
+  headers: Headers;
 }
 export async function listRepoOps(
   transport: SpaceCredentialTransport,
   writerPds: string,
   input: {
-    space: string;
-    repo: string;
+    space: SpaceRefString;
+    repo: DidString;
     since: string;
     limit?: number;
     cursor?: string;
   },
   options: { signal?: AbortSignal; kemDidKey: string },
 ): Promise<ListRepoOpsOutput> {
-  const { keyShare, sharedSecret } = await encapsulate(options.kemDidKey);
+  const { keyShare, sharedSecret } = await encapsulate(
+    options.kemDidKey as DidString,
+  );
   const response = await transport.fetch(
     xrpcUrl(writerPds, "com.atproto.space.listRepoOps", input),
     {
       headers: {
         accept: "application/json",
-        [WANT_MAC_HEADER]: formatWantMacHeader(COMMIT_MAC_TYPE, keyShare),
+        "accept-signature": formatMacRequest(COMMIT_MAC_PROFILE, keyShare),
       },
       signal: options.signal,
     },
     input.repo,
   );
-  const body =
-    await assertResponse<Omit<ListRepoOpsOutput, "sharedSecret" | "mac">>(
-      response,
-    );
-  const mac = body.commit
-    ? parseMacHeader(
-        response.headers.get(MAC_HEADER) ?? undefined,
-        COMMIT_MAC_TYPE,
-      )
-    : undefined;
-  return { ...body, sharedSecret, mac };
+  const body = await assertResponse<
+    Omit<ListRepoOpsOutput, "keyShare" | "sharedSecret" | "headers">
+  >(response);
+  return { ...body, keyShare, sharedSecret, headers: response.headers };
 }
+
 export async function getRepoStar(
   transport: SpaceCredentialTransport,
   writerPds: string,
@@ -450,10 +504,13 @@ export async function getRepoStar(
   },
 ): Promise<{
   bytes: Uint8Array;
+  keyShare: DidString;
   sharedSecret: Uint8Array;
-  mac: Uint8Array;
+  headers: Headers;
 }> {
-  const { keyShare, sharedSecret } = await encapsulate(input.kemDidKey);
+  const { keyShare, sharedSecret } = await encapsulate(
+    input.kemDidKey as DidString,
+  );
   // An archive may legitimately take longer than one request timeout to
   // download. Bound the wait for headers and for each chunk instead of the
   // whole transfer; the byte limit below bounds the total.
@@ -483,8 +540,8 @@ export async function getRepoStar(
         }),
         {
           headers: {
-            accept: "application/octet-stream",
-            [WANT_MAC_HEADER]: formatWantMacHeader(COMMIT_MAC_TYPE, keyShare),
+            accept: "application/vnd.dasl.star",
+            "accept-signature": formatMacRequest(COMMIT_MAC_PROFILE, keyShare),
           },
           signal: controller.signal,
         },
@@ -493,10 +550,6 @@ export async function getRepoStar(
       stall,
     ]);
     if (!response.ok) await assertResponse(response);
-    const mac = parseMacHeader(
-      response.headers.get(MAC_HEADER) ?? undefined,
-      COMMIT_MAC_TYPE,
-    );
     const maximum = input.maxBytes ?? 16 * 1024 * 1024;
     if (!Number.isSafeInteger(maximum) || maximum < 1)
       throw new TypeError("maxBytes must be positive");
@@ -522,7 +575,7 @@ export async function getRepoStar(
       bytes.set(chunk, offset);
       offset += chunk.length;
     }
-    return { bytes, sharedSecret, mac };
+    return { bytes, keyShare, sharedSecret, headers: response.headers };
   } catch (error) {
     // Stop the transfer on any failure, including a stall or the size limit.
     void reader?.cancel().catch(() => {});
@@ -530,24 +583,4 @@ export async function getRepoStar(
   } finally {
     clearTimeout(timer);
   }
-}
-export async function registerNotify(
-  transport: SpaceCredentialTransport,
-  authorityPds: string,
-  input: { space: string; service: string },
-): Promise<{ expiresAt: string }> {
-  return assertResponse(
-    await transport.fetch(
-      xrpcUrl(authorityPds, "com.atproto.space.registerNotify"),
-      {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(input),
-      },
-      parseSpaceUri(input.space).authorityDid,
-    ),
-  );
 }

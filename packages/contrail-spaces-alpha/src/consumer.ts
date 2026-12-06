@@ -147,7 +147,7 @@ export async function pdsProcedure<T>(
 export function createSpace(
   session: AuthenticatedPdsSession,
   input: { spaceType: string; skey?: string; policy: SpacePolicy },
-): Promise<{ uri: string }> {
+): Promise<{ space: string }> {
   return pdsProcedure(session, "com.atproto.space.createSpace", { ...input });
 }
 
@@ -155,7 +155,7 @@ export function createSpace(
 export function getSpace(
   session: AuthenticatedPdsSession,
   space: string,
-): Promise<{ uri: string; policy: SpacePolicy }> {
+): Promise<{ space: string; policy: SpacePolicy }> {
   parseSpaceUri(space);
   return pdsQuery(session, "com.atproto.space.getSpace", { space });
 }
@@ -174,17 +174,64 @@ export function updateSpacePolicy(
   });
 }
 
+export function deleteSpace(
+  session: AuthenticatedPdsSession,
+  space: string,
+): Promise<Record<string, never>> {
+  parseSpaceUri(space);
+  return pdsProcedure(session, "com.atproto.space.deleteSpace", { space });
+}
+
+/** Remove an account from a space's writer set (needed for managed spaces when
+ * revoking write access; memberspace member changes update the writer set automatically). */
+export function removeSpaceWriter(
+  session: AuthenticatedPdsSession,
+  space: string,
+  repo: string,
+): Promise<Record<string, never>> {
+  parseSpaceUri(space);
+  return pdsProcedure(session, "com.atproto.space.removeWriter", {
+    space,
+    repo,
+  });
+}
+
+export interface SpaceMember {
+  did: string;
+  read: boolean;
+  write: boolean;
+}
+
+export function putSpaceMembers(
+  session: AuthenticatedPdsSession,
+  space: string,
+  members: readonly SpaceMember[],
+): Promise<Record<string, never>> {
+  parseSpaceUri(space);
+  return pdsProcedure(session, "com.atproto.memberspace.putMembers", {
+    space,
+    members: [...members],
+  });
+}
+
 export function putSpaceMember(
   session: AuthenticatedPdsSession,
   space: string,
   did: string,
   access: { read: boolean; write: boolean },
 ): Promise<Record<string, never>> {
+  return putSpaceMembers(session, space, [{ did, ...access }]);
+}
+
+export function removeSpaceMembers(
+  session: AuthenticatedPdsSession,
+  space: string,
+  dids: readonly string[],
+): Promise<Record<string, never>> {
   parseSpaceUri(space);
-  return pdsProcedure(session, "com.atproto.memberspace.putMember", {
+  return pdsProcedure(session, "com.atproto.memberspace.removeMembers", {
     space,
-    did,
-    ...access,
+    dids: [...dids],
   });
 }
 
@@ -193,18 +240,14 @@ export function removeSpaceMember(
   space: string,
   did: string,
 ): Promise<Record<string, never>> {
-  parseSpaceUri(space);
-  return pdsProcedure(session, "com.atproto.memberspace.removeMember", {
-    space,
-    did,
-  });
+  return removeSpaceMembers(session, space, [did]);
 }
 
 export function listSpaceMembers(
   session: AuthenticatedPdsSession,
   input: { space: string; cursor?: string; limit?: number },
 ): Promise<{
-  members: Array<{ did: string; read: boolean; write: boolean }>;
+  members: SpaceMember[];
   cursor?: string;
 }> {
   parseSpaceUri(input.space);
@@ -222,6 +265,7 @@ export function createSpaceRecord(
     collection: string;
     record: Record<string, unknown>;
     rkey?: string;
+    validate?: boolean;
   },
 ): Promise<{ uri: string; cid: string }> {
   parseSpaceUri(input.space);
@@ -230,7 +274,28 @@ export function createSpaceRecord(
     repo: session.did,
     collection: input.collection,
     ...(input.rkey ? { rkey: input.rkey } : {}),
-    validate: false,
+    ...(input.validate !== undefined ? { validate: input.validate } : {}),
+    record: input.record,
+  });
+}
+
+export function putSpaceRecord(
+  session: AuthenticatedPdsSession,
+  input: {
+    space: string;
+    collection: string;
+    rkey: string;
+    record: Record<string, unknown>;
+    validate?: boolean;
+  },
+): Promise<{ uri: string; cid: string }> {
+  parseSpaceUri(input.space);
+  return pdsProcedure(session, "com.atproto.space.putRecord", {
+    space: input.space,
+    repo: session.did,
+    collection: input.collection,
+    rkey: input.rkey,
+    ...(input.validate !== undefined ? { validate: input.validate } : {}),
     record: input.record,
   });
 }
@@ -239,6 +304,7 @@ export function deleteSpaceRecord(
   session: AuthenticatedPdsSession,
   input: { space: string; collection: string; rkey: string },
 ): Promise<Record<string, never>> {
+  parseSpaceUri(input.space);
   return pdsProcedure(session, "com.atproto.space.deleteRecord", {
     space: input.space,
     repo: session.did,

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { generateCredentialEncryptionKey } from "../src/crypto";
 import {
   acquireSyncLease,
+  advanceSpaceRev,
   ensureSpaceWatch,
   getSpaceWatch,
   hasAccessLease,
@@ -18,7 +19,9 @@ import {
   renewSyncLease,
   saveAccessLease,
   saveCredential,
+  spaceNotifyToken,
   updateWatch,
+  verifyNotifyToken,
 } from "../src/storage";
 
 const projection = resolveConfig({
@@ -29,7 +32,7 @@ const projection = resolveConfig({
   },
 });
 
-const space = "at://did:plc:alice/space/garden.atmo.circle/self";
+const space = "at:space/did:plc:alice/garden.atmo.circle/self";
 
 describe("Spaces storage boundaries", () => {
   it("gives renewed read grants distinct evidence and fences stale invalidations", async () => {
@@ -48,6 +51,112 @@ describe("Spaces storage boundaries", () => {
     expect(await loadAccessLease(db, input)).toEqual(replacement);
     await invalidateAccessLease(db, { ...input, evidence: replacement.evidence });
     expect(await hasAccessLease(db, input)).toBe(false);
+  });
+
+  it("patches only supplied columns in updateWatch so concurrent updates do not clobber", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    await ensureSpaceWatch(db, { spaceUri: space });
+    await Promise.all([
+      updateWatch(db, space, {
+        registrationExpiresAt: "2027-01-01T00:00:00.000Z",
+        registrationPdsUrl: "https://pds.example",
+      }),
+      updateWatch(db, space, {
+        reconciledAt: 123_456,
+        fullReconciledAt: 123_456,
+        error: "transient",
+      }),
+    ]);
+    expect(await getSpaceWatch(db, space)).toMatchObject({
+      registrationExpiresAt: "2027-01-01T00:00:00.000Z",
+      registrationPdsUrl: "https://pds.example",
+      lastReconciledAt: 123_456,
+      lastFullReconcileAt: 123_456,
+      lastError: "transient",
+    });
+  });
+
+  it("returns false from advanceSpaceRev if CAS retries are exhausted without advancing", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222221" });
+    // Intercept UPDATE to report 0 rows changed (simulating persistent CAS contention).
+    const wrapped = {
+      ...db,
+      prepare(sql: string) {
+        const stmt = db.prepare(sql);
+        if (sql.includes("UPDATE spaces_watches SET space_rev")) {
+          return {
+            bind: (...args: unknown[]) => ({
+              ...stmt.bind(...args),
+              run: async () => ({ meta: { changes: 0 } }),
+            }),
+          };
+        }
+        return stmt;
+      },
+    };
+    expect(
+      await advanceSpaceRev(wrapped as never, watch, {
+        spaceRev: "3m22222222222",
+        prevSpaceRev: "3m22222222221",
+        contiguousOnly: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("derives deterministic per-generation notify tokens without database writes", async () => {
+    const encryptionKey = await generateCredentialEncryptionKey();
+    const otherKey = await generateCredentialEncryptionKey();
+    const [first, second] = await Promise.all([
+      spaceNotifyToken({
+        spaceUri: space,
+        generation: 1,
+        encryptionKey,
+      }),
+      spaceNotifyToken({
+        spaceUri: space,
+        generation: 1,
+        encryptionKey,
+      }),
+    ]);
+    expect(first).toBe(second);
+    expect(first).toHaveLength(43);
+    expect(
+      await verifyNotifyToken({
+        spaceUri: space,
+        generation: 1,
+        token: first,
+        encryptionKey,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyNotifyToken({
+        spaceUri: space,
+        generation: 1,
+        token: "wrong-token",
+        encryptionKey,
+      }),
+    ).toBe(false);
+    // Changing generation (as on Space deletion/rediscovery) or key invalidates old tokens.
+    expect(
+      await verifyNotifyToken({
+        spaceUri: space,
+        generation: 2,
+        token: first,
+        encryptionKey,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyNotifyToken({
+        spaceUri: space,
+        generation: 1,
+        token: first,
+        encryptionKey: otherKey,
+      }),
+    ).toBe(false);
   });
 
   it("binds encrypted credentials and access leases to the Space generation", async () => {

@@ -5,8 +5,9 @@ import {
   serializeRecord,
   verifyCommit,
   verifyRepoStarFull,
-  type Commit,
+  type SpaceCommit,
 } from "@atproto/space";
+import type { DidString, SpaceRefString } from "@atproto/syntax";
 import {
   createIngestEvent,
   ingestRecords,
@@ -26,24 +27,25 @@ import {
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
 import {
-  exchangeSpaceCredential,
-  getRepoStar,
+  authorizeSpaceSync,
   getPublishedSpacePolicy,
+  getRepoStar,
   listRepoOps,
-  listRepos,
-  registerNotify,
+  listWriters,
   SpaceCredentialTransport,
   SpaceIdentityResolver,
   SpaceProtocolError,
+  type ListRepoOpsOutput,
+  type NotifyRegistration,
   type ProtocolOptions,
   type RepoOp,
-  type ListRepoOpsOutput,
 } from "./protocol";
 import {
   acquireSyncLease,
   advanceSpaceRev,
   clearRepoFailure,
-  deleteRepoState,
+  clearRepoFailureStatement,
+  deleteRepoStateStatement,
   getRepoState,
   getSpaceWatch,
   hideDeletedSpace,
@@ -60,13 +62,13 @@ import {
   revBefore,
   saveCredential,
   saveRepoStateStatement,
+  spaceNotifyToken,
   syncLeaseFenceStatements,
   updateWatch,
   type SpaceRepoState,
   type SpaceWatch,
 } from "./storage";
 import { formatSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
-
 import {
   isAuthorityDecidedPolicy,
   isSyncedSpacePolicy,
@@ -135,10 +137,14 @@ export function resolveSpacesSyncBudget(
   };
 }
 
+export type NotificationRegistrationMode = "enabled" | "disabled";
+
 export interface SpacesSyncConfig {
   projection: ContrailConfig;
   spaceTypes: Record<string, SpaceTypeConfig>;
   serviceAudience: string;
+  /** Public base URL serving `confirmRegistration` and `notifySpaceUpdate`. */
+  serviceEndpoint?: string;
   credentialEncryptionKey: string;
   reconcileIntervalMs?: number;
   /** How often reconciliation lists every writer instead of only those
@@ -153,8 +159,12 @@ export interface SpacesSyncConfig {
     /** The user whose delegation produced the previous credential. */
     viewerDid?: string;
   }) => Promise<CredentialRenewal | null>;
-  notificationRegistration?: "required" | "best-effort" | "disabled";
-  registrationRenewalWindowMs?: number;
+  /** Opt in to PDS webhook registration inside `authorizeSpaceSync`. Requires
+   * `serviceEndpoint` to serve `confirmRegistration` and `notifySpaceUpdate`. */
+  notificationRegistration?: NotificationRegistrationMode;
+  /** How far before expiry background sync renews the stored credential and
+   * its co-expiring webhook registration (default five minutes). */
+  credentialRenewalWindowMs?: number;
   syncBudget?: SpacesSyncBudgetOptions;
   /** Maximum complete STAR archive buffered by the Worker (default 16 MiB). */
   maxRepoStarBytes?: number;
@@ -175,6 +185,8 @@ export type SyncRepoOutcome =
   | "unchanged"
   /** The host still serves a revision older than the one notified. */
   | "behind"
+  /** The writer was removed from the Space's writer set. */
+  | "removed"
   /** The writer's host failed; recorded with backoff, other writers continue. */
   | "failed"
   /** Another worker holds this writer's sync lease. */
@@ -198,6 +210,8 @@ export interface ReconcileOptions {
 
 const SYNC_LEASE_TTL_MS = 90_000;
 const CREDENTIAL_RENEWAL_WINDOW_MS = 5 * 60_000;
+/** Space hosts may garbage-collect empty or removed writers after 72 hours. */
+export const WRITER_GC_WINDOW_MS = 72 * 60 * 60_000;
 /** Waits before re-reading a host that has not caught up to its own
  * notification yet. */
 const CHASE_DELAYS_MS = [300, 1_000];
@@ -207,7 +221,13 @@ const WATCH_FAILURE_MAX_BACKOFF_MS = 60 * 60_000;
  * records; the others keep the verified copy and retry later. */
 const WRITER_TAKEDOWN = "RepoTakendown";
 /** The archive would answer the same, so do not fall back to recovery. */
-const WRITER_UNAVAILABLE = new Set([WRITER_TAKEDOWN, "RepoDeactivated"]);
+const WRITER_UNAVAILABLE = new Set([
+  WRITER_TAKEDOWN,
+  "RepoDeactivated",
+  "RepoSuspended",
+]);
+
+const DID_PATTERN = /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/;
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -287,8 +307,22 @@ export class SpacesSyncEngine {
     };
   }
 
+  private notificationsEnabled(): boolean {
+    return (
+      this.config.notificationRegistration === "enabled" &&
+      Boolean(this.config.serviceEndpoint)
+    );
+  }
+
+  private renewalWindowMs(): number {
+    return (
+      this.config.credentialRenewalWindowMs ?? CREDENTIAL_RENEWAL_WINDOW_MS
+    );
+  }
+
   private async transport(
     watch: SpaceWatch,
+    options: { authorityPds?: string; checkNotificationRegistration?: boolean } = {},
   ): Promise<LoadedCredentialTransport> {
     const load = () =>
       loadCredential(this.db, {
@@ -297,10 +331,19 @@ export class SpacesSyncEngine {
         encryptionKey: this.config.credentialEncryptionKey,
       });
     let stored = await load();
+    const renewalWindow = this.renewalWindowMs();
+    const needsRegistrationRenewal =
+      options.checkNotificationRegistration === true &&
+      this.notificationsEnabled() &&
+      ((options.authorityPds !== undefined &&
+        watch.registrationPdsUrl !== options.authorityPds) ||
+        !watch.registrationExpiresAt ||
+        Date.parse(watch.registrationExpiresAt) - Date.now() < renewalWindow);
     if (
       this.config.renewCredential &&
       (!stored ||
-        stored.credential.expiresAt - Date.now() < CREDENTIAL_RENEWAL_WINDOW_MS)
+        stored.credential.expiresAt - Date.now() < renewalWindow ||
+        needsRegistrationRenewal)
     ) {
       if (await this.renewCredential(watch, stored?.viewerDid, !stored))
         stored = await load();
@@ -322,7 +365,11 @@ export class SpacesSyncEngine {
     };
   }
 
-  /** Exchange an application-minted delegation for a new sync credential.
+  /** Exchange an application-minted delegation for a new sync credential
+   * (and renew webhook notification registration when enabled).
+   * If `confirmRegistration` fails (`RegistrationNotConfirmed`), mint a fresh
+   * delegation and retry once without `notify` so sync availability survives
+   * an unreachable webhook endpoint.
    * A usable stored credential outlives a failed renewal. Without one, a
    * failing hook is transient and must not pause the Space; only "no session
    * can mint" (null) or an authority refusal does. */
@@ -331,24 +378,68 @@ export class SpacesSyncEngine {
     viewerDid: string | undefined,
     required: boolean,
   ): Promise<boolean> {
-    try {
+    const mintDelegation = async (): Promise<CredentialRenewal | null> => {
       const renewal = await this.config.renewCredential!({
         spaceUri: watch.spaceUri,
         authorityDid: watch.authorityDid,
         viewerDid,
       });
-      if (!renewal) return false;
+      if (!renewal) return null;
       const failure = delegationFailure(renewal.delegation, {
         userDid: renewal.userDid,
         spaceUri: watch.spaceUri,
       });
       if (failure) throw new Error(`Renewal delegation rejected: ${failure}`);
-      const transport = await exchangeSpaceCredential({
-        authorityPds: await this.identities.resolvePds(watch.authorityDid),
-        delegationToken: renewal.delegation,
-        spaceUri: watch.spaceUri,
-        fetch: this.config.protocol?.fetch,
-      });
+      return renewal;
+    };
+    try {
+      let renewal = await mintDelegation();
+      if (!renewal) return false;
+      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
+      let notify: NotifyRegistration | undefined;
+      if (this.notificationsEnabled()) {
+        const token = await spaceNotifyToken({
+          spaceUri: watch.spaceUri,
+          generation: watch.generation,
+          encryptionKey: this.config.credentialEncryptionKey,
+        });
+        notify = { endpoint: this.config.serviceEndpoint!, token };
+      }
+      let transport: SpaceCredentialTransport;
+      let registeredNotify = Boolean(notify);
+      try {
+        transport = await authorizeSpaceSync({
+          authorityPds,
+          delegationToken: renewal.delegation,
+          spaceUri: watch.spaceUri,
+          notify,
+          fetch: this.config.protocol?.fetch,
+        });
+      } catch (error) {
+        if (
+          notify &&
+          error instanceof SpaceProtocolError &&
+          error.code === "RegistrationNotConfirmed"
+        ) {
+          this.logger.warn(
+            `[spaces] webhook notification registration was not confirmed for ${watch.spaceUri}; retrying sync authorization without notify`,
+            error,
+          );
+          // Upstream PDS consumes the single-use delegation token before calling
+          // confirmRegistration, so mint a fresh delegation for the fallback.
+          renewal = await mintDelegation();
+          if (!renewal) return false;
+          registeredNotify = false;
+          transport = await authorizeSpaceSync({
+            authorityPds,
+            delegationToken: renewal.delegation,
+            spaceUri: watch.spaceUri,
+            fetch: this.config.protocol?.fetch,
+          });
+        } else {
+          throw error;
+        }
+      }
       await saveCredential(this.db, {
         spaceUri: watch.spaceUri,
         generation: watch.generation,
@@ -356,6 +447,13 @@ export class SpacesSyncEngine {
         credential: await transport.serialize(),
         encryptionKey: this.config.credentialEncryptionKey,
       });
+      if (registeredNotify) {
+        await updateWatch(this.db, watch.spaceUri, {
+          registrationExpiresAt: new Date(transport.expiresAt).toISOString(),
+          registrationPdsUrl: authorityPds,
+          expectedGeneration: watch.generation,
+        });
+      }
       return true;
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) throw error;
@@ -376,7 +474,7 @@ export class SpacesSyncEngine {
     transport: SpaceCredentialTransport,
   ): Promise<void> {
     try {
-      await listRepos(
+      await listWriters(
         transport,
         await this.identities.resolvePds(watch.authorityDid),
         { space: watch.spaceUri, limit: 1 },
@@ -384,6 +482,76 @@ export class SpacesSyncEngine {
     } catch (error) {
       if (spaceLevel(error)) throw error;
       // An unreachable authority confirms nothing.
+    }
+  }
+
+  /** Confirm a `#spaceDeleted` notice with the authority via `authorizeSpaceSync`
+   * before dropping any verified local state. `authorizeSpaceSync` answers
+   * `SpaceDeleted` before checking authorization, so no delegation is required. */
+  async confirmSpaceDeletion(spaceUri: string): Promise<boolean> {
+    const watch = await getSpaceWatch(this.db, spaceUri);
+    if (!watch || watch.status === "hidden") return false;
+    try {
+      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
+      await authorizeSpaceSync({
+        authorityPds,
+        spaceUri: watch.spaceUri,
+        fetch: this.config.protocol?.fetch,
+      });
+      return false;
+    } catch (error) {
+      if (error instanceof SpaceProtocolError && error.deleted) {
+        await this.deleteSpace(watch);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  /** Reauthorize after a `#registrationExpired` notice and catch up if the
+   * authority's `spaceRev` is ahead of our checkpoint. */
+  async reauthorizeSpace(
+    spaceUri: string,
+    options: { spaceRev?: string; deadline?: number } = {},
+  ): Promise<void> {
+    const watch = await getSpaceWatch(this.db, spaceUri);
+    if (!watch || watch.status === "hidden") return;
+    if (this.config.renewCredential) {
+      const stored = await loadCredential(this.db, {
+        spaceUri: watch.spaceUri,
+        generation: watch.generation,
+        encryptionKey: this.config.credentialEncryptionKey,
+      });
+      try {
+        const renewed = await this.renewCredential(
+          watch,
+          stored?.viewerDid,
+          false,
+        );
+        if (renewed && watch.status === "paused") {
+          await updateWatch(this.db, watch.spaceUri, {
+            status: "active",
+            error: null,
+            nextReconcileAt: Date.now(),
+            expectedGeneration: watch.generation,
+          });
+        }
+      } catch (error) {
+        if (error instanceof SpaceProtocolError && error.deleted) {
+          await this.deleteSpace(watch);
+          return;
+        }
+        throw error;
+      }
+    }
+    const refreshed = await getSpaceWatch(this.db, spaceUri);
+    if (!refreshed || refreshed.status !== "active") return;
+    if (
+      !options.spaceRev ||
+      !refreshed.spaceRev ||
+      revBefore(refreshed.spaceRev, options.spaceRev)
+    ) {
+      await this.reconcileSpace(spaceUri, { deadline: options.deadline });
     }
   }
 
@@ -518,43 +686,13 @@ export class SpacesSyncEngine {
     const deadline = options.deadline ?? Date.now() + 25_000;
     let credential: LoadedCredentialTransport | undefined;
     try {
-      credential = await this.transport(watch);
+      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
+      credential = await this.transport(watch, {
+        authorityPds,
+        checkNotificationRegistration: true,
+      });
       const { transport } = credential;
       await this.validateWatch(watch, transport);
-      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
-      const registrationMode =
-        this.config.notificationRegistration ?? "best-effort";
-      const renewalWindow =
-        this.config.registrationRenewalWindowMs ?? 60 * 60_000;
-      if (
-        registrationMode !== "disabled" &&
-        (watch.registrationPdsUrl !== authorityPds ||
-          !watch.registrationExpiresAt ||
-          Date.parse(watch.registrationExpiresAt) - Date.now() < renewalWindow)
-      ) {
-        try {
-          const registration = await registerNotify(transport, authorityPds, {
-            space: watch.spaceUri,
-            service: this.config.serviceAudience,
-          });
-          await updateWatch(this.db, watch.spaceUri, {
-            registrationExpiresAt: registration.expiresAt,
-            registrationPdsUrl: authorityPds,
-            expectedGeneration: watch.generation,
-            expectedStatus: "active",
-          });
-        } catch (error) {
-          if (
-            registrationMode === "required" ||
-            (error instanceof SpaceProtocolError && error.accessDenied)
-          )
-            throw error;
-          this.logger.warn(
-            "[spaces] notification registration failed; reconciliation continues",
-            error,
-          );
-        }
-      }
 
       const local = new Map(
         (await listRepoStates(this.db, watch)).map((state) => [
@@ -570,6 +708,7 @@ export class SpacesSyncEngine {
       );
       const preferred = options.preferredRepo;
       const attempted = new Set<string>();
+      const seenActiveWriters = new Set<string>();
       const pass = {
         /** The Space was deleted or deactivated under us. */
         halted: false,
@@ -615,6 +754,25 @@ export class SpacesSyncEngine {
           throw error;
         }
       };
+      const remove = async (repoDid: string): Promise<boolean> => {
+        if (Date.now() >= deadline) {
+          pass.unfinished = pass.stopped = true;
+          return false;
+        }
+        attempted.add(repoDid);
+        const { outcome } = await this.handleRepoRemoved(
+          watch.spaceUri,
+          repoDid,
+          undefined,
+          { deadline },
+        );
+        if (outcome === "skipped") {
+          pass.halted = pass.stopped = true;
+          return false;
+        }
+        if (outcome === "busy") pass.unfinished = true;
+        return true;
+      };
 
       // An integrated application names the writer it just wrote for. Its
       // host is the source of truth, so do not wait for the authority's
@@ -624,9 +782,14 @@ export class SpacesSyncEngine {
       // The listing is ordered by space revision, so the checkpoint advances
       // page by page and an interrupted pass resumes where it stopped. A full
       // pass starts from the beginning to repair anything the incremental
-      // cursor could not see.
+      // cursor could not see, and is forced if the last reconcile is older
+      // than the 72-hour writer-set GC window.
+      const gcStale =
+        watch.lastReconciledAt !== null &&
+        Date.now() - watch.lastReconciledAt >= WRITER_GC_WINDOW_MS;
       const full =
         options.full === true ||
+        gcStale ||
         !watch.spaceRev ||
         !watch.lastFullReconcileAt ||
         Date.now() - watch.lastFullReconcileAt >=
@@ -638,39 +801,63 @@ export class SpacesSyncEngine {
           pass.unfinished = pass.stopped = true;
           break;
         }
-        const page = await listRepos(transport, authorityPds, {
+        const page = await listWriters(transport, authorityPds, {
           space: watch.spaceUri,
           limit: 1000,
           cursor,
         });
         let pageRev: string | undefined;
-        const stale: string[] = [];
-        for (const repo of page.repos) {
+        const latestByRepo = new Map<string, (typeof page.repos)[number]>();
+        for (const entry of page.repos) {
           if (
-            !/^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/.test(repo.did) ||
-            !repo.repoRev ||
-            !repo.spaceRev ||
-            !(repo.data instanceof Uint8Array) ||
-            repo.data.byteLength !== 32
+            !entry ||
+            typeof entry !== "object" ||
+            !DID_PATTERN.test(entry.repo) ||
+            !entry.spaceRev
           ) {
             throw new Error("Space authority returned an invalid writer entry");
           }
-          if (!pageRev || revBefore(pageRev, repo.spaceRev))
-            pageRev = repo.spaceRev;
-          const state = local.get(repo.did);
+          if (!pageRev || revBefore(pageRev, entry.spaceRev))
+            pageRev = entry.spaceRev;
+          if (entry.$type === "com.atproto.space.defs#repoRemoved") {
+            latestByRepo.set(entry.repo, entry);
+            continue;
+          }
           if (
-            !attempted.has(repo.did) &&
+            entry.$type !== "com.atproto.space.defs#repoWrite" ||
+            !entry.repoRev ||
+            !(entry.data instanceof Uint8Array) ||
+            entry.data.byteLength !== 32
+          ) {
+            throw new Error("Space authority returned an invalid writer entry");
+          }
+          latestByRepo.set(entry.repo, entry);
+        }
+        const stale: string[] = [];
+        const removed: string[] = [];
+        for (const entry of latestByRepo.values()) {
+          if (entry.$type === "com.atproto.space.defs#repoRemoved") {
+            seenActiveWriters.delete(entry.repo);
+            removed.push(entry.repo);
+            continue;
+          }
+          seenActiveWriters.add(entry.repo);
+          const state = local.get(entry.repo);
+          if (
+            !attempted.has(entry.repo) &&
             (!state ||
-              state.rev !== repo.repoRev ||
-              !bytesEqual(state.commitHash, repo.data))
+              state.rev !== entry.repoRev ||
+              !bytesEqual(state.commitHash, entry.data))
           )
-            stale.push(repo.did);
+            stale.push(entry.repo);
         }
         if (preferred && stale.includes(preferred)) {
           stale.splice(stale.indexOf(preferred), 1);
           stale.unshift(preferred);
         }
         for (const repoDid of stale) if (!(await sync(repoDid))) break;
+        if (pass.stopped) break;
+        for (const repoDid of removed) if (!(await remove(repoDid))) break;
         if (pass.stopped) break;
         if (pageRev && !pass.unfinished)
           await advanceSpaceRev(this.db, watch, { spaceRev: pageRev });
@@ -684,8 +871,23 @@ export class SpacesSyncEngine {
         cursor = next;
       }
 
-      // Omission in a latest-state listing does not prove writer removal.
-      // Keep verified records until authoritative deletion evidence arrives.
+      // After 72h without reconciling, the space host may have garbage-collected
+      // empty or removed writers without emitting `#repoRemoved`. Drop any
+      // local writer missing from a complete full listing in that case, but
+      // refuse to wipe the entire Space if the listing unexpectedly reports
+      // zero active writers while local writers still exist.
+      if (gcStale && full && listed && !pass.unfinished && !pass.stopped) {
+        if (seenActiveWriters.size === 0 && local.size > 0) {
+          this.logger.warn(
+            `[spaces] skipping 72h GC prune for ${watch.spaceUri}: full writer listing returned no active writers while ${local.size} local writers exist`,
+          );
+        } else {
+          for (const repoDid of local.keys()) {
+            if (pass.stopped) break;
+            if (!seenActiveWriters.has(repoDid)) await remove(repoDid);
+          }
+        }
+      }
 
       // Writers that failed earlier are retried from the retry list: an
       // incremental listing will not mention them again until they write.
@@ -696,15 +898,37 @@ export class SpacesSyncEngine {
       if (pass.halted) return;
 
       const now = Date.now();
+      const latestWatch = await getSpaceWatch(this.db, watch.spaceUri);
+      const remainingFailures = await listRepoFailures(this.db, watch);
+      const earliestRetryAt = remainingFailures.reduce(
+        (min, item) => Math.min(min, item.retryAfter),
+        Number.POSITIVE_INFINITY,
+      );
+      let nextReconcileAt = now + (this.config.reconcileIntervalMs ?? 5 * 60_000);
+      if (Number.isFinite(earliestRetryAt)) {
+        nextReconcileAt = Math.min(nextReconcileAt, Math.max(now, earliestRetryAt));
+      }
+      if (
+        this.notificationsEnabled() &&
+        this.config.renewCredential &&
+        latestWatch?.registrationExpiresAt
+      ) {
+        const renewAt =
+          Date.parse(latestWatch.registrationExpiresAt) - this.renewalWindowMs();
+        if (Number.isFinite(renewAt)) {
+          nextReconcileAt = Math.min(
+            nextReconcileAt,
+            Math.max(now + 10_000, renewAt),
+          );
+        }
+      }
       await updateWatch(this.db, watch.spaceUri, {
         status: "active",
         error: null,
         reconciledAt: now,
         // Unfinished work is due again on the next pass, not a full interval
         // later.
-        nextReconcileAt: pass.unfinished
-          ? now
-          : now + (this.config.reconcileIntervalMs ?? 5 * 60_000),
+        nextReconcileAt: pass.unfinished ? now : nextReconcileAt,
         consecutiveFailures: 0,
         fullReconciledAt: full && listed && !pass.unfinished ? now : undefined,
         expectedGeneration: watch.generation,
@@ -735,6 +959,113 @@ export class SpacesSyncEngine {
         expectedStatus: "active",
       });
       throw error;
+    }
+  }
+
+  /** Remove a writer from the Space's local projection when the authority
+   * announces `#repoRemoved` (or after 72h GC). The writer's records remain on
+   * its PDS and will be recovered fresh if it writes again. */
+  async handleRepoRemoved(
+    spaceUri: string,
+    repoDid: string,
+    advertised?: { spaceRev?: string; prevSpaceRev?: string },
+    options: { deadline?: number } = {},
+  ): Promise<SyncRepoResult> {
+    const watch = await getSpaceWatch(this.db, spaceUri);
+    if (!watch || watch.status !== "active")
+      return { outcome: "skipped", catchUp: false };
+    const alreadyPast = (checkpointRev: string | null): boolean =>
+      Boolean(
+        advertised?.spaceRev &&
+          checkpointRev &&
+          !revBefore(checkpointRev, advertised.spaceRev),
+      );
+    // Ignore stale/duplicate removal notices whose spaceRev is already at or
+    // behind the processed checkpoint so delayed deliveries never wipe newer data.
+    if (alreadyPast(watch.spaceRev))
+      return { outcome: "unchanged", catchUp: false };
+    const settle = async (
+      outcome: SyncRepoOutcome,
+    ): Promise<SyncRepoResult> => ({
+      outcome,
+      catchUp: advertised?.spaceRev
+        ? !(await advanceSpaceRev(this.db, watch, {
+            spaceRev: advertised.spaceRev,
+            prevSpaceRev: advertised.prevSpaceRev,
+            contiguousOnly: true,
+          }))
+        : false,
+    });
+    const owner = crypto.randomUUID();
+    for (let attempt = 0; ; attempt++) {
+      if (
+        await acquireSyncLease(this.db, {
+          spaceUri,
+          generation: watch.generation,
+          repoDid,
+          owner,
+          ttlMs: SYNC_LEASE_TTL_MS,
+        })
+      )
+        break;
+      const delay = advertised?.spaceRev ? CHASE_DELAYS_MS[attempt] : undefined;
+      if (
+        delay === undefined ||
+        (options.deadline !== undefined &&
+          Date.now() + delay >= options.deadline)
+      )
+        return { outcome: "busy", catchUp: false };
+      await sleep(delay);
+    }
+    const assertLease = async (): Promise<void> => {
+      if (
+        !(await renewSyncLease(this.db, {
+          spaceUri,
+          generation: watch.generation,
+          repoDid,
+          owner,
+          ttlMs: SYNC_LEASE_TTL_MS,
+        }))
+      ) {
+        throw new SyncLeaseLostError();
+      }
+    };
+    const fence = () =>
+      syncLeaseFenceStatements(this.db, {
+        spaceUri,
+        generation: watch.generation,
+        repoDid,
+        owner,
+      });
+    try {
+      const currentWatch = await getSpaceWatch(this.db, spaceUri);
+      if (
+        !currentWatch ||
+        currentWatch.generation !== watch.generation ||
+        currentWatch.status !== "active"
+      )
+        return { outcome: "skipped", catchUp: false };
+      if (alreadyPast(currentWatch.spaceRev))
+        return { outcome: "unchanged", catchUp: false };
+      const state = await getRepoState(this.db, watch, repoDid);
+      if (state) {
+        await assertLease();
+        await this.removeWriter(watch, state, fence, { clearFailure: true });
+      } else {
+        await clearRepoFailure(this.db, watch, repoDid);
+      }
+      return await settle("removed");
+    } catch (error) {
+      if (error instanceof SyncLeaseLostError)
+        return { outcome: "busy", catchUp: false };
+      throw error;
+    } finally {
+      await releaseSyncLease(this.db, {
+        spaceUri,
+        generation: watch.generation,
+        repoDid,
+        owner,
+      });
     }
   }
 
@@ -936,7 +1267,7 @@ export class SpacesSyncEngine {
         const state = await getRepoState(this.db, watch, repoDid);
         if (state) {
           await assertLease();
-          await this.removeWriter(watch, state);
+          await this.removeWriter(watch, state, fence);
         }
       }
       const message = errorMessage(error);
@@ -968,7 +1299,14 @@ export class SpacesSyncEngine {
   ): Promise<void> {
     const state = await getRepoState(this.db, watch, repoDid);
     if (!state) {
-      await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+      try {
+        await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+      } catch (error) {
+        // A repo that has never been written (or was GC'd after being cleared)
+        // answers RepoNotFound; treat it as an empty repo.
+        if (error instanceof SpaceProtocolError && error.repoNotFound) return;
+        throw error;
+      }
       return;
     }
     try {
@@ -981,6 +1319,11 @@ export class SpacesSyncEngine {
         fence,
       );
     } catch (error) {
+      if (error instanceof SpaceProtocolError && error.repoNotFound) {
+        await assertLease();
+        await this.removeWriter(watch, state, fence, { clearFailure: true });
+        return;
+      }
       if (
         error instanceof SyncLeaseLostError ||
         error instanceof SyncDeadlineExceededError ||
@@ -993,7 +1336,19 @@ export class SpacesSyncEngine {
         `[spaces] incremental sync fell back to recovery for ${watch.spaceUri} ${repoDid}`,
         error,
       );
-      await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+      try {
+        await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+      } catch (recoveryError) {
+        if (
+          recoveryError instanceof SpaceProtocolError &&
+          recoveryError.repoNotFound
+        ) {
+          await assertLease();
+          await this.removeWriter(watch, state, fence, { clearFailure: true });
+          return;
+        }
+        throw recoveryError;
+      }
     }
   }
 
@@ -1005,7 +1360,7 @@ export class SpacesSyncEngine {
     deadline?: number,
     fence: () => Statement[] = () => [],
   ): Promise<void> {
-    const writerPds = await this.identities.resolvePds(local.repoDid);
+    let writerPds = await this.identities.resolvePds(local.repoDid);
     const state = RepoCommit.fromState(local.ltHash);
     const finalProjectionOps = new Map<
       string,
@@ -1013,7 +1368,7 @@ export class SpacesSyncEngine {
     >();
     let operationCount = 0;
     let cursor: string | undefined;
-    let commit: Commit | undefined;
+    let commit: SpaceCommit | undefined;
     do {
       const remainingMs =
         deadline === undefined ? undefined : deadline - Date.now();
@@ -1030,8 +1385,8 @@ export class SpacesSyncEngine {
           transport,
           writerPds,
           {
-            space: watch.spaceUri,
-            repo: local.repoDid,
+            space: watch.spaceUri as SpaceRefString,
+            repo: local.repoDid as DidString,
             since: local.rev,
             cursor,
             limit: Math.min(
@@ -1041,6 +1396,7 @@ export class SpacesSyncEngine {
           },
           { signal },
         );
+        writerPds = page.writerPds;
       } catch (error) {
         if (signal?.aborted) throw new SyncDeadlineExceededError();
         throw error;
@@ -1066,8 +1422,8 @@ export class SpacesSyncEngine {
         });
       }
       cursor = page.cursor;
-      if (page.commit && page.cursor)
-        throw new Error("Commit received before the final operation page");
+      // listRepoOps returns the repo's current commit (with MAC) on every page;
+      // compare against the running set hash once the final page has no cursor.
       if (!page.cursor) commit = page.commit;
       // A cursor proves that at least one more whole-repo operation remains.
       if (cursor && operationCount >= this.budget.maxIncrementalOperations) {
@@ -1188,38 +1544,49 @@ export class SpacesSyncEngine {
     writerPds: string,
     input: Parameters<typeof listRepoOps>[2],
     options: { signal?: AbortSignal },
-  ): Promise<ListRepoOpsOutput> {
-    const read = async (forceRefresh: boolean) => {
+  ): Promise<ListRepoOpsOutput & { writerPds: string }> {
+    const read = async (endpoint: string, forceRefreshKem: boolean) => {
       const kemDidKey = await this.identities.resolveKemKey(
         input.repo,
-        forceRefresh,
+        forceRefreshKem,
       );
-      const endpoint = forceRefresh
+      const resolvedEndpoint = forceRefreshKem
         ? await this.identities.resolvePds(input.repo)
-        : writerPds;
-      const page = await listRepoOps(transport, endpoint, input, {
+        : endpoint;
+      const page = await listRepoOps(transport, resolvedEndpoint, input, {
         ...options,
         kemDidKey,
       });
-      if (
-        page.commit &&
-        (!page.mac ||
-          !verifyCommit(page.commit, {
-            space: input.space,
-            repo: input.repo,
-            sharedSecret: page.sharedSecret,
-            mac: page.mac,
-          }))
-      )
-        throw new Error("Incremental commit MAC verification failed");
-      return page;
+      if (!page.commit)
+        throw new Error("Incremental operation page omitted commit");
+      verifyCommit(page.commit, {
+        space: input.space,
+        repo: input.repo,
+        keyShare: page.keyShare,
+        sharedSecret: page.sharedSecret,
+        headers: page.headers,
+      });
+      return { ...page, writerPds: resolvedEndpoint };
     };
     try {
-      return await read(false);
+      return await read(writerPds, false);
     } catch (error) {
-      if (options.signal?.aborted || error instanceof SpaceProtocolError)
+      if (options.signal?.aborted) throw error;
+      if (error instanceof SpaceProtocolError) {
+        if (error.repoNotFound) {
+          // A writer who recently migrated PDS may hit a cached old host that
+          // answers RepoNotFound; refresh identity once before treating empty.
+          const refreshedPds = await this.identities.resolvePds(
+            input.repo,
+            true,
+          );
+          if (refreshedPds !== writerPds) {
+            return read(refreshedPds, false);
+          }
+        }
         throw error;
-      return read(true);
+      }
+      return read(writerPds, true);
     }
   }
 
@@ -1246,17 +1613,26 @@ export class SpacesSyncEngine {
         maxBytes: this.config.maxRepoStarBytes,
       });
       return verifyRepoStarFull([response.bytes], {
-        space: watch.spaceUri,
-        repo: repoDid,
+        space: watch.spaceUri as SpaceRefString,
+        repo: repoDid as DidString,
+        keyShare: response.keyShare,
         sharedSecret: response.sharedSecret,
-        mac: response.mac,
+        headers: response.headers,
       });
     };
     let recovered;
     try {
       recovered = await recover(false);
     } catch (error) {
-      if (
+      if (error instanceof SpaceProtocolError && error.repoNotFound) {
+        const refreshedPds = await this.identities.resolvePds(repoDid, true);
+        if (refreshedPds !== writerPds) {
+          writerPds = refreshedPds;
+          recovered = await recover(false);
+        } else {
+          throw error;
+        }
+      } else if (
         error instanceof SpaceProtocolError &&
         (error.accessDenied ||
           error.deleted ||
@@ -1264,9 +1640,11 @@ export class SpacesSyncEngine {
           error.code === "RepoTooLarge" ||
           error.code === "UpstreamTimeout" ||
           WRITER_UNAVAILABLE.has(error.code))
-      )
+      ) {
         throw error;
-      recovered = await recover(true);
+      } else {
+        recovered = await recover(true);
+      }
     }
     const events: IngestEvent[] = [];
     const observedAt = Date.now() * 1000;
@@ -1368,6 +1746,8 @@ export class SpacesSyncEngine {
   private async removeWriter(
     watch: SpaceWatch,
     state: SpaceRepoState,
+    fence: () => Statement[],
+    options: { clearFailure?: boolean } = {},
   ): Promise<void> {
     await this.db.batch([
       hideIsolatedPartitionStatement(this.db, this.scope(watch), state.repoDid),
@@ -1376,12 +1756,17 @@ export class SpacesSyncEngine {
         this.config.projection,
         this.scope(watch),
       ),
+      deleteRepoStateStatement(this.db, watch, state.repoDid),
+      ...(options.clearFailure
+        ? [clearRepoFailureStatement(this.db, watch, state.repoDid)]
+        : []),
+      ...fence(),
     ]);
-    await deleteRepoState(this.db, watch, state.repoDid);
     await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
       scope: this.scope(watch),
       partition: state.repoDid,
       generation: state.visibleWriterGeneration,
+      trailingStatements: fence(),
     });
     await this.config.onInvalidate?.(watch.spaceUri);
   }

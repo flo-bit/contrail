@@ -9,7 +9,11 @@ import {
 } from "@atmo-dev/contrail";
 import { queryIsolatedRecords } from "./isolated-projection";
 import { delegationFailure, type DelegationFailure } from "./crypto";
-import { exchangeSpaceCredential, SpaceProtocolError } from "./protocol";
+import {
+  authorizeSpaceSync,
+  SpaceProtocolError,
+  type NotifyRegistration,
+} from "./protocol";
 import {
   ensureSpaceWatch,
   getSpaceWatch,
@@ -18,18 +22,23 @@ import {
   initSpacesStorage,
   invalidateAccessLease,
   listConnectedSpaceWatches,
+  listRepoFailures,
   loadAccessLease,
   purgeSpaceGeneration,
   rediscoverSpace,
+  revBefore,
   saveAccessLease,
   saveCredential,
+  spaceNotifyToken,
   updateWatch,
+  verifyNotifyToken,
   type SpaceWatch,
 } from "./storage";
 import {
   resolveSpacesSyncBudget,
   SpacesSyncEngine,
   type CredentialRenewal,
+  type NotificationRegistrationMode,
   type SpacesSyncBudgetOptions,
   type SpaceTypeConfig,
 } from "./sync";
@@ -45,7 +54,9 @@ export const LIST_SPACE_RECORDS_METHOD = "listSpaceRecords";
 export const GET_SPACE_RECORD_METHOD = "getSpaceRecord";
 
 export interface SpaceAuthorizationInput {
-  userDid: string;
+  /** Undefined when a managing-app `checkAccess` call has no `repo`
+   * (unauthenticated public-read check). */
+  userDid?: string;
   spaceUri: string;
   action: "read" | "write";
   method: string;
@@ -164,13 +175,17 @@ export interface SpacesWorkerOptions<
     input: { space: string; authorityDid: string; viewerDid?: string },
     context: { env: Env },
   ) => Promise<CredentialRenewal | null>;
-  /** PDS push registration is optional because integrated applications notify
-   * successful writes directly and reconciliation remains authoritative. */
+  /** Opt in to PDS webhook registration inside `authorizeSpaceSync`. Because
+   * the space host confirms new registrations synchronously via
+   * `com.atproto.space.confirmRegistration`, enable this only when
+   * `service.endpoint` is reachable by the PDS and routes callbacks to `fetch`.
+   * Defaults to `"disabled"`. */
   notificationRegistration?:
-    | "required"
-    | "best-effort"
-    | "disabled"
-    | ((env: Env) => "required" | "best-effort" | "disabled");
+    | NotificationRegistrationMode
+    | ((env: Env) => NotificationRegistrationMode);
+  /** How far before expiry background sync renews the stored credential and
+   * its co-expiring webhook registration (default five minutes). */
+  credentialRenewalWindowMs?: number;
   /** Independent whole-repo incremental and staged-recovery work bounds. */
   syncBudget?: SpacesSyncBudgetOptions;
   maxRepoStarBytes?: number;
@@ -197,7 +212,16 @@ type SyncMessage =
       hash?: string;
       spaceRev?: string;
       prevSpaceRev?: string;
-    };
+    }
+  | {
+      kind: "repoRemoved";
+      space: string;
+      repo: string;
+      spaceRev?: string;
+      prevSpaceRev?: string;
+    }
+  | { kind: "confirmDeletion"; space: string }
+  | { kind: "reauthorize"; space: string; spaceRev?: string };
 
 function json(value: unknown, status = 200, headers?: HeadersInit): Response {
   return new Response(JSON.stringify(value), {
@@ -753,6 +777,13 @@ export function createSpacesWorker<
   ) {
     throw new TypeError("reconcileIntervalMs must be a positive integer");
   }
+  if (
+    options.credentialRenewalWindowMs !== undefined &&
+    (!Number.isSafeInteger(options.credentialRenewalWindowMs) ||
+      options.credentialRenewalWindowMs < 1)
+  ) {
+    throw new TypeError("credentialRenewalWindowMs must be a positive integer");
+  }
   const syncBudget = resolveSpacesSyncBudget(options.syncBudget);
   if (
     options.maxRepoStarBytes !== undefined &&
@@ -862,9 +893,11 @@ export function createSpacesWorker<
           ]),
         ]
       : []),
-    "com.atproto.space.notifyWrite",
-    "com.atproto.space.notifySpaceDeleted",
-    ...(managingAppEnabled ? ["com.atproto.managedspace.checkUserAccess"] : []),
+    ...(managingAppEnabled ? ["com.atproto.managedspace.checkAccess"] : []),
+  ];
+  const notificationMethods = [
+    "com.atproto.space.confirmRegistration",
+    "com.atproto.space.notifySpaceUpdate",
   ];
   const auth = createExactServiceAuthGate({
     audience: options.service.audience as never,
@@ -874,9 +907,15 @@ export function createSpacesWorker<
   });
   const initialized = new WeakMap<object, Promise<void>>();
 
+  const registrationModeFor = (env: Env): NotificationRegistrationMode =>
+    typeof options.notificationRegistration === "function"
+      ? options.notificationRegistration(env)
+      : (options.notificationRegistration ?? "disabled");
+
   const subscriptionHub = (env: Env, spaceUri: string): DurableObjectStub => {
     const binding = env[subscriptionBinding] as
-      DurableObjectNamespace | undefined;
+      | DurableObjectNamespace
+      | undefined;
     if (
       !binding ||
       typeof binding.idFromName !== "function" ||
@@ -918,13 +957,20 @@ export function createSpacesWorker<
     const db = databaseFrom(env, dbBinding);
     let init = initialized.get(db as object);
     if (!init) {
-      init = validation.ready.then(() => initSpacesStorage(db, projection));
+      init = validation.ready
+        .then(() => initSpacesStorage(db, projection))
+        .catch((error) => {
+          // Do not cache transient storage/setup failures across requests.
+          initialized.delete(db as object);
+          throw error;
+        });
       initialized.set(db as object, init);
     }
     const engine = new SpacesSyncEngine(db, {
       projection,
       spaceTypes: options.spaceTypes,
       serviceAudience: options.service.audience,
+      serviceEndpoint: options.service.endpoint,
       credentialEncryptionKey: stringBinding(env, encryptionBinding),
       reconcileIntervalMs: options.reconcileIntervalMs,
       fullReconcileIntervalMs: options.fullReconcileIntervalMs,
@@ -935,10 +981,8 @@ export function createSpacesWorker<
               { env },
             )
         : undefined,
-      notificationRegistration:
-        typeof options.notificationRegistration === "function"
-          ? options.notificationRegistration(env)
-          : options.notificationRegistration,
+      notificationRegistration: registrationModeFor(env),
+      credentialRenewalWindowMs: options.credentialRenewalWindowMs,
       syncBudget,
       maxRepoStarBytes: options.maxRepoStarBytes,
       protocol: options.protocol,
@@ -963,7 +1007,8 @@ export function createSpacesWorker<
     fallback: () => Promise<void>,
   ) => {
     const queue = env[queueBinding] as
-      { send?: (body: SyncMessage) => Promise<void> } | undefined;
+      | { send?: (body: SyncMessage) => Promise<void> }
+      | undefined;
     if (queue?.send) await queue.send(message);
     else ctx.waitUntil(fallback());
   };
@@ -974,14 +1019,14 @@ export function createSpacesWorker<
     watch: SpaceWatch,
     input: SpaceAuthorizationInput,
   ): Promise<boolean> => {
-    if (input.userDid === watch.authorityDid) return true;
+    if (input.userDid && input.userDid === watch.authorityDid) return true;
     const type = options.spaceTypes[watch.spaceType];
     const policy = type?.policy;
     if (!policy) return false;
     if (policy.$type === "com.atproto.managedspace.policy") {
       return options.authorization!.authorize(input, { env, db });
     }
-    if (input.action === "write") return false; // Read credentials never prove writer eligibility.
+    if (!input.userDid || input.action === "write") return false; // Read credentials never prove writer eligibility.
     return hasAccessLease(db, {
       userDid: input.userDid,
       spaceUri: input.spaceUri,
@@ -1022,6 +1067,13 @@ export function createSpacesWorker<
       )
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
       return { parsed, watch };
+    };
+    const assertCollectionForSpace = (watch: SpaceWatch, collection: string) => {
+      if (!options.spaceTypes[watch.spaceType]?.collections.includes(collection)) {
+        throw new TypeError(
+          `collection ${collection} is not allowed for Space type ${watch.spaceType}`,
+        );
+      }
     };
     const references = (rows: Record<string, unknown> | undefined) =>
       Object.fromEntries(
@@ -1080,12 +1132,24 @@ export function createSpacesWorker<
         const authorityPds = await engine.identities.resolvePds(
           parsed.authorityDid,
         );
+        const encryptionKey = stringBinding(env, encryptionBinding);
+        const targetGeneration = existingWatch ? existingWatch.generation : 1;
+        let notify: NotifyRegistration | undefined;
+        if (registrationModeFor(env) === "enabled") {
+          const token = await spaceNotifyToken({
+            spaceUri: parsed.uri,
+            generation: targetGeneration,
+            encryptionKey,
+          });
+          notify = { endpoint: options.service.endpoint, token };
+        }
         let transport;
         try {
-          transport = await exchangeSpaceCredential({
+          transport = await authorizeSpaceSync({
             authorityPds,
             delegationToken: input.delegation,
             spaceUri: parsed.uri,
+            notify,
             fetch: options.protocol?.fetch,
           });
         } catch (error) {
@@ -1139,7 +1203,7 @@ export function createSpacesWorker<
           generation: watch.generation,
           viewerDid: input.userDid,
           credential: await transport.serialize(),
-          encryptionKey: stringBinding(env, encryptionBinding),
+          encryptionKey,
         });
         const leaseExpiry = Math.min(
           transport.expiresAt,
@@ -1151,15 +1215,37 @@ export function createSpacesWorker<
           generation: watch.generation,
           expiresAt: leaseExpiry,
         });
+        const alreadyCaughtUp = Boolean(
+          existingWatch &&
+            existingWatch.status === "active" &&
+            existingWatch.lastReconciledAt !== null &&
+            existingWatch.spaceRev !== null &&
+            transport.spaceRev !== undefined &&
+            !revBefore(existingWatch.spaceRev, transport.spaceRev) &&
+            (await listRepoFailures(db, watch)).length === 0,
+        );
         await updateWatch(db, parsed.uri, {
           status: "active",
           error: null,
-          nextReconcileAt: Date.now(),
+          ...(alreadyCaughtUp ? {} : { nextReconcileAt: Date.now() }),
+          ...(notify
+            ? {
+                registrationExpiresAt: new Date(
+                  transport.expiresAt,
+                ).toISOString(),
+                registrationPdsUrl: authorityPds,
+              }
+            : {}),
           expectedGeneration: watch.generation,
         });
-        await enqueue(env, ctx, { kind: "reconcile", space: parsed.uri }, () =>
-          engine.reconcileSpace(parsed.uri),
-        );
+        if (!alreadyCaughtUp) {
+          await enqueue(
+            env,
+            ctx,
+            { kind: "reconcile", space: parsed.uri },
+            () => engine.reconcileSpace(parsed.uri),
+          );
+        }
         return {
           space: parsed.uri,
           generation: watch.generation,
@@ -1332,6 +1418,7 @@ export function createSpacesWorker<
           input.space,
           method,
         );
+        assertCollectionForSpace(watch, input.collection);
         const limit = input.limit ?? 50;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
           throw new TypeError("invalid limit");
@@ -1382,6 +1469,7 @@ export function createSpacesWorker<
           input.space,
           method,
         );
+        assertCollectionForSpace(watch, input.collection);
         const result = await queryIsolatedRecords(db, projection, {
           scope: {
             kind: "isolated",
@@ -1465,10 +1553,11 @@ export function createSpacesWorker<
         audience: auth.audience,
         namespace,
         methods: exactMethods,
+        notificationMethods,
         ...(providerLexicons.length
           ? { lexicons: new URL("/lexicons", options.service.endpoint).href }
           : {}),
-        spacesAlpha: "0.0.0-spaces-alpha-20261105160032",
+        spacesAlpha: "0.0.0-spaces-alpha-20261124235736",
       });
     }
 
@@ -1560,141 +1649,264 @@ export function createSpacesWorker<
     }
 
     if (
-      method === "com.atproto.space.notifyWrite" &&
+      method === "com.atproto.space.confirmRegistration" &&
       request.method === "POST"
     ) {
-      const verified = await authorizeRequest(request, method);
-      if (verified.response) return verified.response;
+      if (registrationModeFor(env) !== "enabled") {
+        return json({ error: "InvalidRegistration" }, 403);
+      }
       const body = await boundedJsonBody<{
         space?: unknown;
-        repo?: unknown;
-        repoRev?: unknown;
-        data?: unknown;
-        spaceRev?: unknown;
-        prevSpaceRev?: unknown;
-      }>(request, 16 * 1024);
+        token?: unknown;
+        challenge?: unknown;
+      }>(request, 8 * 1024);
       const parsed = parseSpaceUri(body.space);
-      const hash = decodeBytes(body.data);
       if (
-        !validDid(body.repo) ||
-        typeof body.repoRev !== "string" ||
-        body.repoRev.length > 128 ||
-        typeof body.spaceRev !== "string" ||
-        body.spaceRev.length > 128 ||
-        (body.prevSpaceRev !== undefined &&
-          (typeof body.prevSpaceRev !== "string" ||
-            body.prevSpaceRev.length > 128)) ||
-        !hash ||
-        hash.byteLength !== 32
+        typeof body.token !== "string" ||
+        body.token.length === 0 ||
+        body.token.length > 512 ||
+        typeof body.challenge !== "string" ||
+        body.challenge.length === 0 ||
+        body.challenge.length > 512
       ) {
         return json({ error: "InvalidRequest" }, 400);
       }
-      if (verified.did !== parsed.authorityDid) {
-        return json({ error: "InvalidIssuer" }, 403);
+      if (!options.spaceTypes[parsed.type]) {
+        return json({ error: "InvalidRegistration" }, 403);
       }
-      const repoDid = body.repo;
-      const revision = body.repoRev;
-      const spaceRev = body.spaceRev;
-      const prevSpaceRev = body.prevSpaceRev;
       const watch = await getSpaceWatch(db, parsed.uri);
-      if (watch?.status === "active") {
-        await enqueue(
-          env,
-          ctx,
-          {
-            kind: "repo",
-            space: parsed.uri,
-            repo: repoDid,
-            rev: revision,
-            hash: encodeBytes(hash),
-            spaceRev,
-            prevSpaceRev,
-          },
-          async () => {
-            const result = await engine.syncRepo(parsed.uri, repoDid, {
-              rev: revision,
-              hash,
-              spaceRev,
-              prevSpaceRev,
-            });
-            // A sequencing gap means notifications were missed: catch up
-            // from the authority's listing.
-            if (result.catchUp) await engine.reconcileSpace(parsed.uri);
-          },
-        );
-      }
-      return json({ queued: Boolean(watch) }, 202);
+      const generation = watch ? watch.generation : 1;
+      const valid = await verifyNotifyToken({
+        spaceUri: parsed.uri,
+        generation,
+        token: body.token,
+        encryptionKey: stringBinding(env, encryptionBinding),
+      });
+      if (!valid) return json({ error: "InvalidRegistration" }, 403);
+      return json({ challenge: body.challenge }, 200);
     }
 
     if (
-      method === "com.atproto.space.notifySpaceDeleted" &&
+      method === "com.atproto.space.notifySpaceUpdate" &&
       request.method === "POST"
     ) {
-      const verified = await authorizeRequest(request, method);
-      if (verified.response) return verified.response;
-      const body = await boundedJsonBody<{ space?: unknown }>(
-        request,
-        8 * 1024,
-      );
+      const body = await boundedJsonBody<{
+        space?: unknown;
+        token?: unknown;
+        update?: unknown;
+      }>(request, 16 * 1024);
       const parsed = parseSpaceUri(body.space);
-      if (verified.did !== parsed.authorityDid)
-        return json({ error: "InvalidIssuer" }, 403);
-      const watch = await getSpaceWatch(db, parsed.uri);
-      if (watch) {
-        await hideDeletedSpace(db, watch);
-        ctx.waitUntil(
-          (async () => {
-            await purgeSpaceGeneration(db, projection, watch);
-            await invalidate(parsed.uri, env);
-          })(),
-        );
+      if (
+        typeof body.token !== "string" ||
+        body.token.length === 0 ||
+        body.token.length > 512 ||
+        !body.update ||
+        typeof body.update !== "object" ||
+        Array.isArray(body.update)
+      ) {
+        return json({ error: "InvalidRequest" }, 400);
       }
-      return json({}, 200);
+      const watch = await getSpaceWatch(db, parsed.uri);
+      if (!watch || watch.status === "hidden") {
+        // Non-retryable 400 unregisters a removed/deleted Space cleanly.
+        return json({ error: "InvalidRegistration" }, 400);
+      }
+      const valid = await verifyNotifyToken({
+        spaceUri: parsed.uri,
+        generation: watch.generation,
+        token: body.token,
+        encryptionKey: stringBinding(env, encryptionBinding),
+      });
+      if (!valid) return json({ error: "InvalidRegistration" }, 400);
+
+      const update = body.update as Record<string, unknown>;
+      const type = update.$type;
+      if (type === "com.atproto.space.defs#repoWrite") {
+        const hash = decodeBytes(update.data);
+        if (
+          !validDid(update.repo) ||
+          typeof update.repoRev !== "string" ||
+          update.repoRev.length === 0 ||
+          update.repoRev.length > 128 ||
+          typeof update.spaceRev !== "string" ||
+          update.spaceRev.length === 0 ||
+          update.spaceRev.length > 128 ||
+          (update.prevSpaceRev !== undefined &&
+            (typeof update.prevSpaceRev !== "string" ||
+              update.prevSpaceRev.length === 0 ||
+              update.prevSpaceRev.length > 128)) ||
+          !hash ||
+          hash.byteLength !== 32
+        ) {
+          return json({ error: "InvalidRequest" }, 400);
+        }
+        const repoDid = update.repo;
+        const revision = update.repoRev;
+        const spaceRev = update.spaceRev;
+        const prevSpaceRev = update.prevSpaceRev;
+        if (watch.status === "active") {
+          await enqueue(
+            env,
+            ctx,
+            {
+              kind: "repo",
+              space: parsed.uri,
+              repo: repoDid,
+              rev: revision,
+              hash: encodeBytes(hash),
+              spaceRev,
+              prevSpaceRev,
+            },
+            async () => {
+              const result = await engine.syncRepo(parsed.uri, repoDid, {
+                rev: revision,
+                hash,
+                spaceRev,
+                prevSpaceRev,
+              });
+              // A sequencing gap means notifications were missed: catch up
+              // from the authority's listing.
+              if (result.catchUp) await engine.reconcileSpace(parsed.uri);
+            },
+          );
+        }
+        return json({ queued: watch.status === "active" }, 202);
+      }
+
+      if (type === "com.atproto.space.defs#repoRemoved") {
+        if (
+          !validDid(update.repo) ||
+          typeof update.spaceRev !== "string" ||
+          update.spaceRev.length === 0 ||
+          update.spaceRev.length > 128 ||
+          (update.prevSpaceRev !== undefined &&
+            (typeof update.prevSpaceRev !== "string" ||
+              update.prevSpaceRev.length === 0 ||
+              update.prevSpaceRev.length > 128))
+        ) {
+          return json({ error: "InvalidRequest" }, 400);
+        }
+        const repoDid = update.repo;
+        const spaceRev = update.spaceRev;
+        const prevSpaceRev = update.prevSpaceRev;
+        if (watch.status === "active") {
+          await enqueue(
+            env,
+            ctx,
+            {
+              kind: "repoRemoved",
+              space: parsed.uri,
+              repo: repoDid,
+              spaceRev,
+              prevSpaceRev,
+            },
+            async () => {
+              const result = await engine.handleRepoRemoved(
+                parsed.uri,
+                repoDid,
+                { spaceRev, prevSpaceRev },
+              );
+              if (result.catchUp) await engine.reconcileSpace(parsed.uri);
+            },
+          );
+        }
+        return json({ queued: watch.status === "active" }, 202);
+      }
+
+      if (type === "com.atproto.space.notifySpaceUpdate#spaceDeleted") {
+        // Never drop data on the notice alone; confirm via authorizeSpaceSync.
+        await enqueue(
+          env,
+          ctx,
+          { kind: "confirmDeletion", space: parsed.uri },
+          async () => {
+            await engine.confirmSpaceDeletion(parsed.uri);
+          },
+        );
+        return json({}, 200);
+      }
+
+      if (type === "com.atproto.space.notifySpaceUpdate#registrationExpired") {
+        if (
+          typeof update.spaceRev !== "string" ||
+          update.spaceRev.length === 0 ||
+          update.spaceRev.length > 128
+        ) {
+          return json({ error: "InvalidRequest" }, 400);
+        }
+        // Reject with a non-retryable 400 to unregister if paused with no
+        // background renewal hook or if notifications were turned off.
+        if (
+          registrationModeFor(env) !== "enabled" ||
+          (watch.status === "paused" && !options.renewCredential)
+        ) {
+          return json({ error: "RegistrationStopped" }, 400);
+        }
+        const spaceRev = update.spaceRev;
+        await enqueue(
+          env,
+          ctx,
+          { kind: "reauthorize", space: parsed.uri, spaceRev },
+          async () => {
+            await engine.reauthorizeSpace(parsed.uri, { spaceRev });
+          },
+        );
+        return json({}, 200);
+      }
+
+      return json({ error: "InvalidRequest" }, 400);
     }
 
     if (
       managingAppEnabled &&
-      method === "com.atproto.managedspace.checkUserAccess" &&
+      method === "com.atproto.managedspace.checkAccess" &&
       request.method === "GET"
     ) {
       const verified = await authorizeRequest(request, method);
       if (verified.response) return verified.response;
       const parsed = parseSpaceUri(url.searchParams.get("space"));
-      const userDid = url.searchParams.get("user");
-      const access = url.searchParams.get("access");
-      const clientId =
-        access === "read"
-          ? (url.searchParams.get("clientId") ?? undefined)
-          : undefined;
-      if (!validDid(userDid) || (access !== "read" && access !== "write"))
+      const repoParam = url.searchParams.get("repo");
+      const repo = repoParam === null ? undefined : repoParam;
+      const clientId = url.searchParams.get("clientId") ?? undefined;
+      if (repo !== undefined && !validDid(repo))
         return json({ error: "InvalidRequest" }, 400);
       if (verified.did !== parsed.authorityDid)
         return json({ error: "InvalidIssuer" }, 403);
+      if (repo === parsed.authorityDid) {
+        return json({ read: true, write: true });
+      }
       const watch = await getSpaceWatch(db, parsed.uri);
-      let authorized = userDid === parsed.authorityDid;
-      if (!authorized && watch?.status === "active") {
-        authorized = await accessAllowed(env, db, watch, {
-          userDid,
-          spaceUri: parsed.uri,
-          action: access,
-          method,
-          clientId,
-        });
-      } else if (!authorized && options.authorization) {
-        // A custom policy may authorize before the first watch, or for a
-        // verified recreation while the old generation remains hidden.
-        authorized = await options.authorization.authorize(
-          {
-            userDid,
+      const check = async (action: "read" | "write"): Promise<boolean> => {
+        if (repo === undefined && action === "write") return false;
+        if (watch?.status === "active") {
+          return accessAllowed(env, db, watch, {
+            userDid: repo,
             spaceUri: parsed.uri,
-            action: access,
+            action,
             method,
             clientId,
-          },
-          { env, db },
-        );
-      }
-      return json({ authorized });
+          });
+        }
+        if (options.authorization) {
+          // A custom policy may authorize before the first watch, or for a
+          // verified recreation while the old generation remains hidden.
+          return Boolean(
+            await options.authorization.authorize(
+              {
+                userDid: repo,
+                spaceUri: parsed.uri,
+                action,
+                method,
+                clientId,
+              },
+              { env, db },
+            ),
+          );
+        }
+        return false;
+      };
+      const [read, write] = await Promise.all([check("read"), check("write")]);
+      return json({ read, write });
     }
 
     if (standaloneUserApi)
@@ -1782,6 +1994,26 @@ export function createSpacesWorker<
           if (body.kind === "reconcile") {
             await engine.reconcileSpace(body.space, {
               preferredRepo: body.preferredRepo,
+            });
+          } else if (body.kind === "repoRemoved") {
+            const result = await engine.handleRepoRemoved(
+              body.space,
+              body.repo,
+              {
+                spaceRev: body.spaceRev,
+                prevSpaceRev: body.prevSpaceRev,
+              },
+            );
+            if (result.catchUp) await engine.reconcileSpace(body.space);
+            if (result.outcome === "busy") {
+              message.retry({ delaySeconds: 5 });
+              continue;
+            }
+          } else if (body.kind === "confirmDeletion") {
+            await engine.confirmSpaceDeletion(body.space);
+          } else if (body.kind === "reauthorize") {
+            await engine.reauthorizeSpace(body.space, {
+              spaceRev: body.spaceRev,
             });
           } else {
             const result = await engine.syncRepo(body.space, body.repo, {

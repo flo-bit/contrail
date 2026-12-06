@@ -8,6 +8,7 @@ import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import { describe, expect, it } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
+  advanceSpaceRev,
   ensureSpaceWatch,
   getSpaceWatch,
   hasAccessLease,
@@ -15,6 +16,7 @@ import {
   loadCredential,
   saveAccessLease,
   saveCredential,
+  updateWatch,
 } from "../src/storage";
 import { spaceProjectionKey } from "../src/uri";
 import { createSpacesWorker } from "../src/worker";
@@ -22,7 +24,7 @@ import { createSpacesWorker } from "../src/worker";
 const owner = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const viewer = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 const otherViewer = "did:plc:cccccccccccccccccccccccc";
-const space = `at://${owner}/space/garden.atmo.circle/self`;
+const space = `at:space/${owner}/garden.atmo.circle/self`;
 const otherSpace = space.replace(/self$/, "other");
 const collection = "garden.atmo.circle.note";
 const uri = `${space}/${owner}/${collection}/one`;
@@ -139,7 +141,7 @@ async function fixture(response: () => Response | Promise<Response>) {
             ],
           });
         }
-        expect(url.pathname).toBe("/xrpc/com.atproto.space.getSpaceCredential");
+        expect(url.pathname).toBe("/xrpc/com.atproto.space.authorizeSpaceSync");
         return response();
       },
     },
@@ -164,7 +166,7 @@ async function fixture(response: () => Response | Promise<Response>) {
 
 describe("Space reauthorization failures", () => {
   it.each([
-    ["UserNotAuthorized", 400],
+    ["AccountNotAuthorized", 400],
     ["SpaceNotFound", 400],
     ["CredentialRevoked", 400],
     ["AppNotAuthorized", 400],
@@ -264,10 +266,10 @@ describe("Space reauthorization failures", () => {
         generation: 1,
         expiresAt: Date.now() + 60_000,
       });
-      return Response.json({ error: "UserNotAuthorized" }, { status: 400 });
+      return Response.json({ error: "AccountNotAuthorized" }, { status: 400 });
     });
     await expect(authorize()).rejects.toMatchObject({
-      code: "UserNotAuthorized",
+      code: "AccountNotAuthorized",
     });
     expect(
       await hasAccessLease(db, {
@@ -280,5 +282,145 @@ describe("Space reauthorization failures", () => {
       (await runtime.listSpaceRecords({ userDid: viewer, space, collection }))
         .records,
     ).toHaveLength(1);
+  });
+
+  it("evicts a failed initialization promise so later requests can recover", async () => {
+    const projection = resolveConfig({
+      namespace: "garden.atmo.circle",
+      profiles: [],
+      collections: { note: { collection, validate: true } },
+    });
+    const inner = createSqliteDatabase(":memory:");
+    let failFirst = true;
+    const flakyDb = {
+      ...inner,
+      prepare(sql: string) {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("transient D1 outage");
+        }
+        return inner.prepare(sql);
+      },
+      batch: inner.batch.bind(inner),
+    };
+    const worker = createSpacesWorker({
+      projection,
+      lexicons,
+      service: {
+        endpoint: "https://provider.example",
+        audience: "did:web:provider.example#spaces",
+      },
+      spaceTypes: {
+        "garden.atmo.circle": {
+          collections: [collection],
+          policy: { $type: "com.atproto.memberspace.policy" },
+        },
+      },
+    });
+    const env = { DB: flakyDb, SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey };
+    const ctx = { waitUntil() {} } as unknown as ExecutionContext;
+    await expect(
+      worker.integrated(env, ctx).listSpaces({ userDid: owner }),
+    ).rejects.toThrow("transient D1 outage");
+    await expect(
+      worker.integrated(env, ctx).listSpaces({ userDid: owner }),
+    ).resolves.toEqual({ spaces: [], truncated: false });
+  });
+
+  it("skips redundant reconcile enqueue on authorizeSpace when transport.spaceRev is already caught up", async () => {
+    const projection = resolveConfig({
+      namespace: "garden.atmo.circle",
+      profiles: [],
+      collections: { note: { collection, validate: true } },
+    });
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222225" });
+    await updateWatch(db, space, {
+      reconciledAt: Date.now(),
+      nextReconcileAt: Date.now() + 300_000,
+    });
+
+    let returnedSpaceRev = "3m22222222225";
+    const part = (value: object) =>
+      Buffer.from(JSON.stringify(value)).toString("base64url");
+    const worker = createSpacesWorker({
+      projection,
+      lexicons,
+      service: {
+        endpoint: "https://provider.example",
+        audience: "did:web:provider.example#spaces",
+      },
+      spaceTypes: {
+        "garden.atmo.circle": {
+          collections: [collection],
+          policy: { $type: "authority" },
+        },
+      },
+      protocol: {
+        async fetch(input) {
+          const request = input instanceof Request ? input : new Request(input);
+          const url = new URL(request.url);
+          if (url.hostname === "plc.directory") {
+            return Response.json({
+              id: owner,
+              service: [
+                {
+                  id: "#atproto_pds",
+                  type: "AtprotoPersonalDataServer",
+                  serviceEndpoint: "https://pds.example",
+                },
+              ],
+            });
+          }
+          const body = (await request.json()) as { credentialKey: string };
+          const now = Math.floor(Date.now() / 1000);
+          return Response.json({
+            credential: `${part({
+              typ: "atproto-space-credential+jwt",
+              kid: "#atproto",
+            })}.${part({
+              iss: owner,
+              sub: space,
+              iat: now,
+              exp: now + 600,
+              jti: "cred-1",
+              cnf: { kid: body.credentialKey },
+            })}.signature`,
+            spaceRev: returnedSpaceRev,
+          });
+        },
+      },
+    });
+    const queued: unknown[] = [];
+    const env = {
+      DB: db,
+      SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey,
+      SPACES_QUEUE: {
+        async send(message: unknown) {
+          queued.push(message);
+        },
+      },
+    };
+    const ctx = { waitUntil() {} } as unknown as ExecutionContext;
+    const delegation = `${part({})}.${part({ iss: viewer, sub: space, exp: Date.now() / 1000 + 60 })}.signature`;
+
+    // Already at 3m22222222225 with no failures: no redundant reconcile queued.
+    await worker.integrated(env, ctx).authorizeSpace({
+      userDid: viewer,
+      space,
+      delegation,
+    });
+    expect(queued).toEqual([]);
+
+    // Authority reports a newer spaceRev: reconcile is queued.
+    returnedSpaceRev = "3m22222222226";
+    await worker.integrated(env, ctx).authorizeSpace({
+      userDid: viewer,
+      space,
+      delegation,
+    });
+    expect(queued).toEqual([{ kind: "reconcile", space }]);
   });
 });

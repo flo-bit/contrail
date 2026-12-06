@@ -46,7 +46,7 @@ describe("Space subscription hub", () => {
     const hub = new SpaceSubscriptionHub(state);
     const payload = JSON.stringify({
       type: "invalidate",
-      space: "at://did:plc:a/space/x/self",
+      space: "at:space/did:plc:a/x.y.z/self",
     });
     const response = await hub.fetch(
       new Request("https://internal/broadcast", {

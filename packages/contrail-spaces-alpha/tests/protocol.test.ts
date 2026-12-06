@@ -1,29 +1,22 @@
 import { P256Keypair } from "@atproto/crypto";
-import {
-  COMMIT_MAC_TYPE,
-  formatMacHeader,
-  verifyCredentialSig,
-} from "@atproto/space";
+import { verifyCredentialSig } from "@atproto/space";
 import { describe, expect, it } from "vitest";
 import {
-  exchangeSpaceCredential,
+  authorizeSpaceSync,
   getRepoStar,
   SpaceCredentialTransport,
   SpaceIdentityResolver,
   SpaceProtocolError,
 } from "../src/protocol";
 
-const space = "at://did:plc:alice/space/garden.atmo.circle/self";
-const macHeaders = {
-  "Atproto-Space-Mac": formatMacHeader(COMMIT_MAC_TYPE, new Uint8Array(32)),
-};
+const space = "at:space/did:plc:alice/garden.atmo.circle/self";
 const jwt = (value: object) =>
   Buffer.from(JSON.stringify(value)).toString("base64url");
 
 describe("Spaces alpha transport", () => {
   it.each([
     "SpaceNotFound",
-    "UserNotAuthorized",
+    "AccountNotAuthorized",
     "NotAuthorized",
     "AppNotAuthorized",
   ])(
@@ -31,7 +24,7 @@ describe("Spaces alpha transport", () => {
     async (code) => {
       let requests = 0;
       await expect(
-        exchangeSpaceCredential({
+        authorizeSpaceSync({
           authorityPds: "https://pds.example",
           delegationToken: "delegation",
           spaceUri: space,
@@ -45,20 +38,30 @@ describe("Spaces alpha transport", () => {
       expect(new SpaceProtocolError(400, code).deleted).toBe(false);
     },
   );
-  it("exchanges assertions in the body and binds a fresh P-256 key", async () => {
-    const transport = await exchangeSpaceCredential({
+
+  it("exchanges assertions via authorizeSpaceSync, binds a fresh P-256 key, and passes notify", async () => {
+    const transport = await authorizeSpaceSync({
       authorityPds: "https://pds.example",
       delegationToken: "delegation",
       spaceUri: space,
+      notify: { endpoint: "https://syncer.example", token: "secret-token" },
       fetch: async (input) => {
         const request = input as Request;
+        expect(new URL(request.url).pathname).toBe(
+          "/xrpc/com.atproto.space.authorizeSpaceSync",
+        );
         expect(request.headers.has("authorization")).toBe(false);
         expect(request.headers.has("dpop")).toBe(false);
         const body = (await request.json()) as {
-          credentialKid: string;
+          credentialKey: string;
           delegationToken: string;
+          notify?: { endpoint: string; token: string };
         };
         expect(body.delegationToken).toBe("delegation");
+        expect(body.notify).toEqual({
+          endpoint: "https://syncer.example",
+          token: "secret-token",
+        });
         const now = Math.floor(Date.now() / 1000);
         return Response.json({
           credential: `${jwt({ typ: "atproto-space-credential+jwt", kid: "#atproto" })}.${jwt(
@@ -68,17 +71,30 @@ describe("Spaces alpha transport", () => {
               iat: now,
               exp: now + 600,
               jti: "one",
-              cnf: { kid: body.credentialKid },
+              cnf: { kid: body.credentialKey },
             },
           )}.signature`,
+          spaceRev: "3m22222222222",
         });
       },
     });
+    expect(transport.spaceRev).toBe("3m22222222222");
     expect((await transport.serialize()).format).toBe("http-signature-v1");
     const restored = await SpaceCredentialTransport.restore(
       await transport.serialize(),
     );
     expect(restored.key.did()).toBe(transport.key.did());
+  });
+
+  it("rejects malformed credential JWTs as InvalidResponse", async () => {
+    await expect(
+      authorizeSpaceSync({
+        authorityPds: "https://pds.example",
+        delegationToken: "delegation",
+        spaceUri: space,
+        fetch: async () => Response.json({ credential: "not-a-jwt" }),
+      }),
+    ).rejects.toMatchObject({ status: 502, code: "InvalidResponse" });
   });
 
   it("uses tagged HTTP signatures bound to the exact account audience", async () => {
@@ -95,6 +111,9 @@ describe("Spaces alpha transport", () => {
         );
         expect(request.headers.get("atproto-space-audience")).toBe(
           "did:plc:bob",
+        );
+        expect(request.headers.get("signature-input")).toContain(
+          'tag="atproto-space-credential"',
         );
         expect(request.headers.has("dpop")).toBe(false);
         await verifyCredentialSig(
@@ -139,12 +158,18 @@ describe("Spaces alpha transport", () => {
     ).rejects.toMatchObject({ code: "CredentialExpired" });
   });
 
-  it("bounds STAR downloads and cancels oversized streams", async () => {
+  it("requests application/vnd.dasl.star with Accept-Signature, bounds STAR downloads, and cancels oversized streams", async () => {
     const kem = await P256Keypair.create();
+    const seenHeaders: Headers[] = [];
     const transport = (response: Response) =>
-      ({ fetch: async () => response }) as unknown as SpaceCredentialTransport;
+      ({
+        fetch: async (_url: unknown, init?: RequestInit) => {
+          seenHeaders.push(new Headers(init?.headers));
+          return response;
+        },
+      }) as unknown as SpaceCredentialTransport;
     const result = await getRepoStar(
-      transport(new Response(Uint8Array.of(1, 2, 3), { headers: macHeaders })),
+      transport(new Response(Uint8Array.of(1, 2, 3))),
       "https://pds.example",
       {
         space,
@@ -154,6 +179,10 @@ describe("Spaces alpha transport", () => {
       },
     );
     expect([...result.bytes]).toEqual([1, 2, 3]);
+    expect(seenHeaders[0].get("accept")).toBe("application/vnd.dasl.star");
+    expect(seenHeaders[0].get("accept-signature")).toContain(
+      'tag="atproto-space-commit"',
+    );
     let cancelled = false;
     const response = new Response(
       new ReadableStream<Uint8Array>({
@@ -164,7 +193,6 @@ describe("Spaces alpha transport", () => {
           cancelled = true;
         },
       }),
-      { headers: macHeaders },
     );
     await expect(
       getRepoStar(transport(response), "https://pds.example", {
@@ -199,7 +227,6 @@ describe("Spaces alpha transport", () => {
               },
               cancel: onCancel,
             }),
-            { headers: macHeaders },
           ),
       }) as unknown as SpaceCredentialTransport;
     // Slower in total than the stall timeout, but never idle that long.

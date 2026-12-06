@@ -28,17 +28,54 @@ export async function generateCredentialEncryptionKey(): Promise<string> {
   return base64(cryptoApi().getRandomValues(new Uint8Array(32)));
 }
 
-async function importKey(value: string): Promise<CryptoKey> {
+function decodeKeyBytes(value: string): Uint8Array<ArrayBuffer> {
   const bytes = fromBase64(value);
   if (bytes.byteLength !== 32) {
     throw new TypeError(
       "credential encryption key must contain exactly 32 bytes",
     );
   }
-  return cryptoApi().subtle.importKey("raw", bytes, "AES-GCM", false, [
-    "encrypt",
-    "decrypt",
-  ]);
+  return new Uint8Array(bytes);
+}
+
+async function importKey(value: string): Promise<CryptoKey> {
+  return cryptoApi().subtle.importKey(
+    "raw",
+    decodeKeyBytes(value),
+    "AES-GCM",
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+/** Derive a domain-separated 256-bit webhook token from the encryption key
+ * without reusing raw AES-GCM key material across cryptographic primitives. */
+export async function deriveNotifyToken(
+  keyValue: string,
+  context: string,
+): Promise<string> {
+  const keyBytes = decodeKeyBytes(keyValue);
+  const label = new TextEncoder().encode("contrail-spaces-alpha:notify-key:v1:");
+  const material = new Uint8Array(label.byteLength + keyBytes.byteLength);
+  material.set(label, 0);
+  material.set(keyBytes, label.byteLength);
+  const hmacKeyBytes = await cryptoApi().subtle.digest("SHA-256", material);
+  const hmacKey = await cryptoApi().subtle.importKey(
+    "raw",
+    hmacKeyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await cryptoApi().subtle.sign(
+    "HMAC",
+    hmacKey,
+    new TextEncoder().encode(context),
+  );
+  return base64(new Uint8Array(mac))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
 }
 
 export async function encryptJson(
@@ -139,4 +176,12 @@ export function delegationFailure(
 export function jwtExpiresAt(token: string): number | null {
   const exp = decodeJwtClaims(token).exp;
   return typeof exp === "number" && Number.isFinite(exp) ? exp * 1000 : null;
+}
+
+export function constantTimeEqual(left: string, right: string): boolean {
+  let different = left.length ^ right.length;
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    different |= (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0);
+  }
+  return different === 0;
 }

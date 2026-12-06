@@ -7,7 +7,7 @@ import {
 import type { AuthenticatedPdsSession } from "../src/consumer";
 
 const owner = "did:plc:alice";
-const space = `at://${owner}/space/events.example.private/dinner`;
+const space = `at:space/${owner}/events.example.private/dinner`;
 const uri = `${space}/${owner}/community.lexicon.calendar.event/event`;
 const policy = { $type: "com.atproto.personalspace.policy" };
 function fixture() {
@@ -15,6 +15,7 @@ function fixture() {
   const membership = vi.fn();
   let controlPolicy: Record<string, unknown> = policy;
   let targetPolicyMismatch = false;
+  let createSpaceResponse: (() => Response) | null = null;
   const calls: { path: string; body: Record<string, unknown> }[] = [];
   const session: AuthenticatedPdsSession = {
     did: owner,
@@ -23,16 +24,19 @@ function fixture() {
       const body = init?.body ? JSON.parse(init.body as string) : {};
       calls.push({ path, body });
       if (path.includes("createSpace"))
-        return Response.json({ error: "SpaceAlreadyExists" }, { status: 400 });
+        return (
+          createSpaceResponse?.() ??
+          Response.json({ error: "SpaceAlreadyExists" }, { status: 400 })
+        );
       if (path.includes("getSpace"))
         return Response.json({
-          uri: url.searchParams.get("space"),
+          space: url.searchParams.get("space"),
           policy: controlPolicy,
         });
-      if (path.includes("putMember")) {
+      if (path.includes("putMembers")) {
         if (targetPolicyMismatch)
           return Response.json({ error: "PolicyMismatch" }, { status: 400 });
-        expect(url.pathname).toBe("/xrpc/com.atproto.memberspace.putMember");
+        expect(url.pathname).toBe("/xrpc/com.atproto.memberspace.putMembers");
         membership(body);
         return Response.json({});
       }
@@ -79,6 +83,9 @@ function fixture() {
     changeTargetPolicy: () => {
       targetPolicyMismatch = true;
     },
+    setCreateSpaceResponse: (fn: () => Response) => {
+      createSpaceResponse = fn;
+    },
   };
 }
 
@@ -120,11 +127,18 @@ describe("PDS-owned reusable invitation links", () => {
     expect(f.restore).toHaveBeenCalledWith(owner);
     expect(f.membership).toHaveBeenLastCalledWith({
       space,
-      did: f.guest.did,
-      read: true,
-      write: true,
+      members: [{ did: f.guest.did, read: true, write: true }],
     });
     expect(f.guest.handle).not.toHaveBeenCalled();
+  });
+  it("maps non-JSON PDS errors during control Space setup to OwnerUnavailable", async () => {
+    const f = fixture();
+    f.setCreateSpaceResponse(
+      () => new Response("<html>502 Bad Gateway</html>", { status: 502 }),
+    );
+    await expect(
+      f.invitations.create(f.session, { space, uri }),
+    ).rejects.toMatchObject({ code: "OwnerUnavailable" });
   });
   it("rejects a bad secret, expiry, wrong recipient and target tampering before membership", async () => {
     const f = fixture();
@@ -157,7 +171,7 @@ describe("PDS-owned reusable invitation links", () => {
     { $type: "com.atproto.memberspace.policy", publicWrite: true },
     {
       $type: "com.atproto.managedspace.policy",
-      managingApp: "did:web:app.example",
+      managingApp: "did:web:app.example#spaces",
     },
     { $type: "unknown.policy" },
   ])("rejects unsafe control policies: %j", async (unsafe) => {
@@ -197,9 +211,7 @@ describe("PDS-owned reusable invitation links", () => {
     await f.invitations.addMember(f.session, { space, did: f.guest.did });
     expect(f.membership).toHaveBeenCalledWith({
       space,
-      did: f.guest.did,
-      read: true,
-      write: true,
+      members: [{ did: f.guest.did, read: true, write: true }],
     });
     await expect(
       f.invitations.addMember(f.session, {

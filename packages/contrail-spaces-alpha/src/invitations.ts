@@ -6,6 +6,7 @@ import {
   putSpaceMember,
   type AuthenticatedPdsSession,
 } from "./consumer";
+import { constantTimeEqual } from "./crypto";
 import { formatSpaceUri, parseSpaceRecordUri, parseSpaceUri } from "./uri";
 
 /** The verifier lives in an owner-only control Space, never in the public repo
@@ -118,13 +119,6 @@ async function hash(secret: string): Promise<string> {
     ),
   );
 }
-function equal(left: string, right: string): boolean {
-  let different = left.length ^ right.length;
-  for (let index = 0; index < Math.max(left.length, right.length); index++) {
-    different |= (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0);
-  }
-  return different === 0;
-}
 
 export function createSpaceInvitations<T>(options: SpaceInvitationsOptions<T>) {
   const now = options.now ?? Date.now;
@@ -185,14 +179,19 @@ export function createSpaceInvitations<T>(options: SpaceInvitationsOptions<T>) {
         },
       );
       if (!response.ok) {
-        const body = (await response.json()) as { error?: string };
-        if (body.error !== "SpaceAlreadyExists")
+        let body: { error?: string } | undefined;
+        try {
+          body = (await response.json()) as { error?: string };
+        } catch {
+          body = undefined;
+        }
+        if (body?.error !== "SpaceAlreadyExists")
           throw new InvitationError("OwnerUnavailable");
       }
     }
     const description = await getSpace(session, space);
     if (
-      description.uri !== space ||
+      description.space !== space ||
       description.policy?.$type !== privatePolicy
     ) {
       throw new InvitationError("InvalidInvitation");
@@ -218,7 +217,7 @@ export function createSpaceInvitations<T>(options: SpaceInvitationsOptions<T>) {
       record.$type !== options.invitationCollection ||
       record.revokedAt ||
       typeof record.secretHash !== "string" ||
-      !equal(record.secretHash, await hash(link.secret)) ||
+      !constantTimeEqual(record.secretHash, await hash(link.secret)) ||
       (record.expiresAt !== undefined &&
         (!Number.isFinite(Date.parse(record.expiresAt)) ||
           Date.parse(record.expiresAt) <= now()))

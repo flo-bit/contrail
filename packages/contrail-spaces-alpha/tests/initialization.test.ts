@@ -16,7 +16,7 @@ import {
   syncLeaseFenceStatements,
 } from "../src/storage";
 
-const space = "at://did:plc:alice/space/garden.example.circle/self";
+const space = "at:space/did:plc:alice/garden.example.circle/self";
 const config = resolveConfig({
   namespace: "garden.example.circle",
   collections: { note: { collection: "garden.example.note" } },

@@ -10,18 +10,23 @@ import {
   queryIsolatedRecords,
 } from "../src/isolated-projection";
 import {
+  COMMIT_MAC_PROFILE,
+  createCommitMacHeaders,
+  createRecordMacHeaders,
+  decapsulate,
+  parseMacRequest,
+  RECORD_MAC_PROFILE,
   RepoCommit,
   serializeRecord,
-  serializeRepo,
-  COMMIT_MAC_TYPE,
-  computeCommitMac,
-  computeRecordMac,
-  RECORD_MAC_TYPE,
-  decapsulate,
-  formatMacHeader,
-  parseWantMacHeader,
-  type Commit,
+  writeRepoStar,
+  type SpaceCommit,
 } from "@atproto/space";
+import type {
+  DidString,
+  SpaceAtUriString,
+  SpaceRefString,
+  TidString,
+} from "@atproto/syntax";
 import { describe, expect, it, vi } from "vitest";
 import { SpaceCredentialTransport, type RepoOp } from "../src/protocol";
 import { createSpaceRecordValidation } from "../src/validation";
@@ -45,10 +50,15 @@ import {
 } from "../src/storage";
 import { spaceProjectionKey } from "../src/uri";
 
-const SPACE = "at://did:plc:alice/space/garden.atmo.circle/self";
-const WRITER = "did:plc:bob";
+const SPACE = "at:space/did:plc:alice/garden.atmo.circle/self" as SpaceRefString;
+const WRITER = "did:plc:bob" as DidString;
 const COLLECTION = "garden.atmo.circle.note";
 const EXCLUDED_COLLECTION = "garden.atmo.circle.rsvp";
+const T1 = "3m22222222222" as TidString;
+const T2 = "3m22222222223" as TidString;
+const T3 = "3m22222222224" as TidString;
+const T4 = "3m22222222225" as TidString;
+const T5 = "3m22222222226" as TidString;
 
 const projection = resolveConfig({
   namespace: "garden.atmo.circle",
@@ -83,7 +93,7 @@ function localState(): SpaceRepoState {
     repoDid: WRITER,
     pdsUrl: "https://writer.test",
     visibleWriterGeneration: 1,
-    rev: "1",
+    rev: T1,
     ltHash: new RepoCommit().setHash.state(),
     commitHash: new Uint8Array(32),
   };
@@ -100,34 +110,30 @@ async function policyResponse(
   policy: Record<string, string | boolean | string[]> = MEMBERS_POLICY,
   options: { wrongUri?: boolean; badMac?: boolean; tamper?: boolean } = {},
 ) {
-  const share = parseWantMacHeader(
-    new Headers(headers).get("Atproto-Space-Want-Mac") ?? undefined,
-    RECORD_MAC_TYPE,
-  );
-  const shared = await decapsulate(kem, share);
+  const macReq = parseMacRequest(
+    new Headers(headers).get("accept-signature") ?? undefined,
+    RECORD_MAC_PROFILE,
+  )!;
+  const sharedSecret = decapsulate(kem, macReq.keyShare);
   const value = { $type: "com.atproto.space.policy", policy };
   const record = await serializeRecord(
     "com.atproto.space.policy",
     "self",
     value,
   );
-  const uri = `${SPACE}/${options.wrongUri ? WRITER : "did:plc:alice"}/com.atproto.space.policy/self`;
+  const uri =
+    `${SPACE}/${options.wrongUri ? WRITER : "did:plc:alice"}/com.atproto.space.policy/self` as SpaceAtUriString;
+  const { headers: macHeaders } = createRecordMacHeaders(uri, record.cid, {
+    ...macReq,
+    sharedSecret: options.badMac ? new Uint8Array(32) : sharedSecret,
+  });
   return Response.json(
     {
       uri,
       cid: record.cid.toString(),
       value: options.tamper ? { ...value, extra: true } : value,
     },
-    {
-      headers: {
-        "Atproto-Space-Mac": formatMacHeader(
-          RECORD_MAC_TYPE,
-          options.badMac
-            ? new Uint8Array(32)
-            : computeRecordMac(shared, uri, record.cid),
-        ),
-      },
-    },
+    { headers: macHeaders },
   );
 }
 
@@ -171,7 +177,7 @@ async function connect(db: SpacesSyncEngine["db"], engine: SpacesSyncEngine) {
   });
 }
 
-function encodedCommit(commit: Commit): Record<string, unknown> {
+function encodedCommit(commit: SpaceCommit): Record<string, unknown> {
   const bytes = (value: Uint8Array) => ({
     $bytes: Buffer.from(value).toString("base64"),
   });
@@ -197,11 +203,11 @@ function transportFor(
         commit?: Record<string, unknown>;
       };
       if (body.commit) {
-        const share = parseWantMacHeader(
-          new Headers(init?.headers).get("Atproto-Space-Want-Mac") ?? undefined,
-          COMMIT_MAC_TYPE,
-        );
-        const shared = await decapsulate(kem, share);
+        const macReq = parseMacRequest(
+          new Headers(init?.headers).get("accept-signature") ?? undefined,
+          COMMIT_MAC_PROFILE,
+        )!;
+        const sharedSecret = decapsulate(kem, macReq.keyShare);
         const commit = {
           ...body.commit,
           data: Uint8Array.from(
@@ -210,11 +216,14 @@ function transportFor(
               "base64",
             ),
           ),
-        } as Commit;
-        response.headers.set(
-          "Atproto-Space-Mac",
-          formatMacHeader(COMMIT_MAC_TYPE, computeCommitMac(shared, commit)),
-        );
+        } as SpaceCommit;
+        const { headers } = createCommitMacHeaders(commit, {
+          ...macReq,
+          sharedSecret,
+        });
+        for (const [name, value] of Object.entries(headers)) {
+          response.headers.set(name, value);
+        }
       }
       return response;
     },
@@ -253,13 +262,16 @@ async function engineFor(
       },
     },
     serviceAudience: "did:web:provider.test#spaces",
+    serviceEndpoint: "https://provider.test",
     credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     syncBudget,
   });
   vi.spyOn(engine.identities, "resolvePds").mockResolvedValue(
     "https://writer.test",
   );
-  vi.spyOn(engine.identities, "resolveKemKey").mockResolvedValue(kem.did());
+  vi.spyOn(engine.identities, "resolveKemKey").mockResolvedValue(
+    kem.did() as DidString,
+  );
   return { db, engine };
 }
 
@@ -313,38 +325,98 @@ function recovery(engine: SpacesSyncEngine): RecoverRepo {
 }
 
 function starTransport(
-  commit: Commit,
+  commit: SpaceCommit,
   records: Awaited<ReturnType<typeof serializeRecord>>[],
 ): SpaceCredentialTransport {
   return {
     fetch: async (_input: unknown, init?: RequestInit) => {
-      const keyShare = parseWantMacHeader(
-        new Headers(init?.headers).get("Atproto-Space-Want-Mac") ?? undefined,
-        COMMIT_MAC_TYPE,
-      );
-      const shared = await decapsulate(kem, keyShare);
+      const macReq = parseMacRequest(
+        new Headers(init?.headers).get("accept-signature") ?? undefined,
+        COMMIT_MAC_PROFILE,
+      )!;
+      const sharedSecret = decapsulate(kem, macReq.keyShare);
       const chunks: Uint8Array[] = [];
-      for await (const chunk of serializeRepo(commit, records))
+      for await (const chunk of writeRepoStar(commit, records))
         chunks.push(chunk);
+      const { headers } = createCommitMacHeaders(commit, {
+        ...macReq,
+        sharedSecret,
+      });
       return new Response(Buffer.concat(chunks), {
-        headers: {
-          "Atproto-Space-Mac": formatMacHeader(
-            COMMIT_MAC_TYPE,
-            computeCommitMac(shared, commit),
-          ),
-        },
+        headers: { "content-type": "application/vnd.dasl.star", ...headers },
       });
     },
   } as unknown as SpaceCredentialTransport;
 }
 
-function opsTransport(ops: RepoOp[], commit: Commit): SpaceCredentialTransport {
+function opsTransport(
+  ops: RepoOp[],
+  commit: SpaceCommit,
+): SpaceCredentialTransport {
   return transportFor(() =>
     Response.json({ ops, commit: encodedCommit(commit) }),
   );
 }
 
 describe("Spaces incremental synchronization", () => {
+  it("applies multi-page listRepoOps where every page carries commit and MAC", async () => {
+    const { db, engine } = await engineFor();
+    const first = await serializeRecord(COLLECTION, "one", { text: "first" });
+    const second = await serializeRecord(COLLECTION, "two", { text: "second" });
+    const finalCommit = RepoCommit.fromRecords([first, second]).toCommit({
+      space: SPACE,
+      repo: WRITER,
+      rev: T3,
+    });
+    const pages = [
+      {
+        ops: [
+          {
+            rev: T2,
+            collection: COLLECTION,
+            rkey: "one",
+            cid: first.cid.toString(),
+            prev: null,
+            value: { text: "first" },
+          },
+        ],
+        commit: encodedCommit(finalCommit),
+        cursor: "page2",
+      },
+      {
+        ops: [
+          {
+            rev: T3,
+            collection: COLLECTION,
+            rkey: "two",
+            cid: second.cid.toString(),
+            prev: null,
+            value: { text: "second" },
+          },
+        ],
+        commit: encodedCommit(finalCommit),
+      },
+    ];
+    let index = 0;
+    const transport = transportFor(() => Response.json(pages[index++]));
+    await db.batch([
+      activateIsolatedPartitionStatement(db, {
+        scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
+        partition: WRITER,
+        generation: 1,
+      }),
+    ]);
+    await incremental(engine)(watch(), localState(), transport, async () => {});
+    const result = await queryIsolatedRecords(db, projection, {
+      scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
+      collection: COLLECTION,
+    });
+    expect(
+      result.records.map((row) => JSON.parse(row.record!).text).sort(),
+    ).toEqual(["first", "second"]);
+    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T3);
+  });
+
   it.each([true, false])(
     "retracts schema-invalid updates without losing the authenticated checkpoint (verifyCid=%s)",
     async (verifyCid) => {
@@ -365,7 +437,7 @@ describe("Spaces incremental synchronization", () => {
           RepoCommit.fromRecords([before]).toCommit({
             space: SPACE,
             repo: WRITER,
-            rev: "3",
+            rev: T3,
           }),
           [before],
         ),
@@ -377,7 +449,7 @@ describe("Spaces incremental synchronization", () => {
       const invalidCommit = RepoCommit.fromRecords([invalid]).toCommit({
         space: SPACE,
         repo: WRITER,
-        rev: "4",
+        rev: T4,
       });
       await incremental(engine)(
         watch(),
@@ -385,7 +457,7 @@ describe("Spaces incremental synchronization", () => {
         opsTransport(
           [
             {
-              rev: "4",
+              rev: T4,
               collection: COLLECTION,
               rkey: "one",
               cid: invalid.cid.toString(),
@@ -407,7 +479,7 @@ describe("Spaces incremental synchronization", () => {
       ).toEqual([]);
       const invalidCheckpoint = (await getRepoState(db, watch(), WRITER))!;
       expect(invalidCheckpoint).toMatchObject({
-        rev: "4",
+        rev: T4,
         commitHash: invalidCommit.data,
         visibleWriterGeneration: 1,
       });
@@ -421,7 +493,7 @@ describe("Spaces incremental synchronization", () => {
       ).toEqual({
         operation: "delete",
         cid: invalid.cid.toString(),
-        source_revision: "4",
+        source_revision: T4,
       });
 
       // A fresh recovery of the same authenticated source must agree.
@@ -453,7 +525,7 @@ describe("Spaces incremental synchronization", () => {
         opsTransport(
           [
             {
-              rev: "5",
+              rev: T5,
               collection: COLLECTION,
               rkey: "one",
               cid: restored.cid.toString(),
@@ -464,7 +536,7 @@ describe("Spaces incremental synchronization", () => {
           RepoCommit.fromRecords([restored]).toCommit({
             space: SPACE,
             repo: WRITER,
-            rev: "5",
+            rev: T5,
           }),
         ),
         async () => {},
@@ -477,7 +549,7 @@ describe("Spaces incremental synchronization", () => {
           })
         ).records.map((row) => JSON.parse(row.record!)),
       ).toEqual([restoredValue]);
-      expect((await getRepoState(db, watch(), WRITER))?.rev).toBe("5");
+      expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T5);
     },
   );
 
@@ -491,7 +563,7 @@ describe("Spaces incremental synchronization", () => {
       const oldCommit = RepoCommit.fromRecords([oldRecord]).toCommit({
         space: SPACE,
         repo: WRITER,
-        rev: "3",
+        rev: T3,
       });
       await db.batch([
         activateIsolatedPartitionStatement(db, {
@@ -506,7 +578,7 @@ describe("Spaces incremental synchronization", () => {
         opsTransport(
           [
             {
-              rev: "3",
+              rev: T3,
               collection: COLLECTION,
               rkey: "one",
               cid: oldRecord.cid.toString(),
@@ -526,7 +598,7 @@ describe("Spaces incremental synchronization", () => {
       const commit = RepoCommit.fromRecords([updated]).toCommit({
         space: SPACE,
         repo: WRITER,
-        rev: "4",
+        rev: T4,
       });
       await expect(
         incremental(engine)(
@@ -535,7 +607,7 @@ describe("Spaces incremental synchronization", () => {
           opsTransport(
             [
               {
-                rev: "4",
+                rev: T4,
                 collection: COLLECTION,
                 rkey: "one",
                 cid: updated.cid.toString(),
@@ -560,7 +632,7 @@ describe("Spaces incremental synchronization", () => {
         await db
           .prepare("SELECT source_revision FROM isolated_record_versions")
           .first(),
-      ).toEqual({ source_revision: "3" });
+      ).toEqual({ source_revision: T3 });
     },
   );
 
@@ -582,7 +654,7 @@ describe("Spaces incremental synchronization", () => {
       const commit = RepoCommit.fromRecords([record]).toCommit({
         space: SPACE,
         repo: WRITER,
-        rev: "3",
+        rev: T3,
       });
       if (mode === "incremental") {
         await db.batch([
@@ -599,7 +671,7 @@ describe("Spaces incremental synchronization", () => {
             Response.json({
               ops: [
                 {
-                  rev: "3",
+                  rev: T3,
                   collection: COLLECTION,
                   rkey: "one",
                   cid: record.cid.toString(),
@@ -628,9 +700,10 @@ describe("Spaces incremental synchronization", () => {
         lexToJson(value),
       ]);
       expect(result.records[0].cid).toBe(record.cid.toString());
-      expect((await getRepoState(db, watch(), WRITER))?.rev).toBe("3");
+      expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T3);
     },
   );
+
   it("projects an update without recovering when its superseded create has no value", async () => {
     const { db, engine } = await engineFor();
     const oldRecord = { text: "old" };
@@ -642,18 +715,18 @@ describe("Spaces incremental synchronization", () => {
     const commit = RepoCommit.fromRecords([currentSerialized]).toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "3",
+      rev: T3,
     });
     const operations: RepoOp[] = [
       {
-        rev: "2",
+        rev: T2,
         collection: COLLECTION,
         rkey: "one",
         cid: oldSerialized.cid.toString(),
         prev: null,
       },
       {
-        rev: "3",
+        rev: T3,
         collection: COLLECTION,
         rkey: "one",
         cid: currentSerialized.cid.toString(),
@@ -687,7 +760,7 @@ describe("Spaces incremental synchronization", () => {
     });
     expect(result.records).toHaveLength(1);
     expect(JSON.parse(result.records[0].record!)).toEqual(currentRecord);
-    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe("3");
+    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T3);
   });
 
   it("projects a delete without recovering when its superseded create has no value", async () => {
@@ -698,18 +771,18 @@ describe("Spaces incremental synchronization", () => {
     const commit = new RepoCommit().toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "3",
+      rev: T3,
     });
     const operations: RepoOp[] = [
       {
-        rev: "2",
+        rev: T2,
         collection: COLLECTION,
         rkey: "one",
         cid: created.cid.toString(),
         prev: null,
       },
       {
-        rev: "3",
+        rev: T3,
         collection: COLLECTION,
         rkey: "one",
         cid: null,
@@ -745,11 +818,16 @@ describe("Spaces incremental synchronization", () => {
     ).toEqual({
       operation: "delete",
     });
-    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe("3");
+    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T3);
   });
 
   it("counts excluded-collection operations against the whole-repo limit", async () => {
     const { engine } = await engineFor({ maxIncrementalOperations: 2 });
+    const commit = new RepoCommit().toCommit({
+      space: SPACE,
+      repo: WRITER,
+      rev: T4,
+    });
     let requestedLimit: string | null = null;
     const transport = transportFor((url) => {
       requestedLimit = url.searchParams.get("limit");
@@ -757,13 +835,14 @@ describe("Spaces incremental synchronization", () => {
         JSON.stringify({
           ops: ["one", "two", "three"].map(
             (rkey, index): RepoOp => ({
-              rev: String(index + 2),
+              rev: [T2, T3, T4][index],
               collection: EXCLUDED_COLLECTION,
               rkey,
               cid: null,
               prev: null,
             }),
           ),
+          commit: encodedCommit(commit),
         }),
         { headers: { "content-type": "application/json" } },
       );
@@ -777,15 +856,21 @@ describe("Spaces incremental synchronization", () => {
 
   it("stops between operation pages at the reconciliation deadline", async () => {
     const { engine } = await engineFor();
+    const commit = new RepoCommit().toCommit({
+      space: SPACE,
+      repo: WRITER,
+      rev: T2,
+    });
     let now = 100;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
     let requests = 0;
     const transport = transportFor(() => {
       requests++;
       now = 200;
-      return new Response(JSON.stringify({ ops: [], cursor: "next" }), {
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ ops: [], commit: encodedCommit(commit), cursor: "next" }),
+        { headers: { "content-type": "application/json" } },
+      );
     });
 
     try {
@@ -806,7 +891,7 @@ describe("Spaces incremental synchronization", () => {
 });
 
 describe("Space policy and authorization checks", () => {
-  it.each(["repo", "reconcile", "registration"])(
+  it.each(["repo", "reconcile"])(
     "does not replay revoked credentials across %s jobs or engine instances",
     async (mode) => {
       const { db, engine } = await engineFor();
@@ -816,7 +901,7 @@ describe("Space policy and authorization checks", () => {
       const commit = RepoCommit.fromRecords([record]).toCommit({
         space: SPACE,
         repo: WRITER,
-        rev: "3",
+        rev: T3,
       });
       await recovery(engine)(
         watch(),
@@ -825,16 +910,9 @@ describe("Space policy and authorization checks", () => {
         async () => {},
       );
       const checkpoint = await getRepoState(db, watch(), WRITER);
-      const fetchImpl = vi.fn<typeof fetch>(async (input) => {
-        const request = input as Request;
-        if (
-          mode === "registration" &&
-          new URL(request.url).pathname.endsWith("getRecord")
-        ) {
-          return policyResponse(request.headers);
-        }
-        return Response.json({ error: "CredentialRevoked" }, { status: 401 });
-      });
+      const fetchImpl = vi.fn<typeof fetch>(async () =>
+        Response.json({ error: "CredentialRevoked" }, { status: 401 }),
+      );
       engine.config.protocol = { fetch: fetchImpl };
       const stored = new SpaceCredentialTransport(
         "revoked-token",
@@ -930,13 +1008,11 @@ describe("Space policy and authorization checks", () => {
     const shares: string[] = [];
     const transport = {
       fetch: async (_input: unknown, init?: RequestInit) => {
-        shares.push(
-          parseWantMacHeader(
-            new Headers(init?.headers).get("Atproto-Space-Want-Mac") ??
-              undefined,
-            RECORD_MAC_TYPE,
-          ),
-        );
+        const parsedReq = parseMacRequest(
+          new Headers(init?.headers).get("accept-signature") ?? undefined,
+          RECORD_MAC_PROFILE,
+        )!;
+        shares.push(parsedReq.keyShare);
         return policyResponse(init?.headers, MEMBERS_POLICY, {
           badMac: shares.length === 1,
         });
@@ -993,7 +1069,7 @@ describe("Space policy and authorization checks", () => {
         watch(),
         policyTransport({
           $type: "com.atproto.managedspace.policy",
-          managingApp: "did:web:other.example",
+          managingApp: "did:web:other.example#spaces",
           publishPolicy: true,
         }),
       ),
@@ -1018,7 +1094,7 @@ describe("Space policy and authorization checks", () => {
     const commit = new RepoCommit().toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "3",
+      rev: T3,
     });
     const transport = {
       fetch: async () =>
@@ -1026,12 +1102,12 @@ describe("Space policy and authorization checks", () => {
     } as unknown as SpaceCredentialTransport;
     await expect(
       incremental(engine)(watch(), localState(), transport, async () => {}),
-    ).rejects.toThrow(/MAC/);
+    ).rejects.toThrow(/signature|MAC/i);
     expect(await getRepoState(db, watch(), WRITER)).toBeNull();
   });
 });
 
-describe("October 29 sync lifecycle", () => {
+describe("sync lifecycle", () => {
   it("recovers after clearRecords, removing absent records only after authenticating the empty repo", async () => {
     const { db, engine } = await engineFor();
     await connect(db, engine);
@@ -1041,7 +1117,7 @@ describe("October 29 sync lifecycle", () => {
     const before = RepoCommit.fromRecords([record]).toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "1",
+      rev: T1,
     });
     await recovery(engine)(
       watch(),
@@ -1052,7 +1128,7 @@ describe("October 29 sync lifecycle", () => {
     const empty = new RepoCommit().toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "2",
+      rev: T2,
     });
     expect(Buffer.from(empty.data).toString("hex")).toBe(
       "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
@@ -1081,7 +1157,7 @@ describe("October 29 sync lifecycle", () => {
       "/xrpc/com.atproto.space.getRepo",
     ]);
     const checkpoint = await getRepoState(db, watch(), WRITER);
-    expect(checkpoint?.rev).toBe("2");
+    expect(checkpoint?.rev).toBe(T2);
     expect(checkpoint?.visibleWriterGeneration).toBe(2);
     expect(checkpoint?.commitHash).toEqual(empty.data);
     expect(
@@ -1103,7 +1179,7 @@ describe("October 29 sync lifecycle", () => {
     await recovery(engine)(
       watch(),
       WRITER,
-      starTransport(state.toCommit({ space: SPACE, repo: WRITER, rev: "1" }), [
+      starTransport(state.toCommit({ space: SPACE, repo: WRITER, rev: T1 }), [
         record,
       ]),
       async () => {},
@@ -1117,12 +1193,12 @@ describe("October 29 sync lifecycle", () => {
       before,
       opsTransport(
         [],
-        state.toCommit({ space: SPACE, repo: WRITER, rev: "2" }),
+        state.toCommit({ space: SPACE, repo: WRITER, rev: T2 }),
       ),
       async () => {},
     );
     expect(await getRepoState(db, watch(), WRITER)).toMatchObject({
-      rev: "2",
+      rev: T2,
       pdsUrl: "https://new-writer.test",
       visibleWriterGeneration: 1,
       commitHash: before.commitHash,
@@ -1137,16 +1213,16 @@ describe("October 29 sync lifecycle", () => {
     ).toHaveLength(1);
   });
 
-  it("re-registers at a migrated authority before expiry, without deleting omitted writers", async () => {
+  it("re-registers at a migrated authority via authorizeSpaceSync, without deleting omitted writers within 72h", async () => {
     const { db, engine } = await engineFor();
     await connect(db, engine);
     const record = await serializeRecord(COLLECTION, "one", {
-      text: "not deleted by writer removal",
+      text: "not deleted by transient omission",
     });
     const commit = RepoCommit.fromRecords([record]).toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "1",
+      rev: T1,
     });
     await recovery(engine)(
       watch(),
@@ -1154,10 +1230,22 @@ describe("October 29 sync lifecycle", () => {
       starTransport(commit, [record]),
       async () => {},
     );
+    const jwtPart = (value: object) =>
+      Buffer.from(JSON.stringify(value)).toString("base64url");
+    engine.config.notificationRegistration = "enabled";
+    engine.config.renewCredential = async () => ({
+      userDid: WRITER,
+      delegation: `${jwtPart({})}.${jwtPart({
+        iss: WRITER,
+        sub: SPACE,
+        exp: Math.floor(Date.now() / 1000) + 60,
+      })}.sig`,
+    });
     const expiresAt = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
     await updateWatch(db, SPACE, {
       registrationExpiresAt: expiresAt,
       registrationPdsUrl: "https://old-authority.test",
+      reconciledAt: Date.now(),
     });
     vi.mocked(engine.identities.resolvePds).mockResolvedValue(
       "https://new-authority.test",
@@ -1169,11 +1257,30 @@ describe("October 29 sync lifecycle", () => {
         const url = new URL(request.url);
         expect(url.origin).toBe("https://new-authority.test");
         paths.push(url.pathname);
+        if (url.pathname.endsWith("authorizeSpaceSync")) {
+          const body = (await request.json()) as {
+            credentialKey: string;
+            notify?: { endpoint: string; token: string };
+          };
+          expect(body.notify?.endpoint).toBe("https://provider.test");
+          const now = Math.floor(Date.now() / 1000);
+          return Response.json({
+            credential: `${jwtPart({
+              typ: "atproto-space-credential+jwt",
+              kid: "#atproto",
+            })}.${jwtPart({
+              iss: "did:plc:alice",
+              sub: SPACE,
+              iat: now,
+              exp: now + 3600,
+              jti: "migrated-cred",
+              cnf: { kid: body.credentialKey },
+            })}.sig`,
+          });
+        }
         if (url.pathname.endsWith("getRecord"))
           return policyResponse(request.headers);
-        if (url.pathname.endsWith("registerNotify"))
-          return Response.json({ expiresAt });
-        if (url.pathname.endsWith("listRepos"))
+        if (url.pathname.endsWith("listWriters"))
           return Response.json({ repos: [] });
         throw new Error(`Unexpected request ${url}`);
       },
@@ -1184,7 +1291,7 @@ describe("October 29 sync lifecycle", () => {
     );
     await engine.reconcileSpace(SPACE);
     expect(
-      paths.filter((path) => path.endsWith("registerNotify")),
+      paths.filter((path) => path.endsWith("authorizeSpaceSync")),
     ).toHaveLength(1);
     expect(await getRepoState(db, watch(), WRITER)).not.toBeNull();
     expect(
@@ -1206,7 +1313,7 @@ describe("October 29 sync lifecycle", () => {
     const commit = RepoCommit.fromRecords([record]).toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "1",
+      rev: T1,
     });
     await recovery(engine)(
       watch(),
@@ -1248,7 +1355,7 @@ describe("STAR recovery", () => {
     const commit = RepoCommit.fromRecords([record]).toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: "3",
+      rev: T3,
     });
     let corrupt = false;
     let requests = 0;
@@ -1256,23 +1363,22 @@ describe("STAR recovery", () => {
     const transport = {
       fetch: async (_input: unknown, init?: RequestInit) => {
         requests++;
-        const keyShare = parseWantMacHeader(
-          new Headers(init?.headers).get("Atproto-Space-Want-Mac") ?? undefined,
-          COMMIT_MAC_TYPE,
-        );
-        shares.add(keyShare);
-        const shared = await decapsulate(kem, keyShare);
+        const macReq = parseMacRequest(
+          new Headers(init?.headers).get("accept-signature") ?? undefined,
+          COMMIT_MAC_PROFILE,
+        )!;
+        shares.add(macReq.keyShare);
+        const sharedSecret = decapsulate(kem, macReq.keyShare);
         const chunks: Uint8Array[] = [];
-        for await (const chunk of serializeRepo(commit, [record]))
+        for await (const chunk of writeRepoStar(commit, [record]))
           chunks.push(chunk);
         const bytes = Buffer.concat(chunks);
+        const { headers } = createCommitMacHeaders(commit, {
+          ...macReq,
+          sharedSecret: corrupt ? new Uint8Array(32) : sharedSecret,
+        });
         return new Response(bytes, {
-          headers: {
-            "Atproto-Space-Mac": formatMacHeader(
-              COMMIT_MAC_TYPE,
-              corrupt ? new Uint8Array(32) : computeCommitMac(shared, commit),
-            ),
-          },
+          headers: { "content-type": "application/vnd.dasl.star", ...headers },
         });
       },
     } as unknown as SpaceCredentialTransport;
@@ -1287,11 +1393,11 @@ describe("STAR recovery", () => {
       }
     ).recoverRepo.bind(engine);
     await recover(watch(), WRITER, transport, async () => {});
-    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe("3");
+    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T3);
     corrupt = true;
     await expect(
       recover(watch(), WRITER, transport, async () => {}),
-    ).rejects.toThrow(/verification/);
+    ).rejects.toThrow(/MAC|signature|verification/i);
     const result = await queryIsolatedRecords(db, projection, {
       scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
       collection: COLLECTION,

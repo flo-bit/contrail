@@ -8,7 +8,8 @@ import {
 } from "../src/uri";
 
 describe("Space URIs", () => {
-  const space = "at://did:plc:alice/space/garden.atmo.circle/self";
+  const space = "at:space/did:plc:alice/garden.atmo.circle/self";
+  const legacySpace = "at://did:plc:alice/space/garden.atmo.circle/self";
 
   it("round trips an exact Space and record URI", () => {
     expect(
@@ -19,6 +20,7 @@ describe("Space URIs", () => {
       }),
     ).toBe(space);
     expect(parseSpaceUri(space)).toMatchObject({
+      uri: space,
       authorityDid: "did:plc:alice",
       type: "garden.atmo.circle",
       skey: "self",
@@ -29,7 +31,11 @@ describe("Space URIs", () => {
       collection: "garden.atmo.circle.note",
       rkey: "3mtest",
     });
+    expect(record).toBe(
+      `${space}/did:plc:bob/garden.atmo.circle.note/3mtest`,
+    );
     expect(parseSpaceRecordUri(record)).toMatchObject({
+      uri: record,
       spaceUri: space,
       writerDid: "did:plc:bob",
       collection: "garden.atmo.circle.note",
@@ -37,14 +43,27 @@ describe("Space URIs", () => {
     });
   });
 
+  it("rejects legacy alpha Space URIs strictly", () => {
+    expect(() => parseSpaceUri(legacySpace)).toThrow();
+    expect(() =>
+      parseSpaceRecordUri(
+        `${legacySpace}/did:plc:bob/garden.atmo.circle.note/3mtest`,
+      ),
+    ).toThrow();
+  });
+
   it("keeps recreated Space generations distinct", () => {
     expect(spaceProjectionKey(space, 1)).not.toBe(spaceProjectionKey(space, 2));
   });
 
-  it("rejects ordinary and overlong record paths", () => {
+  it("rejects ordinary, handle-based, space-ref-as-record, and overlong paths", () => {
     expect(() =>
       parseSpaceUri("at://did:plc:alice/garden.atmo.circle/self"),
     ).toThrow();
+    expect(() =>
+      parseSpaceUri("at:space/alice.bsky.social/garden.atmo.circle/self"),
+    ).toThrow();
+    expect(() => parseSpaceRecordUri(space)).toThrow();
     expect(() =>
       parseSpaceRecordUri(
         `${space}/did:plc:bob/garden.atmo.circle.note/a/extra`,

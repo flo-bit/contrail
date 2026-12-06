@@ -13,7 +13,7 @@ import { createSpacesWorker } from "../src/worker";
 const authority = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const audience = "did:web:rooms.example#spaces";
 const collection = "example.group.note";
-const space = `at://${authority}/space/example.group.board/self`;
+const space = `at:space/${authority}/example.group.board/self`;
 
 const projection = () =>
   resolveConfig({
@@ -57,6 +57,32 @@ describe("authority-decided Space types", () => {
     expect(isAuthorityDecidedPolicy(undefined)).toBe(false);
     // It is never a wire policy.
     expect(isSyncedSpacePolicy({ $type: "authority" })).toBe(false);
+    // Managed policies require a did#serviceId fragment.
+    expect(
+      isSyncedSpacePolicy({
+        $type: "com.atproto.managedspace.policy",
+        managingApp: "did:web:host.example",
+      }),
+    ).toBe(false);
+    expect(
+      isSyncedSpacePolicy({
+        $type: "com.atproto.managedspace.policy",
+        managingApp: "did:web:host.example#spaces",
+      }),
+    ).toBe(true);
+    // Memberspace allowedApps entries must be URIs.
+    expect(
+      isSyncedSpacePolicy({
+        $type: "com.atproto.memberspace.policy",
+        allowedApps: ["not-a-uri"],
+      }),
+    ).toBe(false);
+    expect(
+      isSyncedSpacePolicy({
+        $type: "com.atproto.memberspace.policy",
+        allowedApps: ["https://client.example/client-metadata.json"],
+      }),
+    ).toBe(true);
   });
 
   it("needs no authorizer and still rejects another service's managed policy", () => {

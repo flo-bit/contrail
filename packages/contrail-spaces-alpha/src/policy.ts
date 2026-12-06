@@ -1,3 +1,5 @@
+import { isValidUri } from "@atproto/syntax";
+
 /** Baseline wire policies. The PDS owns defaults, membership and enforcement. */
 export interface MemberspacePolicy {
   $type: "com.atproto.memberspace.policy";
@@ -20,7 +22,7 @@ export type SyncedSpacePolicy = MemberspacePolicy | ManagedspacePolicy;
  * access by itself, such as a group host that is its own managing app. It is
  * never sent to a PDS. The authority issuing a credential for a user's
  * delegation is the only access assertion: no published policy is read, and
- * this service is never asked `checkUserAccess`. Use it only for authorities
+ * this service is never asked `checkAccess`. Use it only for authorities
  * the application trusts to enforce their own access rules. */
 export interface AuthorityDecidedPolicy {
   $type: "authority";
@@ -54,7 +56,7 @@ export function isSyncedSpacePolicy(
   if (policy.$type === "com.atproto.managedspace.policy") {
     return (
       typeof policy.managingApp === "string" &&
-      /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+(?:#[A-Za-z0-9._~!$&'()*+,;=:@/?%-]+)?$/.test(
+      /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+#[A-Za-z0-9._~!$&'()*+,;=:@/?%-]+$/.test(
         policy.managingApp,
       )
     );
@@ -66,6 +68,8 @@ export function isSyncedSpacePolicy(
     boolean("publishMembers") &&
     (policy.allowedApps === undefined ||
       (Array.isArray(policy.allowedApps) &&
-        policy.allowedApps.every((app) => typeof app === "string")))
+        policy.allowedApps.every(
+          (app) => typeof app === "string" && isValidUri(app),
+        )))
   );
 }

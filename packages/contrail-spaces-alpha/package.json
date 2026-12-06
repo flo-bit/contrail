@@ -33,14 +33,14 @@
   },
   "dependencies": {
     "@atmo-dev/contrail": "workspace:*",
-    "@atproto/common-web": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/crypto": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/lex-data": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/lex-document": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/lex-json": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/lex-schema": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/space": "0.0.0-spaces-alpha-20261105160032",
-    "@atproto/syntax": "0.0.0-spaces-alpha-20261105160032"
+    "@atproto/common-web": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/crypto": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/lex-data": "0.1.11",
+    "@atproto/lex-document": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/lex-json": "0.1.11",
+    "@atproto/lex-schema": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/space": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/syntax": "0.0.0-spaces-alpha-20261124235736"
   },
   "devDependencies": {
     "@atcute/crypto": "2.4.4",
