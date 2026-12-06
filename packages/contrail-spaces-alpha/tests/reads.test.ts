@@ -162,7 +162,7 @@ async function fixture(
       },
     },
     protocol: {
-      async fetch(input, init) {
+      async fetch(input: RequestInfo | URL, init?: RequestInit) {
         const request = new Request(input, init);
         const url = new URL(request.url);
         requests.push(url);
