@@ -16,6 +16,7 @@ import {
 import {
   SpaceCredentialTransport,
   getPublishedSpacePolicy,
+  getSpaceBlob,
 } from "../../dist/index.js";
 import { createSpacesWorker } from "../../dist/worker.js";
 
@@ -55,6 +56,21 @@ const provider = createSpacesWorker({
     audience: "did:web:spaces.example#spaces",
   },
 });
+const picture = new TextEncoder().encode("not really a picture");
+/** CIDv1, raw codec, sha-256, base32: what a PDS gives an uploaded blob. */
+async function rawCid(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  let bits = "";
+  for (const byte of [0x01, 0x55, 0x12, 0x20, ...digest])
+    bits += byte.toString(2).padStart(8, "0");
+  let out = "b";
+  for (let index = 0; index < bits.length; index += 5)
+    out += "abcdefghijklmnopqrstuvwxyz234567"[
+      parseInt(bits.slice(index, index + 5).padEnd(5, "0"), 2)
+    ];
+  return out;
+}
+
 export default {
   async fetch(_request, env, ctx) {
     const kem = await P256Keypair.create({ exportable: true });
@@ -122,8 +138,31 @@ export default {
             { headers: recordHeaders },
           );
         }
+        if (new URL(request.url).pathname.endsWith("getBlob")) {
+          return new Response(
+            new URL(request.url).searchParams.get("repo") === "did:plc:alice"
+              ? picture
+              : new TextEncoder().encode("something else"),
+          );
+        }
         return Response.json({ signed: true });
       },
+    );
+    const cid = await rawCid(picture);
+    const blob = await getSpaceBlob(transport, "https://unused.example", {
+      space,
+      repo: "did:plc:alice",
+      cid,
+      maxBytes: 1024,
+    });
+    const tampered = await getSpaceBlob(transport, "https://unused.example", {
+      space,
+      repo: "did:plc:mallory",
+      cid,
+      maxBytes: 1024,
+    }).then(
+      () => false,
+      (error) => error.code === "InvalidResponse",
     );
     const signed = await transport.fetch(
       "https://unused.example/xrpc/local",
@@ -151,6 +190,7 @@ export default {
       policy: policy.publishPolicy === true,
       signature: (await signed.json()).signed,
       privateD1: listed.spaces.length === 0,
+      blob: blob?.byteLength === picture.byteLength && tampered,
     });
   },
 };

@@ -2,7 +2,9 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "contrail-private-status",
 	"compatibility_date": "2026-11-12",
-	"compatibility_flags": ["nodejs_compat"],
+	// fetch_redirect_error: the sign-in library refuses redirects on a private test network
+	// (`redirect: "error"`), which workerd only accepts with this flag.
+	"compatibility_flags": ["nodejs_compat", "fetch_redirect_error"],
 	"workers_dev": true,
 	"preview_urls": false,
 	"observability": { "enabled": true },
@@ -24,6 +26,8 @@
 			"migrations_dir": "migrations/oauth"
 		}
 	],
+	// Sign-in state between leaving for the account's server and coming back (ten minutes).
+	"kv_namespaces": [{ "binding": "OAUTH_STATES", "id": "00000000000000000000000000000000" }],
 	// Background sync and credential renewal. Runs only once deployed.
 	"triggers": { "crons": ["* * * * *"] }
 }

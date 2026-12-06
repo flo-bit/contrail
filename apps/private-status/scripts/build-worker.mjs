@@ -16,16 +16,13 @@ import app from './sveltekit.js';
 
 export default {
 	...app,
-	scheduled(_event, env, ctx) {
+	async scheduled(_event, env, ctx) {
 		const request = new Request('http://localhost/api/cron', {
 			method: 'POST',
 			headers: { 'x-cron-secret': env.CRON_SECRET || '', 'content-type': 'application/json' }
 		});
-		ctx.waitUntil(
-			app.fetch(request, env, ctx).then((response) => {
-				if (!response.ok) throw new Error('Cron failed: HTTP ' + response.status);
-			})
-		);
+		const response = await app.fetch(request, env, ctx);
+		if (!response.ok) throw new Error('Cron failed: HTTP ' + response.status);
 	}
 };
 `

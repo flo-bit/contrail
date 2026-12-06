@@ -25,6 +25,9 @@ const account = (name: Name) => ({
 const alice = account('ALICE');
 const bob = account('BOB');
 const carol = account('CAROL');
+/** The built Worker in workerd at an https address, with webhook notifications; or the dev
+ *  server in Node at a loopback address, without. */
+const workerd = process.env.STATUS_RUNTIME === 'workerd';
 const shots = required('STATUS_SCREENSHOTS');
 mkdirSync(shots, { recursive: true });
 const shot = (page: Page, name: string) =>
@@ -217,21 +220,49 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		expect(own.status, JSON.stringify(own.body)).toBe(200);
 		expect(own.body.value.status).toBe('🎧');
 
-		// The owner's page shows it once the index has synced.
-		await syncNow(owner);
+		// The index already has it: his write was read back into it.
+		await owner.reload();
 		await expect(statusOf(owner, bob.handle)).toHaveText('🎧');
 		await shot(owner, '03-owner-sees-member.png');
 
+		// ---- a status written by another program, which the app never saw ----
+		const elsewhere = await xrpc(guestPds, 'com.atproto.space.putRecord', {
+			body: {
+				space: circle,
+				repo: bob.did,
+				collection: STATUS,
+				rkey: 'self',
+				record: { $type: STATUS, status: '🚲', createdAt: new Date().toISOString() }
+			},
+			token: bobToken
+		});
+		expect(elsewhere.status, JSON.stringify(elsewhere.body)).toBe(200);
+		if (workerd) {
+			// His server tells the owner's, which tells the app: the open page shows it by itself.
+			await expect(statusOf(owner, bob.handle)).toHaveText('🚲', { timeout: 60_000 });
+			// The cron trigger reaches the app.
+			const cron = await fetch(required('STATUS_CRON_URL'));
+			expect(cron.status).toBe(200);
+		} else {
+			// Nothing can tell an app at a loopback address. The index has the old one until asked.
+			await owner.reload();
+			await expect(statusOf(owner, bob.handle)).toHaveText('🎧');
+			await syncNow(owner);
+			await expect(statusOf(owner, bob.handle)).toHaveText('🚲');
+		}
+
 		// ---- the timing line: the index against a live read of the same circle ----
 		await owner.reload();
-		await expect(statusOf(owner, bob.handle)).toHaveText('🎧');
+		await expect(statusOf(owner, bob.handle)).toHaveText('🚲');
 		// This load found a current grant, so nothing left the app's own database.
 		await expect(owner.getByLabel('Timing')).not.toContainText('after checking your access');
 		await owner.getByRole('button', { name: 'Compare with a live read' }).click();
 		await expect(owner.locator('[data-timing=live]')).toBeVisible();
 		const indexMs = await timing(owner, 'index');
 		const liveMs = await timing(owner, 'live');
-		console.log(`index read ${indexMs} ms; live read ${liveMs} ms (two local PDSes)`);
+		console.log(
+			`index read ${indexMs} ms; live read ${liveMs} ms (two local PDSes, ${workerd ? 'workerd' : 'Node'})`
+		);
 		expect(indexMs).toBeLessThan(liveMs);
 		await shot(owner, '04-timing.png');
 
@@ -254,7 +285,7 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 				params: { space: circle, repo: who.did, collection: STATUS, rkey: 'self' }
 			});
 			expect(anonymous.status).toBeGreaterThanOrEqual(400);
-			expect(JSON.stringify(anonymous.body)).not.toContain('🎧');
+			expect(JSON.stringify(anonymous.body)).not.toContain('🚲');
 			expect(JSON.stringify(anonymous.body)).not.toContain('☕');
 		}
 
@@ -309,7 +340,7 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		await owner.getByRole('button', { name: `Remove ${bob.handle}`, exact: true }).click();
 		await expect(row(owner, bob.handle)).toHaveCount(0);
 		// His status left the index with him.
-		await expect(owner.getByLabel('Members')).not.toContainText('🎧');
+		await expect(owner.getByLabel('Members')).not.toContainText('🚲');
 		expect((await member.goto(app + circlePath))?.status()).toBe(404);
 		await expect(member.getByLabel('Members')).toHaveCount(0);
 		await member.goto(app);

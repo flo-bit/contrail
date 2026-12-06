@@ -2,6 +2,8 @@
 // PDS's own consent screen.
 //
 //   node run.mjs [--https-port <port>] [--screenshots <dir>]   one disposable run of the tests
+//   node run.mjs --worker          the same against the built Worker in workerd, at an https
+//                                  address inside the network, with webhook notifications on
 //   node run.mjs --keep            the same, leaving the network and the app up afterwards
 //   node run.mjs --reuse <run>     the tests again on a kept run; add --remove to end it
 //   node run.mjs dev                                           a network that stays, and the app
@@ -150,6 +152,7 @@ async function disposable() {
 	const keep = process.argv.includes('--keep');
 	const reuse = argument('--reuse');
 	const remove = process.argv.includes('--remove');
+	const worker = process.argv.includes('--worker');
 	try {
 		docker();
 		const screenshots = resolve(argument('--screenshots') ?? 'test-results/screenshots');
@@ -168,10 +171,19 @@ async function disposable() {
 			// Short names keep the PDS host names within the proxy's limits.
 			definition.globe = `s${randomBytes(5).toString('hex')}`;
 			definition.lexicons.publish = resolve(app, 'lexicons');
+			const appPort = await freePort();
+			if (worker) {
+				// The network's proxy serves the Worker at https://status.app.<domain>, where the
+				// PDSes reach it too: for its sign-in client's metadata and for their callbacks.
+				const status = definition.apps.find((entry) => entry.name === 'status');
+				status.local = { port: appPort };
+				status.env.ORIGIN = 'https://status.app.${domain}';
+			}
 			run_ = {
 				globe: definition.globe,
 				httpsPort,
-				appPort: await freePort(),
+				appPort,
+				worker,
 				env: {
 					SG_FILE: resolve(directory, 'snowglobe.yml'),
 					// Snowglobe's certificate authority, account secrets and rendered files: this
@@ -201,13 +213,27 @@ async function disposable() {
 		// The app, with databases and secrets of this run only.
 		const log = resolve(directory, 'app.log');
 		const url = `http://127.0.0.1:${run_.appPort}/`;
+		const appUrl = run_.worker
+			? `https://status.app.${run_.globe}.local.snowglobe.at`
+			: `http://127.0.0.1:${run_.appPort}`;
+		if (run_.worker && !reuse)
+			await run('pnpm', ['--dir', app, 'run', 'build'], { extra: { STATUS_NETWORK: '' } });
 		const up = () =>
 			fetch(url).then(
 				(r) => r.ok,
 				() => false
 			);
 		if (!(await up())) {
-			server = spawn(...appCommand(run_.appPort), {
+			const command = run_.worker
+				? [
+						'pnpm',
+						[
+							...['exec', 'snowglobe', 'run', '--app', 'status', '--'],
+							...['node', resolve(root, 'worker.mjs'), directory, String(run_.appPort)]
+						]
+					]
+				: appCommand(run_.appPort);
+			server = spawn(...command, {
 				cwd: root,
 				env: {
 					...env,
@@ -222,6 +248,8 @@ async function disposable() {
 				detached: true
 			});
 			console.log(`App dev server PID ${server.pid} (log: ${log})`);
+			run_.serverPid = server.pid;
+			await writeFile(resolve(directory, 'run.json'), JSON.stringify(run_), { mode: 0o600 });
 			if (keep) server.unref();
 			for (let attempt = 0; ; attempt++) {
 				if (interrupted) throw new Error('Interrupted');
@@ -237,7 +265,11 @@ async function disposable() {
 				['exec', 'snowglobe', 'run', '--app', 'tests', '--', 'pnpm', 'exec', 'playwright', 'test'],
 				{
 					extra: {
-						STATUS_APP_URL: `http://127.0.0.1:${run_.appPort}`,
+						STATUS_APP_URL: appUrl,
+						STATUS_RUNTIME: run_.worker ? 'workerd' : 'node',
+						...(run_.worker
+							? { STATUS_CRON_URL: `http://127.0.0.1:${run_.appPort}/cdn-cgi/handler/scheduled` }
+							: {}),
 						STATUS_HTTPS_PORT: run_.httpsPort,
 						STATUS_TLS_CERT: resolve(
 							env.XDG_DATA_HOME,
@@ -268,9 +300,9 @@ async function disposable() {
 			}
 		else if (reuse)
 			try {
-				// A kept run's dev server, by the port only it listens on.
-				const pid = execFileSync('lsof', ['-ti', `tcp:${JSON.parse(await readFile(resolve(directory, 'run.json'), 'utf8')).appPort}`, '-sTCP:LISTEN'], { encoding: 'utf8' }).trim();
-				if (/^\d+$/.test(pid)) process.kill(Number(pid), 'SIGTERM');
+				// A kept run's app: the process group this script started for it, and nothing else.
+				const { serverPid } = JSON.parse(await readFile(resolve(directory, 'run.json'), 'utf8'));
+				if (Number.isInteger(serverPid)) process.kill(-serverPid, 'SIGTERM');
 			} catch {
 				// Not running.
 			}
