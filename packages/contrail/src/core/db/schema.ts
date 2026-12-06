@@ -32,6 +32,7 @@ import {
 } from "../moderation";
 import { getMetaValues, setMeta } from "./meta";
 import { populateVirtualFtsStatements } from "./projections";
+import { ensureRepoHostsTable, REPO_HOSTS_KEY } from "../exclusion";
 import { ensureRepositoryScopes, seedRepositoryBackfills, REPOSITORY_SCOPES_KEY } from "../repository-scope";
 
 export const CONTRAIL_SCHEMA_VERSION = 17;
@@ -204,6 +205,13 @@ function queryableIndexName(collection: string, field: string): string {
   return `idx_${sanitizeName(collection)}_${sanitizeName(field)}`;
 }
 
+/** `idx_<collection>_did_<field>`. A queryable field literally named
+ * `did_<field>` would claim the same name for its own index, which
+ * `validateConfig` refuses. */
+export function actorIndexName(collection: string, field: string): string {
+  return queryableIndexName(collection, `did_${field}`);
+}
+
 function equalityIndexNames(config: ContrailConfig): Set<string> {
   const resolved = getResolved(config);
   return new Set(Object.entries(config.collections).flatMap(([collection, colConfig]) =>
@@ -264,6 +272,13 @@ export function buildDynamicIndexes(
       indexes.push(
         `CREATE INDEX IF NOT EXISTS ${name} ON ${table}(${expression}${ordered ? ", time_us DESC, uri ASC" : ""})`,
       );
+      if (fieldConfig.actorIndex) {
+        // The column order is the keyset order of an ascending list, so that
+        // list needs no sort; `did` leads because the actor is an equality.
+        indexes.push(
+          `CREATE INDEX IF NOT EXISTS ${actorIndexName(collection, field)} ON ${table}(did, ${expression}, time_us DESC, uri ASC)`,
+        );
+      }
     }
 
     for (const relation of Object.values(colConfig.relations ?? {})) {
@@ -918,6 +933,7 @@ export async function initSchema(
     MODERATION_CTS_UNIT_KEY,
     REPOSITORY_SCOPES_KEY,
     MODERATION_SOURCES_KEY,
+    REPO_HOSTS_KEY,
   ]);
   const storedFingerprint = meta.get(SCHEMA_FINGERPRINT_KEY) ?? null;
   const storedFtsRaw = meta.get(FTS_FINGERPRINTS_KEY);
@@ -932,6 +948,7 @@ export async function initSchema(
   const applyRepositoryScopes = async () => {
     await ensureRepositoryScopes(db, config, meta.get(REPOSITORY_SCOPES_KEY));
     await seedRepositoryBackfills(db, config);
+    await ensureRepoHostsTable(db, config, meta.get(REPO_HOSTS_KEY), dialect.bigintType, (statement) => runIdempotentDdl(db, statement));
   };
   const stampDecoupledMarkers = async () => {
     if (storedFtsRaw !== expectedFtsJson) {

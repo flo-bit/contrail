@@ -34,6 +34,7 @@ export type {
   ConstellationConfig,
   ContrailConfig,
   CustomQueryHandler,
+  ExcludeReposConfig,
   Database,
   FeedConfig,
   FeedTargetConfig,

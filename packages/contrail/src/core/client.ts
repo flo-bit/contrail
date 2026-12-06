@@ -8,6 +8,7 @@ import { type Did } from "@atcute/lexicons";
 import { Client, simpleFetchHandler } from "@atcute/client";
 import type {} from "@atcute/atproto";
 import type { ContrailConfig, Database } from "./types";
+import { pdsExcluded, rememberRepositoryHost } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
 
 // Slingshot-first PDS resolution with fallback to DID document resolution
@@ -178,7 +179,61 @@ function pdsCacheSet(did: string, pds: string): void {
   pdsCache.set(did, { pds, at: Date.now() });
 }
 
+/** Whether `excludeRepos.pds` names this PDS. A repository there is never
+ *  fetched from or saved as an identity. */
+function excludedPds(config: ContrailConfig | undefined, pds: string): boolean {
+  return config ? pdsExcluded(config, pds) : false;
+}
+
+// Identities resolved by the `excludeRepos` lookup, taken once by the next
+// `getPDS` instead of a second network resolution (which still saves them).
+const primedIdentities = new Map<string, { identity: ResolvedIdentity; at: number }>();
+
+/** @internal Hand an identity resolved elsewhere (the `excludeRepos` lookup)
+ *  to the next `getPDS` for that DID, so it is not resolved a second time. */
+export function primeResolvedIdentity(did: string, identity: ResolvedIdentity): void {
+  primedIdentities.delete(did);
+  if (primedIdentities.size >= PDS_CACHE_MAX) {
+    const oldest = primedIdentities.keys().next().value;
+    if (oldest !== undefined) primedIdentities.delete(oldest);
+  }
+  primedIdentities.set(did, { identity, at: Date.now() });
+}
+
+/** @internal Resolve an identity, using one primed by the `excludeRepos`
+ *  lookup when there is one. */
+export async function resolveIdentityOnce(
+  identifier: string,
+  config?: ContrailConfig,
+  signal?: AbortSignal,
+): Promise<ResolvedIdentity | undefined> {
+  return takePrimedIdentity(identifier) ?? resolvePDS(identifier, config, signal);
+}
+
+function takePrimedIdentity(did: string): ResolvedIdentity | undefined {
+  const entry = primedIdentities.get(did);
+  if (!entry) return undefined;
+  primedIdentities.delete(did);
+  return Date.now() - entry.at <= PDS_CACHE_TTL ? entry.identity : undefined;
+}
+
+/** Resolve a repository's PDS (memory, `identities`, then the network).
+ *  Returns undefined for a repository on an `excludeRepos.pds` host, without
+ *  saving its identity. */
 export async function getPDS(
+  did: Did,
+  db?: Database,
+  config?: ContrailConfig,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const pds = await getPDSUnchecked(did, db, config, signal);
+  return pds && excludedPds(config, pds) ? undefined : pds;
+}
+
+/** @internal Like `getPDS`, but also returns a PDS that `excludeRepos.pds`
+ *  names, so the caller can retire the repository instead of failing it.
+ *  An excluded repository's identity is still never saved. */
+export async function getPDSUnchecked(
   did: Did,
   db?: Database,
   config?: ContrailConfig,
@@ -214,6 +269,7 @@ async function resolvePDSCached(
       .first<{ pds: string; handle: string | null }>();
     if (cached?.pds) {
       pdsCacheSet(did, cached.pds);
+      if (config) rememberRepositoryHost(config, did, cached.pds);
       // A row with both a PDS and a handle is a complete cache hit. A row with
       // a PDS but no handle is a *partial* resolution — slingshot can return a
       // PDS without a handle under load — so fall through to re-resolve and
@@ -225,10 +281,12 @@ async function resolvePDSCached(
     }
   }
 
-  const resolved = await resolvePDS(did, config, signal);
+  const resolved = takePrimedIdentity(did) ?? await resolvePDS(did, config, signal);
   if (!resolved?.pds) return knownPds;
 
   pdsCacheSet(did, resolved.pds);
+  if (config) rememberRepositoryHost(config, did, resolved.pds);
+  if (excludedPds(config, resolved.pds)) return resolved.pds;
 
   // Persist to DB for future runs. COALESCE keeps an existing handle when this
   // resolution didn't return one, and never nulls a good handle.
@@ -268,4 +326,5 @@ export async function getClient(
 export function __resetPdsCachesForTests(): void {
   pdsCache.clear();
   pdsInflight.clear();
+  primedIdentities.clear();
 }

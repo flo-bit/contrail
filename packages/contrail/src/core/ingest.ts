@@ -29,6 +29,12 @@ import {
   type IngestDiagnosticCounts,
 } from "./diagnostics";
 import {
+  excludesByPds,
+  findExcludedRepositories,
+  repositoryExcludedByDid,
+  type ExclusionLookupOptions,
+} from "./exclusion";
+import {
   validateCanonicalRecord,
   type RecordValidationFailure,
 } from "./validation";
@@ -159,6 +165,8 @@ export interface IngestRecordsOptions {
   aggregateDiagnostics?: IngestDiagnosticCounts;
   /** Collect bounded warning details instead of logging per-record lines. */
   warningSamples?: IngestWarningSamples;
+  /** Deadline, lookup budget and retry policy for `excludeRepos.pds` lookups. */
+  exclusionLookup?: ExclusionLookupOptions;
 }
 
 export interface IngestDropCounts {
@@ -169,6 +177,8 @@ export interface IngestDropCounts {
   cidEncoding: number;
   missingCid: number;
   recordFilter: number;
+  /** Author excluded by `excludeRepos`. */
+  excludedRepository: number;
   unknownActor: number;
   unknownSubject: number;
   /** Duplicate or stale mutations rejected by durable source ordering. */
@@ -211,7 +221,7 @@ export async function ingestRecords(
   config: ContrailConfig,
   options: IngestRecordsOptions = {},
 ): Promise<IngestRecordsResult> {
-  const accepted: IngestEvent[] = [];
+  let accepted: IngestEvent[] = [];
   const policyExcluded = new Set<IngestEvent>();
   const dropped: IngestDropCounts = {
     unknownCollection: 0,
@@ -221,6 +231,7 @@ export async function ingestRecords(
     cidEncoding: 0,
     missingCid: 0,
     recordFilter: 0,
+    excludedRepository: 0,
     unknownActor: 0,
     unknownSubject: 0,
     superseded: 0,
@@ -245,6 +256,11 @@ export async function ingestRecords(
     }
     if (!repositoryAllowed(config, event.collection, event.did)) {
       dropped.unknownActor++;
+      continue;
+    }
+    // Isolated projections own their admission; `excludeRepos` is not theirs.
+    if (!options.projection && repositoryExcludedByDid(config, event.did)) {
+      dropped.excludedRepository++;
       continue;
     }
     if (collectionAcquisition(config.collections[shortName]).mode === "repos" &&
@@ -365,6 +381,54 @@ export async function ingestRecords(
     ordinaryUris.add(event.uri);
   }
 
+  // The PDS rule runs last, so only authors with something to store cost a
+  // lookup. Records the filter already rejected without a row are left alone,
+  // and deletes and dependent records from actors this index does not know
+  // (network-wide profile or follow traffic) are decided from saved state only.
+  if (excludesByPds(config) && !options.projection) {
+    const authors = new Set<string>();
+    const lookup = new Set<string>();
+    for (const event of accepted) {
+      // Moderators are trusted by DID; a PDS rule never drops their actions.
+      if (quietExclusions.has(event) || event.collection === MODERATION_ACTION_NSID) continue;
+      authors.add(event.did);
+      if (lookup.has(event.did)) continue;
+      if (!knownDids || knownDids.has(event.did)) {
+        lookup.add(event.did);
+        continue;
+      }
+      // A source delete from an actor this index does not know removes
+      // nothing; it is decided from saved state, not looked up.
+      if (event.operation === "delete" && !policyExcluded.has(event)) continue;
+      const shortName = resolveCollectionKey(config, event.collection);
+      const collection = shortName ? config.collections[shortName] : undefined;
+      if (collection && collectionAcquisition(collection).mode !== "known") lookup.add(event.did);
+    }
+    // An author whose PDS cannot be resolved is admitted: live sources do not
+    // redeliver, so dropping on a lookup outage would lose records for good.
+    const { excluded, unresolved } = await findExcludedRepositories(db, config, authors, {
+      ...options.exclusionLookup,
+      lookup,
+    });
+    let undecided = 0;
+    for (const did of unresolved) if (lookup.has(did)) undecided++;
+    if (undecided > 0) {
+      emitIngestWarning(
+        logger,
+        options.warningSamples,
+        `[ingest] excludeRepos: admitted ${undecided} author(s) whose PDS could not be resolved`,
+      );
+    }
+    if (excluded.size > 0) {
+      accepted = accepted.filter((event) => {
+        if (!excluded.has(event.did) || event.collection === MODERATION_ACTION_NSID) return true;
+        ordinaryUris.delete(event.uri);
+        if (!policyExcluded.has(event)) dropped.excludedRepository++;
+        return false;
+      });
+    }
+  }
+
   const validationDropTotal =
     dropped.lexiconValidation +
     dropped.cidMismatch +
@@ -475,6 +539,7 @@ export async function ingestRecords(
       cid_encoding: attemptDropped.cidEncoding,
       missing_cid: attemptDropped.missingCid,
       record_filter: attemptDropped.recordFilter,
+      excluded_repository: attemptDropped.excludedRepository,
       unknown_actor: attemptDropped.unknownActor,
       unknown_subject: attemptDropped.unknownSubject,
       superseded: attemptDropped.superseded,

@@ -7,6 +7,7 @@ import type {
 import { recordsTableName, normalizeProfileConfig } from "../types";
 import { resolveIdentities } from "../identity";
 import { getPDS } from "../client";
+import { cachedRepositoryDecision } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
 import type { Did } from "@atcute/lexicons";
 import { batchedInQuery, formatRecord } from "./helpers";
@@ -199,8 +200,12 @@ export async function resolveProfiles(
   if (indexed.missingIdentities.length) {
     await resolveIdentities(db, indexed.missingIdentities, config);
   }
-  if (indexed.missingProfiles.length) {
-    await fetchMissingProfiles(db, config, indexed.missingProfiles);
+  // Never fetch (or remember a miss for) an excluded repository's profile.
+  const missingProfiles = indexed.missingProfiles.filter(
+    ({ did }) => cachedRepositoryDecision(config, did) !== "excluded",
+  );
+  if (missingProfiles.length) {
+    await fetchMissingProfiles(db, config, missingProfiles);
   }
 
   // Network enrichment may overlap moderation changes, deletions, or a newer
@@ -233,7 +238,10 @@ async function fetchMissingProfiles(
       };
       try {
         const pds = await getPDS(did as Did, db, config);
-        if (!pds) return miss();
+        if (!pds) {
+          // An excluded PDS leaves no negative-cache row either.
+          return cachedRepositoryDecision(config, did) === "excluded" ? null : miss();
+        }
 
         const url = new URL("/xrpc/com.atproto.repo.getRecord", pds);
         url.searchParams.set("repo", did);

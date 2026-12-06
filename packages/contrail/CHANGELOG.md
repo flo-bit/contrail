@@ -1,5 +1,40 @@
 # @atmo-dev/contrail
 
+## 0.39.0
+
+### Minor Changes
+
+- 061e384: Alluvium bootstrap downloads exports as zstd (`Accept: application/zstd`; 33 MB for `community.lexicon.calendar.event`, against 49 MB with the old gzip) and decodes them frame by frame with the runtime's built-in zstd: Node 22.15+ and Workers with `nodejs_compat`. Elsewhere it asks for uncompressed lines. Alluvium no longer serves gzip. New `zstd` option on `loadAlluviumExport` to supply a decoder or turn zstd off.
+
+## 0.38.0
+
+### Minor Changes
+
+- 604bac9: Add `actorIndex` to queryable fields: `queryable: { startsAt: { type: "range", actorIndex: true } }` also indexes `(did, field, time_us DESC, uri ASC)` as `idx_<collection>_did_<field>`. A list of one actor's records filtered or sorted by that field (`actor=…&startsAtMin=…&sort=startsAt`) then reads its page from the index instead of reading and sorting every record of the actor. Ascending lists need no sort; descending ones only order records that tie on the field. Measured on SQLite with 71,000 records under one account: 1,000,000 VM steps before, under 1,000 after.
+
+  Setting it on an existing database changes the schema fingerprint, so the next `init` builds the index (about a second per 170,000 records on local SQLite; on a large D1 database, create the index by hand first with the same name and columns, and `init` finds it there). Removing the option leaves the index in place. A queryable field named `did_<field>` cannot be combined with `actorIndex` on `<field>`: `validateConfig` throws.
+
+### Patch Changes
+
+- 88014ac: Read the `_contrail_meta` keys of a warm `init` with one primary-key lookup per key (scalar subqueries of a single row) instead of `key IN (…)`. The table also holds a row per cached profile miss, and with planner statistics from when it was small SQLite answered the IN list by scanning all of it: 600 rows read per `init` on a production D1 database, 5 million a day. No schema change.
+
+## 0.37.0
+
+### Minor Changes
+
+- 7a43e34: Add `excludeRepos` to keep named accounts (`dids`) or every account on a PDS (`pds`, e.g. Bridgy Fed) out of the index. No admission path stores anything for them: Jetstream, persistent consumer, PDS backfill, Alluvium bootstrap, `notify` and actor read-through. That includes records, tombstones, identities and backfill rows. Ingest drops are counted as `excluded_repository`. Each author's PDS is resolved once and saved in a new `repo_hosts` table, created only when `pds` is set (the schema fingerprint is unchanged). Live ingest admits an author whose PDS cannot be resolved; the Alluvium bootstrap waits out resolver failures instead. Changing the list affects new records only.
+
+## 0.36.0
+
+### Minor Changes
+
+- bc77425: Slim moderation, labels, Jetstream live ingest, Lexicon generation, and Alluvium bootstrap:
+
+  - **Moderation & labels:** Remove moderator `override` actions, `moderation_overrides`, `starts_at` delayed-expiry scheduling, `label_backfill_sources`, and `loadReportInboxes` from `@atmo-dev/contrail/moderation` (keeping report & action helpers). Simplify `reconcileModeratorActions` to a stateless bounded PDS diff/sync (up to 1,000 actions / 10 pages per moderator, warning loudly if truncated) and collapse `core/labels/` from 9 files to 3 (`index.ts`, `apply.ts`, `subscribe.ts`). If an existing database previously had active `moderation_overrides` rows, rebuild/backfill it so `moderation_hidden` reflects override removal.
+  - **Jetstream live ingest:** Remove the dead v1 `cursor_observations` table and per-commit `DELETE`, drop `getCursorObservations` / `save*CursorObservationStatements` / `cursorBoundaryDuplicatesDropped`, remove persistent-only feed sweep fields (`lastFeedSweepMs`, `lastFullFeedPassMs`, `feedDirty`) from `IngestState`, delete `core/runtime-telemetry.ts`, and share live-ingest session/account helpers between `jetstream.ts` and `persistent.ts`.
+  - **Lexicons & CLI (breaking CLI/API removals):** Remove `contrail lexicons all`, `contrail lexicons pull`, `contrail lexicons types`, `pullNsids`, `writeAtcuteConfig`, and the `contrail dev` auto-pull loop. Update scripts that ran `contrail lexicons all` to run `contrail lexicons generate` and `@atcute/lex-cli` (`lex-cli pull` / `lex-cli generate`) directly. `lex.config.js` is now user-managed (`--no-atcute-config` stays accepted as a no-op), `checkLexicons()` diffs in memory, `contrail dev` warns on missing source Lexicons, and `@atcute/lex-cli` + `@atcute/uint8array` are removed from runtime `dependencies`.
+  - **Alluvium & schema upgrades:** Remove the legacy pre-v0.32 `bootstrap_state` fallback and redundant legacy fingerprint hashes while preserving cheap upgrades from v0.24–v0.35 databases without rebuilding FTS, running Postgres `ALTER TABLE ... search_vector`, or reseeding `record_versions`. Existing databases refresh `moderation_effective_labels` cleanly; unused legacy tables (`cursor_observations`, `moderation_overrides`, `label_backfill_sources`) remain harmlessly on upgraded databases.
+
 ## 0.35.0
 
 ### Minor Changes

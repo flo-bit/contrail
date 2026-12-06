@@ -34,6 +34,8 @@ For non-Bluesky collections, load a pre-built snapshot from [Alluvium](https://b
 pnpx @atmo-dev/contrail dev --alluvium
 ```
 
+The export arrives as zstd frames, decoded one frame at a time with the runtime's built-in zstd (Node 22.15+, Workers with `nodejs_compat`), or uncompressed where there is none. Live ingestion then follows your configured Jetstream (the official one by default) from a few minutes before the snapshot's time; Alluvium itself has no live stream.
+
 Useful `dev` flags: `--temporary` (disposable DB), `--fresh` (wipe DB on start), `--no-backfill` (serve existing data only), `--port <n>`.
 
 Next: [Add the typed client](./02-client.md).

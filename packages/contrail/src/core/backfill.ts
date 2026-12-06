@@ -17,11 +17,17 @@ import { seedRepositoryBackfills } from "./repository-scope";
 import { getMeta, setMeta } from "./db/meta";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "./ingest";
 import {
+  cachedRepositoryDecision,
+  pdsExcluded,
+  repositoryExcludedByDid,
+  saveRepositoryHost,
+} from "./exclusion";
+import {
   ingestDiagnosticsStatement,
   type IngestDiagnosticCounts,
 } from "./diagnostics";
 import { rebuildDerivedProjections } from "./db/records";
-import { createPdsClient, getClient, getPDS } from "./client";
+import { createPdsClient, getPDSUnchecked } from "./client";
 import {
   finishBackfillRun,
   heartbeatBackfillRun,
@@ -249,6 +255,49 @@ export interface BackfillOptions {
   aggregateDiagnostics?: IngestDiagnosticCounts;
 }
 
+/** Retire all queued work for these repositories (they are excluded). */
+async function retireBackfills(db: Database, dids: Iterable<string>): Promise<void> {
+  const list = [...new Set(dids)];
+  const statements = [];
+  for (let index = 0; index < list.length; index += 100) {
+    const chunk = list.slice(index, index + 100);
+    statements.push(
+      db.prepare(`DELETE FROM backfills WHERE did IN (${chunk.map(() => "?").join(",")})`).bind(...chunk),
+    );
+  }
+  if (statements.length) await db.batch(statements);
+}
+
+/** Retire queued work for `excludeRepos.dids` in memory, before anything is
+ * resolved or fetched. Returns the retired DIDs. */
+async function retireExcludedByDid(
+  db: Database,
+  config: ContrailConfig,
+  dids: Iterable<string>,
+): Promise<Set<string>> {
+  const excluded = new Set<string>();
+  for (const did of dids) if (repositoryExcludedByDid(config, did)) excluded.add(did);
+  await retireBackfills(db, excluded);
+  return excluded;
+}
+
+/** Resolve a repository's PDS once for a backfill. A repository on an
+ * `excludeRepos.pds` host is retired (its decision saved), not fetched. */
+async function resolveBackfillPds(
+  db: Database,
+  config: ContrailConfig,
+  did: string,
+  signal: AbortSignal,
+): Promise<{ pds: string | undefined; excluded: boolean }> {
+  const pds = await getPDSUnchecked(did as Did, db, config, signal);
+  if (pds && pdsExcluded(config, pds)) {
+    await saveRepositoryHost(db, config, did, pds);
+    await retireBackfills(db, [did]);
+    return { pds: undefined, excluded: true };
+  }
+  return { pds, excluded: false };
+}
+
 interface BackfillUserAttempt {
   records: number;
   completed: boolean;
@@ -266,6 +315,11 @@ async function backfillUserAttempt(
   if (!repositoryAllowed(config, collection, did)) {
     // Retire stale/manual work rather than leaving it perpetually pending.
     await db.prepare("DELETE FROM backfills WHERE did = ? AND collection = ?").bind(did, collection).run();
+    return { records: 0, completed: true, failed: false };
+  }
+  // Excluded by DID, or by a PDS this process already resolved: no lookup.
+  if (!options?.client && cachedRepositoryDecision(config, did) === "excluded") {
+    await retireBackfills(db, [did]);
     return { records: 0, completed: true, failed: false };
   }
   if (Date.now() >= deadline) {
@@ -338,12 +392,15 @@ async function backfillUserAttempt(
   let client = options?.client;
   if (!client) {
     try {
-      client = await withRetry(
-        (signal) => getClient(did as Did, db, config, signal),
+      const resolved = await withRetry(
+        (signal) => resolveBackfillPds(db, config, did, signal),
         `getClient(${did})`,
         Math.min(retries, 1),
         timeout
       );
+      if (resolved.excluded) return { records: 0, completed: true, failed: false };
+      if (!resolved.pds) throw new Error(`PDS not found for ${did}`);
+      client = createPdsClient(resolved.pds);
     } catch (err) {
       await markFailed(
         db,
@@ -554,6 +611,7 @@ async function loadKnownBackfillDids(db: Database, config: ContrailConfig): Prom
     .prepare("SELECT DISTINCT did, collection FROM backfills")
     .all<{ did: string; collection: string }>();
   return new Set((rows.results ?? []).filter((row) => {
+    if (repositoryExcludedByDid(config, row.did)) return false;
     const key = resolveCollectionKey(config, row.collection);
     return !key || collectionAcquisition(config.collections[key]).mode !== "repos";
   }).map((row) => row.did));
@@ -623,7 +681,9 @@ async function backfillPendingWork(
       failed: boolean;
     };
     const byDid = new Map<string, CollectionWork[]>();
+    const excluded = await retireExcludedByDid(db, config, rows.map((row) => row.did));
     for (const row of rows) {
+      if (excluded.has(row.did)) continue;
       if (!repositoryAllowed(config, row.collection, row.did)) {
         await db.prepare("DELETE FROM backfills WHERE did = ? AND collection = ?").bind(row.did, row.collection).run();
         continue;
@@ -722,12 +782,16 @@ async function backfillPendingWork(
       resolutionConcurrency,
       async (did) => {
         try {
-          const pds = await withRetry(
-            (signal) => getPDS(did as Did, db, config, signal),
+          const { pds, excluded } = await withRetry(
+            (signal) => resolveBackfillPds(db, config, did, signal),
             `getPDS(${did})`,
             0,
             requestTimeout
           );
+          if (excluded) {
+            for (const work of byDid.get(did)!) work.completed = true;
+            return { did, pds: null, failed: false, excluded: true };
+          }
           if (!pds) throw new Error(`PDS not found for ${did}`);
           return { did, pds: pds.replace(/\/+$/, ""), failed: false };
         } catch (error) {
@@ -740,7 +804,10 @@ async function backfillPendingWork(
       },
       (result) => {
         if (result.pds) hostScheduler.add(result.pds, result.did);
-        else if (result.failed) {
+        else if ("excluded" in result) {
+          usersComplete++;
+          emitProgress();
+        } else if (result.failed) {
           usersFailed++;
           emitProgress();
         }
@@ -851,8 +918,10 @@ export async function retryPendingBackfills(
       ? await loadKnownBackfillDids(db, config)
       : undefined;
 
+    const retired = await retireExcludedByDid(db, config, (due.results ?? []).map(({ did }) => did));
     for (const { did } of due.results ?? []) {
       if (Date.now() >= deadline) break;
+      if (retired.has(did)) continue;
       attempted++;
       const pending = await db
         .prepare(
@@ -869,12 +938,19 @@ export async function retryPendingBackfills(
 
       let client: Client;
       try {
-        client = await withRetry(
-          (signal) => getClient(did as Did, db, config, signal),
+        const resolved = await withRetry(
+          (signal) => resolveBackfillPds(db, config, did, signal),
           `getClient(${did})`,
           0,
           Math.min(requestTimeoutMs, Math.max(1, deadline - Date.now()))
         );
+        if (resolved.excluded) {
+          completed++;
+          await heartbeatBackfillRun(db, runId);
+          continue;
+        }
+        if (!resolved.pds) throw new Error(`PDS not found for ${did}`);
+        client = createPdsClient(resolved.pds);
       } catch (error) {
         for (const collection of collections) {
           await markFailed(
@@ -1142,7 +1218,10 @@ export async function discoverDIDs(
     }
     if (!data || !relay) continue;
 
-    const dids = data.repos.map((r) => r.did).filter(isDid);
+    // Excluded repositories are never queued.
+    const dids = data.repos
+      .map((r) => r.did)
+      .filter((did) => isDid(did) && !repositoryExcludedByDid(config, did));
     await insertDiscoveredDIDs(db, dids, collection);
     discovered.push(...dids);
 

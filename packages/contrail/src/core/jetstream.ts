@@ -22,6 +22,8 @@ import {
   type IngestWarningSamples,
 } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
+import { repositoryExcludedByDid } from "./exclusion";
+import { ingestDiagnosticsStatement } from "./diagnostics";
 import { backfillFollowersFromConstellation } from "./constellation";
 import {
   maybeOptimize,
@@ -66,6 +68,12 @@ export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
   maxActorLookups: 20,
   maxSerializedBytes: 4 * 1024 * 1024,
 }) satisfies ScheduledIngestBudget;
+
+/** Most `excludeRepos.pds` identity lookups in one scheduled cycle. Each can
+ * cost two subrequests (Slingshot, then PLC), so this stays well under the
+ * Workers per-invocation subrequest limit. Authors over it are admitted
+ * undecided and looked up on a later cycle. */
+const MAX_EXCLUSION_LOOKUPS_PER_CYCLE = 100;
 
 /** Unconfirmed actors resolved by one lookup during a scheduled drain: one
  * query, since the lookup takes the whole batch as a single parameter. */
@@ -153,6 +161,8 @@ export interface ScheduledIngestCollectionStats {
   exactDuplicatesDropped: number;
   resumeOverlapDropped: number;
   sourceScopeFiltered: number;
+  /** Commits from `excludeRepos.dids`, dropped before buffering. */
+  excludedRepository: number;
   sourceInconsistencies: number;
   serializedCandidateBytes: number;
   startingCursor: number | null;
@@ -413,6 +423,7 @@ export async function ingestEvents(
     exactDuplicatesDropped: 0,
     resumeOverlapDropped: 0,
     sourceScopeFiltered: 0,
+    excludedRepository: 0,
     sourceInconsistencies: 0,
     serializedCandidateBytes: 0,
     startingCursor: cursor,
@@ -490,6 +501,10 @@ export async function ingestEvents(
 
       if (!repositoryAllowed(config, commit.collection, event.did)) {
         stats.sourceScopeFiltered++;
+        return;
+      }
+      if (repositoryExcludedByDid(config, event.did)) {
+        stats.excludedRepository++;
         return;
       }
       if (commit.collection === MODERATION_ACTION_NSID && !config.moderation?.moderators.includes(event.did)) {
@@ -607,7 +622,8 @@ export async function ingestEvents(
     !provisionalKnownDids!.has(event.did) &&
     !unknownActors.has(event.did) &&
     !isResumeOverlap(event) &&
-    repositoryAllowed(config, event.commit.collection, event.did);
+    repositoryAllowed(config, event.commit.collection, event.did) &&
+    !repositoryExcludedByDid(config, event.did);
   /** Resolve and handle the held window with one lookup. A window is only
    * opened while a lookup is left in the budget, so this always may run, also
    * after the drain deadline. Items after a reached threshold are left
@@ -719,6 +735,7 @@ function emptyDropCounts(): IngestDropCounts {
     cidEncoding: 0,
     missingCid: 0,
     recordFilter: 0,
+    excludedRepository: 0,
     unknownActor: 0,
     unknownSubject: 0,
     superseded: 0,
@@ -801,6 +818,18 @@ export async function runIngestCycle(
   const accepted: IngestEvent[] = [];
   const newlyKnownDids: string[] = [];
   const dropped = emptyDropCounts();
+  dropped.excludedRepository = stats.excludedRepository;
+  const exclusionLookup = {
+    budget: { remaining: MAX_EXCLUSION_LOOKUPS_PER_CYCLE },
+    deadline: wallStartedAt + budget.maxDrainMs + 15_000,
+  };
+  // Commits dropped before buffering are counted with the cursor they advance.
+  const earlyDiagnostics = () => {
+    const statement = stats.excludedRepository
+      ? ingestDiagnosticsStatement(db, { excluded_repository: stats.excludedRepository })
+      : null;
+    return statement ? [statement] : [];
+  };
   let databaseSubBatchesCommitted = 0;
   const warningSamples: IngestWarningSamples = {
     maxSamples: MAX_DIAGNOSTIC_SAMPLES,
@@ -813,11 +842,13 @@ export async function runIngestCycle(
     const result = await ingestRecords(db, batch, config, {
       knownActorCache: knownDids,
       warningSamples,
+      exclusionLookup,
       // Earlier batches may commit without moving the cursor. A crash replays
       // them safely; the final batch atomically commits the exact source cursor.
       trailingStatements:
         isFinalBatch && lastCursor !== null
           ? [
+              ...earlyDiagnostics(),
               ...accountUpdateStatements(db, accountUpdates, config),
               ...jetstreamCheckpointStatements(db, config, lastCursor),
             ]
@@ -869,6 +900,7 @@ export async function runIngestCycle(
     (stats.lastAccountedCursor !== null || cursor === null)
   ) {
     await db.batch([
+      ...earlyDiagnostics(),
       ...accountUpdateStatements(db, accountUpdates, config),
       ...jetstreamCheckpointStatements(db, config, lastCursor),
     ]);
@@ -967,6 +999,7 @@ export async function runIngestCycle(
     resume_overlap_dropped: stats.resumeOverlapDropped,
     source_scope_filtered: stats.sourceScopeFiltered,
     admission_policy_filtered: admissionFilteredCount(dropped),
+    excluded_repository: dropped.excludedRepository,
     candidates_superseded: dropped.superseded,
     source_inconsistencies: stats.sourceInconsistencies,
     serialized_candidate_bytes: stats.serializedCandidateBytes,

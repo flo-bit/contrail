@@ -20,6 +20,19 @@ export interface Statement {
 
 export interface QueryableField {
   type?: "range";
+  /** Also index this field within each author: `(did, field, time_us DESC, uri ASC)`.
+   *
+   * Set it on a field that lists of one actor's records are filtered or sorted
+   * by (`actor=…&startsAtMin=…&sort=startsAt`). Without it such a list reads
+   * every record of the actor and sorts them, which is fine for a person and
+   * slow for an account with tens of thousands of records. With it, an
+   * ascending list is read in index order and stops at the page; a descending
+   * one only orders records that tie on the field.
+   *
+   * Costs one more index entry per record. Turning it on for an existing
+   * database builds the index on the next `init`; removing it leaves the index
+   * in place (drop `idx_<collection>_did_<field>` by hand). */
+  actorIndex?: boolean;
 }
 
 export interface RelationConfig {
@@ -297,11 +310,44 @@ export interface AtprotoServiceAuthConfig {
   resolver?: import("@atcute/identity-resolver").DidDocumentResolver;
 }
 
+/** Repositories whose records are never stored, in any collection. */
+export interface ExcludeReposConfig {
+  /** Repositories excluded by DID. Checked in memory, so tens of thousands
+   *  of entries are fine. */
+  dids?: readonly string[];
+  /** Exclude every repository hosted on these PDSes, given as an origin
+   *  (`https://atproto.brid.gy`) or a bare host. Each author's PDS is resolved
+   *  once, with one network lookup, and cached in the `repo_hosts` table.
+   *  An author whose PDS cannot be resolved is admitted, not dropped, and
+   *  looked up again on a later record (after a five-minute backoff). */
+  pds?: readonly string[];
+}
+
+/** Host of a PDS given as an http(s) origin or a bare host. Throws when
+ *  invalid, including for a path, query, fragment or credentials. */
+export function pdsHost(pds: string): string {
+  const url = new URL(pds.includes("://") ? pds : `https://${pds}`);
+  if (
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    !url.host || url.username || url.password || url.search || url.hash ||
+    (url.pathname !== "" && url.pathname !== "/")
+  ) {
+    throw new TypeError(`Invalid PDS: ${pds}`);
+  }
+  return url.host;
+}
+
 export interface ContrailConfig {
   namespace: string;
   /** Collections to index, keyed by short name. Short names become endpoint URL segments
    *  (`<namespace>.<short>.listRecords`) and table suffixes (`records_<short>`). */
   collections: Record<string, CollectionConfig>;
+  /** Keep named repositories, or every repository on a PDS, out of the index.
+   *  Applied before anything is stored by live ingest, PDS backfill, the
+   *  Alluvium bootstrap and `notify`; a rejected record writes no row and is
+   *  counted as `excluded_repository` in the ingest diagnostics. It is an
+   *  admission rule only: changing it does not remove or backfill rows. */
+  excludeRepos?: ExcludeReposConfig;
   /** Optional shared runtime Lexicon and CID validation. When configured,
    * every create/update from every source passes through it before projection. */
   validation?: IngestValidationConfig;
@@ -447,6 +493,11 @@ export interface ResolvedContrailConfig extends ContrailConfig {
  * Resolve config: apply defaults, auto-add profile collections, compute queryable maps.
  */
 export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
+  // Before moderation setup, so the overlap is reported as the cause.
+  const excludedModerator = Array.isArray(config.excludeRepos?.dids)
+    ? config.moderation?.moderators?.find((did) => config.excludeRepos!.dids!.includes(did))
+    : undefined;
+  if (excludedModerator) throw new TypeError(`excludeRepos.dids cannot name a moderator: ${excludedModerator}`);
   if (
     config.orderedSource &&
     (!config.orderedSource.source.trim() || !config.orderedSource.epoch.trim())
@@ -513,6 +564,26 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
   const profiles = (config.profiles ?? DEFAULT_PROFILES).map(
     normalizeProfileConfig
   );
+  const exclude = config.excludeRepos;
+  if (exclude !== undefined) {
+    if (typeof exclude !== "object" || exclude === null || Array.isArray(exclude)) {
+      throw new TypeError("excludeRepos must be an object with dids and/or pds");
+    }
+    const { dids = [], pds = [] } = exclude;
+    if (!Array.isArray(dids) || !dids.every((did) => typeof did === "string" && isDid(did))) {
+      throw new TypeError("excludeRepos.dids must be a list of DIDs");
+    }
+    const validPds = (value: unknown) => {
+      try {
+        return typeof value === "string" && pdsHost(value) !== "";
+      } catch {
+        return false;
+      }
+    };
+    if (!Array.isArray(pds) || !pds.every(validPds)) {
+      throw new TypeError("excludeRepos.pds must be a list of PDS origins or hosts");
+    }
+  }
   const collections: Record<string, CollectionConfig> = {};
 
   // Normalize an omitted `collection` (NSID-keyed config) to the map key, then
@@ -601,6 +672,13 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
       throw new TypeError("Moderation action repository scope is managed by moderation.moderators, not repos");
     }
     collections[actionKey] = { collection: "tools.atmo.moderation.action", methods: [], discover: false };
+  }
+  if (config.excludeRepos?.dids?.length) {
+    const excluded = new Set(config.excludeRepos.dids);
+    for (const [short, collection] of Object.entries(collections)) {
+      const scoped = collection.repos?.find((did) => excluded.has(did));
+      if (scoped) throw new TypeError(`excludeRepos.dids cannot name a repository in ${short}.repos: ${scoped}`);
+    }
   }
   const scopedNsids = new Set(Object.values(collections).filter((c) => c.repos !== undefined).map((c) => c.collection));
   for (const nsid of scopedNsids) {
@@ -763,8 +841,21 @@ export function validateConfig(config: ContrailConfig): void {
       colConfig.collection === undefined || colConfig.collection === short;
     if (!nsidKeyed) validateShortName(short);
 
-    for (const field of Object.keys(colConfig.queryable ?? {})) {
+    const queryableFields = Object.keys(colConfig.queryable ?? {});
+    const indexKey = (field: string) => field.replace(/[^a-zA-Z0-9]/g, "_");
+    for (const field of queryableFields) {
       validateFieldName(field);
+      if (!colConfig.queryable![field]!.actorIndex) continue;
+      // Index names are derived from field names; `did_x` and the per-actor
+      // index of `x` would be one name for two different indexes.
+      const clash = queryableFields.find(
+        (other) => indexKey(other) === `did_${indexKey(field)}`,
+      );
+      if (clash) {
+        throw new Error(
+          `Queryable field "${field}" in "${short}" cannot use actorIndex while "${clash}" is queryable: both would name their index idx_${indexKey(short)}_did_${indexKey(field)}`,
+        );
+      }
     }
     for (const [, rel] of Object.entries(colConfig.relations ?? {})) {
       if (rel.field) validateFieldName(rel.field);
