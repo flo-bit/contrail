@@ -111,6 +111,10 @@ function refusal(cause: unknown): boolean {
 	return failure.status === 403 || failure.status === 404;
 }
 
+/** The index holds no current credential for the circle, because nobody renewed it. */
+const noCredential = (cause: unknown) =>
+	cause instanceof SpacesRuntimeError && cause.code === 'CredentialMissing';
+
 /** Asks the circle owner's server whether this person may read it, and if so starts or
  *  renews their grant on the index. The only step of a read that leaves this Worker. */
 export async function confirmAccess(session: AuthenticatedPdsSession, space: string) {
@@ -154,8 +158,9 @@ export async function inCircle<T>(
 	try {
 		return { result: await read(runtime), confirmed };
 	} catch (cause) {
-		if (confirmed || !refusal(cause)) throw cause;
-		// The grant lapsed between the check and the read, or syncing had paused.
+		if (confirmed || !(refusal(cause) || noCredential(cause))) throw cause;
+		// The grant lapsed between the check and the read, syncing had paused, or nobody had
+		// renewed the circle's credential: this person's own access starts it again.
 		await confirmAccess(session, space);
 		return { result: await read(index()), confirmed: true };
 	}

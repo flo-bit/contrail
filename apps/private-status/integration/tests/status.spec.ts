@@ -1,5 +1,6 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
 
 // The private status demo with real sign-in against two real PDSes on a disposable local
@@ -139,6 +140,38 @@ async function setStatus(page: Page, emoji: string) {
 async function syncNow(page: Page) {
 	await page.getByRole('button', { name: 'Sync now' }).click();
 	await expect(page.getByRole('button', { name: 'Sync now' })).toBeEnabled();
+}
+/** The app's private D1 database, as its local runtime keeps it on disk. The test reads it, and
+ *  moves one stored time into the past instead of waiting ten minutes for it. */
+function privateIndex() {
+	const folder = resolve(required('STATUS_STATE_DIR'), 'v3/d1/miniflare-D1DatabaseObject');
+	for (const name of readdirSync(folder).filter((file) => file.endsWith('.sqlite'))) {
+		const db = new DatabaseSync(resolve(folder, name));
+		const found = db
+			.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'spaces_watches'`)
+			.get();
+		if (found) return db;
+		db.close();
+	}
+	throw new Error('The private index database was not found.');
+}
+const watchOf = (space: string) => {
+	const db = privateIndex();
+	try {
+		return db
+			.prepare('SELECT status, generation FROM spaces_watches WHERE space_uri = ?')
+			.get(space) as { status: string; generation: number } | undefined;
+	} finally {
+		db.close();
+	}
+};
+/** What the cron trigger does once a minute when deployed. */
+async function runCron() {
+	const response = await fetch(required('STATUS_CRON_ROUTE'), {
+		method: 'POST',
+		headers: { 'x-cron-secret': required('STATUS_CRON_SECRET') }
+	});
+	expect(response.status).toBe(200);
 }
 const timing = async (page: Page, which: 'index' | 'live') =>
 	Number(await page.locator(`[data-timing=${which}]`).innerText());
@@ -375,6 +408,53 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		// The people on the old list are not on the new one, in the app or at the server.
 		await expect(row(owner, bob.handle)).toHaveCount(0);
 		expect((await member.goto(app + circlePath))?.status()).toBe(404);
+
+		// ---- a quiet circle: nobody can renew its credential, and it is kept ----
+		await owner.getByLabel('Add someone').fill(bob.handle);
+		await owner.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect(row(owner, bob.handle)).toContainText('no status yet');
+		expect((await member.goto(app + circlePath))?.status()).toBe(200);
+		await setStatus(member, '🌴');
+		const quietSince = Date.now();
+		const generation = watchOf(circle)?.generation;
+		expect(watchOf(circle)?.status).toBe('active');
+		// Both sign out: the app holds no session that could mint a new credential.
+		for (const page of [owner, member]) {
+			await page.goto(app);
+			await page.getByRole('button', { name: 'Sign out' }).click();
+			await expect(page.getByLabel('Your handle', { exact: true })).toBeVisible();
+		}
+		// The credential runs out (moved on rather than waited for: ten minutes from these PDSes),
+		// and the circle is due a background pass.
+		{
+			const db = privateIndex();
+			try {
+				db.prepare('UPDATE spaces_credentials SET expires_at = ? WHERE space_uri = ?').run(
+					Date.now() - 1_000,
+					circle
+				);
+				db.prepare('UPDATE spaces_watches SET next_reconcile_at = 0 WHERE space_uri = ?').run(
+					circle
+				);
+			} finally {
+				db.close();
+			}
+		}
+		await runCron();
+		// Nobody renewed it: idle, not refused. Its data and generation are kept.
+		expect(watchOf(circle)).toEqual({ status: 'idle', generation });
+		// His grant runs out too.
+		await member.waitForTimeout(Math.max(0, quietSince + LEASE_MS + 2_000 - Date.now()));
+		// Back later, he still finds the circle in his list, from the index alone...
+		const { page: back } = await signIn(browser, bob, contexts);
+		await expect(back.getByRole('link', { name: /flat/ })).toBeVisible();
+		// ...and opening it asks the owner's server with his own access, which starts it again.
+		await back.getByRole('link', { name: /flat/ }).click();
+		await back.waitForURL((url) => url.pathname === circlePath);
+		await expect(statusOf(back, bob.handle)).toHaveText('🌴');
+		await expect(back.getByLabel('Timing')).toContainText('after checking your access');
+		expect(watchOf(circle)).toEqual({ status: 'active', generation });
+		await shot(back, '06-quiet-circle-back.png');
 
 		expect([...refused], 'origins outside the local network that a page asked for').toEqual([]);
 	} finally {

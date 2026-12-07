@@ -30,7 +30,7 @@ const vars = {
 		use: 'sig'
 	}),
 	SPACES_CREDENTIAL_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
-	CRON_SECRET: randomBytes(24).toString('base64url')
+	CRON_SECRET: process.env.CRON_SECRET || randomBytes(24).toString('base64url')
 };
 const file = resolve(directory, 'worker.env');
 writeFileSync(

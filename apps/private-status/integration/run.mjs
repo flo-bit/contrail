@@ -223,6 +223,7 @@ async function disposable() {
 
 		// The app, with databases and secrets of this run only.
 		const log = resolve(directory, 'app.log');
+		run_.cronSecret ??= randomBytes(24).toString('base64url');
 		const url = `http://127.0.0.1:${run_.appPort}/`;
 		const appUrl = run_.worker
 			? `https://status.app.${run_.globe}.local.snowglobe.at`
@@ -252,6 +253,8 @@ async function disposable() {
 					STATUS_STATE_DIR: resolve(directory, 'd1'),
 					// Short, so the test can watch a grant lapse.
 					STATUS_LEASE_SECONDS: '20',
+					// The test runs the cron trigger's work itself, in both runtimes.
+					CRON_SECRET: run_.cronSecret,
 					COOKIE_SECRET: randomBytes(32).toString('base64url'),
 					SPACES_CREDENTIAL_ENCRYPTION_KEY: randomBytes(32).toString('base64')
 				},
@@ -281,6 +284,10 @@ async function disposable() {
 						...(run_.worker
 							? { STATUS_CRON_URL: `http://127.0.0.1:${run_.appPort}/cdn-cgi/handler/scheduled` }
 							: {}),
+						STATUS_CRON_ROUTE: `http://127.0.0.1:${run_.appPort}/api/cron`,
+						STATUS_CRON_SECRET: run_.cronSecret,
+						// The app's local D1 files, to move its clock on: see the test.
+						STATUS_STATE_DIR: resolve(directory, 'd1'),
 						STATUS_HTTPS_PORT: run_.httpsPort,
 						STATUS_TLS_CERT: resolve(
 							env.XDG_DATA_HOME,
