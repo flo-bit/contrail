@@ -72,7 +72,7 @@ spaceTypes: {
 },
 ```
 
-The hook gets `{ space, spaceType, authorityDid, host, published }`; `host` is the origin requests go to (after `protocol.hostFor`). Every reconciliation reads the policy again and decides again; a different kind is `PolicyChanged`, which pauses the Space. The decision is never switched silently. Without a hook no Space can be treated as authority-decided.
+The hook gets `{ space, spaceType, authorityDid, host, published }`; `host` is the origin requests go to (after `protocol.hostFor`). Every reconciliation reads the policy again and decides again; a different kind is `PolicyChanged`, which pauses the Space. The decision is never switched silently, and a `PolicyChanged` Space stays paused, with its data, until its owner deletes and recreates it (then `authorizeSpace({ rediscover: true })` decides afresh). Without a hook no Space can be treated as authority-decided.
 
 For an authority-decided Space no published policy is checked against configuration and this service is never asked `checkAccess`: the authority issuing a credential for the person's own delegation is the only access assertion, and each read still needs that person's own lease. Accept only hosts the application trusts to enforce their own rules. Member lists (`listSpaceMembers`, `includeInvited`) are for memberspaces only, decided per Space.
 
@@ -88,15 +88,18 @@ A person who is not a Space's owner gets the same `Forbidden` error for a Space 
 
 ### What a failure means
 
-Errors the runtime throws are `SpacesRuntimeError` with a stable `code`, `status` and `outcome`:
+Every error a runtime method throws is a `SpacesRuntimeError` with a stable `code`, `status` and `outcome` (constructor options such as an unknown Space type throw `TypeError` from `createSpacesWorker` itself):
 
 | `outcome` | When | What happens | What the app shows |
 | --- | --- | --- | --- |
-| `refused` | A membership or access code in an XRPC error from the Space's host (`SpaceNotFound`, `AccountNotAuthorized`, `NotAuthorized`, `AppNotAuthorized`, `CredentialRevoked`), a policy that does not verify or match (`PolicyNotPublished`, `PolicyMismatch`, `PolicyVerificationFailed`, `PolicyChanged`), and `Forbidden` from local checks | The person's grant goes; from the authority during sync the Space pauses | Not theirs to read: the same as a missing Space |
-| `reauthorize` | Token, scope and consent codes (`InvalidDelegationToken`, `AuthRequired`, `ScopeMissing`, `InvalidToken`, `ExpiredToken`, …), a host not accepting our credential (`CredentialExpired`, `InvalidCredential`, `BadSpaceSignature`), and `CredentialMissing` (no current credential here) | Nothing is revoked or paused | Ask them to sign in again or grant more, then `authorizeSpace` |
-| `unavailable` | Everything else: a bare 401/403 without a known XRPC error, an HTML error page, 5xx, timeouts, network errors | Nothing is revoked or paused; sync backs off | Try again later |
+| `refused` | A membership or access code in an XRPC error from the Space's host (`SpaceNotFound`, `AccountNotAuthorized`, `NotAuthorized`, `AppNotAuthorized`, `CredentialRevoked`), a policy that does not verify or match (`PolicyNotPublished`, `PolicyMismatch`, `PolicyVerificationFailed`, `PolicyChanged`), and `Forbidden` from local checks | The person's grant goes; a policy refusal or `SpaceNotFound` from the authority during sync pauses the Space | Not theirs to read: the same as a missing Space |
+| `reauthorize` | Token, scope and consent codes (`InvalidDelegationToken`, `AuthRequired`, `ScopeMissing`, `InvalidToken`, `ExpiredToken`, …), a host not accepting our credential (`CredentialExpired`, `InvalidCredential`, `BadSpaceSignature`), `CredentialMissing` (no current credential here), and, for the owner only, `SpaceUnavailable` (not synced here yet) | Nothing is revoked or paused | Ask them to sign in again or grant more, then `authorizeSpace` |
+| `unavailable` | A bare 401/403 without a known XRPC error, an HTML error page, 5xx, and `Unavailable` (timeouts, network errors, an unresolvable DID, storage) | Nothing is revoked or paused; sync backs off | Try again later |
+| `request` | An answer about the request, not about access: `InvalidRequest` (bad input), `UnsupportedSpace`, `RecordNotFound`, `BlobNotFound`, `BlobTooLarge`, `RediscoveryRequired` / `RediscoveryNotAllowed` (409: the Space was deleted here; pass `rediscover: true` if its owner recreated it), `SubscriptionsDisabled`, and other 4xx answers | Nothing | Read `code` |
 
-`code` is the host's own XRPC code where there is one (`UpstreamFailure` otherwise), and `message` can be the host's: log `code` and `outcome`, never the message. A writer's host is believed about its own repo only: a Space-level claim from it (`SpaceDeleted`, `CredentialRevoked`, `CredentialExpired`, a refusal) is confirmed with the authority first.
+`code` is the host's own XRPC code where there is one (`UpstreamFailure` otherwise), and `message` can be the host's: log `code` and `outcome`, never the message. `Unavailable` keeps the original error on `cause`, which can name hosts: do not log it either.
+
+A `CredentialRevoked` for the Space's sync credential says that the person whose delegation bought it lost access, not that the Space is gone: their grant goes, the credential is dropped, and the Space goes **idle** until someone else's `authorizeSpace` or a renewal buys a new one. Other members keep reading in the meantime. A writer's host is believed about its own repo only: a Space-level claim from it (`SpaceDeleted`, `CredentialRevoked`, `CredentialExpired`, a refusal) is confirmed with the authority first.
 
 ### Reading for one person
 
@@ -120,7 +123,7 @@ await runtime.getSpaceRecord({ space, collection, uri });
 await runtime.getSpaceBlob({ space, uri, cid });
 ```
 
-For a public group's name and picture. It works only when the authority issues a credential without a delegation token (which a PDS or group host does only for a Space that does not gate on the account) **and** the verified published policy says `publicRead: true`. Managed Spaces are never read this way. The grant lasts `accessLeaseMs`, never past the credential, and is not renewed in the background: call `authorizeSpace({ space })` again when `getAccess({ space }).read` is false. When the Space stops being public, the next pass or anonymous authorization ends it. Every refusal on this path is the same `Forbidden`, whether the Space is missing, private, managed or not synced here, and changes nothing: no grant goes and nothing pauses. A public grant does not let a person in; each person still needs their own.
+For a public group's name and picture. It works only when the authority issues a credential without a delegation token (which a PDS or group host does only for a Space that does not gate on the account) **and** the verified published policy says `publicRead: true`. Managed Spaces are never read this way. The grant lasts `accessLeaseMs`, never past the credential, and is not renewed in the background: call `authorizeSpace({ space })` again when `getAccess({ space }).read` is false. When the Space stops being public, the next pass or anonymous authorization ends it. Every refusal on this path is the same `Forbidden`, whether the Space is missing, private, managed or not synced here, and changes nothing: no grant goes and nothing pauses. An outage is `unavailable`, not a refusal. A public grant does not let a person in; each person still needs their own. Anyone a public page serves can make this service start syncing a public Space this way, so rate-limit the route that calls it.
 
 **How fast a removed member loses access.** A grant lasts `accessLeaseMs` (default 15 minutes) from the moment the authority accepted the person's delegation, and never past the expiry of the credential that exchange returned. The reference PDS issues credentials for 10 minutes (the protocol allows up to an hour), so against it the effective default is **10 minutes**; set `accessLeaseMs` lower for a tighter bound. Until it lapses the projection is served to them without asking anyone, which is what makes reads fast. So:
 
@@ -251,7 +254,8 @@ A writer's host is authoritative for that writer's repo and nothing else.
 
 | Signal | From | Effect |
 | --- | --- | --- |
-| `SpaceDeleted`, `CredentialRevoked`, access refusal | the authority's host | Purge, drop the credential, or pause |
+| `SpaceDeleted`, access refusal | the authority's host | Purge, or pause |
+| `CredentialRevoked` | the authority's host | Drop that credential and its person's grant; the Space goes idle |
 | `CredentialExpired` and other token codes | the authority's host | The credential is dropped and the Space goes idle until a new one |
 | any of the above | another writer's host | Checked with the authority (`listWriters`) first. If it does not agree, only that writer is marked failed |
 | bare 401/403, HTML pages, 5xx | any host | An outage: back off, keep data and grants |

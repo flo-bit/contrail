@@ -368,7 +368,11 @@ describe("Space reauthorization failures", () => {
     const ctx = { waitUntil() {} } as unknown as ExecutionContext;
     await expect(
       worker.integrated(env, ctx).listSpaces({ userDid: owner }),
-    ).rejects.toThrow("transient D1 outage");
+    ).rejects.toMatchObject({
+      name: "SpacesRuntimeError",
+      outcome: "unavailable",
+      cause: expect.objectContaining({ message: "transient D1 outage" }),
+    });
     await expect(
       worker.integrated(env, ctx).listSpaces({ userDid: owner }),
     ).resolves.toEqual({ spaces: [], truncated: false });

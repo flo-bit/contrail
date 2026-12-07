@@ -275,7 +275,7 @@ describe("Spaces storage boundaries", () => {
         replace ? "replacement" : null,
       );
       expect((await getSpaceWatch(db, space))?.status).toBe(
-        replace ? "active" : "paused",
+        replace ? "active" : "idle",
       );
       expect(
         await hasAccessLease(db, {

@@ -377,7 +377,7 @@ describe("writer hosts are not the Space authority", () => {
     expect(await notes()).toEqual([]);
   });
 
-  it("drops the credential once the authority confirms revocation", async () => {
+  it("drops the credential and goes idle once the authority confirms revocation", async () => {
     const { db, engine, serve, connect } = await setup();
     await connect();
     const bob = { rev: T1, notes: ["from bob"] };
@@ -390,7 +390,9 @@ describe("writer hosts are not the Space authority", () => {
     await expect(engine.syncRepo(SPACE, BOB)).rejects.toMatchObject({
       code: "CredentialRevoked",
     });
-    expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
+    // The credential was bought with one person's delegation: losing it is not
+    // a refusal of the Space, which waits for someone else's.
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("idle");
     expect(
       await loadCredential(db, { ...WATCH, encryptionKey: KEY }),
     ).toBeNull();
@@ -454,11 +456,13 @@ describe("writer hosts are not the Space authority", () => {
   it("does not keep taking a cron slot for a paused Space it cannot retry", async () => {
     const { db, engine, serve, connect } = await setup();
     await connect();
-    serve({ [ALICE]: xrpcError("CredentialRevoked", 401) });
+    serve({ [ALICE]: xrpcError("SpaceNotFound") });
     await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
-      code: "CredentialRevoked",
+      code: "SpaceNotFound",
     });
     expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
+    // Its credential runs out; no renewCredential is configured.
+    await db.prepare(`UPDATE spaces_credentials SET expires_at = ?`).bind(Date.now() - 1).run();
     await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
     expect(await engine.reconcileDue()).toBe(1);
     expect((await getSpaceWatch(db, SPACE))!.nextReconcileAt).toBeGreaterThan(

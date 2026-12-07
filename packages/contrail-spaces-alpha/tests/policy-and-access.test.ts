@@ -106,10 +106,13 @@ interface Authority {
   policy: Record<string, unknown> | null;
   /** Issue a credential without a delegation. */
   anonymous?: boolean;
-  /** Answer for authorizeSpaceSync instead of a credential. */
+  /** Answer for every request about the Space instead. */
   refuse?: () => Response;
   /** Runs while the authority is deciding, before it answers. */
   deciding?: () => Promise<void>;
+  /** The connection to the host fails: for authorizeSpaceSync, or for the
+   * published policy read. */
+  outage?: "authorize" | "policy";
 }
 
 async function fixture(
@@ -163,6 +166,7 @@ async function fixture(
             body.split("/")[1],
           );
           requests.push({ url, delegation: issued.body.delegationToken });
+          if (authority?.outage === "authorize") throw new TypeError("fetch failed: reset");
           if (!authority) return Response.json({ error: "SpaceNotFound" }, { status: 400 });
           await authority.deciding?.();
           if (authority.refuse) return authority.refuse();
@@ -171,7 +175,12 @@ async function fixture(
           return issued.response;
         }
         requests.push({ url });
+        // A refusal answers every request made for the Space.
+        const refusal = authorities[space]?.refuse;
+        if (refusal) return refusal();
         if (isPolicyRead(url)) {
+          if (authorities[space]?.outage === "policy")
+            throw new DOMException("timed out", "TimeoutError");
           const policy = authorities[space]?.policy;
           if (!policy)
             return Response.json({ error: "RecordNotFound" }, { status: 400 });
@@ -781,5 +790,213 @@ describe("a Space nobody renewed", () => {
     await expect(
       runtime.listSpaceRecords({ userDid: reader, space: eventSpace, collection }),
     ).rejects.toMatchObject({ code: "Forbidden" });
+  });
+});
+
+describe("every runtime error says what to do", () => {
+  it("reports a connection failure as unavailable, with no upstream message", async () => {
+    const { runtime } = await fixture(
+      { [type]: eventsAndGroups() },
+      {
+        [eventSpace]: { policy: MEMBERSPACE, outage: "authorize" },
+        [groupSpace]: {
+          policy: { ...GROUP_POLICY, publicRead: true },
+          anonymous: true,
+          outage: "authorize",
+        },
+      },
+    );
+    for (const input of [
+      { userDid: reader, space: eventSpace, delegation: delegationFor(reader, eventSpace) },
+      { space: groupSpace },
+    ]) {
+      const error = await runtime.authorizeSpace(input).catch((cause: unknown) => cause);
+      expect(error).toMatchObject({
+        name: "SpacesRuntimeError",
+        code: "Unavailable",
+        status: 503,
+        outcome: "unavailable",
+      });
+      expect((error as Error).message).not.toContain("reset");
+    }
+  });
+
+  it("reports a policy read that times out on a public Space as an outage, not as closed", async () => {
+    const { db, runtime } = await fixture(
+      { [type]: eventsAndGroups() },
+      {
+        [groupSpace]: {
+          policy: { ...GROUP_POLICY, publicRead: true },
+          anonymous: true,
+          outage: "policy",
+        },
+      },
+    );
+    await expect(runtime.authorizeSpace({ space: groupSpace })).rejects.toMatchObject({
+      code: "Unavailable",
+      outcome: "unavailable",
+    });
+    expect(await getSpaceWatch(db, groupSpace)).toBeNull();
+  });
+
+  it("gives answers about the request their own outcome", async () => {
+    const { runtime, db } = await fixture(
+      { [type]: memberspaceOnly },
+      { [eventSpace]: { policy: MEMBERSPACE } },
+    );
+    await runtime.authorizeSpace({
+      userDid: reader,
+      space: eventSpace,
+      delegation: delegationFor(reader, eventSpace),
+      wait: true,
+    });
+    const outcomes = async (work: () => Promise<unknown>) =>
+      work().then(
+        () => null,
+        (error: { name: string; code: string; outcome: string }) => [
+          error.name,
+          error.code,
+          error.outcome,
+        ],
+      );
+    expect(
+      await outcomes(() =>
+        runtime.getSpaceRecord({
+          userDid: reader,
+          space: eventSpace,
+          collection,
+          uri: `${eventSpace}/${host}/${collection}/missing`,
+        }),
+      ),
+    ).toEqual(["SpacesRuntimeError", "RecordNotFound", "request"]);
+    expect(
+      await outcomes(() =>
+        runtime.authorizeSpace({
+          userDid: reader,
+          space: `at:space/${host}/other.type.name/x`,
+          delegation: delegationFor(reader, `at:space/${host}/other.type.name/x`),
+        }),
+      ),
+    ).toEqual(["SpacesRuntimeError", "UnsupportedSpace", "request"]);
+    expect(
+      await outcomes(() => runtime.listSpaces({ userDid: reader, limit: 0 })),
+    ).toEqual(["SpacesRuntimeError", "InvalidRequest", "request"]);
+    expect(
+      await outcomes(() => runtime.getAccess({ userDid: reader, space: "not a uri" })),
+    ).toEqual(["SpacesRuntimeError", "InvalidRequest", "request"]);
+    // A deleted Space that someone recreated: not a refusal, rediscover it.
+    await db
+      .prepare(`UPDATE spaces_watches SET status = 'hidden', generation = 2`)
+      .run();
+    expect(
+      await outcomes(() =>
+        runtime.authorizeSpace({
+          userDid: reader,
+          space: eventSpace,
+          delegation: delegationFor(reader, eventSpace),
+        }),
+      ),
+    ).toEqual(["SpacesRuntimeError", "RediscoveryRequired", "request"]);
+  });
+});
+
+describe("member lists before a Space is connected", () => {
+  it("lets the owner read a new memberspace's list with atmo's configuration", async () => {
+    const { runtime, db } = await fixture(
+      { [type]: eventsAndGroups() },
+      { [eventSpace]: { policy: MEMBERSPACE } },
+    );
+    expect(await getSpaceWatch(db, eventSpace)).toBeNull();
+    const ownerSession = {
+      did: host,
+      handle: async () =>
+        Response.json({ members: [{ did: reader, read: true, write: true }] }),
+    };
+    await expect(
+      runtime.listSpaceMembers({ session: ownerSession as never, space: eventSpace, maxAgeMs: 0 }),
+    ).resolves.toMatchObject({ members: [{ did: reader, read: true }] });
+  });
+
+  it("still refuses a type that takes no memberspaces", async () => {
+    const { runtime } = await fixture(
+      {
+        [type]: {
+          collections: [collection],
+          authority: () => true,
+        },
+      },
+      {},
+    );
+    await expect(
+      runtime.listSpaceMembers({
+        session: { did: group, handle: async () => Response.json({ members: [] }) } as never,
+        space: groupSpace,
+      }),
+    ).rejects.toMatchObject({ code: "InvalidRequest", outcome: "request" });
+  });
+});
+
+describe("a group member losing access", () => {
+  it("makes the calendar idle, not paused, and the next member resumes it", async () => {
+    const other = "did:plc:cccccccccccccccccccccccc";
+    const authorities: Record<string, Authority> = {
+      [groupSpace]: { policy: GROUP_POLICY },
+    };
+    const { db, runtime } = await fixture({ [type]: eventsAndGroups() }, authorities);
+    for (const userDid of [other, reader])
+      await runtime.authorizeSpace({
+        userDid,
+        space: groupSpace,
+        delegation: delegationFor(userDid, groupSpace),
+        wait: true,
+      });
+    // The host revokes the sync credential bought with the reader's delegation.
+    authorities[groupSpace].refuse = () =>
+      Response.json({ error: "CredentialRevoked" }, { status: 401 });
+    const revoked = await runtime
+      .syncSpace({ userDid: other, space: groupSpace, wait: true })
+      .catch((error: unknown) => error);
+    expect(revoked).toMatchObject({ code: "CredentialRevoked" });
+    expect(await getSpaceWatch(db, groupSpace)).toMatchObject({ status: "idle" });
+    // The reader's grant went with the credential; the other member's stays.
+    expect((await runtime.getAccess({ userDid: reader, space: groupSpace })).read).toBe(false);
+    expect((await runtime.getAccess({ userDid: other, space: groupSpace })).read).toBe(true);
+    expect((await runtime.listSpaces({ userDid: other })).spaces).toMatchObject([
+      { uri: groupSpace, read: true, status: "idle" },
+    ]);
+    // The other member's next authorization buys a new credential and resumes it.
+    authorities[groupSpace].refuse = undefined;
+    await runtime.authorizeSpace({
+      userDid: other,
+      space: groupSpace,
+      delegation: delegationFor(other, groupSpace),
+      wait: true,
+    });
+    expect(await getSpaceWatch(db, groupSpace)).toMatchObject({ status: "active" });
+  });
+
+  it("still pauses on a refusal of the Space itself, and still purges on deletion", async () => {
+    const authorities: Record<string, Authority> = {
+      [eventSpace]: { policy: MEMBERSPACE },
+      [`${eventSpace}2`]: { policy: MEMBERSPACE },
+    };
+    const { db, runtime } = await fixture({ [type]: memberspaceOnly }, authorities);
+    for (const space of [eventSpace, `${eventSpace}2`])
+      await runtime.authorizeSpace({
+        userDid: reader,
+        space,
+        delegation: delegationFor(reader, space),
+        wait: true,
+      });
+    authorities[eventSpace].refuse = () =>
+      Response.json({ error: "SpaceNotFound" }, { status: 400 });
+    authorities[`${eventSpace}2`].refuse = () =>
+      Response.json({ error: "SpaceDeleted" }, { status: 400 });
+    await expect(
+      runtime.syncSpace({ userDid: host, space: eventSpace, wait: true }),
+    ).rejects.toMatchObject({ code: "SpaceNotFound", outcome: "refused" });
+    expect(await getSpaceWatch(db, eventSpace)).toMatchObject({ status: "paused" });
+    await runtime.syncSpace({ userDid: host, space: `${eventSpace}2`, wait: true });
+    expect(await getSpaceWatch(db, `${eventSpace}2`)).toMatchObject({ status: "hidden" });
   });
 });

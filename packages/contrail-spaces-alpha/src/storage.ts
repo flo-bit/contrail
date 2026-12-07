@@ -625,7 +625,11 @@ export async function loadCredential(
 }
 
 /** Invalidate only the credential that failed, not a concurrent replacement.
- * Pausing fences in-flight projection writes without purging verified content. */
+ * The credential was bought with one person's delegation, and its revocation
+ * says that person lost access, not that the Space is gone: their grant is
+ * dropped and an active Space goes idle until someone else's authorization
+ * or a renewal buys a new one. Leaving `active` fences in-flight projection
+ * writes without purging verified content. */
 export async function invalidateRevokedCredential(
   db: Database,
   input: { spaceUri: string; generation: number; encryptedValue: string },
@@ -639,7 +643,8 @@ export async function invalidateRevokedCredential(
   await db.batch([
     db
       .prepare(
-        `UPDATE spaces_watches SET status = 'paused',
+        `UPDATE spaces_watches SET
+       status = CASE WHEN status = 'active' THEN 'idle' ELSE status END,
        last_error = 'Space credential revoked; reauthorization required', updated_at = ?
        WHERE space_uri = ? AND generation = ? AND ${matches}`,
       )

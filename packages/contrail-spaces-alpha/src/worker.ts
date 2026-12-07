@@ -516,28 +516,59 @@ async function boundedJsonBody<T>(
   }
 }
 
-/** Thrown by the integrated runtime; `code`, `status` and `outcome` are
- * stable. A person who is not the Space's owner gets `Forbidden` both for a
- * Space they may not read and for one that is not here.
- *
- * `outcome` says what to do: `refused` (not theirs to read: show nothing),
- * `reauthorize` (sign in again or grant more; nothing was revoked) or
- * `unavailable` (a host could not be reached or answered with an error page:
- * try later; nothing was revoked or paused). A host's own code is kept in
- * `code`, and its message in `message`: do not log the message. */
+/** What an app should do with a `SpacesRuntimeError`: `refused` (not theirs
+ * to read: show nothing), `reauthorize` (sign in again or grant more, or
+ * authorize the Space again; nothing was revoked), `unavailable` (a host or
+ * this service could not answer: try later; nothing was revoked or paused),
+ * or `request` (an answer about this request, not about access: read `code`,
+ * for example `RecordNotFound`, `RediscoveryRequired` or `InvalidRequest`). */
+export type SpacesErrorOutcome = SpaceFailureOutcome | "request";
+
+/** Every error the integrated runtime throws; `code`, `status` and `outcome`
+ * are stable. A person who is not the Space's owner gets `Forbidden` both for
+ * a Space they may not read and for one that is not here. A host's own code
+ * is kept in `code`, and its message in `message`: do not log the message. */
 export class SpacesRuntimeError extends Error {
-  readonly outcome: SpaceFailureOutcome;
+  readonly outcome: SpacesErrorOutcome;
   constructor(
     readonly code: string,
     readonly status: number,
     message = code,
-    outcome?: SpaceFailureOutcome,
+    outcome?: SpacesErrorOutcome,
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     this.name = "SpacesRuntimeError";
     this.outcome =
       outcome ??
-      (status >= 500 ? "unavailable" : status === 401 ? "reauthorize" : "refused");
+      (status >= 500
+        ? "unavailable"
+        : status === 401
+          ? "reauthorize"
+          : status === 403
+            ? "refused"
+            : "request");
+  }
+}
+
+/** A caller's input the runtime cannot take. */
+function invalidRequest(message: string): SpacesRuntimeError {
+  return new SpacesRuntimeError("InvalidRequest", 400, message, "request");
+}
+
+function spaceRef(value: unknown): ReturnType<typeof parseSpaceUri> {
+  try {
+    return parseSpaceUri(value);
+  } catch {
+    throw invalidRequest("invalid Space URI");
+  }
+}
+
+function spaceRecordRef(value: unknown): ReturnType<typeof parseSpaceRecordUri> {
+  try {
+    return parseSpaceRecordUri(value);
+  } catch {
+    throw invalidRequest("invalid Space record URI");
   }
 }
 
@@ -552,7 +583,18 @@ function runtimeFailure(error: unknown): unknown {
       "reauthorize",
     );
   }
-  if (!(error instanceof SpaceProtocolError)) return error;
+  if (error instanceof SpacesRuntimeError) return error;
+  if (!(error instanceof SpaceProtocolError)) {
+    // A connection that failed or timed out, an unresolvable DID, storage.
+    // Its own message can name hosts or Spaces; it stays on `cause` only.
+    return new SpacesRuntimeError(
+      "Unavailable",
+      503,
+      "Service unavailable",
+      "unavailable",
+      { cause: error },
+    );
+  }
   const outcome = error.outcome;
   // Only a well-formed code is passed on: a host chooses it.
   const code = /^[A-Za-z]{1,64}$/.test(error.code)
@@ -1055,8 +1097,8 @@ export function createSpacesWorker<
       method: string,
     ) => {
       if (userDid !== undefined && !validDid(userDid))
-        throw new TypeError("invalid user DID");
-      const parsed = parseSpaceUri(space);
+        throw invalidRequest("invalid user DID");
+      const parsed = spaceRef(space);
       const watch = await getSpaceWatch(db, parsed.uri);
       // An idle Space was not refused: nobody renewed its credential. Its
       // verified data stays readable to people with a live grant.
@@ -1067,10 +1109,13 @@ export function createSpacesWorker<
         if (userDid !== parsed.authorityDid) {
           throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
         }
+        // Only the owner is told: their Space is not synced here (or was
+        // refused); `authorizeSpace` connects it.
         throw new SpacesRuntimeError(
           "SpaceUnavailable",
           404,
           "Space unavailable",
+          "reauthorize",
         );
       }
       if (
@@ -1081,7 +1126,7 @@ export function createSpacesWorker<
     };
     const assertCollectionForSpace = (watch: SpaceWatch, collection: string) => {
       if (!options.spaceTypes[watch.spaceType]?.collections.includes(collection)) {
-        throw new TypeError(
+        throw invalidRequest(
           `collection ${collection} is not allowed for Space type ${watch.spaceType}`,
         );
       }
@@ -1094,15 +1139,16 @@ export function createSpacesWorker<
         ]),
       );
 
-    return {
+    const methods: IntegratedSpacesRuntime = {
       async authorizeSpace(input) {
         await ready();
-        const parsed = parseSpaceUri(input.space);
+        const parsed = spaceRef(input.space);
         if (!options.spaceTypes[parsed.type]) {
           throw new SpacesRuntimeError(
             "UnsupportedSpace",
             400,
             "Unsupported Space",
+            "request",
           );
         }
         const anonymous =
@@ -1112,10 +1158,10 @@ export function createSpacesWorker<
         const notPublic = () =>
           new SpacesRuntimeError("Forbidden", 403, "Space access denied");
         if (anonymous) {
-          if (input.rediscover) throw new TypeError("rediscovery needs a person");
+          if (input.rediscover) throw invalidRequest("rediscovery needs a person");
         } else {
-          if (!validDid(input.userDid)) throw new TypeError("invalid user DID");
-          if (!input.delegation) throw new TypeError("delegation is required");
+          if (!validDid(input.userDid)) throw invalidRequest("invalid user DID");
+          if (!input.delegation) throw invalidRequest("delegation is required");
           const failure = delegationFailure(input.delegation, {
             userDid: input.userDid,
             spaceUri: parsed.uri,
@@ -1260,13 +1306,15 @@ export function createSpacesWorker<
         try {
           decision = await engine.validateWatch(provisionalWatch, transport);
         } catch (error) {
-          if (anonymous) {
-            if (
-              !(error instanceof SpaceProtocolError) ||
-              error.outcome !== "unavailable"
-            )
-              throw notPublic();
-          }
+          // An outage reading the policy is reported as one: the authority
+          // already issued an anonymous credential, so this tells nothing
+          // about a Space that is not public.
+          if (
+            anonymous &&
+            error instanceof SpaceProtocolError &&
+            error.outcome !== "unavailable"
+          )
+            throw notPublic();
           throw runtimeFailure(error);
         }
         if (anonymous) {
@@ -1386,7 +1434,7 @@ export function createSpacesWorker<
           method,
         );
         if (input.repo !== undefined && !validDid(input.repo)) {
-          throw new TypeError("invalid repo DID");
+          throw invalidRequest("invalid repo DID");
         }
         const preferredRepo = validDid(input.repo) ? input.repo : undefined;
         if (input.wait) {
@@ -1408,9 +1456,9 @@ export function createSpacesWorker<
 
       async getAccess(input) {
         await ready();
-        const parsed = parseSpaceUri(input.space);
+        const parsed = spaceRef(input.space);
         if (input.userDid !== undefined && !validDid(input.userDid))
-          throw new TypeError("invalid user DID");
+          throw invalidRequest("invalid user DID");
         const watch = await getSpaceWatch(db, parsed.uri);
         if (!watch || (watch.status !== "active" && watch.status !== "idle"))
           return { read: false };
@@ -1443,16 +1491,16 @@ export function createSpacesWorker<
 
       async confirmSpaceDeleted(input) {
         await ready();
-        const parsed = parseSpaceUri(input.space);
+        const parsed = spaceRef(input.space);
         return { deleted: await engine.confirmSpaceDeletion(parsed.uri) };
       },
 
       async revokeAccess(input) {
         await ready();
-        if (!validDid(input.userDid)) throw new TypeError("invalid user DID");
+        if (!validDid(input.userDid)) throw invalidRequest("invalid user DID");
         await revokeAccessLeases(db, {
           userDid: input.userDid,
-          spaceUri: parseSpaceUri(input.space).uri,
+          spaceUri: spaceRef(input.space).uri,
         });
       },
 
@@ -1480,26 +1528,27 @@ export function createSpacesWorker<
 
       async listSpaceMembers(input) {
         await ready();
-        const parsed = parseSpaceUri(input.space);
+        const parsed = spaceRef(input.space);
         const type = options.spaceTypes[parsed.type];
         if (!type) {
           throw new SpacesRuntimeError(
             "UnsupportedSpace",
             400,
             "Unsupported Space",
+            "request",
           );
         }
         const watch = await getSpaceWatch(db, parsed.uri);
-        const onlyMemberspace =
-          !type.authority &&
-          spaceTypePolicies(type).every(
-            (policy) => policy.$type === "com.atproto.memberspace.policy",
-          );
+        // Not connected yet: allowed if the type takes memberspaces. The
+        // owner's own session asks, and the PDS refuses other kinds itself.
+        const mayBeMemberspace = spaceTypePolicies(type).some(
+          (policy) => policy.$type === "com.atproto.memberspace.policy",
+        );
         const policy =
           watch?.policy ??
-          (onlyMemberspace ? "com.atproto.memberspace.policy" : null);
+          (mayBeMemberspace ? "com.atproto.memberspace.policy" : null);
         if (policy !== "com.atproto.memberspace.policy") {
-          throw new TypeError("Only a memberspace has a member list");
+          throw invalidRequest("Only a memberspace has a member list");
         }
         // The PDS answers listMembers for the owner alone; so does this.
         if (input.session.did !== parsed.authorityDid) {
@@ -1566,14 +1615,14 @@ export function createSpacesWorker<
 
       async getSpaceBlob(input) {
         await ready();
-        const record = parseSpaceRecordUri(input.uri);
+        const record = spaceRecordRef(input.uri);
         const { parsed, watch } = await activeWatch(
           input.userDid,
           input.space,
           `${namespace}.getSpaceBlob`,
         );
         if (record.spaceUri !== parsed.uri)
-          throw new TypeError("record is not in this Space");
+          throw invalidRequest("record is not in this Space");
         assertCollectionForSpace(watch, record.collection);
         const maxBytes = input.maxBytes ?? MAX_BLOB_BYTES;
         if (
@@ -1581,7 +1630,7 @@ export function createSpacesWorker<
           maxBytes < 1 ||
           maxBytes > MAX_BLOB_BYTES
         ) {
-          throw new TypeError("invalid maxBytes");
+          throw invalidRequest("invalid maxBytes");
         }
         const found = await queryIsolatedRecords(db, projection, {
           scope: {
@@ -1639,10 +1688,10 @@ export function createSpacesWorker<
           limit > 200 ||
           (input.cursor?.length ?? 0) > 2_048
         ) {
-          throw new TypeError("invalid list options");
+          throw invalidRequest("invalid list options");
         }
         if (input.spaceType !== undefined && !options.spaceTypes[input.spaceType])
-          throw new TypeError("unknown Space type");
+          throw invalidRequest("unknown Space type");
         const watches = new Map<string, SpaceWatch>();
         const lapsed = new Set<string>();
         const now = Date.now();
@@ -1716,7 +1765,7 @@ export function createSpacesWorker<
             )
               continue;
             try {
-              parseSpaceUri(spaceUri);
+              spaceRef(spaceUri);
             } catch {
               continue;
             }
@@ -1804,7 +1853,7 @@ export function createSpacesWorker<
         const entry = Object.entries(projection.collections).find(
           ([, candidate]) => candidate.collection === input.collection,
         );
-        if (!entry) throw new TypeError("unknown collection");
+        if (!entry) throw invalidRequest("unknown collection");
         const [short] = entry;
         const method = collectionMethod(
           namespace,
@@ -1819,7 +1868,7 @@ export function createSpacesWorker<
         assertCollectionForSpace(watch, input.collection);
         const limit = input.limit ?? 50;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-          throw new TypeError("invalid limit");
+          throw invalidRequest("invalid limit");
         }
         const result = await queryIsolatedRecords(db, projection, {
           scope: {
@@ -1855,7 +1904,7 @@ export function createSpacesWorker<
         const entry = Object.entries(projection.collections).find(
           ([, candidate]) => candidate.collection === input.collection,
         );
-        if (!entry) throw new TypeError("unknown collection");
+        if (!entry) throw invalidRequest("unknown collection");
         const [short] = entry;
         const method = collectionMethod(
           namespace,
@@ -1889,6 +1938,18 @@ export function createSpacesWorker<
         };
       },
     };
+    // Every error leaves as a SpacesRuntimeError with an outcome.
+    return Object.fromEntries(
+      Object.entries(methods).map(([name, method]) => [
+        name,
+        (...args: unknown[]) =>
+          (method as (...args: unknown[]) => Promise<unknown>)
+            .apply(methods, args)
+            .catch((error: unknown) => {
+              throw runtimeFailure(error);
+            }),
+      ]),
+    ) as unknown as IntegratedSpacesRuntime;
   };
 
   const handle = async (

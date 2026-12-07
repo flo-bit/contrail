@@ -856,7 +856,6 @@ export class SpacesSyncEngine {
       // idle or paused Space syncs again.
       await updateWatch(this.db, watch.spaceUri, {
         status: "active",
-        ...(watch.policy === null ? { policy: decision.policy } : {}),
         publicRead: decision.publicRead,
         ...(decision.publicRead ? {} : { publicUntil: null }),
         expectedGeneration: watch.generation,

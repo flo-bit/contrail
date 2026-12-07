@@ -944,7 +944,7 @@ describe("Space policy and authorization checks", () => {
       // (one more request) before the credential is dropped.
       const requests = mode === "reconcile" ? 1 : 2;
       expect(fetchImpl).toHaveBeenCalledTimes(requests);
-      expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
+      expect((await getSpaceWatch(db, SPACE))?.status).toBe("idle");
       expect(
         await loadCredential(db, {
           spaceUri: SPACE,
