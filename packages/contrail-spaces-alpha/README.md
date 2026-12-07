@@ -51,19 +51,52 @@ const { space } = await createSpace(ownerSession, {
 
 Both public-access flags default to false. The runtime checks the authority's `com.atproto.space.policy/self` record with a fresh HPKE KEM exchange, RFC 9421 record MAC (`Accept-Signature` / `Atproto-Space-Record`), exact URI, and CID verification. It never calls owner-only `getSpace` with a Space credential. Unpublished or mismatched policies fail closed; publishing the member list is not required.
 
-An explicit PDS access denial (`AccountNotAuthorized`, `SpaceNotFound`, `NotAuthorized`, etc.) during `authorizeSpaceSync` invalidates that viewer's previous exact-Space read lease. Other viewers, other Spaces/generations, and newer concurrent grants remain intact. Transient network/server failures do not revoke read leases; ambiguous authorization loss never purges verified records.
+A refusal from the authority (see [Failures](#what-a-failure-means)) during `authorizeSpaceSync` invalidates that viewer's previous exact-Space read lease and their lapsed ones. Other viewers, other Spaces, and newer concurrent grants remain intact. Token problems and outages revoke nothing; ambiguous authorization loss never purges verified records.
 
-For managed Spaces, configure `policy: { $type: 'com.atproto.managedspace.policy', managingApp: service.audience }` (`managingApp` must include `#serviceId`) and supply `authorization.authorize` for **both** reads and writes. The owner must also enable `publishPolicy`. The callback is `com.atproto.managedspace.checkAccess` (exact service-auth `lxm`, optional `repo` and `clientId`, returning `{ read, write }`). The runtime calls `authorization.authorize` twice per `checkAccess` request (once for `action: 'read'` and once for `action: 'write'`); `SpaceAuthorizationInput.userDid` is optional and is `undefined` when the authority checks unauthenticated public-read access (writes with no `repo` always evaluate to `false`).
+### The policy is decided per Space
 
-For Spaces whose authority's own host decides access, such as groups on a group host that is its own managing app (`org.atgrp.*`), configure `policy: { $type: 'authority' }`. No published policy is read and this service is never asked `checkAccess`: the authority issuing a credential for the user's delegation is the only access assertion, and each read still needs that user's own lease. Use it only for authorities the application trusts to enforce their own rules.
+A Space type lists the baseline policies its Spaces may publish (`policy`, one or an array). Each Space is decided when it is first connected, from its authority's verified `com.atproto.space.policy/self`, and the decision (`memberspace`, `managedspace` or `authority`) is stored with it:
+
+- A published memberspace or managedspace is checked against the type's `policy` as above. A published personalspace, or a baseline policy that does not match, is `PolicyMismatch`.
+- Anything else is refused, unless the type has an `authority` hook that accepts it. The hook is asked only for a Space that publishes a verified policy that is not a baseline one, never when nothing is published:
+
+```ts
+spaceTypes: {
+  'community.lexicon.calendar.collection': {
+    collections: [EVENT, RSVP],
+    policy: { $type: 'com.atproto.memberspace.policy' },    // private events
+    // A group's calendar of the same type: its group host decides.
+    authority: ({ host, published }) =>
+      host === GROUP_HOST && published?.$type === 'org.atgrp.policy',
+  },
+},
+```
+
+The hook gets `{ space, spaceType, authorityDid, host, published }`; `host` is the origin requests go to (after `protocol.hostFor`). Every reconciliation reads the policy again and decides again; a different kind is `PolicyChanged`, which pauses the Space. The decision is never switched silently. Without a hook no Space can be treated as authority-decided.
+
+For an authority-decided Space no published policy is checked against configuration and this service is never asked `checkAccess`: the authority issuing a credential for the person's own delegation is the only access assertion, and each read still needs that person's own lease. Accept only hosts the application trusts to enforce their own rules. Member lists (`listSpaceMembers`, `includeInvited`) are for memberspaces only, decided per Space.
+
+For managed Spaces, include `{ $type: 'com.atproto.managedspace.policy', managingApp: service.audience }` (`managingApp` must include `#serviceId`) and supply `authorization.authorize` for **both** reads and writes. The owner must also enable `publishPolicy`. The callback is `com.atproto.managedspace.checkAccess` (exact service-auth `lxm`, optional `repo` and `clientId`, returning `{ read, write }`). The runtime calls `authorization.authorize` twice per `checkAccess` request (once for `action: 'read'` and once for `action: 'write'`); `SpaceAuthorizationInput.userDid` is optional and is `undefined` when the authority checks unauthenticated public-read access (writes with no `repo` always evaluate to `false`).
 
 `protocol.hostFor(did, resolved)` decides where an account's requests go. It is called for **every** DID the package resolves, without being told why: Space authorities, each writer's PDS, and the public profile read in `namePeople`. **Return `resolved` for any DID you do not pin**; return another origin to pin an account to the host it was approved at (so a DID document changed since cannot move its reads), or `null` to refuse without a request (`HostNotAllowed`). Returning `null` for ordinary accounts breaks every Space they host or write in. A refusal pauses nothing and revokes nothing.
 
-What a chosen host is trusted with: it receives each person's delegation token for that authority's Spaces, and for `{ $type: 'authority' }` Space types its answer alone grants the read lease. It cannot forge records or a published policy, because the keys that verify them come from the DID document, not from the host.
+What a chosen host is trusted with: it receives each person's delegation token for that authority's Spaces, and for authority-decided Spaces its answer alone grants the read lease. It cannot forge records or a published policy, because the keys that verify them come from the DID document, not from the host.
 
 There is no HTTP API for people. The application authenticates its own users and calls `spaces.integrated(env, ctx)` in the same Worker; `spaces.fetch` serves only the PDS callbacks (`confirmRegistration`, `notifySpaceUpdate`) and, for managed Spaces, `checkAccess`. A service audience includes its fragment; account audiences used in credential HTTP signatures are bare account DIDs.
 
 A person who is not a Space's owner gets the same `Forbidden` error for a Space they may not read and for one this service does not sync. Only the owner is told `SpaceUnavailable`.
+
+### What a failure means
+
+Errors the runtime throws are `SpacesRuntimeError` with a stable `code`, `status` and `outcome`:
+
+| `outcome` | When | What happens | What the app shows |
+| --- | --- | --- | --- |
+| `refused` | A membership or access code in an XRPC error from the Space's host (`SpaceNotFound`, `AccountNotAuthorized`, `NotAuthorized`, `AppNotAuthorized`, `CredentialRevoked`), a policy that does not verify or match (`PolicyNotPublished`, `PolicyMismatch`, `PolicyVerificationFailed`, `PolicyChanged`), and `Forbidden` from local checks | The person's grant goes; from the authority during sync the Space pauses | Not theirs to read: the same as a missing Space |
+| `reauthorize` | Token, scope and consent codes (`InvalidDelegationToken`, `AuthRequired`, `ScopeMissing`, `InvalidToken`, `ExpiredToken`, …), a host not accepting our credential (`CredentialExpired`, `InvalidCredential`, `BadSpaceSignature`), and `CredentialMissing` (no current credential here) | Nothing is revoked or paused | Ask them to sign in again or grant more, then `authorizeSpace` |
+| `unavailable` | Everything else: a bare 401/403 without a known XRPC error, an HTML error page, 5xx, timeouts, network errors | Nothing is revoked or paused; sync backs off | Try again later |
+
+`code` is the host's own XRPC code where there is one (`UpstreamFailure` otherwise), and `message` can be the host's: log `code` and `outcome`, never the message. A writer's host is believed about its own repo only: a Space-level claim from it (`SpaceDeleted`, `CredentialRevoked`, `CredentialExpired`, a refusal) is confirmed with the authority first.
 
 ### Reading for one person
 
@@ -79,10 +112,20 @@ await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, writers, f
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
 ```
 
+### Reading a public Space without a person
+
+```ts
+await runtime.authorizeSpace({ space, wait: true }); // no userDid, no delegation
+await runtime.getSpaceRecord({ space, collection, uri });
+await runtime.getSpaceBlob({ space, uri, cid });
+```
+
+For a public group's name and picture. It works only when the authority issues a credential without a delegation token (which a PDS or group host does only for a Space that does not gate on the account) **and** the verified published policy says `publicRead: true`. Managed Spaces are never read this way. The grant lasts `accessLeaseMs`, never past the credential, and is not renewed in the background: call `authorizeSpace({ space })` again when `getAccess({ space }).read` is false. When the Space stops being public, the next pass or anonymous authorization ends it. Every refusal on this path is the same `Forbidden`, whether the Space is missing, private, managed or not synced here, and changes nothing: no grant goes and nothing pauses. A public grant does not let a person in; each person still needs their own.
+
 **How fast a removed member loses access.** A grant lasts `accessLeaseMs` (default 15 minutes) from the moment the authority accepted the person's delegation, and never past the expiry of the credential that exchange returned. The reference PDS issues credentials for 10 minutes (the protocol allows up to an hour), so against it the effective default is **10 minutes**; set `accessLeaseMs` lower for a tighter bound. Until it lapses the projection is served to them without asking anyone, which is what makes reads fast. So:
 
 - Someone removed **by another application** can read this service's copy until their grant lapses, at most that long after their last authorization. They see nothing newer than the projection holds, and when the grant lapses the next `authorizeSpace` is refused. A refusal deletes that person's grants for the Space, the one still running and any that had run out, so the Space is no longer listed for them with `includeLapsed`. An authority that could not be reached deletes nothing.
-- Someone removed **by this application** should lose access at once: call `runtime.revokeAccess({ userDid, space })` after `removeSpaceMembers`.
+- Someone removed **by this application** should lose access at once: call `runtime.revokeAccess({ userDid, space })` after `removeSpaceMembers`. A revocation is recorded, so an `authorizeSpace` for that person already waiting on the authority cannot save a grant after it (`Forbidden`, `refused`).
 - For a page that needs a tighter bound than the rest, compare `getAccess().grantedAt` with your own limit and call `authorizeSpace` again first. `accessLeaseMs: 1` gives a check on every read, at the cost of two requests each time.
 - Removing a member also removes them from the authority's writer set; their records leave the projection at the next sync (`#repoRemoved`), or immediately with webhook notifications.
 
@@ -94,11 +137,13 @@ await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read 
 const { spaces } = await runtime.listSpaces({
   userDid,
   spaceType: 'events.example.privateEvent', // optional
-  includeLapsed: true,   // also Spaces whose grant ran out: read: false
+  includeLapsed: true,   // also Spaces whose grant ran out, and paused ones: read: false
   includeInvited: true,  // also Spaces whose stored member list names them: read: false
 });
-// [{ uri, authorityDid, type, read }]
+// [{ uri, authorityDid, type, read, status }]
 ```
+
+`status` is `active`, `idle` or `paused`. **Idle**: nobody renewed the Space's credential (no `renewCredential`, or it returned null). That is not a refusal: its verified data stays, people with a live grant keep reading it, it stays listed, and the next `authorizeSpace` or renewal makes it active again in the same generation. A quiet event therefore stays in "your events". **Paused**: its authority refused, or its policy failed. It is listed only with `includeLapsed`, never readable by non-owners, and retried by cron with backoff (one minute doubling to an hour) while a credential is at hand; a retry succeeds only when the authority accepts it and the policy verifies.
 
 Without the two flags only Spaces the person can read right now are listed. With them a "your events" page can list Spaces from local state alone and authorize each one when it is opened. `read: false` entries are hints, never access: `authorizeSpace` decides. `includeInvited` is how someone added by handle finds a Space before they have written in it; their own PDS's `listSpaces` (`listAccountSpaces` in `/consumer`) lists only Spaces they own or wrote in, and keeps ones they were removed from. The hint comes from the owner's last `listSpaceMembers` reading, so it needs the owner to have opened the Space here, and it can be stale.
 
@@ -112,7 +157,7 @@ const { members, capped, fetchedAt } = await runtime.listSpaceMembers({
 });
 ```
 
-A PDS shows a memberspace's member list to its owner only, unless the policy sets `publishMembers`. This is how a host sees members who have not written yet. It is read with the owner's own session, stored beside the projection, and served to the owner alone. Up to 1000 members. Not available for managed or `{ $type: 'authority' }` Space types: ask the managing app or the group host.
+A PDS shows a memberspace's member list to its owner only, unless the policy sets `publishMembers`. This is how a host sees members who have not written yet. It is read with the owner's own session, stored beside the projection, and served to the owner alone. Up to 1000 members. Not available for managed or authority-decided Spaces: ask the managing app or the group host.
 
 ### Blobs
 
@@ -158,7 +203,7 @@ Cloudflare bindings:
 
 ### Background sync credential and webhook notifications
 
-A sync credential defaults to a 10-minute lifetime (at most one hour). By default the Space pauses when it expires, until some user calls `authorizeSpace` again. To keep syncing while nobody is active, supply `renewCredential`:
+A sync credential defaults to a 10-minute lifetime (at most one hour). By default the Space goes idle when it expires, until some user calls `authorizeSpace` again. To keep syncing while nobody is active, supply `renewCredential`:
 
 ```ts
 renewCredential: async ({ space, viewerDid, authorityDid }, { env }) => {
@@ -175,11 +220,11 @@ renewCredential: async ({ space, viewerDid, authorityDid }, { env }) => {
       // Signed out, or no longer let in: try the next one.
     }
   }
-  return null; // nobody can mint: the Space pauses
+  return null; // nobody can mint: the Space goes idle
 },
 ```
 
-It is called when the stored credential is missing or within `credentialRenewalWindowMs` (default five minutes) of expiry, or during reconciliation when notification registration needs renewal or the authority PDS changed. Returning `null` pauses the Space; throwing is treated as transient and retried with backoff. A refused renewal does not discard a credential that is still valid. Renewal never creates or extends a user's read lease.
+It is called when the stored credential is missing or within `credentialRenewalWindowMs` (default five minutes) of expiry, or during reconciliation when notification registration needs renewal or the authority PDS changed. Returning `null`, or a refusal or token problem for that person, makes the Space idle; throwing is treated as transient and retried with backoff. With the hook, cron also retries idle Spaces. A refused renewal does not discard a credential that is still valid. Renewal never creates or extends a user's read lease.
 
 Webhook notification registration (`notificationRegistration: "enabled"`, default `"disabled"`, also accepts `(env) => "enabled" | "disabled"`) is opt-in because `authorizeSpaceSync` confirms new registrations synchronously via `POST {service.endpoint}/xrpc/com.atproto.space.confirmRegistration` (requiring `service.endpoint` to be reachable by the PDS and routed to `spaces.fetch`). Because the PDS consumes a single-use delegation token before calling `confirmRegistration`, `authorizeSpace` cannot retry the same delegation after `RegistrationNotConfirmed`; keep registration `"disabled"` in local development or unreachable environments. During background renewal (`renewCredential`), a `RegistrationNotConfirmed` logs a warning, mints a fresh delegation, and retries once without `notify` so sync availability survives webhook outages. Incoming `confirmRegistration` and `notifySpaceUpdate` deliveries authenticate with a stateless HMAC-SHA256 token derived per `(spaceUri, generation)` from `SPACES_CREDENTIAL_ENCRYPTION_KEY` (no database writes occur before PDS authorization succeeds).
 
@@ -207,7 +252,9 @@ A writer's host is authoritative for that writer's repo and nothing else.
 | Signal | From | Effect |
 | --- | --- | --- |
 | `SpaceDeleted`, `CredentialRevoked`, access refusal | the authority's host | Purge, drop the credential, or pause |
-| the same | another writer's host | Checked with the authority (`listWriters`) first. If it does not agree, only that writer is marked failed |
+| `CredentialExpired` and other token codes | the authority's host | The credential is dropped and the Space goes idle until a new one |
+| any of the above | another writer's host | Checked with the authority (`listWriters`) first. If it does not agree, only that writer is marked failed |
+| bare 401/403, HTML pages, 5xx | any host | An outage: back off, keep data and grants |
 | `RepoTakendown` | a writer's host | That writer's records are hidden (fenced atomically); restored by full recovery on reinstatement |
 | `RepoNotFound` | a writer's host | Refreshes the writer's DID document once to handle recent PDS migration; if still `RepoNotFound` on the current host, treated as an empty repo and cleared cleanly |
 | `RepoDeactivated`, `RepoSuspended`, unreachable host, oversized or unverifiable repo, missing KEM key | a writer's host | Verified records are kept; the writer is retried later |
@@ -312,11 +359,11 @@ pnpm --filter @atmo-dev/contrail-spaces-alpha test:workerd
 
 The local workerd smoke exercises real signatures, HPKE KEM, published-policy record verification, STAR/MAC verification, and isolated D1 initialization without contacting any PDS. It is not a real two-account integration test.
 
-**Evidence.** Mocked unit tests; real cryptography in local workerd; and `apps/private-status` on a disposable Snowglobe network of two released PDSes (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) with real sign-in and consent, an owner, a member on another PDS, an outsider, member removal, Space deletion and recreation, in Node and as a built Worker in workerd with webhook notifications and the cron trigger. **Not verified:** any production PDS, a real Cloudflare deployment, Queues, the Durable Object subscription hub, managed Spaces and `{ $type: 'authority' }` Spaces against a real host, `getSpaceBlob` against a real PDS, invitations against a real PDS, Postgres, and load.
+**Evidence.** Mocked unit tests; real cryptography in local workerd; and `apps/private-status` on a disposable Snowglobe network of two released PDSes (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) with real sign-in and consent, an owner, a member on another PDS, an outsider, member removal, Space deletion and recreation, in Node and as a built Worker in workerd with webhook notifications and the cron trigger. The Snowglobe run also lets a quiet circle's credential lapse with nobody signed in: it goes idle, stays listed, and the member's next visit resumes it in the same generation. **Not verified:** any production PDS, a real Cloudflare deployment, Queues, the Durable Object subscription hub, managed Spaces, authority-decided Spaces and reads without a person against a real host (unit tests only), `getSpaceBlob` against a real PDS, invitations against a real PDS, Postgres, and load.
 
 Not shipped yet: RSVP application routes/editor/RSVP wiring, package publication, and deployment. Left out on purpose, each with what it would take:
 
-- **Reading without a person** (a credential the authority gives anyone for a publicly readable Space, as a public group's name and picture need): `authorizeSpace` requires a delegation and a `userDid`. Small: an anonymous watch kind and a `publicRead` check.
+- **Background renewal of a public Space read without a person**: the next `authorizeSpace({ space })` renews it.
 - **One record read live, outside the projection** as a product API: `getVerifiedSpaceRecord` exists as a low-level export; there is no per-person wrapper.
 - **A standalone service** that other applications call over HTTP with service auth. Removed: every application embeds the package in its own Worker.
 - **Storing blobs**, thumbnails, or range requests.
