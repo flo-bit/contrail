@@ -19,7 +19,7 @@
 		"@atcute/atproto": "^4.0.4",
 		"@atcute/identity-resolver": "^2.0.3",
 		"@atmo-dev/contrail": "workspace:*",
-		"@atmo-dev/contrail-spaces-alpha": "workspace:*",
+		"@atmo-dev/contrail-spaces": "workspace:*",
 		"@atmo-dev/kit": "^0.33.0",
 		"@svelte-atproto/oauth": "^0.6.0"
 	},

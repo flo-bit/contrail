@@ -7,11 +7,11 @@ import {
 	getVerifiedSpaceRecord,
 	listWriters,
 	SpaceIdentityResolver
-} from '@atmo-dev/contrail-spaces-alpha';
+} from '@atmo-dev/contrail-spaces';
 import {
 	getDelegationToken,
 	type AuthenticatedPdsSession
-} from '@atmo-dev/contrail-spaces-alpha/consumer';
+} from '@atmo-dev/contrail-spaces/consumer';
 import { STATUS, STATUS_RKEY } from '../status/ids.js';
 import { local, networkFetch } from './config.js';
 

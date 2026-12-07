@@ -6,8 +6,8 @@ import {
 	putSpaceRecord,
 	removeSpaceMembers,
 	type AuthenticatedPdsSession
-} from '@atmo-dev/contrail-spaces-alpha/consumer';
-import type { SpacePerson } from '@atmo-dev/contrail-spaces-alpha';
+} from '@atmo-dev/contrail-spaces/consumer';
+import type { SpacePerson } from '@atmo-dev/contrail-spaces';
 import { circleUri, parseCircleUri, CIRCLE, STATUS, STATUS_RKEY } from '../status/ids.js';
 import { local, notifications } from './config.js';
 import { confirmAccess, inCircle, index } from './spaces.js';

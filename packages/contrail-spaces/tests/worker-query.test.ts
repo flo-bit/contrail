@@ -388,7 +388,7 @@ describe("Spaces Worker private query boundary", () => {
     });
     const discovery = await worker.fetch!(
       new Request(
-        "https://spaces.atmo.garden/.well-known/contrail-spaces-alpha",
+        "https://spaces.atmo.garden/.well-known/contrail-spaces",
       ) as never,
       {} as never,
       context(),

@@ -4,7 +4,7 @@
 // their own `SpacesRuntimeError`.
 import assert from "node:assert/strict";
 
-const pkg = "@atmo-dev/contrail-spaces-alpha";
+const pkg = "@atmo-dev/contrail-spaces";
 const entries = {
   ".": await import(pkg),
   "/worker": await import(`${pkg}/worker`),

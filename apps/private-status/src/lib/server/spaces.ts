@@ -7,12 +7,12 @@ import { SPACES_CREDENTIAL_ENCRYPTION_KEY } from '$app/env/private';
 import {
 	getDelegationToken,
 	type AuthenticatedPdsSession
-} from '@atmo-dev/contrail-spaces-alpha/consumer';
+} from '@atmo-dev/contrail-spaces/consumer';
 import {
 	createSpacesWorker,
 	SpacesRuntimeError,
 	type IntegratedSpacesRuntime
-} from '@atmo-dev/contrail-spaces-alpha/worker';
+} from '@atmo-dev/contrail-spaces/worker';
 import { createHandleResolver } from '@svelte-atproto/oauth/network';
 import type { Did } from '@svelte-atproto/oauth/server';
 import statusLexicon from '../../../lexicons/works/atmo/status/current.json';

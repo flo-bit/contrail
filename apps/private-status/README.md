@@ -8,7 +8,7 @@ says how long that took next to a live read of the same circle.
 Nothing is written to a public repository, and there is no fallback to public records.
 
 - SvelteKit 3, Svelte 5, Tailwind 4, `@atmo-dev/kit`, `@svelte-atproto/oauth`, Cloudflare Workers.
-- `@atmo-dev/contrail-spaces-alpha` embedded in the Worker (`src/lib/server/spaces.ts`).
+- `@atmo-dev/contrail-spaces` embedded in the Worker (`src/lib/server/spaces.ts`).
 - One circle is one space of type `works.atmo.status.circle` on its owner's server, with a
   member-list policy. A status is a `works.atmo.status.current` record, key `self`, in each
   member's own repo in that space.

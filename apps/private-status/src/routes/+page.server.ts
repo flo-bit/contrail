@@ -1,5 +1,5 @@
 import { fail, redirect } from '@sveltejs/kit';
-import type { AuthenticatedPdsSession } from '@atmo-dev/contrail-spaces-alpha/consumer';
+import type { AuthenticatedPdsSession } from '@atmo-dev/contrail-spaces/consumer';
 import { createCircle, myCircles } from '#lib/server/circles.js';
 import { circleKey, circlePath } from '#lib/status/ids.js';
 import type { Actions, PageServerLoad } from './$types';

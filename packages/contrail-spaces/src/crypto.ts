@@ -55,7 +55,7 @@ export async function deriveNotifyToken(
   context: string,
 ): Promise<string> {
   const keyBytes = decodeKeyBytes(keyValue);
-  const label = new TextEncoder().encode("contrail-spaces-alpha:notify-key:v1:");
+  const label = new TextEncoder().encode("contrail-spaces:notify-key:v1:");
   const material = new Uint8Array(label.byteLength + keyBytes.byteLength);
   material.set(label, 0);
   material.set(keyBytes, label.byteLength);

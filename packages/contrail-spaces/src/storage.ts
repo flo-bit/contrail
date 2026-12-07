@@ -522,11 +522,11 @@ export async function updateWatch(
 }
 
 function credentialContext(spaceUri: string, generation: number): string {
-  return `contrail-spaces-alpha:credential:${spaceProjectionKey(spaceUri, generation)}`;
+  return `contrail-spaces:credential:${spaceProjectionKey(spaceUri, generation)}`;
 }
 
 function notifyTokenContext(spaceUri: string, generation: number): string {
-  return `contrail-spaces-alpha:notify:${spaceProjectionKey(spaceUri, generation)}`;
+  return `contrail-spaces:notify:${spaceProjectionKey(spaceUri, generation)}`;
 }
 
 /** Derive the deterministic per-(Space, generation) webhook registration token

@@ -1,6 +1,6 @@
 # Spaces extension
 
-- Target the released protocol: `@atproto/space` `0.1.0` with the released `@atproto/*` packages pinned exactly in `package.json` (`crypto` 0.5.9, `syntax` 0.8.0, `lex-schema` 0.4.0, `lex-document` 0.2.0, `common-web` 0.5.21, `lex-data` / `lex-json` 0.1.11). No root `pnpm-workspace.yaml` overrides and no alpha snapshots. The "alpha" in the package name is the package's status, not the protocol's.
+- Target the released protocol: `@atproto/space` `0.1.0` with the released `@atproto/*` packages pinned exactly in `package.json` (`crypto` 0.5.9, `syntax` 0.8.0, `lex-schema` 0.4.0, `lex-document` 0.2.0, `common-web` 0.5.21, `lex-data` / `lex-json` 0.1.11). No root `pnpm-workspace.yaml` overrides and no alpha snapshots. The package's `-alpha` version is its own status, not the protocol's.
 - Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]`. Emit, parse, and validate records strictly everywhere; do not weaken Lexicon validation or add legacy URI adapters.
 - This is an unused pre-release extension with no existing persisted data. Target the current pinned protocol directly; do not add legacy adapters or upgrade migrations. Schema or URI changes therefore require recreating a development database.
 - PDSes own policies, membership and records. This package is an AppView plus trusted app-side helpers, not an authority, repo host or OAuth token store.

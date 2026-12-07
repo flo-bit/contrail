@@ -1,11 +1,11 @@
-# `@atmo-dev/contrail-spaces-alpha`
+# `@atmo-dev/contrail-spaces`
 
-Experimental PDS-hosted Spaces synchronization, isolated Contrail projections, and reusable invitation operations. Workspace-private; not deployed or published. The "alpha" in the name is the package's own status: the protocol it speaks is the released one.
+Experimental PDS-hosted Spaces synchronization, isolated Contrail projections, and reusable invitation operations. A prerelease (`0.1.0-alpha.*`): the API can still change, and nothing has run against a production PDS yet. The protocol it speaks is the released one.
 
 Compatibility tuple:
 
 - Contrail: `@atmo-dev/contrail` **0.40.0 or later**, a peer dependency. It is the first release with `resolveProfiles(..., { indexedOnly: true })` (a changeset on this branch; 0.39.0 does not have it). The package itself never calls it: your `people.lookup` does, through your own core. On an older core that option is ignored and a profile lookup is written into the public index, which is why the peer range warns at install.
-- Extension: `0.1.0-alpha.0`
+- Extension: `0.1.0-alpha.1`
 - ATProto Spaces: released `@atproto/space` `0.1.0` (public beta), with `@atproto/crypto` `0.5.9`, `@atproto/syntax` `0.8.0`, `@atproto/lex-schema` `0.4.0`, `@atproto/lex-document` `0.2.0`, `@atproto/common-web` `0.5.21`, and `@atproto/lex-data` / `@atproto/lex-json` `0.1.11`. Pinned exactly, no workspace overrides. `@atproto/space` 0.1.0 has the same code as the November 24 alpha. Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]`, MACs use RFC 9421 HTTP Message Signatures with HPKE secret export, and notifications use webhook tokens registered through `authorizeSpaceSync`.
 
 [`apps/private-status`](../../apps/private-status/README.md) is a small app built on this package, with a run against two real PDSes on a local network.
@@ -15,7 +15,7 @@ This is an AppView extension, **not a PDS, Space authority, or OAuth session sto
 ## Runtime
 
 ```ts
-import { createSpacesWorker } from '@atmo-dev/contrail-spaces-alpha/worker';
+import { createSpacesWorker } from '@atmo-dev/contrail-spaces/worker';
 
 const spaces = createSpacesWorker({
   projection, // Contrail config; each private collection must set validate: true
@@ -41,7 +41,7 @@ await runtime.getSpaceRecord({ userDid: session.did, space, collection, uri });
 Create event Spaces with a published memberspace policy from the start:
 
 ```ts
-import { createSpace } from '@atmo-dev/contrail-spaces-alpha/consumer';
+import { createSpace } from '@atmo-dev/contrail-spaces/consumer';
 
 const { space } = await createSpace(ownerSession, {
   spaceType: 'events.example.privateEvent',
@@ -281,7 +281,7 @@ Incoming `com.atproto.space.notifySpaceUpdate` deliveries dispatch by exact `upd
 ```ts
 import {
   createSpaceInvitations, invitationLexicon, invitationUrl,
-} from '@atmo-dev/contrail-spaces-alpha/invitations';
+} from '@atmo-dev/contrail-spaces/invitations';
 
 const invitations = createSpaceInvitations({
   controlSpaceType: 'events.example.invitations',
@@ -355,10 +355,10 @@ This is an unused pre-release implementation targeting the pinned protocol direc
 pnpm --filter @atmo-dev/contrail build
 pnpm --filter @atmo-dev/contrail test
 pnpm --filter @atmo-dev/contrail test:built
-pnpm --filter @atmo-dev/contrail-spaces-alpha typecheck
-pnpm --filter @atmo-dev/contrail-spaces-alpha test
-pnpm --filter @atmo-dev/contrail-spaces-alpha build
-pnpm --filter @atmo-dev/contrail-spaces-alpha test:workerd
+pnpm --filter @atmo-dev/contrail-spaces typecheck
+pnpm --filter @atmo-dev/contrail-spaces test
+pnpm --filter @atmo-dev/contrail-spaces build
+pnpm --filter @atmo-dev/contrail-spaces test:workerd
 ```
 
 The local workerd smoke exercises real signatures, HPKE KEM, published-policy record verification, STAR/MAC verification, and isolated D1 initialization without contacting any PDS. It is not a real two-account integration test.

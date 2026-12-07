@@ -1,5 +1,5 @@
 {
-  "name": "@atmo-dev/contrail-spaces-alpha",
+  "name": "@atmo-dev/contrail-spaces",
   "version": "0.1.0-alpha.0",
   "description": "Experimental AT Protocol Spaces synchronization and private projections for Contrail",
   "private": true,

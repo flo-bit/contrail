@@ -1997,7 +1997,7 @@ export function createSpacesWorker<
       });
     }
     if (
-      url.pathname === "/.well-known/contrail-spaces-alpha" &&
+      url.pathname === "/.well-known/contrail-spaces" &&
       request.method === "GET"
     ) {
       return json({

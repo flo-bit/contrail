@@ -1,5 +1,5 @@
 import { error, redirect } from '@sveltejs/kit';
-import type { AuthenticatedPdsSession } from '@atmo-dev/contrail-spaces-alpha/consumer';
+import type { AuthenticatedPdsSession } from '@atmo-dev/contrail-spaces/consumer';
 import { circleUri } from '../status/ids.js';
 import { NotLetIn } from './spaces.js';
 
