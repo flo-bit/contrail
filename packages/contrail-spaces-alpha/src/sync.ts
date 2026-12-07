@@ -830,7 +830,16 @@ export class SpacesSyncEngine {
         generation: found.generation,
         encryptionKey: this.config.credentialEncryptionKey,
       });
-      if (!stored) return;
+      if (!stored) {
+        // Nothing to retry with: wait for someone's authorizeSpace, and do not
+        // take a cron slot every run meanwhile.
+        await updateWatch(this.db, found.spaceUri, {
+          nextReconcileAt: Date.now() + WATCH_FAILURE_MAX_BACKOFF_MS,
+          expectedGeneration: found.generation,
+          expectedStatus: found.status,
+        });
+        return;
+      }
     }
     let watch = found;
     const deadline = options.deadline ?? Date.now() + 25_000;

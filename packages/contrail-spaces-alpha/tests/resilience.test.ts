@@ -451,6 +451,21 @@ describe("writer hosts are not the Space authority", () => {
     expect(await notes()).toEqual(["from bob"]);
   });
 
+  it("does not keep taking a cron slot for a paused Space it cannot retry", async () => {
+    const { db, engine, serve, connect } = await setup();
+    await connect();
+    serve({ [ALICE]: xrpcError("CredentialRevoked", 401) });
+    await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
+      code: "CredentialRevoked",
+    });
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
+    await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
+    expect(await engine.reconcileDue()).toBe(1);
+    expect((await getSpaceWatch(db, SPACE))!.nextReconcileAt).toBeGreaterThan(
+      Date.now() + 30 * 60_000,
+    );
+  });
+
   it("still trusts the authority's host for its own repo", async () => {
     const { db, engine, serve, connect } = await setup();
     await connect();
