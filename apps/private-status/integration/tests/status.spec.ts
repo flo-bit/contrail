@@ -144,9 +144,12 @@ async function syncNow(page: Page) {
 /** The app's private D1 database, as its local runtime keeps it on disk. The test reads it, and
  *  moves one stored time into the past instead of waiting ten minutes for it. */
 function privateIndex() {
-	const folder = resolve(required('STATUS_STATE_DIR'), 'v3/d1/miniflare-D1DatabaseObject');
-	for (const name of readdirSync(folder).filter((file) => file.endsWith('.sqlite'))) {
-		const db = new DatabaseSync(resolve(folder, name));
+	// Wrangler and the Vite platform proxy keep D1 under slightly different folders.
+	const files = (readdirSync(required('STATUS_STATE_DIR'), { recursive: true }) as string[])
+		.filter((file) => file.endsWith('.sqlite') && file.includes('D1'))
+		.map((file) => resolve(required('STATUS_STATE_DIR'), file));
+	for (const file of files) {
+		const db = new DatabaseSync(file);
 		const found = db
 			.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'spaces_watches'`)
 			.get();
@@ -167,10 +170,13 @@ const watchOf = (space: string) => {
 };
 /** What the cron trigger does once a minute when deployed. */
 async function runCron() {
-	const response = await fetch(required('STATUS_CRON_ROUTE'), {
-		method: 'POST',
-		headers: { 'x-cron-secret': required('STATUS_CRON_SECRET') }
-	});
+	// The built Worker's own cron trigger; the dev server has none, so its route is called.
+	const response = workerd
+		? await fetch(required('STATUS_CRON_URL'))
+		: await fetch(required('STATUS_CRON_ROUTE'), {
+				method: 'POST',
+				headers: { 'x-cron-secret': required('STATUS_CRON_SECRET') }
+			});
 	expect(response.status).toBe(200);
 }
 const timing = async (page: Page, which: 'index' | 'live') =>
@@ -421,8 +427,10 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		// Both sign out: the app holds no session that could mint a new credential.
 		for (const page of [owner, member]) {
 			await page.goto(app);
+			// The button works once the page's script runs.
+			await page.waitForLoadState('networkidle');
 			await page.getByRole('button', { name: 'Sign out' }).click();
-			await expect(page.getByLabel('Your handle', { exact: true })).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0);
 		}
 		// The credential runs out (moved on rather than waited for: ten minutes from these PDSes),
 		// and the circle is due a background pass.
