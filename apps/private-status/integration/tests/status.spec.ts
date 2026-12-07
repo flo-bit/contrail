@@ -328,7 +328,9 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		expect((await outsider.goto(app + circlePath))?.status()).toBe(404);
 		await expect(outsider.getByLabel('Members')).toHaveCount(0);
 		await outsider.goto(app);
-		await expect(outsider.getByRole('link', { name: /flat/ })).toBeVisible(); // a stale hint
+		// Still listed: the owner's stored member list, last read when she was added, names her.
+		// A hint only, gone when the owner's page reads the list again.
+		await expect(outsider.getByRole('link', { name: /flat/ })).toBeVisible();
 		// The owner's page keeps its copy of the member list for a minute, so a removal made
 		// elsewhere can still show there for that long.
 		await owner.reload();

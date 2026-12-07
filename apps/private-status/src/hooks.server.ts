@@ -1,5 +1,5 @@
 import { atproto } from '#lib/atproto/index.js';
-import type { Handle } from '@sveltejs/kit/hooks';
+import type { Handle, HandleServerError } from '@sveltejs/kit/hooks';
 
 export const handle: Handle = async ({ event, resolve }) => {
 	// Every change comes from this app's own pages. The space host's callbacks carry their own
@@ -24,4 +24,20 @@ export const handle: Handle = async ({ event, resolve }) => {
 		statusText: response.statusText,
 		headers
 	});
+};
+
+// An unexpected failure is logged by its kind only. A server's own message can name a person or
+// a circle, and the default handler would print it whole. Errors the app raised itself and
+// SvelteKit's own (404s) keep their defaults.
+export const handleError: HandleServerError = ({ kind, error }) => {
+	if (kind !== 'unknown') return;
+	const failure = error as { code?: unknown; name?: unknown } | null;
+	const what =
+		typeof failure?.code === 'string'
+			? failure.code
+			: typeof failure?.name === 'string'
+				? failure.name
+				: 'error';
+	console.error(`[status] request failed: ${what}`);
+	return { message: 'Something went wrong.' };
 };

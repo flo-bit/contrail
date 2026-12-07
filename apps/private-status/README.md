@@ -43,15 +43,20 @@ cd integration && node run.mjs dev           # a network that stays; then open h
 node run.mjs down                            # stop it, keeping accounts and circles
 ```
 
-Accounts `alice.test`, `bob.test`, `carol.test`, password `pass` (local fixtures only). This mode
-needs port 443 free and the Snowglobe certificate authority trusted by your browser
-(`pnpm exec snowglobe trust --dry-run`, then `pnpm exec snowglobe trust`; see
-`../../../../SNOWGLOBE.md`). Use separate browser profiles for two accounts at once.
+Accounts `alice.test`, `bob.test`, `carol.test`, password `pass` (local fixtures only). Use
+separate browser profiles for two accounts at once.
 
-On December 6, 2026 `tailscale serve` held port 443 on this Mac, so `dev` was only checked on
-another port (`node run.mjs dev --https-port 44473`): the network and the app start and sign-in
-begins, but an ordinary browser cannot follow it there. Nobody has clicked through `dev` mode in
-a normal browser yet; the automated runs above are the evidence.
+`dev` mode has two requirements the automated runs do not:
+
+- **Port 443 must be free.** An ordinary browser reaches the network's sign-in pages only there.
+  `node run.mjs dev --https-port <port>` starts the network on another port, which the app
+  follows but a browser cannot.
+- **The browser must trust the Snowglobe certificate authority**: `pnpm exec snowglobe trust
+  --dry-run` to preview, then `pnpm exec snowglobe trust`. This changes your system's trust
+  store; `pnpm exec snowglobe trust --remove` undoes it.
+
+`dev` mode has only been checked to start and to begin sign-in, on another port. Nobody has
+clicked through it in a normal browser yet; the automated runs above are the evidence.
 
 ## What the test proves (`integration/tests/status.spec.ts`)
 
@@ -102,16 +107,14 @@ loopback address:
 
 Whether production PDSes accept `space:` scopes for a loopback client has not been tried.
 
-## What Florian must do to test with real accounts
+## Testing with real accounts
 
-Nothing below has been done. Each step is visible to others or creates a resource.
+None of this has been done. Each step is visible to others or creates a resource.
 
 1. **Namespace.** The lexicons use `works.atmo.status.*`, whose authority is the domain
-   `status.atmo.works` (`atmo.works` is where Poll, Notes and Slides have theirs; none of those
-   is published either, and `_lexicon.status.atmo.works` does not exist). An alternative that
-   needs no DNS change: `rsvp.atmo.dev.*`, whose `_lexicon.dev.atmo.rsvp` record already points
-   at atmo.rsvp's account. That means renaming the two ids in `lexicons/` and `src/lib/status/ids.ts`
-   and publishing from that account. A space type is in every URI, so choose before real use.
+   `status.atmo.works`. Its `_lexicon` DNS record does not exist yet. To use a namespace you
+   already control instead, rename the two ids in `lexicons/` and `src/lib/status/ids.ts`. A
+   space type is in every URI, so choose before real use.
 2. **Publish the lexicons** from the account that should own the namespace:
    ```sh
    LEXICON_PDS=https://<its server> LEXICON_IDENTIFIER=<handle> LEXICON_APP_PASSWORD=<app password> \
@@ -144,14 +147,16 @@ Nothing below has been done. Each step is visible to others or creates a resourc
   access-controlled, not end-to-end encrypted.
 - A person reads a circle only with a current grant. A grant starts when the owner's server
   accepts that person's own delegation, and lasts `STATUS_LEASE_SECONDS` (default 900), never past
-  the expiry of the credential that server returned (10 minutes from the reference PDS). So someone removed by another app can keep reading the index's copy
-  for up to that long; removal in this app ends the grant at once.
+  the expiry of the credential that server returned (10 minutes from the reference PDS). So
+  someone removed by another app can keep reading the index's copy for up to that long; removal
+  in this app ends the grant at once.
 - Deleting a circle purges its records here once the owner's server confirms the deletion.
   Removing a member removes their status from the index at the next sync. Nothing else expires:
   there is no retention job yet.
 - Avatars load from the public image service (`cdn.bsky.app`), as any profile page does. That
   tells it someone is looking at these people, not which circle they share.
-- Responses are `private, no-store`. Logs name operations, never people or circles.
+- Responses are `private, no-store`. Logs name an operation and an error code, never a person or
+  a circle: the app's own lines and the package's.
 
 ## Workers notes
 
