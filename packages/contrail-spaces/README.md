@@ -8,6 +8,12 @@ Compatibility tuple:
 - Extension: `0.1.0-alpha.1`
 - ATProto Spaces: released `@atproto/space` `0.1.0` (public beta), with `@atproto/crypto` `0.5.9`, `@atproto/syntax` `0.8.0`, `@atproto/lex-schema` `0.4.0`, `@atproto/lex-document` `0.2.0`, `@atproto/common-web` `0.5.21`, and `@atproto/lex-data` / `@atproto/lex-json` `0.1.11`. Pinned exactly, no workspace overrides. `@atproto/space` 0.1.0 has the same code as the November 24 alpha. Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]`, MACs use RFC 9421 HTTP Message Signatures with HPKE secret export, and notifications use webhook tokens registered through `authorizeSpaceSync`.
 
+```sh
+pnpm add @atmo-dev/contrail-spaces@0.1.0-alpha.1 @atmo-dev/contrail@^0.40.0
+```
+
+Pin the exact prerelease: the next one may change the API.
+
 [`apps/private-status`](../../apps/private-status/README.md) is a small app built on this package, with a run against two real PDSes on a local network.
 
 This is an AppView extension, **not a PDS, Space authority, or OAuth session store**. The application owns user OAuth sessions. Public projections and anonymous routes never read private tables.
@@ -365,7 +371,7 @@ The local workerd smoke exercises real signatures, HPKE KEM, published-policy re
 
 **Evidence.** Mocked unit tests; real cryptography in local workerd; and `apps/private-status` on a disposable Snowglobe network of two released PDSes (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) with real sign-in and consent, an owner, a member on another PDS, an outsider, member removal, Space deletion and recreation, in Node and as a built Worker in workerd with webhook notifications and the cron trigger. The Snowglobe run also lets a quiet circle's credential lapse with nobody signed in: it goes idle, stays listed, and the member's next visit resumes it in the same generation. **Not verified:** any production PDS, a real Cloudflare deployment, Queues, the Durable Object subscription hub, managed Spaces, authority-decided Spaces and reads without a person against a real host (unit tests only), `getSpaceBlob` against a real PDS, invitations against a real PDS, Postgres, and load.
 
-Not shipped yet: RSVP application routes/editor/RSVP wiring, package publication, and deployment. Left out on purpose, each with what it would take:
+Not shipped yet: RSVP application routes/editor/RSVP wiring, and deployment. Left out on purpose, each with what it would take:
 
 - **Background renewal of a public Space read without a person**: the next `authorizeSpace({ space })` renews it.
 - **One record read live, outside the projection** as a product API: `getVerifiedSpaceRecord` exists as a low-level export; there is no per-person wrapper.
