@@ -80,9 +80,15 @@ On two PDSes, with sign-in through the PDS's own password and consent pages:
    status leaves the index.
 10. Deleting the circle removes it from the index, and a new circle under the same name starts
     empty.
+11. A quiet circle: everyone signs out, so nobody can renew its sync credential, and the
+    credential runs out (the test moves its stored expiry into the past rather than wait ten
+    minutes) before a background pass (the cron route, or the Worker's own cron trigger). The
+    circle goes idle, not refused; it keeps its data and stays in the member's list after his
+    grant lapses, and his next visit asks the owner's server with his own access and resumes it
+    in the same generation.
 
-Last runs (December 7, 2026): Node dev server, index 11.3 ms against live 143 ms; workerd, index
-1 ms against live 137 ms, with 9 requests for a two-member circle. workerd's clock only moves
+Last runs (December 7, 2026): Node dev server, index 18.8 ms against live 179 ms; workerd, index
+1 ms against live 186 ms, with 9 requests for a two-member circle. workerd's clock only moves
 when a request does I/O, so its index figure is coarse. Both PDSes are on the same machine, so
 the live figure is a floor: real servers add a network round trip per request.
 
