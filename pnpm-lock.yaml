@@ -254,9 +254,6 @@ importers:
 
   packages/contrail-spaces-alpha:
     dependencies:
-      '@atmo-dev/contrail':
-        specifier: workspace:*
-        version: link:../contrail
       '@atproto/common-web':
         specifier: 0.5.21
         version: 0.5.21
@@ -288,6 +285,9 @@ importers:
       '@atcute/xrpc-server':
         specifier: ^2.0.2
         version: 2.0.2(@atcute/cid@2.5.0)(@atcute/lexicons@2.1.1)(typescript@6.0.3)
+      '@atmo-dev/contrail':
+        specifier: workspace:*
+        version: link:../contrail
       '@cloudflare/workers-types':
         specifier: ^5.20260804.1
         version: 5.20260815.1

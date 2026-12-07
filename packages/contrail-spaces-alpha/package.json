@@ -30,10 +30,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:workerd": "node tests/workerd-smoke.mjs",
-    "prepack": "node scripts/check-core-version.mjs"
+    "test:built": "node tests/built-entries.mjs"
   },
   "dependencies": {
-    "@atmo-dev/contrail": "workspace:*",
     "@atproto/common-web": "0.5.21",
     "@atproto/crypto": "0.5.9",
     "@atproto/lex-data": "0.1.11",
@@ -43,9 +42,13 @@
     "@atproto/space": "0.1.0",
     "@atproto/syntax": "0.8.0"
   },
+  "peerDependencies": {
+    "@atmo-dev/contrail": ">=0.40.0"
+  },
   "devDependencies": {
     "@atcute/crypto": "2.4.4",
     "@atcute/xrpc-server": "^2.0.2",
+    "@atmo-dev/contrail": "workspace:*",
     "@cloudflare/workers-types": "^5.20260804.1",
     "@types/node": "^26.1.2",
     "tsup": "^8.5.1",
