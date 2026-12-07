@@ -47,6 +47,52 @@ export interface ProtocolOptions {
 const runtimeFetch: typeof globalThis.fetch = (input, init) =>
   globalThis.fetch(input, init);
 
+/** What a failed request means for the person and the Space.
+ *
+ * - `refused`: the host said this account or credential may not read the
+ *   Space. Only a membership or access code in a 4xx XRPC error body counts.
+ * - `reauthorize`: a token, scope or consent problem. The person should sign
+ *   in again or grant more; nothing is revoked or paused for it.
+ * - `unavailable`: anything else, including a bare 401/403 without a known
+ *   XRPC error, an HTML error page, 5xx and network errors. Back off; data
+ *   and grants are kept. */
+export type SpaceFailureOutcome = "refused" | "reauthorize" | "unavailable";
+
+const REFUSAL_CODES = new Set([
+  "SpaceNotFound", // The authority conceals unauthorized spaces.
+  "AccountNotAuthorized",
+  "UserNotAuthorized",
+  "AppNotAuthorized",
+  "NotAuthorized",
+  "CredentialRevoked",
+  // Local answers about the authority's published policy.
+  "PolicyNotPublished",
+  "PolicyMismatch",
+  "PolicyVerificationFailed",
+  "PolicyChanged",
+]);
+const REAUTHORIZE_CODES = new Set([
+  "InvalidDelegationToken",
+  "InvalidClientAttestation",
+  "AuthRequired",
+  "AuthenticationRequired",
+  // A group host's name for a session whose scope does not cover the Space.
+  "ScopeMissing",
+  "InsufficientScope",
+  "InvalidToken",
+  "ExpiredToken",
+  "MissingJwt",
+  "JwtExpired",
+  "BadJwt",
+  "BadJwtSignature",
+  "BadJwtType",
+  // A host's view of a credential it was shown: ours, or one it cannot check.
+  "CredentialExpired",
+  "InvalidCredential",
+  "BadSpaceSignature",
+  "BadSpaceAudience",
+]);
+
 export class SpaceProtocolError extends Error {
   constructor(
     readonly status: number,
@@ -56,24 +102,11 @@ export class SpaceProtocolError extends Error {
     super(message);
     this.name = "SpaceProtocolError";
   }
-  get accessDenied(): boolean {
-    return (
-      [
-        "SpaceNotFound", // The authority conceals unauthorized spaces.
-        "AccountNotAuthorized",
-        "AppNotAuthorized",
-        "NotAuthorized",
-        "InvalidDelegationToken",
-        "InvalidClientAttestation",
-        "AuthRequired",
-        "CredentialRevoked",
-        // A group host's name for a session whose scope does not cover the
-        // Space (bluesky-social/group-host).
-        "ScopeMissing",
-      ].includes(this.code) ||
-      this.status === 401 ||
-      this.status === 403
-    );
+  get outcome(): SpaceFailureOutcome {
+    if (this.status < 400 || this.status >= 500) return "unavailable";
+    if (this.deleted || REFUSAL_CODES.has(this.code)) return "refused";
+    if (REAUTHORIZE_CODES.has(this.code)) return "reauthorize";
+    return "unavailable";
   }
   get deleted(): boolean {
     return this.code === "SpaceDeleted";
@@ -83,6 +116,16 @@ export class SpaceProtocolError extends Error {
   }
   get repoNotFound(): boolean {
     return this.code === "RepoNotFound";
+  }
+}
+
+/** This service holds no unexpired credential for the Space. Local, and
+ * never a host's answer: a host's `CredentialExpired` is a `SpaceProtocolError`. */
+export class SpaceCredentialMissingError extends Error {
+  readonly code = "CredentialMissing";
+  constructor() {
+    super("No unexpired Space credential");
+    this.name = "SpaceCredentialMissingError";
   }
 }
 
@@ -235,7 +278,7 @@ export class SpaceCredentialTransport {
     fetchImpl = runtimeFetch,
   ): Promise<SpaceCredentialTransport> {
     if (value.format !== "http-signature-v1")
-      throw new SpaceProtocolError(401, "CredentialExpired");
+      throw new SpaceCredentialMissingError();
     return new SpaceCredentialTransport(
       value.token,
       await P256Keypair.import(decodeBase64(value.privateKey), {
@@ -258,8 +301,7 @@ export class SpaceCredentialTransport {
     init: RequestInit | undefined,
     audience: string,
   ): Promise<Response> => {
-    if (Date.now() >= this.expiresAt)
-      throw new SpaceProtocolError(401, "CredentialExpired");
+    if (Date.now() >= this.expiresAt) throw new SpaceCredentialMissingError();
     if (!audience?.startsWith("did:"))
       throw new TypeError("An exact account audience is required");
     const request = new Request(input, {

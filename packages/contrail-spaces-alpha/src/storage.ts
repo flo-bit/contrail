@@ -12,8 +12,14 @@ import {
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
+import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
-export type WatchStatus = "active" | "paused" | "hidden";
+/** `active` syncs. `idle` has no credential because nobody could renew it:
+ * not a refusal, so its data stays readable to people with a live grant and
+ * the next authorization or renewal makes it active again. `paused` was
+ * refused by its authority (or its policy failed); it is retried with
+ * backoff. `hidden` was deleted. */
+export type WatchStatus = "active" | "idle" | "paused" | "hidden";
 
 export interface SpaceWatch {
   spaceUri: string;
@@ -31,6 +37,38 @@ export interface SpaceWatch {
   /** Consecutive failed reconciliations, for Space-level backoff. */
   consecutiveFailures: number;
   lastFullReconcileAt: number | null;
+  /** How this Space's access is decided, chosen when it was first connected. */
+  policy: SpacePolicyKind | null;
+  /** The verified published policy lets anyone read. */
+  publicRead: boolean;
+  /** Until when the Space may be read with no person: the authority issued a
+   * credential without a delegation token and the policy says `publicRead`. */
+  publicUntil: number | null;
+}
+
+const WATCH_COLUMNS = watchColumns();
+function watchColumns(alias?: string): string {
+  const prefix = alias ? `${alias}.` : "";
+  return [
+    "space_uri",
+    "authority_did",
+    "space_type",
+    "generation",
+    "status",
+    "registration_expires_at",
+    "registration_pds_url",
+    "next_reconcile_at",
+    "last_reconciled_at",
+    "last_error",
+    "space_rev",
+    "consecutive_failures",
+    "last_full_reconcile_at",
+    "policy",
+    "public_read",
+    "public_until",
+  ]
+    .map((column) => prefix + column)
+    .join(", ");
 }
 
 export interface SpaceRepoState {
@@ -78,6 +116,9 @@ export async function initSpacesStorage(
       space_rev TEXT,
       consecutive_failures INTEGER NOT NULL DEFAULT 0,
       last_full_reconcile_at ${bigint},
+      policy TEXT,
+      public_read INTEGER NOT NULL DEFAULT 0,
+      public_until ${bigint},
       created_at ${bigint} NOT NULL,
       updated_at ${bigint} NOT NULL
     )`,
@@ -116,6 +157,15 @@ export async function initSpacesStorage(
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_access_expiry
       ON spaces_access_leases(expires_at)`,
+    // Counts the application's revocations per person and Space, so an
+    // authorization that started before one cannot save a grant after it.
+    `CREATE TABLE IF NOT EXISTS spaces_access_revocations (
+      user_did TEXT NOT NULL,
+      space_uri TEXT NOT NULL,
+      counter INTEGER NOT NULL,
+      revoked_at ${bigint} NOT NULL,
+      PRIMARY KEY (user_did, space_uri)
+    )`,
     `CREATE TABLE IF NOT EXISTS spaces_credentials (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -189,6 +239,9 @@ function rowToWatch(row: Record<string, unknown>): SpaceWatch {
       row.last_full_reconcile_at == null
         ? null
         : Number(row.last_full_reconcile_at),
+    policy: isSpacePolicyKind(row.policy) ? row.policy : null,
+    publicRead: Number(row.public_read ?? 0) === 1,
+    publicUntil: row.public_until == null ? null : Number(row.public_until),
   };
 }
 
@@ -198,9 +251,7 @@ export async function getSpaceWatch(
 ): Promise<SpaceWatch | null> {
   const row = await db
     .prepare(
-      `SELECT space_uri, authority_did, space_type, generation, status,
-            registration_expires_at, registration_pds_url, next_reconcile_at, last_reconciled_at, last_error,
-            space_rev, consecutive_failures, last_full_reconcile_at
+      `SELECT ${WATCH_COLUMNS}
      FROM spaces_watches WHERE space_uri = ?`,
     )
     .bind(spaceUri)
@@ -210,7 +261,14 @@ export async function getSpaceWatch(
 
 export async function ensureSpaceWatch(
   db: Database,
-  input: { spaceUri: string; reconcileAt?: number },
+  input: {
+    spaceUri: string;
+    reconcileAt?: number;
+    /** The decision made for this Space. Kept once made: a different one is
+     * the caller's to refuse (`PolicyChanged`). */
+    policy?: SpacePolicyKind;
+    publicRead?: boolean;
+  },
 ): Promise<SpaceWatch> {
   const parsed = parseSpaceUri(input.spaceUri);
   const now = Date.now();
@@ -218,8 +276,8 @@ export async function ensureSpaceWatch(
     .prepare(
       `INSERT INTO spaces_watches
        (space_uri, authority_did, space_type, generation, status,
-        next_reconcile_at, created_at, updated_at)
-     VALUES (?, ?, ?, 1, 'active', ?, ?, ?)
+        next_reconcile_at, policy, public_read, created_at, updated_at)
+     VALUES (?, ?, ?, 1, 'active', ?, ?, ?, ?, ?)
      ON CONFLICT(space_uri) DO UPDATE SET
        authority_did = excluded.authority_did,
        space_type = excluded.space_type,
@@ -227,6 +285,10 @@ export async function ensureSpaceWatch(
          THEN spaces_watches.status ELSE 'active' END,
        next_reconcile_at = CASE WHEN spaces_watches.next_reconcile_at < excluded.next_reconcile_at
          THEN spaces_watches.next_reconcile_at ELSE excluded.next_reconcile_at END,
+       policy = CASE WHEN spaces_watches.status = 'hidden'
+         THEN spaces_watches.policy ELSE COALESCE(spaces_watches.policy, excluded.policy) END,
+       public_read = CASE WHEN spaces_watches.status = 'hidden' OR ? = 0
+         THEN spaces_watches.public_read ELSE excluded.public_read END,
        updated_at = excluded.updated_at`,
     )
     .bind(
@@ -234,8 +296,11 @@ export async function ensureSpaceWatch(
       parsed.authorityDid,
       parsed.type,
       input.reconcileAt ?? now,
+      input.policy ?? null,
+      input.publicRead ? 1 : 0,
       now,
       now,
+      input.publicRead === undefined ? 0 : 1,
     )
     .run();
   const watch = await getSpaceWatch(db, input.spaceUri);
@@ -249,6 +314,7 @@ export async function ensureSpaceWatch(
 export async function rediscoverSpace(
   db: Database,
   spaceUri: string,
+  decision: { policy?: SpacePolicyKind; publicRead?: boolean } = {},
 ): Promise<SpaceWatch> {
   const parsed = parseSpaceUri(spaceUri);
   const hidden = await getSpaceWatch(db, spaceUri);
@@ -265,7 +331,8 @@ export async function rediscoverSpace(
        authority_did = ?, space_type = ?, generation = ?, status = 'active',
        registration_expires_at = NULL, registration_pds_url = NULL, next_reconcile_at = ?,
        last_reconciled_at = NULL, last_error = NULL, space_rev = NULL,
-       consecutive_failures = 0, last_full_reconcile_at = NULL, updated_at = ?
+       consecutive_failures = 0, last_full_reconcile_at = NULL,
+       policy = ?, public_read = ?, public_until = NULL, updated_at = ?
      WHERE space_uri = ? AND generation = ? AND status = 'hidden'`,
     )
     .bind(
@@ -273,6 +340,8 @@ export async function rediscoverSpace(
       parsed.type,
       nextGeneration,
       now,
+      decision.policy ?? null,
+      decision.publicRead ? 1 : 0,
       now,
       spaceUri,
       hidden.generation,
@@ -292,8 +361,9 @@ export async function rediscoverSpace(
 }
 
 /** Spaces a user owns or was granted read access to in the watch's current
- * generation. With `includeLapsed`, a grant that has expired still lists its
- * Space: it is a candidate to authorize again, never a permission to read. */
+ * generation, active or idle. With `includeLapsed`, a grant that has expired
+ * still lists its Space, and so does a paused Space: candidates to authorize
+ * again, never a permission to read. */
 export async function listConnectedSpaceWatches(
   db: Database,
   input: {
@@ -308,15 +378,14 @@ export async function listConnectedSpaceWatches(
   const limit = Math.max(1, Math.min(201, Math.trunc(input.limit)));
   const rows = await db
     .prepare(
-      `SELECT space_uri, authority_did, space_type, generation, status,
-            registration_expires_at, registration_pds_url, next_reconcile_at, last_reconciled_at, last_error,
-            space_rev, consecutive_failures, last_full_reconcile_at,
+      `SELECT ${WATCH_COLUMNS},
             (SELECT MAX(access.expires_at) FROM spaces_access_leases access
              WHERE access.space_uri = watch.space_uri
                AND access.space_generation = watch.generation
                AND access.user_did = ?) AS lease_expires_at
      FROM spaces_watches watch
-     WHERE watch.status = 'active' AND watch.space_uri > ?
+     WHERE watch.status IN (${input.includeLapsed ? "'active', 'idle', 'paused'" : "'active', 'idle'"})
+       AND watch.space_uri > ?
        AND (? = '' OR watch.space_type = ?)
        AND (
          watch.authority_did = ?
@@ -348,18 +417,20 @@ export async function listConnectedSpaceWatches(
   }));
 }
 
+/** Active and paused Spaces due a pass, and idle ones too when a credential
+ * can be renewed without a person (`includeIdle`). */
 export async function listDueWatches(
   db: Database,
   now: number,
   limit: number,
+  options: { includeIdle?: boolean } = {},
 ): Promise<SpaceWatch[]> {
   const rows = await db
     .prepare(
-      `SELECT space_uri, authority_did, space_type, generation, status,
-            registration_expires_at, registration_pds_url, next_reconcile_at, last_reconciled_at, last_error,
-            space_rev, consecutive_failures, last_full_reconcile_at
+      `SELECT ${WATCH_COLUMNS}
      FROM spaces_watches
-     WHERE status = 'active' AND next_reconcile_at <= ?
+     WHERE status IN (${options.includeIdle ? "'active', 'paused', 'idle'" : "'active', 'paused'"})
+       AND next_reconcile_at <= ?
      ORDER BY next_reconcile_at, space_uri LIMIT ?`,
     )
     .bind(now, limit)
@@ -381,6 +452,8 @@ export async function updateWatch(
     status?: WatchStatus;
     consecutiveFailures?: number;
     fullReconciledAt?: number | null;
+    publicRead?: boolean;
+    publicUntil?: number | null;
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
@@ -419,6 +492,14 @@ export async function updateWatch(
   if (input.fullReconciledAt !== undefined) {
     sets.push("last_full_reconcile_at = ?");
     bindings.push(input.fullReconciledAt);
+  }
+  if (input.publicRead !== undefined) {
+    sets.push("public_read = ?");
+    bindings.push(input.publicRead ? 1 : 0);
+  }
+  if (input.publicUntil !== undefined) {
+    sets.push("public_until = ?");
+    bindings.push(input.publicUntil);
   }
   sets.push("updated_at = ?");
   bindings.push(Date.now());
@@ -587,6 +668,9 @@ export async function invalidateRevokedCredential(
   ]);
 }
 
+/** Save a read grant, unless the application revoked this person's access
+ * to the Space after `revocationsSeen` was read (`loadRevocationCounter`, read
+ * before asking the authority). Returns whether the grant was saved. */
 export async function saveAccessLease(
   db: Database,
   input: {
@@ -596,14 +680,23 @@ export async function saveAccessLease(
     expiresAt: number;
     /** Opaque grant identity; use a fresh token for every authorization. */
     evidence?: string;
+    revocationsSeen?: number;
   },
-): Promise<void> {
+): Promise<boolean> {
   const now = Date.now();
+  const evidence = input.evidence ?? crypto.randomUUID();
+  // One statement: a revocation committed before it wins, one after it
+  // deletes the grant it wrote.
   await db
     .prepare(
       `INSERT INTO spaces_access_leases
        (user_did, space_uri, space_generation, expires_at, evidence, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (
+       SELECT 1 FROM spaces_access_revocations revocation
+       WHERE revocation.user_did = ? AND revocation.space_uri = ?
+         AND revocation.counter > ?
+     )
      ON CONFLICT(user_did, space_uri, space_generation) DO UPDATE SET
        expires_at = excluded.expires_at, evidence = excluded.evidence,
        created_at = excluded.created_at`,
@@ -613,10 +706,37 @@ export async function saveAccessLease(
       input.spaceUri,
       input.generation,
       input.expiresAt,
-      input.evidence ?? crypto.randomUUID(),
+      evidence,
       now,
+      input.userDid,
+      input.spaceUri,
+      input.revocationsSeen ?? Number.MAX_SAFE_INTEGER,
     )
     .run();
+  const saved = await db
+    .prepare(
+      `SELECT 1 AS found FROM spaces_access_leases
+     WHERE user_did = ? AND space_uri = ? AND space_generation = ? AND evidence = ?`,
+    )
+    .bind(input.userDid, input.spaceUri, input.generation, evidence)
+    .first<{ found: number }>();
+  return Boolean(saved);
+}
+
+/** How many times the application revoked this person's access to the
+ * Space. Read before an authorization asks the authority. */
+export async function loadRevocationCounter(
+  db: Database,
+  input: { userDid: string; spaceUri: string },
+): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT counter FROM spaces_access_revocations
+     WHERE user_did = ? AND space_uri = ?`,
+    )
+    .bind(input.userDid, input.spaceUri)
+    .first<{ counter: number }>();
+  return Number(row?.counter ?? 0);
 }
 
 /** Snapshot the current read grant before an authorization request. Its opaque
@@ -698,18 +818,45 @@ export async function deleteExpiredAccessLeases(
     .run();
 }
 
-/** Drop a user's read grants for a Space, in every generation. For an
- * application that just removed the member itself and need not wait for the
- * grant to lapse. */
-export async function deleteAccessLeases(
+/** Drop a user's read grants for a Space, in every generation, and record
+ * the revocation so that an authorization already in flight cannot save a
+ * new grant after it. For an application that just removed the member
+ * itself and need not wait for the grant to lapse. */
+export async function revokeAccessLeases(
   db: Database,
   input: { userDid: string; spaceUri: string },
 ): Promise<void> {
+  const now = Date.now();
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO spaces_access_revocations (user_did, space_uri, counter, revoked_at)
+       VALUES (?, ?, 1, ?)
+       ON CONFLICT(user_did, space_uri) DO UPDATE SET
+         counter = spaces_access_revocations.counter + 1,
+         revoked_at = excluded.revoked_at`,
+      )
+      .bind(input.userDid, input.spaceUri, now),
+    db
+      .prepare(
+        `DELETE FROM spaces_access_leases WHERE user_did = ? AND space_uri = ?`,
+      )
+      .bind(input.userDid, input.spaceUri),
+  ]);
+}
+
+/** Forget a stored credential that its authority no longer accepts, unless
+ * it was replaced meanwhile. The Space is not paused for it. */
+export async function dropCredential(
+  db: Database,
+  input: { spaceUri: string; generation: number; encryptedValue: string },
+): Promise<void> {
   await db
     .prepare(
-      `DELETE FROM spaces_access_leases WHERE user_did = ? AND space_uri = ?`,
+      `DELETE FROM spaces_credentials
+     WHERE space_uri = ? AND space_generation = ? AND encrypted_value = ?`,
     )
-    .bind(input.userDid, input.spaceUri)
+    .bind(input.spaceUri, input.generation, input.encryptedValue)
     .run();
 }
 
@@ -789,13 +936,13 @@ export async function listInvitedSpaceWatches(
 ): Promise<SpaceWatch[]> {
   const rows = await db
     .prepare(
-      `SELECT watch.space_uri, authority_did, space_type, generation, status,
-            registration_expires_at, registration_pds_url, next_reconcile_at, last_reconciled_at, last_error,
-            space_rev, consecutive_failures, last_full_reconcile_at
+      `SELECT ${watchColumns("watch")}
      FROM spaces_members member
      JOIN spaces_watches watch ON watch.space_uri = member.space_uri
      WHERE member.did = ? AND member.can_read = 1 AND member.space_uri > ?
-       AND watch.status = 'active' AND (? = '' OR watch.space_type = ?)
+       AND watch.status IN ('active', 'idle')
+       AND watch.policy = 'com.atproto.memberspace.policy'
+       AND (? = '' OR watch.space_type = ?)
      ORDER BY member.space_uri LIMIT ?`,
     )
     .bind(
@@ -1280,7 +1427,8 @@ export async function hideDeletedSpace(
     db
       .prepare(
         `UPDATE spaces_watches SET status = 'hidden', generation = ?,
-       registration_expires_at = NULL, registration_pds_url = NULL, last_error = NULL, updated_at = ?
+       registration_expires_at = NULL, registration_pds_url = NULL, last_error = NULL,
+       public_until = NULL, updated_at = ?
        WHERE space_uri = ? AND generation = ?`,
       )
       .bind(nextGeneration, Date.now(), watch.spaceUri, watch.generation),

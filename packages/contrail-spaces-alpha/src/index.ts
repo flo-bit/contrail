@@ -19,11 +19,11 @@ export type {
 } from "./sync";
 export type { SpacePeopleOptions, SpacePerson } from "./people";
 export type {
-  AuthorityDecidedPolicy,
+  AuthorityPolicyInput,
   ManagedspacePolicy,
   MemberspacePolicy,
   SpacePolicy,
-  SpaceTypePolicy,
+  SpacePolicyKind,
   SyncedSpacePolicy,
 } from "./policy";
 export {
@@ -49,6 +49,7 @@ export {
   listWriters,
 } from "./protocol";
 export type {
+  SpaceFailureOutcome,
   ListWritersOutput,
   ListedWriter,
   NotifyRegistration,

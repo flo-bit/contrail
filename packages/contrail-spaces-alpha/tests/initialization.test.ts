@@ -26,7 +26,7 @@ describe("Spaces storage initialization and fencing", () => {
   it("initializes idempotently without resetting active connections or verified checkpoints", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, config);
-    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     expect(watch.registrationPdsUrl).toBeNull();
     const encryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     const input = {
@@ -71,7 +71,7 @@ describe("Spaces storage initialization and fencing", () => {
   it("rolls back stale-worker writes in the projection transaction", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, config);
-    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const lease = {
       spaceUri: space,
       generation: watch.generation,

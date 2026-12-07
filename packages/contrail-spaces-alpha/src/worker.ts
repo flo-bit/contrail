@@ -18,12 +18,15 @@ import { delegationFailure, type DelegationFailure } from "./crypto";
 import {
   authorizeSpaceSync,
   describeFailure,
+  SpaceCredentialMissingError,
   SpaceProtocolError,
   type NotifyRegistration,
   type ProtocolOptions,
+  type SpaceFailureOutcome,
 } from "./protocol";
 import {
-  deleteAccessLeases,
+  revokeAccessLeases,
+  loadRevocationCounter,
   deleteExpiredAccessLeases,
   ensureSpaceWatch,
   getRepoState,
@@ -51,6 +54,7 @@ import {
 } from "./storage";
 import {
   resolveSpacesSyncBudget,
+  spaceTypePolicies,
   SpacesSyncEngine,
   type CredentialRenewal,
   type NotificationRegistrationMode,
@@ -59,7 +63,7 @@ import {
 } from "./sync";
 import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
-import { isAuthorityDecidedPolicy, isSyncedSpacePolicy } from "./policy";
+import { isSyncedSpacePolicy } from "./policy";
 
 const SYNC_SPACE_METHOD = "syncSpace";
 const SUBSCRIBE_SPACE_METHOD = "subscribeSpace";
@@ -82,10 +86,14 @@ export interface SpacesWorkerEnv {
 }
 
 export interface IntegratedSpacesRuntime {
+  /** Start or renew a person's read grant with their own delegation. Without
+   * `userDid` and `delegation`, ask for the Space as anyone: only a Space
+   * whose verified published policy lets anyone read (and that is not a
+   * managed Space) is granted, for reads without a person. */
   authorizeSpace(input: {
-    userDid: string;
+    userDid?: string;
     space: string;
-    delegation: string;
+    delegation?: string;
     rediscover?: boolean;
     /** Finish the reconciliation this call starts before returning, so the
      * first read after connecting a Space is not empty. */
@@ -95,7 +103,7 @@ export interface IntegratedSpacesRuntime {
    * `grantedAt` is when the authority last confirmed it; an application that
    * wants a shorter window than the lease for some page compares it itself
    * and calls `authorizeSpace` again. */
-  getAccess(input: { userDid: string; space: string }): Promise<{
+  getAccess(input: { userDid?: string; space: string }): Promise<{
     read: boolean;
     grantedAt?: string;
     expiresAt?: string;
@@ -147,6 +155,10 @@ export interface IntegratedSpacesRuntime {
       authorityDid: string;
       type: string;
       read: boolean;
+      /** `idle`: nobody renewed its credential, it is not refused, and the
+       * next `authorizeSpace` resumes it. `paused`: its authority refused or
+       * its policy failed; listed only with `includeLapsed`. */
+      status: "active" | "idle" | "paused";
     }>;
     cursor?: string;
     truncated: boolean;
@@ -169,7 +181,8 @@ export interface IntegratedSpacesRuntime {
    * the Space's sync credential after the same per-user check as a record
    * read, and verified against its CID. The media type is the record's. */
   getSpaceBlob(input: {
-    userDid: string;
+    /** Absent for a read of a public Space without a person. */
+    userDid?: string;
     space: string;
     /** The citing record. */
     uri: string;
@@ -186,7 +199,8 @@ export interface IntegratedSpacesRuntime {
     endpoint?: string;
   }): Promise<{ url: string; expiresAt: string }>;
   listSpaceRecords<T = Record<string, unknown>>(input: {
-    userDid: string;
+    /** Absent for a read of a public Space without a person. */
+    userDid?: string;
     space: string;
     collection: string;
     limit?: number;
@@ -201,7 +215,8 @@ export interface IntegratedSpacesRuntime {
     references: Record<string, Record<string, unknown>>;
   }>;
   getSpaceRecord<T = Record<string, unknown>>(input: {
-    userDid: string;
+    /** Absent for a read of a public Space without a person. */
+    userDid?: string;
     space: string;
     collection: string;
     uri: string;
@@ -501,18 +516,60 @@ async function boundedJsonBody<T>(
   }
 }
 
-/** Thrown by the integrated runtime; `code` and `status` are stable. A
- * person who is not the Space's owner gets `Forbidden` both for a Space they
- * may not read and for one that is not here. */
+/** Thrown by the integrated runtime; `code`, `status` and `outcome` are
+ * stable. A person who is not the Space's owner gets `Forbidden` both for a
+ * Space they may not read and for one that is not here.
+ *
+ * `outcome` says what to do: `refused` (not theirs to read: show nothing),
+ * `reauthorize` (sign in again or grant more; nothing was revoked) or
+ * `unavailable` (a host could not be reached or answered with an error page:
+ * try later; nothing was revoked or paused). A host's own code is kept in
+ * `code`, and its message in `message`: do not log the message. */
 export class SpacesRuntimeError extends Error {
+  readonly outcome: SpaceFailureOutcome;
   constructor(
     readonly code: string,
     readonly status: number,
     message = code,
+    outcome?: SpaceFailureOutcome,
   ) {
     super(message);
     this.name = "SpacesRuntimeError";
+    this.outcome =
+      outcome ??
+      (status >= 500 ? "unavailable" : status === 401 ? "reauthorize" : "refused");
   }
+}
+
+/** The runtime's answer for a failure that came from a host or from this
+ * service's own credential state. */
+function runtimeFailure(error: unknown): unknown {
+  if (error instanceof SpaceCredentialMissingError) {
+    return new SpacesRuntimeError(
+      "CredentialMissing",
+      503,
+      "No current credential for this Space; authorize it again",
+      "reauthorize",
+    );
+  }
+  if (!(error instanceof SpaceProtocolError)) return error;
+  const outcome = error.outcome;
+  // Only a well-formed code is passed on: a host chooses it.
+  const code = /^[A-Za-z]{1,64}$/.test(error.code)
+    ? error.code
+    : "UpstreamFailure";
+  const status = error.deleted
+    ? 410
+    : outcome === "refused"
+      ? 403
+      : outcome === "reauthorize"
+        ? 401
+        : error.status === 413
+          ? 413
+          : error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 403
+            ? error.status
+            : 503;
+  return new SpacesRuntimeError(code, status, error.message, outcome);
 }
 
 function errorResponse(error: unknown, logger: SpacesLogger): Response {
@@ -533,12 +590,12 @@ function errorResponse(error: unknown, logger: SpacesLogger): Response {
           ? 410
           : error.notFound
             ? 404
-            : error.accessDenied || error.code === "CredentialExpired"
+            : error.outcome !== "unavailable"
               ? 403
               : error.status >= 500
                 ? 502
                 : 400;
-    return json({ error: error.code, message: error.message }, status, {
+    return json({ error: error.code }, status, {
       "cache-control": "private, no-store",
     });
   }
@@ -741,31 +798,43 @@ export function createSpacesWorker<
   bindRecordValidationProvider(projection, validation.validate);
   prepareRecordValidation(projection);
   for (const [spaceType, type] of Object.entries(options.spaceTypes)) {
-    if (isAuthorityDecidedPolicy(type.policy)) continue;
-    if (!isSyncedSpacePolicy(type.policy)) {
+    if (type.authority !== undefined && typeof type.authority !== "function") {
+      throw new TypeError(`Space type ${spaceType} authority must be a function`);
+    }
+    const policies = spaceTypePolicies(type);
+    if (!policies.length && !type.authority) {
       throw new TypeError(
-        `Space type ${spaceType} requires an explicit supported policy`,
+        `Space type ${spaceType} requires an explicit supported policy or an authority hook`,
       );
     }
-    if (
-      type.policy.$type === "com.atproto.managedspace.policy" &&
-      type.policy.managingApp !== options.service.audience
-    ) {
-      throw new TypeError(
-        `Space type ${spaceType} must be managed by this service`,
-      );
-    }
-    if (
-      type.policy.$type === "com.atproto.memberspace.policy" &&
-      type.policy.allowedApps !== undefined
-    ) {
-      throw new TypeError(
-        "App-attestation allowlists are not supported by this provider",
-      );
+    for (const policy of policies) {
+      if (!isSyncedSpacePolicy(policy)) {
+        throw new TypeError(
+          `Space type ${spaceType} requires an explicit supported policy`,
+        );
+      }
+      if (
+        policy.$type === "com.atproto.managedspace.policy" &&
+        policy.managingApp !== options.service.audience
+      ) {
+        throw new TypeError(
+          `Space type ${spaceType} must be managed by this service`,
+        );
+      }
+      if (
+        policy.$type === "com.atproto.memberspace.policy" &&
+        policy.allowedApps !== undefined
+      ) {
+        throw new TypeError(
+          "App-attestation allowlists are not supported by this provider",
+        );
+      }
     }
   }
-  const managingAppEnabled = Object.values(options.spaceTypes).some(
-    (type) => type.policy.$type === "com.atproto.managedspace.policy",
+  const managingAppEnabled = Object.values(options.spaceTypes).some((type) =>
+    spaceTypePolicies(type).some(
+      (policy) => policy.$type === "com.atproto.managedspace.policy",
+    ),
   );
   if (managingAppEnabled && !options.authorization) {
     throw new TypeError(
@@ -932,13 +1001,21 @@ export function createSpacesWorker<
     input: SpaceAuthorizationInput,
   ): Promise<boolean> => {
     if (input.userDid && input.userDid === watch.authorityDid) return true;
-    const type = options.spaceTypes[watch.spaceType];
-    const policy = type?.policy;
-    if (!policy) return false;
-    if (policy.$type === "com.atproto.managedspace.policy") {
-      return options.authorization!.authorize(input, { env, db });
+    if (!options.spaceTypes[watch.spaceType] || !watch.policy) return false;
+    if (watch.policy === "com.atproto.managedspace.policy") {
+      if (!options.authorization) return false;
+      return options.authorization.authorize(input, { env, db });
     }
-    if (!input.userDid || input.action === "write") return false; // Read credentials never prove writer eligibility.
+    if (input.action === "write") return false; // Read credentials never prove writer eligibility.
+    if (!input.userDid) {
+      // A read without a person: the authority issued a credential without a
+      // delegation and the verified policy says anyone may read.
+      return (
+        watch.publicRead &&
+        watch.publicUntil !== null &&
+        watch.publicUntil > Date.now()
+      );
+    }
     return hasAccessLease(db, {
       userDid: input.userDid,
       spaceUri: input.spaceUri,
@@ -951,18 +1028,39 @@ export function createSpacesWorker<
     ctx: ExecutionContext,
   ): IntegratedSpacesRuntime => {
     const { db, init, engine } = runtime(env);
+    /** A read through the integrated runtime. Without a person only the
+     * public grant counts: a managed Space's authorizer is never asked about
+     * a read nobody can be named for. */
+    const readAllowed = (
+      watch: SpaceWatch,
+      userDid: string | undefined,
+      spaceUri: string,
+      method: string,
+    ) =>
+      !userDid && watch.policy === "com.atproto.managedspace.policy"
+        ? Promise.resolve(false)
+        : accessAllowed(env, db, watch, {
+            userDid,
+            spaceUri,
+            action: "read",
+            method,
+          });
     const ready = async () => {
       await init;
       return { db, engine };
     };
     const activeWatch = async (
-      userDid: string,
+      userDid: string | undefined,
       space: string,
       method: string,
     ) => {
+      if (userDid !== undefined && !validDid(userDid))
+        throw new TypeError("invalid user DID");
       const parsed = parseSpaceUri(space);
       const watch = await getSpaceWatch(db, parsed.uri);
-      if (!watch || watch.status !== "active") {
+      // An idle Space was not refused: nobody renewed its credential. Its
+      // verified data stays readable to people with a live grant.
+      if (!watch || (watch.status !== "active" && watch.status !== "idle")) {
         // Only the owner is told that their Space is not here. Anyone else
         // gets the answer of a Space they may not read, so they cannot find
         // out which addresses this service syncs.
@@ -976,12 +1074,7 @@ export function createSpacesWorker<
         );
       }
       if (
-        !(await accessAllowed(env, db, watch, {
-          userDid,
-          spaceUri: parsed.uri,
-          action: "read",
-          method,
-        }))
+        !(await readAllowed(watch, userDid, parsed.uri, method))
       )
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
       return { parsed, watch };
@@ -1004,7 +1097,6 @@ export function createSpacesWorker<
     return {
       async authorizeSpace(input) {
         await ready();
-        if (!validDid(input.userDid)) throw new TypeError("invalid user DID");
         const parsed = parseSpaceUri(input.space);
         if (!options.spaceTypes[parsed.type]) {
           throw new SpacesRuntimeError(
@@ -1013,47 +1105,71 @@ export function createSpacesWorker<
             "Unsupported Space",
           );
         }
-        if (!input.delegation) throw new TypeError("delegation is required");
-        const failure = delegationFailure(input.delegation, {
-          userDid: input.userDid,
-          spaceUri: parsed.uri,
-        });
-        if (failure) {
-          throw new SpacesRuntimeError(
-            failure,
-            failure === "DelegationExpired" ? 401 : 403,
-            DELEGATION_FAILURE_MESSAGES[failure],
-          );
+        const anonymous =
+          input.userDid === undefined && input.delegation === undefined;
+        // Every refusal of a read without a person is this one answer, so it
+        // tells nothing about Spaces that are not public.
+        const notPublic = () =>
+          new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+        if (anonymous) {
+          if (input.rediscover) throw new TypeError("rediscovery needs a person");
+        } else {
+          if (!validDid(input.userDid)) throw new TypeError("invalid user DID");
+          if (!input.delegation) throw new TypeError("delegation is required");
+          const failure = delegationFailure(input.delegation, {
+            userDid: input.userDid,
+            spaceUri: parsed.uri,
+          });
+          if (failure) {
+            throw new SpacesRuntimeError(
+              failure,
+              failure === "DelegationExpired" ? 401 : 403,
+              DELEGATION_FAILURE_MESSAGES[failure],
+              "reauthorize",
+            );
+          }
         }
+        const userDid = input.userDid;
         const existingWatch = await getSpaceWatch(db, parsed.uri);
-        if (existingWatch?.status === "hidden" && input.rediscover !== true) {
-          throw new SpacesRuntimeError(
-            "RediscoveryRequired",
-            409,
-            "Explicit rediscovery is required",
-          );
+        if (!anonymous) {
+          if (existingWatch?.status === "hidden" && input.rediscover !== true) {
+            throw new SpacesRuntimeError(
+              "RediscoveryRequired",
+              409,
+              "Explicit rediscovery is required",
+            );
+          }
+          if (input.rediscover === true && existingWatch?.status !== "hidden") {
+            throw new SpacesRuntimeError(
+              "RediscoveryNotAllowed",
+              409,
+              "Rediscovery is not allowed for this Space",
+            );
+          }
         }
-        if (input.rediscover === true && existingWatch?.status !== "hidden") {
-          throw new SpacesRuntimeError(
-            "RediscoveryNotAllowed",
-            409,
-            "Rediscovery is not allowed for this Space",
-          );
+        // Read before asking the authority: a revocation after this point
+        // wins over the grant this call would save.
+        const revocationsSeen = userDid
+          ? await loadRevocationCounter(db, { userDid, spaceUri: parsed.uri })
+          : 0;
+        const existingLease =
+          existingWatch && userDid
+            ? await loadAccessLease(db, {
+                userDid,
+                spaceUri: parsed.uri,
+                generation: existingWatch.generation,
+              })
+            : null;
+        let authorityPds: string;
+        try {
+          authorityPds = await engine.identities.resolvePds(parsed.authorityDid);
+        } catch (error) {
+          throw runtimeFailure(error);
         }
-        const existingLease = existingWatch
-          ? await loadAccessLease(db, {
-              userDid: input.userDid,
-              spaceUri: parsed.uri,
-              generation: existingWatch.generation,
-            })
-          : null;
-        const authorityPds = await engine.identities.resolvePds(
-          parsed.authorityDid,
-        );
         const encryptionKey = stringBinding(env, encryptionBinding);
         const targetGeneration = existingWatch ? existingWatch.generation : 1;
         let notify: NotifyRegistration | undefined;
-        if (registrationModeFor(env) === "enabled") {
+        if (!anonymous && registrationModeFor(env) === "enabled") {
           const token = await spaceNotifyToken({
             spaceUri: parsed.uri,
             generation: targetGeneration,
@@ -1065,29 +1181,39 @@ export function createSpacesWorker<
         try {
           transport = await authorizeSpaceSync({
             authorityPds,
-            delegationToken: input.delegation,
+            ...(anonymous ? {} : { delegationToken: input.delegation }),
             spaceUri: parsed.uri,
             notify,
             fetch: options.protocol?.fetch,
           });
         } catch (error) {
+          const refused =
+            error instanceof SpaceProtocolError &&
+            !error.deleted &&
+            error.outcome === "refused";
           if (
             error instanceof SpaceProtocolError &&
             error.deleted &&
-            existingWatch
+            existingWatch &&
+            existingWatch.status !== "hidden"
           ) {
             await hideDeletedSpace(db, existingWatch);
             await purgeSpaceGeneration(db, projection, existingWatch);
             await invalidate(parsed.uri, env);
-          } else if (
-            error instanceof SpaceProtocolError &&
-            error.accessDenied
-          ) {
+          } else if (refused && anonymous) {
+            // No longer open to anyone: stop serving it without a person.
+            if (existingWatch?.publicUntil != null) {
+              await updateWatch(db, parsed.uri, {
+                publicUntil: null,
+                expectedGeneration: existingWatch.generation,
+              });
+            }
+          } else if (refused && userDid) {
             if (existingWatch && existingLease) {
               // A confirmed refusal supersedes this viewer's old read grant,
               // not other viewers' grants or a newer concurrent authorization.
               await invalidateAccessLease(db, {
-                userDid: input.userDid,
+                userDid,
                 spaceUri: parsed.uri,
                 generation: existingWatch.generation,
                 evidence: existingLease.evidence,
@@ -1096,17 +1222,25 @@ export function createSpacesWorker<
             // Grants that had already run out go too, so the Space stops
             // being listed for this person as one to authorize again.
             await deleteExpiredAccessLeases(db, {
-              userDid: input.userDid,
+              userDid,
               spaceUri: parsed.uri,
             });
           }
-          throw error;
+          // A token problem or an outage revokes nothing.
+          if (
+            anonymous &&
+            error instanceof SpaceProtocolError &&
+            (error.deleted || error.outcome !== "unavailable")
+          )
+            throw notPublic();
+          throw runtimeFailure(error);
         }
-        const provisionalWatch: SpaceWatch = existingWatch ?? {
+        const fresh = !existingWatch || existingWatch.status === "hidden";
+        const provisionalWatch: SpaceWatch = {
           spaceUri: parsed.uri,
           authorityDid: parsed.authorityDid,
           spaceType: parsed.type,
-          generation: 1,
+          generation: targetGeneration,
           status: "active",
           registrationExpiresAt: null,
           registrationPdsUrl: null,
@@ -1116,16 +1250,58 @@ export function createSpacesWorker<
           spaceRev: null,
           consecutiveFailures: 0,
           lastFullReconcileAt: null,
+          publicRead: false,
+          publicUntil: null,
+          ...(fresh ? {} : existingWatch),
+          // A new or rediscovered Space is decided afresh.
+          policy: fresh ? null : existingWatch!.policy,
         };
-        await engine.validateWatch(provisionalWatch, transport);
+        let decision;
+        try {
+          decision = await engine.validateWatch(provisionalWatch, transport);
+        } catch (error) {
+          if (anonymous) {
+            if (
+              !(error instanceof SpaceProtocolError) ||
+              error.outcome !== "unavailable"
+            )
+              throw notPublic();
+          }
+          throw runtimeFailure(error);
+        }
+        if (anonymous) {
+          // The authority issued a credential without a delegation, which it
+          // does only for a Space that does not gate on the account; the
+          // verified policy must say so too. Managed Spaces are not read
+          // without a person.
+          if (
+            !decision.publicRead ||
+            decision.policy === "com.atproto.managedspace.policy" ||
+            existingWatch?.status === "hidden"
+          )
+            throw notPublic();
+        }
         const watch =
           input.rediscover === true
-            ? await rediscoverSpace(db, parsed.uri)
-            : await ensureSpaceWatch(db, { spaceUri: parsed.uri });
+            ? await rediscoverSpace(db, parsed.uri, decision)
+            : await ensureSpaceWatch(db, {
+                spaceUri: parsed.uri,
+                policy: decision.policy,
+                publicRead: decision.publicRead,
+              });
+        if (watch.policy !== decision.policy) {
+          throw new SpacesRuntimeError(
+            "PolicyChanged",
+            403,
+            "The Space's policy changed kind since it was connected",
+            "refused",
+          );
+        }
         await saveCredential(db, {
           spaceUri: parsed.uri,
           generation: watch.generation,
-          viewerDid: input.userDid,
+          // Renewal asks for this person first; nobody for a public read.
+          viewerDid: userDid ?? "",
           credential: await transport.serialize(),
           encryptionKey,
         });
@@ -1133,12 +1309,25 @@ export function createSpacesWorker<
           transport.expiresAt,
           Date.now() + (options.accessLeaseMs ?? 15 * 60_000),
         );
-        await saveAccessLease(db, {
-          userDid: input.userDid,
-          spaceUri: parsed.uri,
-          generation: watch.generation,
-          expiresAt: leaseExpiry,
-        });
+        if (userDid) {
+          const saved = await saveAccessLease(db, {
+            userDid,
+            spaceUri: parsed.uri,
+            generation: watch.generation,
+            expiresAt: leaseExpiry,
+            revocationsSeen,
+          });
+          if (!saved) {
+            // The application revoked this person while the authority was
+            // being asked.
+            throw new SpacesRuntimeError(
+              "Forbidden",
+              403,
+              "Space access denied",
+              "refused",
+            );
+          }
+        }
         const alreadyCaughtUp = Boolean(
           existingWatch &&
             existingWatch.status === "active" &&
@@ -1151,6 +1340,10 @@ export function createSpacesWorker<
         await updateWatch(db, parsed.uri, {
           status: "active",
           error: null,
+          consecutiveFailures: 0,
+          publicRead: decision.publicRead,
+          ...(anonymous ? { publicUntil: leaseExpiry } : {}),
+          ...(decision.publicRead ? {} : { publicUntil: null }),
           ...(alreadyCaughtUp ? {} : { nextReconcileAt: Date.now() }),
           ...(notify
             ? {
@@ -1163,8 +1356,13 @@ export function createSpacesWorker<
           expectedGeneration: watch.generation,
         });
         if (!alreadyCaughtUp) {
-          if (input.wait) await engine.reconcileSpace(parsed.uri);
-          else
+          if (input.wait) {
+            try {
+              await engine.reconcileSpace(parsed.uri);
+            } catch (error) {
+              throw runtimeFailure(error);
+            }
+          } else
             await enqueue(
               env,
               ctx,
@@ -1192,7 +1390,11 @@ export function createSpacesWorker<
         }
         const preferredRepo = validDid(input.repo) ? input.repo : undefined;
         if (input.wait) {
-          await engine.reconcileSpace(parsed.uri, { preferredRepo });
+          try {
+            await engine.reconcileSpace(parsed.uri, { preferredRepo });
+          } catch (error) {
+            throw runtimeFailure(error);
+          }
           return { queued: false };
         }
         await enqueue(
@@ -1207,14 +1409,22 @@ export function createSpacesWorker<
       async getAccess(input) {
         await ready();
         const parsed = parseSpaceUri(input.space);
+        if (input.userDid !== undefined && !validDid(input.userDid))
+          throw new TypeError("invalid user DID");
         const watch = await getSpaceWatch(db, parsed.uri);
-        if (!watch || watch.status !== "active") return { read: false };
-        const read = await accessAllowed(env, db, watch, {
-          userDid: input.userDid,
-          spaceUri: parsed.uri,
-          action: "read",
-          method: `${namespace}.getAccess`,
-        });
+        if (!watch || (watch.status !== "active" && watch.status !== "idle"))
+          return { read: false };
+        const read = await readAllowed(
+          watch,
+          input.userDid,
+          parsed.uri,
+          `${namespace}.getAccess`,
+        );
+        if (!input.userDid) {
+          return read && watch.publicUntil !== null
+            ? { read, expiresAt: new Date(watch.publicUntil).toISOString() }
+            : { read };
+        }
         const lease = await loadAccessLease(db, {
           userDid: input.userDid,
           spaceUri: parsed.uri,
@@ -1240,7 +1450,7 @@ export function createSpacesWorker<
       async revokeAccess(input) {
         await ready();
         if (!validDid(input.userDid)) throw new TypeError("invalid user DID");
-        await deleteAccessLeases(db, {
+        await revokeAccessLeases(db, {
           userDid: input.userDid,
           spaceUri: parseSpaceUri(input.space).uri,
         });
@@ -1279,7 +1489,16 @@ export function createSpacesWorker<
             "Unsupported Space",
           );
         }
-        if (type.policy.$type !== "com.atproto.memberspace.policy") {
+        const watch = await getSpaceWatch(db, parsed.uri);
+        const onlyMemberspace =
+          !type.authority &&
+          spaceTypePolicies(type).every(
+            (policy) => policy.$type === "com.atproto.memberspace.policy",
+          );
+        const policy =
+          watch?.policy ??
+          (onlyMemberspace ? "com.atproto.memberspace.policy" : null);
+        if (policy !== "com.atproto.memberspace.policy") {
           throw new TypeError("Only a memberspace has a member list");
         }
         // The PDS answers listMembers for the owner alone; so does this.
@@ -1387,11 +1606,16 @@ export function createSpacesWorker<
           throw new SpacesRuntimeError("BlobTooLarge", 413);
         // The writer may have been removed since the record was read.
         if (!(await getRepoState(db, watch, record.writerDid))) throw missing();
-        const bytes = await engine.readBlob(watch, {
-          repo: record.writerDid,
-          cid: input.cid,
-          maxBytes,
-        });
+        let bytes: Uint8Array | null;
+        try {
+          bytes = await engine.readBlob(watch, {
+            repo: record.writerDid,
+            cid: input.cid,
+            maxBytes,
+          });
+        } catch (error) {
+          throw runtimeFailure(error);
+        }
         if (!bytes) throw missing();
         return { bytes, mimeType: cited.mimeType, size: bytes.byteLength };
       },
@@ -1443,10 +1667,13 @@ export function createSpacesWorker<
             now,
           });
           for (const watch of indexed) {
-            const managed =
-              options.spaceTypes[watch.spaceType]?.policy.$type ===
-              "com.atproto.managedspace.policy";
-            if (
+            const managed = watch.policy === "com.atproto.managedspace.policy";
+            if (watch.status === "paused") {
+              // Only reachable with includeLapsed: refused for now, retried.
+              if (managed && watch.authorityDid !== input.userDid) continue;
+              lapsed.add(watch.spaceUri);
+              watches.set(watch.spaceUri, watch);
+            } else if (
               !managed &&
               watch.authorityDid !== input.userDid &&
               (watch.leaseExpiresAt ?? 0) <= now
@@ -1470,11 +1697,7 @@ export function createSpacesWorker<
           });
           for (const watch of invited) {
             if (watches.has(watch.spaceUri)) continue;
-            if (
-              options.spaceTypes[watch.spaceType]?.policy.$type !==
-              "com.atproto.memberspace.policy"
-            )
-              continue;
+            if (watch.policy !== "com.atproto.memberspace.policy") continue;
             lapsed.add(watch.spaceUri);
             watches.set(watch.spaceUri, watch);
           }
@@ -1498,7 +1721,8 @@ export function createSpacesWorker<
               continue;
             }
             const watch = await getSpaceWatch(db, spaceUri);
-            if (!watch || watch.status !== "active") continue;
+            if (!watch || (watch.status !== "active" && watch.status !== "idle"))
+              continue;
             if (input.spaceType && watch.spaceType !== input.spaceType)
               continue;
             if (!watches.has(spaceUri) && (await mayList(watch)))
@@ -1520,6 +1744,7 @@ export function createSpacesWorker<
             authorityDid: watch.authorityDid,
             type: watch.spaceType,
             read: !lapsed.has(watch.spaceUri),
+            status: watch.status as "active" | "idle" | "paused",
           })),
           truncated,
           ...(truncated && page.length
@@ -1926,7 +2151,7 @@ export function createSpacesWorker<
         // background renewal hook or if notifications were turned off.
         if (
           registrationModeFor(env) !== "enabled" ||
-          (watch.status === "paused" && !options.renewCredential)
+          (watch.status !== "active" && !options.renewCredential)
         ) {
           return json({ error: "RegistrationStopped" }, 400);
         }

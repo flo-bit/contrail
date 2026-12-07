@@ -83,6 +83,9 @@ function watch(): SpaceWatch {
     spaceRev: null,
     consecutiveFailures: 0,
     lastFullReconcileAt: null,
+    policy: "com.atproto.memberspace.policy",
+    publicRead: false,
+    publicUntil: null,
   };
 }
 
@@ -162,7 +165,7 @@ function policyTransport(
 }
 
 async function connect(db: SpacesSyncEngine["db"], engine: SpacesSyncEngine) {
-  await ensureSpaceWatch(db, { spaceUri: SPACE });
+  await ensureSpaceWatch(db, { spaceUri: SPACE, policy: "com.atproto.memberspace.policy" as const });
   const stored = new SpaceCredentialTransport(
     "credential",
     await P256Keypair.create({ exportable: true }),
@@ -895,7 +898,7 @@ describe("Space policy and authorization checks", () => {
     "does not replay revoked credentials across %s jobs or engine instances",
     async (mode) => {
       const { db, engine } = await engineFor();
-      await ensureSpaceWatch(db, { spaceUri: SPACE });
+      await ensureSpaceWatch(db, { spaceUri: SPACE, policy: "com.atproto.memberspace.policy" as const });
       const value = { text: "keep verified content" };
       const record = await serializeRecord(COLLECTION, "one", value);
       const commit = RepoCommit.fromRecords([record]).toCommit({
@@ -974,7 +977,10 @@ describe("Space policy and authorization checks", () => {
     const { engine } = await engineFor();
     await expect(
       engine.validateWatch(watch(), policyTransport()),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({
+      policy: "com.atproto.memberspace.policy",
+      publicRead: false,
+    });
     for (const flag of ["publicRead", "publicWrite"]) {
       await expect(
         engine.validateWatch(
@@ -1096,14 +1102,17 @@ describe("Space policy and authorization checks", () => {
     };
     await expect(
       engine.validateWatch(
-        watch(),
+        { ...watch(), policy: null },
         policyTransport({
           $type: "com.atproto.managedspace.policy",
           managingApp: engine.config.serviceAudience,
           publishPolicy: true,
         }),
       ),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({
+      policy: "com.atproto.managedspace.policy",
+      publicRead: false,
+    });
     await expect(
       engine.validateWatch(
         watch(),
@@ -1367,7 +1376,7 @@ describe("sync lifecycle", () => {
     };
     await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
       code: "SpaceNotFound",
-      accessDenied: true,
+      outcome: "refused",
       deleted: false,
     });
     expect(await getSpaceWatch(db, SPACE)).toMatchObject({

@@ -6,6 +6,11 @@ import {
 } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import { describe, expect, it } from "vitest";
+import {
+  isPolicyRead,
+  kemMethod,
+  publishedPolicy,
+} from "./fixtures/published-policy";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
   advanceSpaceRev,
@@ -58,7 +63,7 @@ async function fixture(response: () => Response | Promise<Response>) {
   const db = createSqliteDatabase(":memory:");
   await initSpacesStorage(db, projection);
   for (const spaceUri of [space, otherSpace]) {
-    await ensureSpaceWatch(db, { spaceUri });
+    await ensureSpaceWatch(db, { spaceUri, policy: "com.atproto.memberspace.policy" as const });
     for (const userDid of [viewer, otherViewer]) {
       await saveAccessLease(db, {
         userDid,
@@ -170,8 +175,7 @@ describe("Space reauthorization failures", () => {
     ["SpaceNotFound", 400],
     ["CredentialRevoked", 400],
     ["AppNotAuthorized", 400],
-    ["AuthRequired", 401],
-    ["Forbidden", 403],
+    ["NotAuthorized", 403],
   ] as const)(
     "revokes only the denied viewer's exact-Space lease on %s (%s)",
     async (code, status) => {
@@ -182,7 +186,10 @@ describe("Space reauthorization failures", () => {
         (await runtime.listSpaceRecords({ userDid: viewer, space, collection }))
           .records,
       ).toHaveLength(1);
-      await expect(authorize()).rejects.toMatchObject({ code });
+      await expect(authorize()).rejects.toMatchObject({
+        code,
+        outcome: "refused",
+      });
       expect(
         await hasAccessLease(db, {
           userDid: viewer,
@@ -235,6 +242,46 @@ describe("Space reauthorization failures", () => {
           generation: 2,
         }),
       ).toBe(true);
+    },
+  );
+
+  it.each([
+    // Token, scope and consent problems: sign in again, nothing is revoked.
+    ["InvalidDelegationToken", 400, "reauthorize", "InvalidDelegationToken"],
+    ["AuthRequired", 401, "reauthorize", "AuthRequired"],
+    ["ScopeMissing", 403, "reauthorize", "ScopeMissing"],
+    // A bare 401/403 without a known XRPC code, or a CDN's HTML page.
+    ["Forbidden", 403, "unavailable", "Forbidden"],
+    [null, 403, "unavailable", "UpstreamFailure"],
+    [null, 401, "unavailable", "UpstreamFailure"],
+  ] as const)(
+    "keeps the lease on %s (%s): %s",
+    async (code, status, outcome, reported) => {
+      const { db, runtime, authorize } = await fixture(() =>
+        code
+          ? Response.json({ error: code }, { status })
+          : new Response("<html><body>Access denied</body></html>", {
+              status,
+              headers: { "content-type": "text/html" },
+            }),
+      );
+      await expect(authorize()).rejects.toMatchObject({
+        name: "SpacesRuntimeError",
+        code: reported,
+        outcome,
+      });
+      expect(
+        await hasAccessLease(db, {
+          userDid: viewer,
+          spaceUri: space,
+          generation: 1,
+        }),
+      ).toBe(true);
+      expect(
+        (await runtime.listSpaceRecords({ userDid: viewer, space, collection }))
+          .records,
+      ).toHaveLength(1);
+      expect(await getSpaceWatch(db, space)).toMatchObject({ status: "active" });
     },
   );
 
@@ -335,7 +382,7 @@ describe("Space reauthorization failures", () => {
     });
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await advanceSpaceRev(db, watch, { spaceRev: "3m22222222225" });
     await updateWatch(db, space, {
       reconciledAt: Date.now(),
@@ -355,7 +402,7 @@ describe("Space reauthorization failures", () => {
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
-          policy: { $type: "authority" },
+          policy: { $type: "com.atproto.memberspace.policy" },
         },
       },
       protocol: {
@@ -365,6 +412,7 @@ describe("Space reauthorization failures", () => {
           if (url.hostname === "plc.directory") {
             return Response.json({
               id: owner,
+              verificationMethod: [kemMethod(owner)],
               service: [
                 {
                   id: "#atproto_pds",
@@ -374,6 +422,11 @@ describe("Space reauthorization failures", () => {
               ],
             });
           }
+          if (isPolicyRead(url))
+            return publishedPolicy(request, space, {
+              $type: "com.atproto.memberspace.policy",
+              publishPolicy: true,
+            });
           const body = (await request.json()) as { credentialKey: string };
           const now = Math.floor(Date.now() / 1000);
           return Response.json({

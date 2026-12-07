@@ -18,28 +18,41 @@ export interface ManagedspacePolicy {
 
 export type SyncedSpacePolicy = MemberspacePolicy | ManagedspacePolicy;
 
-/** Configuration-only marker for Space types whose authority host decides
- * access by itself, such as a group host that is its own managing app. It is
- * never sent to a PDS. The authority issuing a credential for a user's
- * delegation is the only access assertion: no published policy is read, and
- * this service is never asked `checkAccess`. Use it only for authorities
- * the application trusts to enforce their own access rules. */
-export interface AuthorityDecidedPolicy {
-  $type: "authority";
-}
+/** How one Space's access is decided, chosen when it is first connected from
+ * what its authority publishes, and stored with it.
+ *
+ * - a baseline policy: checked against the Space type's `policy`;
+ * - `authority`: the authority's own host decides (a group host's
+ *   `org.atgrp.policy`). Only where the Space type's `authority` hook allows
+ *   it. The host issuing a credential for a person's delegation is the only
+ *   access assertion, and this service is never asked `checkAccess`. */
+export type SpacePolicyKind =
+  | "com.atproto.memberspace.policy"
+  | "com.atproto.managedspace.policy"
+  | "authority";
 
-export type SpaceTypePolicy = SyncedSpacePolicy | AuthorityDecidedPolicy;
-
-export function isAuthorityDecidedPolicy(
-  value: unknown,
-): value is AuthorityDecidedPolicy {
+export function isSpacePolicyKind(value: unknown): value is SpacePolicyKind {
   return (
-    !!value &&
-    typeof value === "object" &&
-    (value as Record<string, unknown>).$type === "authority" &&
-    Object.keys(value).length === 1
+    value === "com.atproto.memberspace.policy" ||
+    value === "com.atproto.managedspace.policy" ||
+    value === "authority"
   );
 }
+
+/** What a Space type's `authority` hook is told about a Space whose
+ * authority publishes no baseline policy. */
+export interface AuthorityPolicyInput {
+  space: string;
+  spaceType: string;
+  authorityDid: string;
+  /** The origin this service sends the authority's requests to (after
+   * `protocol.hostFor`). */
+  host: string;
+  /** The policy in the authority's verified `com.atproto.space.policy/self`
+   * record, or null when it publishes none. */
+  published: Record<string, unknown> | null;
+}
+
 export type SpacePolicy =
   | { $type: "com.atproto.personalspace.policy" }
   | SyncedSpacePolicy;

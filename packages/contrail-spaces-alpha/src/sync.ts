@@ -35,6 +35,7 @@ import {
   getSpaceBlob,
   listRepoOps,
   listWriters,
+  SpaceCredentialMissingError,
   SpaceCredentialTransport,
   SpaceIdentityResolver,
   SpaceProtocolError,
@@ -47,6 +48,7 @@ import {
 import {
   acquireSyncLease,
   advanceSpaceRev,
+  dropCredential,
   clearRepoFailure,
   clearRepoFailureStatement,
   deleteRepoStateStatement,
@@ -71,22 +73,46 @@ import {
   updateWatch,
   type SpaceRepoState,
   type SpaceWatch,
+  type WatchStatus,
 } from "./storage";
 import { formatSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import {
-  isAuthorityDecidedPolicy,
   isSyncedSpacePolicy,
-  type SpaceTypePolicy,
+  type AuthorityPolicyInput,
+  type SpacePolicyKind,
+  type SyncedSpacePolicy,
 } from "./policy";
 
 export interface SpaceTypeConfig {
   collections: readonly string[];
   skey?: string;
-  /** Access configuration asserted against the authority's authenticated policy
-   * record. The owner must enable publishPolicy on the PDS. An
-   * `{ $type: "authority" }` policy skips that check: the authority host
-   * decides access by itself. */
-  policy: SpaceTypePolicy;
+  /** The baseline policies a Space of this type may publish, checked against
+   * the authority's authenticated `com.atproto.space.policy/self` record. The
+   * owner must enable publishPolicy on the PDS. */
+  policy?: SyncedSpacePolicy | readonly SyncedSpacePolicy[];
+  /** Opt in to Spaces whose authority's own host decides access, such as a
+   * group host's `org.atgrp.policy`. Asked only for a Space that publishes a
+   * verified policy that is not a baseline one; never for a memberspace,
+   * managedspace or personalspace, and never when nothing is published.
+   * Return true only for hosts and policies the application trusts to
+   * enforce their own rules. */
+  authority?: (input: AuthorityPolicyInput) => boolean | Promise<boolean>;
+}
+
+/** How a Space's access was decided, from its verified published policy. */
+export interface SpaceDecision {
+  policy: SpacePolicyKind;
+  /** The published policy lets anyone read. */
+  publicRead: boolean;
+}
+
+export function spaceTypePolicies(
+  type: SpaceTypeConfig | undefined,
+): readonly SyncedSpacePolicy[] {
+  if (!type?.policy) return [];
+  return Array.isArray(type.policy)
+    ? type.policy
+    : [type.policy as SyncedSpacePolicy];
 }
 
 export interface SpacesSyncBudget {
@@ -250,11 +276,20 @@ function verificationFailure(error: unknown): boolean {
   return error instanceof SpaceError || error instanceof SpaceVerificationError;
 }
 
-/** A claim about the Space or its credential, as opposed to one repo. */
-function spaceLevel(error: unknown): error is SpaceProtocolError {
+/** A host's claim about the Space or the credential, as opposed to one repo
+ * or an outage. From a writer's host it is believed only once the authority
+ * agrees. */
+function spaceClaim(error: unknown): error is SpaceProtocolError {
   return (
     error instanceof SpaceProtocolError &&
-    (error.deleted || error.accessDenied || error.code === "CredentialExpired")
+    (error.deleted || error.outcome !== "unavailable")
+  );
+}
+
+function watchBackoff(failures: number): number {
+  return Math.min(
+    WATCH_FAILURE_MAX_BACKOFF_MS,
+    60_000 * 2 ** Math.min(failures - 1, 10),
   );
 }
 
@@ -364,14 +399,17 @@ export class SpacesSyncEngine {
         stored = await load();
     }
     if (!stored) {
-      if (!options.keepActive) {
+      // Nobody could renew it: not a refusal. The Space keeps its data and
+      // its readers' grants until someone authorizes it again.
+      if (!options.keepActive && watch.status === "active") {
         await updateWatch(this.db, watch.spaceUri, {
-          status: "paused",
+          status: "idle",
           error: "No unexpired Space credential",
           expectedGeneration: watch.generation,
+          expectedStatus: "active",
         });
       }
-      throw new SpaceProtocolError(401, "CredentialExpired");
+      throw new SpaceCredentialMissingError();
     }
     return {
       transport: await SpaceCredentialTransport.restore(
@@ -416,7 +454,7 @@ export class SpacesSyncEngine {
       const renewal = await this.config.renewCredential!({
         spaceUri: watch.spaceUri,
         authorityDid: watch.authorityDid,
-        viewerDid,
+        viewerDid: viewerDid || undefined,
       });
       if (!renewal) return null;
       const failure = delegationFailure(renewal.delegation, {
@@ -490,7 +528,10 @@ export class SpacesSyncEngine {
       return true;
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) throw error;
-      const refused = error instanceof SpaceProtocolError && error.accessDenied;
+      // This person may not, or must sign in again: nobody can renew, which
+      // makes the Space idle, not paused.
+      const refused =
+        error instanceof SpaceProtocolError && error.outcome !== "unavailable";
       if (required && !refused) throw error;
       this.logger.warn(
         `[spaces] credential renewal failed: ${describeFailure(error)}`,
@@ -512,7 +553,7 @@ export class SpacesSyncEngine {
         { space: watch.spaceUri, limit: 1 },
       );
     } catch (error) {
-      if (spaceLevel(error)) throw error;
+      if (spaceClaim(error)) throw error;
       // An unreachable authority confirms nothing.
     }
   }
@@ -560,7 +601,7 @@ export class SpacesSyncEngine {
           stored?.viewerDid,
           false,
         );
-        if (renewed && watch.status === "paused") {
+        if (renewed && watch.status !== "active") {
           await updateWatch(this.db, watch.spaceUri, {
             status: "active",
             error: null,
@@ -607,10 +648,16 @@ export class SpacesSyncEngine {
     return true;
   }
 
+  /** Decide how this Space's access is checked, from the authority's
+   * verified published policy, and check it against the Space type. A watch
+   * that was decided before must decide the same again (`PolicyChanged`
+   * otherwise). Throws a refusal (`PolicyNotPublished`, `PolicyMismatch`,
+   * `PolicyVerificationFailed`, `PolicyChanged`) or, for an outage, the
+   * error as it came. */
   async validateWatch(
     watch: SpaceWatch,
     suppliedTransport?: SpaceCredentialTransport,
-  ): Promise<void> {
+  ): Promise<SpaceDecision> {
     const transport =
       suppliedTransport ?? (await this.transport(watch)).transport;
     const parsed = parseSpaceUri(watch.spaceUri);
@@ -619,30 +666,25 @@ export class SpacesSyncEngine {
     if (type.skey !== undefined && parsed.skey !== type.skey) {
       throw new Error(`Unsupported Space key for ${parsed.type}`);
     }
-    // The authority host decides access by itself; it need not publish a
-    // policy, and the credential it issued is the assertion.
-    if (isAuthorityDecidedPolicy(type.policy)) return;
+    const authorityPds = await this.identities.resolvePds(parsed.authorityDid);
     const read = async (forceRefresh: boolean) => {
       const kemDidKey = await this.identities.resolveKemKey(
         parsed.authorityDid,
         forceRefresh,
       );
-      const authorityPds = await this.identities.resolvePds(
-        parsed.authorityDid,
-      );
       return getPublishedSpacePolicy(transport, authorityPds, watch.spaceUri, {
         kemDidKey,
       });
     };
-    let policy: unknown;
+    let published: unknown;
     try {
       try {
-        policy = await read(false);
+        published = await read(false);
       } catch (error) {
         // Only an answer that failed verification is worth a second try with
         // a refreshed key. A connection failure or timeout is not a refusal.
         if (!verificationFailure(error)) throw error;
-        policy = await read(true); // KEM rotation: new key share and refreshed DID.
+        published = await read(true); // KEM rotation: new key share and refreshed DID.
       }
     } catch (error) {
       if (error instanceof SpaceProtocolError) {
@@ -663,41 +705,101 @@ export class SpacesSyncEngine {
         "Could not authenticate the authority's published Space policy",
       );
     }
+    const decision = await this.decide(watch, type, published, authorityPds);
+    if (watch.policy !== null && watch.policy !== decision.policy) {
+      throw new SpaceProtocolError(
+        403,
+        "PolicyChanged",
+        "The Space's published policy changed kind since it was connected",
+      );
+    }
+    return decision;
+  }
+
+  private async decide(
+    watch: SpaceWatch,
+    type: SpaceTypeConfig,
+    published: unknown,
+    authorityPds: string,
+  ): Promise<SpaceDecision> {
     function mismatch(message: string): never {
       throw new SpaceProtocolError(403, "PolicyMismatch", message);
     }
+    const object =
+      published && typeof published === "object" && !Array.isArray(published)
+        ? (published as Record<string, unknown>)
+        : null;
+    const kind = object?.$type;
+    const baseline =
+      kind === "com.atproto.memberspace.policy" ||
+      kind === "com.atproto.managedspace.policy" ||
+      kind === "com.atproto.personalspace.policy";
+    if (!baseline) {
+      // Not a baseline policy: only the application may let the authority's
+      // own host decide, Space type by Space type.
+      if (
+        object &&
+        typeof kind === "string" &&
+        type.authority &&
+        (await type.authority({
+          space: watch.spaceUri,
+          spaceType: watch.spaceType,
+          authorityDid: watch.authorityDid,
+          host: authorityPds,
+          published: object,
+        })) === true
+      ) {
+        return { policy: "authority", publicRead: object.publicRead === true };
+      }
+      mismatch("Space has no supported published policy");
+    }
+    const policy = published;
     if (!isSyncedSpacePolicy(policy) || policy.publishPolicy !== true) {
       mismatch("Space has no supported published policy");
     }
-    const expected = type.policy;
-    if (policy.$type !== expected.$type)
+    const expected = spaceTypePolicies(type).filter(
+      (candidate) => candidate.$type === policy.$type,
+    );
+    if (!expected.length)
       mismatch("Space policy type does not match configuration");
     if (policy.$type === "com.atproto.memberspace.policy") {
-      if (
-        expected.$type !== policy.$type ||
-        Boolean(policy.publicRead) !== Boolean(expected.publicRead) ||
-        Boolean(policy.publicWrite) !== Boolean(expected.publicWrite)
-      ) {
-        mismatch("Space publicRead/publicWrite does not match configuration");
-      }
       if (policy.allowedApps !== undefined) {
         mismatch(
           "App-attestation allowlists are not supported by this provider",
         );
       }
-    } else if (
-      expected.$type !== policy.$type ||
-      policy.managingApp !== expected.managingApp ||
-      policy.managingApp !== this.config.serviceAudience
+      const match = expected.some(
+        (candidate) =>
+          candidate.$type === "com.atproto.memberspace.policy" &&
+          Boolean(policy.publicRead) === Boolean(candidate.publicRead) &&
+          Boolean(policy.publicWrite) === Boolean(candidate.publicWrite),
+      );
+      if (!match)
+        mismatch("Space publicRead/publicWrite does not match configuration");
+      return { policy: policy.$type, publicRead: policy.publicRead === true };
+    }
+    if (
+      policy.managingApp !== this.config.serviceAudience ||
+      !expected.some(
+        (candidate) =>
+          candidate.$type === "com.atproto.managedspace.policy" &&
+          candidate.managingApp === policy.managingApp,
+      )
     ) {
       mismatch("Space is managed by a different application");
     }
+    return { policy: policy.$type, publicRead: false };
   }
 
   async reconcileDue(options: ReconcileOptions = {}): Promise<number> {
     const limit = Math.min(Math.max(1, options.limit ?? 5), 50);
     const deadline = options.deadline ?? Date.now() + 25_000;
-    const watches = await listDueWatches(this.db, Date.now(), limit);
+    // Paused Spaces are retried with backoff; the retry is a full pass, so it
+    // succeeds only when the authority accepts a credential and its policy
+    // verifies. Idle ones only when a credential can be renewed unattended.
+    const watches = await listDueWatches(this.db, Date.now(), limit, {
+      includeIdle: Boolean(this.config.renewCredential),
+    });
     let completed = 0;
     for (const watch of watches) {
       if (Date.now() >= deadline) break;
@@ -717,8 +819,20 @@ export class SpacesSyncEngine {
     spaceUri: string,
     options: { deadline?: number; preferredRepo?: string; full?: boolean } = {},
   ): Promise<void> {
-    const watch = await getSpaceWatch(this.db, spaceUri);
-    if (!watch || watch.status !== "active") return;
+    const found = await getSpaceWatch(this.db, spaceUri);
+    if (!found || found.status === "hidden") return;
+    if (found.status !== "active" && !this.config.renewCredential) {
+      // Without renewal a paused or idle Space is retried only while it still
+      // holds a credential; otherwise it waits for someone's authorizeSpace.
+      if (found.status === "idle") return;
+      const stored = await loadCredential(this.db, {
+        spaceUri: found.spaceUri,
+        generation: found.generation,
+        encryptionKey: this.config.credentialEncryptionKey,
+      });
+      if (!stored) return;
+    }
+    let watch = found;
     const deadline = options.deadline ?? Date.now() + 25_000;
     let credential: LoadedCredentialTransport | undefined;
     try {
@@ -728,7 +842,27 @@ export class SpacesSyncEngine {
         checkNotificationRegistration: true,
       });
       const { transport } = credential;
-      await this.validateWatch(watch, transport);
+      const decision = await this.validateWatch(watch, transport);
+      // The authority accepted the credential and its policy verified: an
+      // idle or paused Space syncs again.
+      await updateWatch(this.db, watch.spaceUri, {
+        status: "active",
+        ...(watch.policy === null ? { policy: decision.policy } : {}),
+        publicRead: decision.publicRead,
+        ...(decision.publicRead ? {} : { publicUntil: null }),
+        expectedGeneration: watch.generation,
+        expectedStatus: watch.status,
+      });
+      if (watch.status !== "active") {
+        const refreshed = await getSpaceWatch(this.db, spaceUri);
+        if (
+          !refreshed ||
+          refreshed.status !== "active" ||
+          refreshed.generation !== watch.generation
+        )
+          return;
+        watch = refreshed;
+      }
 
       const local = new Map(
         (await listRepoStates(this.db, watch)).map((state) => [
@@ -977,22 +1111,41 @@ export class SpacesSyncEngine {
       }
       // Do not let stale work pause a concurrently reauthorized connection.
       if (await this.invalidateRevoked(watch, credential, error)) throw error;
-      const paused =
-        error instanceof SpaceProtocolError &&
-        (error.accessDenied || error.code === "CredentialExpired");
+      const outcome =
+        error instanceof SpaceProtocolError ? error.outcome : "unavailable";
+      // The authority refused: pause. The authority did not accept our own
+      // credential (expired by its clock, or one it cannot check): forget it
+      // and wait for a new one, which is not a refusal. Anything else,
+      // including no credential at all, keeps the status and backs off.
+      let status: WatchStatus = watch.status;
+      if (outcome === "refused") status = "paused";
+      else if (outcome === "reauthorize") {
+        if (credential) await dropCredential(this.db, {
+          spaceUri: watch.spaceUri,
+          generation: watch.generation,
+          encryptedValue: credential.encryptedValue,
+        });
+        if (watch.status === "active") status = "idle";
+      } else if (
+        error instanceof SpaceCredentialMissingError &&
+        watch.status === "active"
+      ) {
+        status = "idle";
+      }
       const failed = watch.consecutiveFailures + 1;
       await updateWatch(this.db, watch.spaceUri, {
-        status: paused ? "paused" : watch.status,
+        status,
         error: errorMessage(error).slice(0, 500),
-        nextReconcileAt:
-          Date.now() +
-          Math.min(
-            WATCH_FAILURE_MAX_BACKOFF_MS,
-            60_000 * 2 ** Math.min(failed - 1, 10),
-          ),
+        nextReconcileAt: Date.now() + watchBackoff(failed),
         consecutiveFailures: failed,
         expectedGeneration: watch.generation,
-        expectedStatus: "active",
+        // A Space that was idle when the credential went missing was made
+        // idle by `transport` already.
+        expectedStatus:
+          error instanceof SpaceCredentialMissingError &&
+          watch.status === "active"
+            ? "idle"
+            : watch.status,
       });
       throw error;
     }
@@ -1267,17 +1420,16 @@ export class SpacesSyncEngine {
       )
         throw error;
       let spaceError: unknown;
-      if (!hostContacted) {
+      if (!hostContacted || error instanceof SpaceCredentialMissingError) {
+        // Our own state, not a host's answer.
         spaceError = error;
-      } else if (spaceLevel(error)) {
-        if (
-          repoDid === watch.authorityDid ||
-          error.code === "CredentialExpired"
-        ) {
+      } else if (spaceClaim(error)) {
+        if (repoDid === watch.authorityDid) {
           spaceError = error;
         } else {
-          // A member's host cannot delete the Space, revoke our credential or
-          // deny access to it. Believe that only from the authority.
+          // A member's host cannot delete the Space, revoke or expire our
+          // credential or deny access to it. Believe that only from the
+          // authority.
           try {
             await this.confirmWithAuthority(watch, credential!.transport);
           } catch (confirmed) {
@@ -1363,7 +1515,8 @@ export class SpacesSyncEngine {
       if (
         error instanceof SyncLeaseLostError ||
         error instanceof SyncDeadlineExceededError ||
-        spaceLevel(error) ||
+        error instanceof SpaceCredentialMissingError ||
+        spaceClaim(error) ||
         (error instanceof SpaceProtocolError &&
           WRITER_UNAVAILABLE.has(error.code))
       )
@@ -1667,11 +1820,12 @@ export class SpacesSyncEngine {
         } else {
           throw error;
         }
+      } else if (error instanceof SpaceCredentialMissingError) {
+        throw error;
       } else if (
         error instanceof SpaceProtocolError &&
-        (error.accessDenied ||
-          error.deleted ||
-          error.code === "CredentialExpired" ||
+        (error.deleted ||
+          error.outcome !== "unavailable" ||
           error.code === "RepoTooLarge" ||
           error.code === "UpstreamTimeout" ||
           WRITER_UNAVAILABLE.has(error.code))

@@ -89,7 +89,7 @@ describe("Spaces Worker private query boundary", () => {
       const allowed = ["A", "Z", "a", "z"].map(uri);
       const custom = uri("B");
       for (const spaceUri of [...denied, ...allowed, custom]) {
-        await ensureSpaceWatch(db, { spaceUri });
+        await ensureSpaceWatch(db, { spaceUri, policy: "com.atproto.managedspace.policy" as const });
         if (spaceUri !== custom) {
           await saveAccessLease(db, {
             userDid,
@@ -202,7 +202,7 @@ describe("Spaces Worker private query boundary", () => {
     ];
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, multiProjection);
-    await ensureSpaceWatch(db, { spaceUri: space });
+    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const worker = createSpacesWorker({
       projection: multiProjection,
       lexicons: multiLexicons,
@@ -243,7 +243,7 @@ describe("Spaces Worker private query boundary", () => {
     const db = createSqliteDatabase(":memory:");
     bindRecordValidationLexicons(projection, lexicons);
     await initSpacesStorage(db, projection);
-    await ensureSpaceWatch(db, { spaceUri: space });
+    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const event = createIngestEvent({
       uri: `${space}/${issuer}/${collection}/3h4oqw2vvxpwz`,
       did: issuer,
@@ -349,6 +349,7 @@ describe("Spaces Worker private query boundary", () => {
           authorityDid: issuer,
           type: "garden.atmo.circle",
           read: true,
+          status: "active",
         },
       ],
       truncated: false,
@@ -413,7 +414,7 @@ describe("Spaces Worker private query boundary", () => {
   it("serves managedspace checkAccess with exact lxm, optional repo, and { read, write } output", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    await ensureSpaceWatch(db, { spaceUri: space });
+    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.managedspace.policy" as const });
     const authorize = vi.fn(
       (input: { userDid?: string; action: "read" | "write" }) =>
         input.userDid ? input.action === "read" : false,
@@ -523,7 +524,7 @@ describe("Spaces Worker private query boundary", () => {
   it("confirms webhook registrations and dispatches notifySpaceUpdate variants with token auth", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    await ensureSpaceWatch(db, { spaceUri: space });
+    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const notifyToken = await spaceNotifyToken({
       spaceUri: space,
       generation: 1,
@@ -753,7 +754,7 @@ describe("Spaces Worker private query boundary", () => {
       createSpacesWorker({
         ...base,
         spaceTypes: {
-          // @ts-expect-error Policies must also be explicit at the type boundary.
+          // Neither a policy nor an authority hook.
           "garden.atmo.circle": { collections: [collection] },
         },
       }),

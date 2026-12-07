@@ -258,7 +258,7 @@ async function setup(config: Partial<SpacesSyncConfig> = {}) {
       },
     };
   };
-  await ensureSpaceWatch(db, { spaceUri: SPACE });
+  await ensureSpaceWatch(db, { spaceUri: SPACE, policy: "com.atproto.memberspace.policy" as const });
   const connect = async () =>
     saveCredential(db, {
       spaceUri: SPACE,
@@ -291,6 +291,10 @@ describe("writer hosts are not the Space authority", () => {
     ["CredentialRevoked", 401],
     ["SpaceNotFound", 400],
     ["AuthRequired", 401],
+    // A member's host saying our credential expired: the authority is asked,
+    // and the Space is not paused for it (review finding 1).
+    ["CredentialExpired", 401],
+    // A bare 403 without a known XRPC error is an outage, not a claim.
     ["Forbidden", 403],
   ])(
     "keeps the Space when a member's host answers %s",
@@ -308,11 +312,16 @@ describe("writer hosts are not the Space authority", () => {
       await expect(engine.syncRepo(SPACE, BOB)).resolves.toMatchObject({
         outcome: "failed",
       });
-      // The claim was checked with the authority, which did not agree.
-      expect(calls).toEqual([
-        "bob.test:listRepoOps",
-        "authority.test:listWriters",
-      ]);
+      if (code === "Forbidden") {
+        // Not a claim at all: the writer is retried from its archive.
+        expect(calls).not.toContain("authority.test:listWriters");
+      } else {
+        // The claim was checked with the authority, which did not agree.
+        expect(calls).toEqual([
+          "bob.test:listRepoOps",
+          "authority.test:listWriters",
+        ]);
+      }
       expect(await getSpaceWatch(db, SPACE)).toMatchObject({
         status: "active",
         generation: 1,
@@ -385,6 +394,61 @@ describe("writer hosts are not the Space authority", () => {
     expect(
       await loadCredential(db, { ...WATCH, encryptionKey: KEY }),
     ).toBeNull();
+  });
+
+  it("is not paused when the authority's host says our credential expired", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
+    await engine.syncRepo(SPACE, BOB);
+    // Clocks differ: the authority already considers it expired.
+    serve({ [ALICE]: xrpcError("CredentialExpired", 401) });
+    await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
+      code: "CredentialExpired",
+    });
+    // Not a refusal: the credential is dropped and the Space waits for a new
+    // one, with its data and readers kept.
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("idle");
+    expect(
+      await loadCredential(db, { ...WATCH, encryptionKey: KEY }),
+    ).toBeNull();
+    expect(await notes()).toEqual(["from bob"]);
+  });
+
+  it("retries a paused Space from cron with backoff, and resumes it when the authority agrees", async () => {
+    const { db, engine, serve, connect, notes } = await setup();
+    await connect();
+    const bob = { rev: T1, notes: ["from bob"] };
+    serve({ [ALICE]: authority(() => []), [BOB]: writerHost(BOB, bob) });
+    await engine.syncRepo(SPACE, BOB);
+    serve({ [ALICE]: xrpcError("AccountNotAuthorized") });
+    await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
+      code: "AccountNotAuthorized",
+    });
+    const paused = (await getSpaceWatch(db, SPACE))!;
+    expect(paused).toMatchObject({ status: "paused", consecutiveFailures: 1 });
+    expect(paused.nextReconcileAt).toBeGreaterThan(Date.now() + 30_000);
+    // Not due yet: cron leaves it alone.
+    expect(await engine.reconcileDue()).toBe(0);
+    // Still refused when due: it stays paused and backs off further.
+    await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
+    expect(await engine.reconcileDue()).toBe(0);
+    const again = (await getSpaceWatch(db, SPACE))!;
+    expect(again).toMatchObject({ status: "paused", consecutiveFailures: 2 });
+    expect(again.nextReconcileAt).toBeGreaterThan(Date.now() + 90_000);
+    // The authority lets it in again: the next due pass resumes it.
+    serve({
+      [ALICE]: authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]),
+      [BOB]: writerHost(BOB, bob),
+    });
+    await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
+    expect(await engine.reconcileDue()).toBe(1);
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({
+      status: "active",
+      consecutiveFailures: 0,
+    });
+    expect(await notes()).toEqual(["from bob"]);
   });
 
   it("still trusts the authority's host for its own repo", async () => {
@@ -1037,14 +1101,14 @@ describe("credential renewal", () => {
     });
   });
 
-  it("pauses when no session can mint, but not when the hook fails", async () => {
+  it("goes idle, not paused, when no session can mint, and stays active when the hook fails", async () => {
     const renewCredential = vi.fn(async () => null);
     const { db, engine, serve } = await setup({ renewCredential });
     serve({ [ALICE]: authority(() => []) });
     await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
-      code: "CredentialExpired",
+      code: "CredentialMissing",
     });
-    expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("idle");
 
     const failing = await setup({
       renewCredential: async () => {

@@ -8,6 +8,11 @@ import {
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import {
+  isPolicyRead,
+  kemMethod,
+  publishedPolicy,
+} from "./fixtures/published-policy";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
   ensureSpaceWatch,
@@ -26,6 +31,8 @@ const outsider = "did:plc:cccccccccccccccccccccccc";
 const type = "garden.atmo.circle";
 const space = `at:space/${owner}/${type}/one`;
 const otherSpace = `at:space/${owner}/${type}/two`;
+/** Not seeded: decided at its first authorization. */
+const groupSpace = `at:space/${owner}/${type}/group`;
 const collection = "garden.atmo.circle.note";
 const uri = `${space}/${owner}/${collection}/one`;
 const encryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -82,7 +89,7 @@ async function fixture(
   const db = createSqliteDatabase(":memory:");
   await initSpacesStorage(db, projection);
   for (const spaceUri of [space, otherSpace])
-    await ensureSpaceWatch(db, { spaceUri });
+    await ensureSpaceWatch(db, { spaceUri, policy: "com.atproto.memberspace.policy" as const });
   await saveAccessLease(db, {
     userDid: guest,
     spaceUri: space,
@@ -172,6 +179,7 @@ async function fixture(
           return Response.json({
             id: did,
             alsoKnownAs: [`at://${did.slice(-4)}.example`],
+            verificationMethod: [kemMethod(did)],
             service: [
               {
                 id: "#atproto_pds",
@@ -259,7 +267,7 @@ describe("read grants", () => {
     expect(
       (await runtime.listSpaces({ userDid: guest, includeLapsed: true }))
         .spaces,
-    ).toEqual([{ uri: space, authorityDid: owner, type, read: false }]);
+    ).toEqual([{ uri: space, authorityDid: owner, type, read: false, status: "active" }]);
     // Someone never granted anything learns of no Space.
     expect(
       (await runtime.listSpaces({ userDid: outsider, includeLapsed: true }))
@@ -269,8 +277,8 @@ describe("read grants", () => {
     expect(
       (await runtime.listSpaces({ userDid: owner, spaceType: type })).spaces,
     ).toEqual([
-      { uri: space, authorityDid: owner, type, read: true },
-      { uri: otherSpace, authorityDid: owner, type, read: true },
+      { uri: space, authorityDid: owner, type, read: true, status: "active" },
+      { uri: otherSpace, authorityDid: owner, type, read: true, status: "active" },
     ]);
     await expect(
       runtime.listSpaces({ userDid: owner, spaceType: "garden.atmo.other" }),
@@ -342,7 +350,7 @@ describe("member lists", () => {
     expect(
       (await runtime.listSpaces({ userDid: guest, includeInvited: true }))
         .spaces,
-    ).toEqual([{ uri: space, authorityDid: owner, type, read: false }]);
+    ).toEqual([{ uri: space, authorityDid: owner, type, read: false, status: "active" }]);
     // Listed is not readable.
     await expect(
       runtime.listSpaceRecords({ userDid: guest, space, collection }),
@@ -678,7 +686,10 @@ describe("review fixes", () => {
     await db.prepare("DELETE FROM spaces_credentials").run();
     await expect(
       runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
-    ).rejects.toMatchObject({ code: "CredentialExpired" });
+    ).rejects.toMatchObject({
+      code: "CredentialMissing",
+      outcome: "reauthorize",
+    });
     expect(renewCredential).toHaveBeenCalled();
     expect((await getSpaceWatch(db, space))?.status).toBe("active");
     // Everyone else still reads.
@@ -735,6 +746,11 @@ describe("review fixes", () => {
         async (url, request) => {
           if (url.pathname.endsWith("listWriters"))
             return Response.json({ repos: [] });
+          if (isPolicyRead(url))
+            return publishedPolicy(request, groupSpace, {
+              $type: "org.atgrp.policy",
+              grants: [{ role: "member", read: true }],
+            });
           expect(url.pathname).toBe(
             "/xrpc/com.atproto.space.authorizeSpaceSync",
           );
@@ -744,7 +760,7 @@ describe("review fixes", () => {
             credential: `${part({ typ: "atproto-space-credential+jwt", kid: "#atproto" })}.${part(
               {
                 iss: owner,
-                sub: space,
+                sub: groupSpace,
                 iat: now,
                 exp: now + 600,
                 jti: "one",
@@ -756,23 +772,30 @@ describe("review fixes", () => {
         {
           ...(accessLeaseMs === undefined ? {} : { accessLeaseMs }),
           logger: recordingLogger().logger,
-          // The authority's own host decides: no published policy to read.
+          // The authority's own host decides: its published group policy is
+          // read, and the application lets that host decide.
           spaceTypes: {
-            [type]: { collections: [collection], policy: { $type: "authority" } },
+            [type]: {
+              collections: [collection],
+              authority: ({ published }) => published?.$type === "org.atgrp.policy",
+            },
           },
         },
       );
       const before = Date.now();
       const granted = await runtime.authorizeSpace({
         userDid: outsider,
-        space,
-        delegation: delegationFor(outsider),
+        space: groupSpace,
+        delegation: delegationFor(outsider, groupSpace),
         wait: true,
       });
       const lasts = Date.parse(granted.accessExpiresAt) - before;
       expect(lasts).toBeGreaterThan(expected - 2_000);
       expect(lasts).toBeLessThanOrEqual(expected + 2_000);
-      const access = await runtime.getAccess({ userDid: outsider, space });
+      const access = await runtime.getAccess({
+        userDid: outsider,
+        space: groupSpace,
+      });
       expect(access).toMatchObject({
         read: true,
         expiresAt: granted.accessExpiresAt,

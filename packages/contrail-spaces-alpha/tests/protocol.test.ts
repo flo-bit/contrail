@@ -33,7 +33,7 @@ describe("Spaces alpha transport", () => {
             return Response.json({ error: code }, { status: 400 });
           },
         }),
-      ).rejects.toMatchObject({ code, accessDenied: true, deleted: false });
+      ).rejects.toMatchObject({ code, outcome: "refused", deleted: false });
       expect(requests).toBe(1);
       expect(new SpaceProtocolError(400, code).deleted).toBe(false);
     },
@@ -155,7 +155,10 @@ describe("Spaces alpha transport", () => {
   it("rejects stored credentials with a missing format discriminator", async () => {
     await expect(
       SpaceCredentialTransport.restore({ token: "invalid" } as never),
-    ).rejects.toMatchObject({ code: "CredentialExpired" });
+    ).rejects.toMatchObject({
+      name: "SpaceCredentialMissingError",
+      code: "CredentialMissing",
+    });
   });
 
   it("requests application/vnd.dasl.star with Accept-Signature, bounds STAR downloads, and cancels oversized streams", async () => {

@@ -56,7 +56,7 @@ describe("Spaces storage boundaries", () => {
   it("patches only supplied columns in updateWatch so concurrent updates do not clobber", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    await ensureSpaceWatch(db, { spaceUri: space });
+    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await Promise.all([
       updateWatch(db, space, {
         registrationExpiresAt: "2027-01-01T00:00:00.000Z",
@@ -80,7 +80,7 @@ describe("Spaces storage boundaries", () => {
   it("returns false from advanceSpaceRev if CAS retries are exhausted without advancing", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await advanceSpaceRev(db, watch, { spaceRev: "3m22222222221" });
     // Intercept UPDATE to report 0 rows changed (simulating persistent CAS contention).
     const wrapped = {
@@ -162,7 +162,7 @@ describe("Spaces storage boundaries", () => {
   it("binds encrypted credentials and access leases to the Space generation", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const key = await generateCredentialEncryptionKey();
     await saveCredential(db, {
       spaceUri: space,
@@ -229,7 +229,7 @@ describe("Spaces storage boundaries", () => {
     async (replace) => {
       const db = createSqliteDatabase(":memory:");
       await initSpacesStorage(db, projection);
-      await ensureSpaceWatch(db, { spaceUri: space });
+      await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
       const encryptionKey = await generateCredentialEncryptionKey();
       const input = {
         spaceUri: space,
@@ -294,7 +294,7 @@ describe("Spaces storage boundaries", () => {
   it("does not let an in-flight reconciliation reactivate a paused watch", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    await ensureSpaceWatch(db, { spaceUri: space });
+    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await updateWatch(db, space, { status: "paused" });
     await updateWatch(db, space, {
       status: "active",
@@ -307,7 +307,7 @@ describe("Spaces storage boundaries", () => {
   it("lists only owned or currently authorized provider connections", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    const watch = await ensureSpaceWatch(db, { spaceUri: space });
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     expect(
       await listConnectedSpaceWatches(db, {
         userDid: "did:plc:bob",
@@ -366,7 +366,7 @@ describe("Spaces storage boundaries", () => {
   it("rediscovery is hidden-only and stale deletion cannot clear the new generation", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);
-    const oldWatch = await ensureSpaceWatch(db, { spaceUri: space });
+    const oldWatch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await expect(rediscoverSpace(db, space)).rejects.toThrow(
       /previously deleted/,
     );
