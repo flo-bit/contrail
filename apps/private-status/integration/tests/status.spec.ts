@@ -73,6 +73,8 @@ async function passwordSession(pds: string, who: { did: string; password: string
 	return created.body.accessJwt as string;
 }
 
+// Every navigation waits for the document, not for \`load\`: a subresource that stalls in
+// workerd has held \`load\` past a minute twice. The assertions that follow wait for what they need.
 const inNetwork = (url: URL) => url.origin === app || url.hostname.endsWith(`.${domain}`);
 const refused = new Set<string>();
 
@@ -114,7 +116,7 @@ async function signIn(
 		return route.abort();
 	});
 	const page = await context.newPage();
-	await page.goto(app);
+	await page.goto(app, { waitUntil: 'domcontentloaded' });
 	// The form is inert until the page's script runs; the dev server may reload it once.
 	await expect(page.locator('form:not([inert])')).toBeVisible();
 	await page.waitForLoadState('networkidle');
@@ -331,7 +333,7 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		// ---- an outsider sees nothing, by the list or by the address ----
 		const { page: outsider } = await signIn(browser, carol, contexts);
 		await expect(outsider.getByText('No circles yet')).toBeVisible();
-		const denied = await outsider.goto(app + circlePath);
+		const denied = await outsider.goto(app + circlePath, { waitUntil: 'domcontentloaded' });
 		expect(denied?.status()).toBe(404);
 		await expect(outsider.getByLabel('Members')).toHaveCount(0);
 		// Her own server refuses her too, so the index had nothing else to go on.
@@ -342,13 +344,13 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		});
 		expect(carolRead.status).toBeGreaterThanOrEqual(400);
 		// A circle that does not exist answers the same.
-		expect((await outsider.goto(`${app}/c/${alice.did}/nothing-here`))?.status()).toBe(404);
+		expect((await outsider.goto(`${app}/c/${alice.did}/nothing-here`, { waitUntil: 'domcontentloaded' }))?.status()).toBe(404);
 
 		// ---- removal made somewhere else: the grant on the index runs out by itself ----
 		await owner.getByLabel('Add someone').fill(carol.handle);
 		await owner.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(row(owner, carol.handle)).toContainText('no status yet');
-		expect((await outsider.goto(app + circlePath))?.status()).toBe(200);
+		expect((await outsider.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(200);
 		await expect(statusOf(outsider, alice.handle)).toHaveText('☕');
 		const grantedAt = Date.now();
 		// Another program, with the owner's own access, takes her off the list at the server.
@@ -359,14 +361,14 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		expect(removed.status, JSON.stringify(removed.body)).toBe(200);
 		// The index was not told. Within the grant she still reads its copy...
 		if (Date.now() - grantedAt < LEASE_MS - 8_000) {
-			expect((await outsider.goto(app + circlePath))?.status()).toBe(200);
+			expect((await outsider.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(200);
 			await expect(statusOf(outsider, alice.handle)).toHaveText('☕');
 		}
 		// ...and when it has run out, the owner's server is asked again and refuses.
 		await outsider.waitForTimeout(Math.max(0, grantedAt + LEASE_MS + 2_000 - Date.now()));
-		expect((await outsider.goto(app + circlePath))?.status()).toBe(404);
+		expect((await outsider.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(404);
 		await expect(outsider.getByLabel('Members')).toHaveCount(0);
-		await outsider.goto(app);
+		await outsider.goto(app, { waitUntil: 'domcontentloaded' });
 		// Still listed: the owner's stored member list, last read when she was added, names her.
 		// A hint only, gone when the owner's page reads the list again.
 		await expect(outsider.getByRole('link', { name: /flat/ })).toBeVisible();
@@ -382,14 +384,14 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		await expect(row(owner, bob.handle)).toHaveCount(0);
 		// His status left the index with him.
 		await expect(owner.getByLabel('Members')).not.toContainText('🚲');
-		expect((await member.goto(app + circlePath))?.status()).toBe(404);
+		expect((await member.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(404);
 		await expect(member.getByLabel('Members')).toHaveCount(0);
-		await member.goto(app);
+		await member.goto(app, { waitUntil: 'domcontentloaded' });
 		await expect(member.getByText('No circles yet')).toBeVisible();
 		await shot(member, '05-removed-member.png');
 
 		// ---- the owner still has her circle after a reload, and can delete it ----
-		await owner.goto(app);
+		await owner.goto(app, { waitUntil: 'domcontentloaded' });
 		await expect(owner.getByRole('link', { name: /flat/ })).toBeVisible();
 		await owner.getByRole('link', { name: /flat/ }).click();
 		await expect(statusOf(owner, alice.handle)).toHaveText('☕');
@@ -402,10 +404,10 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 			token: aliceToken
 		});
 		expect(gone.status).toBeGreaterThanOrEqual(400);
-		expect((await owner.goto(app + circlePath))?.status()).toBe(404);
+		expect((await owner.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(404);
 
 		// ---- a new circle under the old name starts empty: nothing of the old one returns ----
-		await owner.goto(app);
+		await owner.goto(app, { waitUntil: 'domcontentloaded' });
 		await owner.getByLabel('New circle').fill('Flat');
 		await owner.getByRole('button', { name: 'Create' }).click();
 		await owner.waitForURL((url) => url.pathname === circlePath);
@@ -413,20 +415,20 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		await expect(owner.getByLabel('Members')).not.toContainText('☕');
 		// The people on the old list are not on the new one, in the app or at the server.
 		await expect(row(owner, bob.handle)).toHaveCount(0);
-		expect((await member.goto(app + circlePath))?.status()).toBe(404);
+		expect((await member.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(404);
 
 		// ---- a quiet circle: nobody can renew its credential, and it is kept ----
 		await owner.getByLabel('Add someone').fill(bob.handle);
 		await owner.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(row(owner, bob.handle)).toContainText('no status yet');
-		expect((await member.goto(app + circlePath))?.status()).toBe(200);
+		expect((await member.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(200);
 		await setStatus(member, '🌴');
 		const quietSince = Date.now();
 		const generation = watchOf(circle)?.generation;
 		expect(watchOf(circle)?.status).toBe('active');
 		// Both sign out: the app holds no session that could mint a new credential.
 		for (const page of [owner, member]) {
-			await page.goto(app);
+			await page.goto(app, { waitUntil: 'domcontentloaded' });
 			// The button works once the page's script runs.
 			await page.waitForLoadState('networkidle');
 			await page.getByRole('button', { name: 'Sign out' }).click();
