@@ -10,6 +10,7 @@ import {
 } from '@atmo-dev/contrail-spaces-alpha/consumer';
 import {
 	createSpacesWorker,
+	SpacesRuntimeError,
 	type IntegratedSpacesRuntime
 } from '@atmo-dev/contrail-spaces-alpha/worker';
 import { createHandleResolver } from '@svelte-atproto/oauth/network';
@@ -101,14 +102,13 @@ export function index(): IntegratedSpacesRuntime {
 export class NotLetIn extends Error {}
 
 function refusal(cause: unknown): boolean {
-	const failure = cause as { status?: number; accessDenied?: boolean; code?: string };
-	return (
-		failure.accessDenied === true ||
-		failure.status === 401 ||
-		failure.status === 403 ||
-		failure.status === 404 ||
-		failure.code === 'SpaceDeleted'
-	);
+	// The index says what a failure means. An outage or a sign-in problem is not a refusal: the
+	// page fails and can be tried again, and nobody's access is taken away for it.
+	if (cause instanceof SpacesRuntimeError)
+		return cause.outcome === 'refused' || cause.status === 404 || cause.status === 410;
+	// The person's own server, asked for a delegation for this circle.
+	const failure = cause as { status?: number };
+	return failure.status === 403 || failure.status === 404;
 }
 
 /** Asks the circle owner's server whether this person may read it, and if so starts or
