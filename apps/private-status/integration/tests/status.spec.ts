@@ -350,6 +350,9 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		await owner.getByLabel('Add someone').fill(carol.handle);
 		await owner.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(row(owner, carol.handle)).toContainText('no status yet');
+		// Her grant starts during this load: at the earliest when it begins, at the latest when
+		// it ends. A slow machine can take seconds in between.
+		const loadStarted = Date.now();
 		expect((await outsider.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(200);
 		await expect(statusOf(outsider, alice.handle)).toHaveText('☕');
 		const grantedAt = Date.now();
@@ -360,7 +363,7 @@ test('private status on real PDSes: owner, member on another PDS, outsider, remo
 		});
 		expect(removed.status, JSON.stringify(removed.body)).toBe(200);
 		// The index was not told. Within the grant she still reads its copy...
-		if (Date.now() - grantedAt < LEASE_MS - 8_000) {
+		if (Date.now() - loadStarted < LEASE_MS - 8_000) {
 			expect((await outsider.goto(app + circlePath, { waitUntil: 'domcontentloaded' }))?.status()).toBe(200);
 			await expect(statusOf(outsider, alice.handle)).toHaveText('☕');
 		}
