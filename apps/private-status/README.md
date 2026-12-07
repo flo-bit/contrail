@@ -81,8 +81,8 @@ On two PDSes, with sign-in through the PDS's own password and consent pages:
 10. Deleting the circle removes it from the index, and a new circle under the same name starts
     empty.
 
-Last runs (December 6, 2026): Node dev server, index 32.5 ms against live 404 ms; workerd, index
-1 ms against live 163 ms, with 9 requests for a two-member circle. workerd's clock only moves
+Last runs (December 7, 2026): Node dev server, index 11.3 ms against live 143 ms; workerd, index
+1 ms against live 137 ms, with 9 requests for a two-member circle. workerd's clock only moves
 when a request does I/O, so its index figure is coarse. Both PDSes are on the same machine, so
 the live figure is a floor: real servers add a network round trip per request.
 
