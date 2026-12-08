@@ -1,4 +1,4 @@
-import { isDid } from "@atcute/lexicons/syntax";
+import { isDid, parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
 import { MODERATION_ACTION_NSID, parseModerationAction } from "./moderation";
 import type {
   ContrailConfig,
@@ -13,6 +13,7 @@ import {
   resolveCollectionKey,
   collectionAcquisition,
   repositoryAllowed,
+  nsidForShortName,
 } from "./types";
 import {
   isProjectionConflictError,
@@ -208,6 +209,31 @@ function emitIngestWarning(
   samples.samples.push(message.slice(0, 320));
 }
 
+/** The record key of `uri` when it names a record in `did`'s own
+ * `collection`, else null. A PDS listing must not speak for another repo. */
+export function ownRecordKey(uri: unknown, did: string, collection: string): string | null {
+  if (typeof uri !== "string") return null;
+  try {
+    const parsed = parseCanonicalResourceUri(uri);
+    if (parsed.repo !== did || parsed.collection !== collection) return null;
+    if (uri !== `at://${did}/${collection}/${parsed.rkey}`) return null;
+    return parsed.rkey;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether `event.uri` names the event's own record: its DID, collection
+ * (as NSID or as given) and record key. Isolated projections use their own URI
+ * scheme and prefix, so only the `<did>/<collection>/<rkey>` suffix is fixed. */
+function ownRecordUri(event: IngestEvent, nsid: string | undefined, isolated: boolean): boolean {
+  for (const collection of new Set([event.collection, nsid ?? event.collection])) {
+    const path = `${event.did}/${collection}/${event.rkey}`;
+    if (isolated ? event.uri.endsWith(`/${path}`) : event.uri === `at://${path}`) return true;
+  }
+  return false;
+}
+
 /**
  * The single admission and projection path for records from every source.
  *
@@ -263,9 +289,17 @@ export async function ingestRecords(
       dropped.excludedRepository++;
       continue;
     }
-    if (collectionAcquisition(config.collections[shortName]).mode === "repos" &&
-        event.uri !== `at://${event.did}/${event.collection}/${event.rkey}`) {
+    // A record is only ever stored under its own repository's URI. Sources
+    // that echo a URI back (PDS listRecords, exports) must not be able to
+    // write rows for another DID, collection or record key. Isolated
+    // projections use their own URI scheme but keep the same suffix.
+    if (!ownRecordUri(event, nsidForShortName(config, shortName), options.projection !== undefined)) {
       dropped.invalidRecord++;
+      emitIngestWarning(
+        logger,
+        options.warningSamples,
+        `[ingest] drop record with foreign URI: ${event.uri} did=${event.did} collection=${event.collection} rkey=${event.rkey}`,
+      );
       continue;
     }
     if (event.collection === MODERATION_ACTION_NSID && !config.moderation?.moderators.includes(event.did)) {

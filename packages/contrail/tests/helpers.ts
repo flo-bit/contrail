@@ -79,11 +79,13 @@ export function makeEvent(overrides: Partial<{
   indexed_at: number;
   operation: "create" | "update" | "delete";
 }> = {}) {
+  // A given URI implies its own repo and record key, as ingest requires.
+  const [uriDid, , uriRkey] = overrides.uri?.slice("at://".length).split("/") ?? [];
   return {
     uri: overrides.uri ?? "at://did:plc:test/community.lexicon.calendar.event/abc",
-    did: overrides.did ?? "did:plc:test",
+    did: overrides.did ?? uriDid ?? "did:plc:test",
     collection: overrides.collection ?? "community.lexicon.calendar.event",
-    rkey: overrides.rkey ?? "abc",
+    rkey: overrides.rkey ?? uriRkey ?? "abc",
     cid: overrides.cid ?? "bafyabc",
     record: overrides.record !== undefined
       ? (typeof overrides.record === "string" ? overrides.record : JSON.stringify(overrides.record))

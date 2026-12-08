@@ -8,7 +8,7 @@ import {
   hasCountedRelations,
   parseModerationAction,
 } from "./moderation";
-import { createIngestEvent, ingestRecords } from "./ingest";
+import { createIngestEvent, ingestRecords, ownRecordKey } from "./ingest";
 import { childRecountStatements } from "./db/records";
 import { getDialect, isPostgresDialect } from "./dialect";
 import { batchedInQuery } from "./router/helpers";
@@ -90,7 +90,7 @@ export async function reconcileModeratorActions(
             if (
               !r ||
               typeof r.uri !== "string" ||
-              !r.uri.startsWith(`at://${did}/${MODERATION_ACTION_NSID}/`) ||
+              ownRecordKey(r.uri, did, MODERATION_ACTION_NSID) === null ||
               !r.cid ||
               !r.value
             )
