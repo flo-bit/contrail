@@ -88,8 +88,8 @@ if (!PG_URL) {
 
     it("filters by json field", async () => {
       await ingestRecords(db, [
-        makeEvent({ uri: "at://a/community.lexicon.calendar.event/1", rkey: "1", record: { name: "A", mode: "online" }, time_us: 2000 }),
-        makeEvent({ uri: "at://a/community.lexicon.calendar.event/2", rkey: "2", record: { name: "B", mode: "in-person" }, time_us: 1000 }),
+        makeEvent({ uri: "at://did:plc:test/community.lexicon.calendar.event/1", rkey: "1", record: { name: "A", mode: "online" }, time_us: 2000 }),
+        makeEvent({ uri: "at://did:plc:test/community.lexicon.calendar.event/2", rkey: "2", record: { name: "B", mode: "in-person" }, time_us: 1000 }),
       ], TEST_CONFIG);
       const result = await queryRecords(db, TEST_CONFIG, {
         collection: "community.lexicon.calendar.event",
@@ -121,13 +121,13 @@ if (!PG_URL) {
     it("full-text search works via tsvector", async () => {
       await ingestRecords(db, [
         makeEvent({
-          uri: "at://a/community.lexicon.calendar.event/1",
+          uri: "at://did:plc:test/community.lexicon.calendar.event/1",
           rkey: "1",
           record: { name: "Rust Meetup", description: "A gathering of Rustaceans", mode: "online" },
           time_us: 2000,
         }),
         makeEvent({
-          uri: "at://a/community.lexicon.calendar.event/2",
+          uri: "at://did:plc:test/community.lexicon.calendar.event/2",
           rkey: "2",
           record: { name: "TypeScript Workshop", description: "Learn TS", mode: "online" },
           time_us: 1000,
