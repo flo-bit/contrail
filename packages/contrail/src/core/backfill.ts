@@ -15,7 +15,7 @@ import {
 import { getLastCursor, saveCursor } from "./db";
 import { seedRepositoryBackfills } from "./repository-scope";
 import { getMeta, setMeta } from "./db/meta";
-import { createIngestEvent, ingestRecords, recordTimeUs } from "./ingest";
+import { createIngestEvent, ingestRecords, ownRecordKey, recordTimeUs } from "./ingest";
 import {
   cachedRepositoryDecision,
   pdsExcluded,
@@ -468,12 +468,20 @@ async function backfillUserAttempt(
       const nowUs = now * 1000;
       const nextCursor = response.data.cursor ?? undefined;
       const pageDone = records.length === 0 || !nextCursor;
-      const events: IngestEvent[] = records.map((record) =>
-        createIngestEvent({
+      const events: IngestEvent[] = [];
+      for (const record of records) {
+        const rkey = ownRecordKey(record.uri, did, collection);
+        if (rkey === null) {
+          (config.logger ?? console).warn(
+            `[backfill] skip foreign record from ${did}/${collection} listing: ${String(record.uri).slice(0, 300)}`
+          );
+          continue;
+        }
+        events.push(createIngestEvent({
           uri: record.uri,
           did,
           collection,
-          rkey: record.uri.split("/").pop()!,
+          rkey,
           operation: "create",
           cid: record.cid,
           value: record.value,
@@ -485,8 +493,8 @@ async function backfillUserAttempt(
             revision: null,
             cursor: nextCursor ?? null,
           },
-        }),
-      );
+        }));
+      }
 
       if (metrics) {
         metrics.record_bytes += events.reduce(
