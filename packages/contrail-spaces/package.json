@@ -62,7 +62,7 @@
     "@atproto/syntax": "0.8.0"
   },
   "peerDependencies": {
-    "@atmo-dev/contrail": ">=0.40.0"
+    "@atmo-dev/contrail": ">=0.40.1"
   },
   "devDependencies": {
     "@atcute/crypto": "2.4.4",
