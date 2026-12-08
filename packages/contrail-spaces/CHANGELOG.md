@@ -1,5 +1,9 @@
 # @atmo-dev/contrail-spaces
 
+## 0.1.0-alpha.2
+
+No code changes. The README names the published core release (0.40.0) instead of a branch, and installs this version. Also the first release published from CI with npm trusted publishing and provenance.
+
 ## 0.1.0-alpha.1
 
 First published release, as a prerelease: the API can still change, and it has not yet run against a production PDS.
