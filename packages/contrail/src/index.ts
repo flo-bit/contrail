@@ -215,7 +215,10 @@ export {
 } from "./core/router/notify";
 export type { NotifyResult } from "./core/router/notify";
 export { resolveProfiles } from "./core/router/profiles";
-export type { ProfileEntry } from "./core/router/profiles";
+export type {
+  ProfileEntry,
+  ResolveProfilesOptions,
+} from "./core/router/profiles";
 export { batchedInQuery } from "./core/router/helpers";
 
 // Moderation and labels.

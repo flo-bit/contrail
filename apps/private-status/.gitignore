@@ -1,0 +1,8 @@
+node_modules
+.wrangler
+/.svelte-kit
+.env
+.env.*
+!.env.example
+.dev.vars
+vite.config.ts.timestamp-*

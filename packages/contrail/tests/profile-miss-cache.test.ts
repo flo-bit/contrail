@@ -83,4 +83,23 @@ describe("profile miss cache survives the Contrail upgrade", () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
+
+  it("answers from the index alone when asked to, without a request or a write", async () => {
+    const { db, config, fetcher } = await setup();
+    const other = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
+    const count = async (table: string) =>
+      (
+        await db
+          .prepare(`SELECT COUNT(*) AS n FROM ${table}`)
+          .first<{ n: number }>()
+      )?.n;
+    const before = [await count("identities"), await count("_contrail_meta")];
+    expect(
+      await resolveProfiles(db, config, [DID, other], { indexedOnly: true }),
+    ).toEqual({ [DID]: [{ did: DID, handle: "example.test" }] });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect([await count("identities"), await count("_contrail_meta")]).toEqual(
+      before,
+    );
+  });
 });

@@ -5,7 +5,7 @@
 ## Workspace layout
 
 - `packages/contrail/` — `@atmo-dev/contrail` (core, adapters, Cloudflare Worker helper, CLI)
-- `packages/contrail-spaces-alpha/` — workspace-private Spaces extension
+- `packages/contrail-spaces/` — the Spaces extension, `@atmo-dev/contrail-spaces` (prerelease)
 - `apps/cloudflare-workers/` — minimal Worker + D1 example
 - `apps/sqlite/` — minimal Node + SQLite + Alluvium example
 - `apps/postgres/` — minimal Node + PostgreSQL example

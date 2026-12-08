@@ -1,0 +1,7 @@
+# @atmo-dev/contrail-spaces
+
+## 0.1.0-alpha.1
+
+First published release, as a prerelease: the API can still change, and it has not yet run against a production PDS.
+
+Syncs AT Protocol Spaces (private, access-controlled records on PDSes and group hosts) into isolated Contrail tables, and serves reads from them to each person only while the Space's authority lets them in. It is embedded in an application's own Worker: `createSpacesWorker(...).integrated(env, ctx)` for reads, `fetch` for the PDS callbacks, `scheduled` and `queue` for background sync. It also ships owner-side PDS helpers (`/consumer`) and reusable invitation links (`/invitations`). Targets the released `@atproto/space` 0.1.0 and needs `@atmo-dev/contrail` 0.40.0 or later.
