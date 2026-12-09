@@ -5,7 +5,7 @@
 ## Workspace layout
 
 - `packages/contrail/` — `@atmo-dev/contrail` (core, adapters, Cloudflare Worker helper, CLI)
-- `packages/contrail-spaces/` — the Spaces extension, `@atmo-dev/contrail-spaces` (prerelease)
+- `packages/contrail-spaces/` — the Spaces extension, `@atmo-dev/contrail-spaces`
 - `apps/cloudflare-workers/` — minimal Worker + D1 example
 - `apps/sqlite/` — minimal Node + SQLite + Alluvium example
 - `apps/postgres/` — minimal Node + PostgreSQL example
@@ -29,7 +29,7 @@ pnpm bench:cost:ci      # local D1 row-cost ceiling checks
 
 ## Releasing
 
-Uses Changesets for `@atmo-dev/contrail`:
+Uses Changesets for `@atmo-dev/contrail` and `@atmo-dev/contrail-spaces`:
 
 ```bash
 pnpm changeset
@@ -37,4 +37,4 @@ pnpm changeset version
 pnpm release
 ```
 
-`pnpm release` (CI only) publishes each public package whose version is not on npm yet, via `scripts/release.mjs` instead of `changeset publish`: stable versions go to `latest`, prereleases to their id (`0.1.0-alpha.3` → `alpha`), or to the tag in `.changeset/pre.json` in pre mode. `@atmo-dev/contrail-spaces` is versioned by hand in its `package.json` with a `none` changeset.
+`pnpm release` (CI only) publishes each public package whose version is not on npm yet, via `scripts/release.mjs` instead of `changeset publish`: to `latest`. Both packages release regular versions; before 1.0 a minor may change the API. A core minor does not bump `@atmo-dev/contrail-spaces` while its peer range still covers it (`onlyUpdatePeerDependentsWhenOutOfRange`).
