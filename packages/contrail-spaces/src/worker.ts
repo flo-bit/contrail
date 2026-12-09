@@ -325,6 +325,7 @@ export interface SpacesWorkerOptions<
 
 export type SpacesLogger = Pick<Console, "log" | "warn" | "error">;
 export type { PrepareSpaceRecord } from "./sync";
+export type { SpacePeopleOptions, SpacePerson } from "./people";
 
 type SyncMessage =
   | { kind: "reconcile"; space: string; preferredRepo?: string }
