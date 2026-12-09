@@ -55,6 +55,12 @@ const { space } = await createSpace(ownerSession, {
 
 Both public-access flags default to false. The runtime checks the authority's `com.atproto.space.policy/self` record with a fresh HPKE KEM exchange, RFC 9421 record MAC (`Accept-Signature` / `Atproto-Space-Record`), exact URI, and CID verification. It never calls owner-only `getSpace` with a Space credential. Unpublished or mismatched policies fail closed; publishing the member list is not required.
 
+`publicRead` and `publicWrite` in the type's policy are compared with the published ones (absent means false). `publishMembers` is compared only when the type states it: with `publishMembers: false`, a Space whose policy publishes its member list (one event's guest list made public, say) is `PolicyMismatch`, at connection and at every later reconciliation, which pauses it like any other mismatch. Leave it out to accept either.
+
+```ts
+policy: { $type: 'com.atproto.memberspace.policy', publishMembers: false },
+```
+
 A refusal from the authority (see [Failures](#what-a-failure-means)) during `authorizeSpaceSync` invalidates that viewer's previous exact-Space read lease and their lapsed ones. Other viewers, other Spaces, and newer concurrent grants remain intact. Token problems and outages revoke nothing; ambiguous authorization loss never purges verified records.
 
 ### The policy is decided per Space

@@ -258,7 +258,6 @@ async function engineFor(
   const db = createSqliteDatabase(":memory:");
   await initSpacesStorage(db, config);
   const engine = new SpacesSyncEngine(db, {
-    ...extra,
     projection: config,
     spaceTypes: {
       "garden.atmo.circle": {
@@ -270,6 +269,7 @@ async function engineFor(
     serviceEndpoint: "https://provider.test",
     credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     syncBudget,
+    ...extra,
   });
   vi.spyOn(engine.identities, "resolvePds").mockResolvedValue(
     "https://writer.test",
@@ -1182,6 +1182,46 @@ describe("Space policy and authorization checks", () => {
       ),
     ).rejects.toMatchObject({ code: "PolicyMismatch" });
   });
+  it("checks publishMembers only when the Space type states it", async () => {
+    const typed = (publishMembers?: boolean) => ({
+      spaceTypes: {
+        "garden.atmo.circle": {
+          collections: [COLLECTION],
+          policy: {
+            $type: "com.atproto.memberspace.policy" as const,
+            ...(publishMembers === undefined ? {} : { publishMembers }),
+          },
+        },
+      },
+    });
+    const published = { ...MEMBERS_POLICY, publishMembers: true };
+    const decided = {
+      policy: "com.atproto.memberspace.policy",
+      publicRead: false,
+    };
+    // Unstated: either value is accepted, as before.
+    const { engine: open } = await engineFor(undefined, projection, typed());
+    await expect(
+      open.validateWatch(watch(), policyTransport(published)),
+    ).resolves.toEqual(decided);
+    // Stated false: a published member list is a mismatch; absent means false.
+    const { engine: closed } = await engineFor(undefined, projection, typed(false));
+    await expect(
+      closed.validateWatch(watch(), policyTransport(published)),
+    ).rejects.toMatchObject({ code: "PolicyMismatch", outcome: "refused" });
+    await expect(
+      closed.validateWatch(watch(), policyTransport()),
+    ).resolves.toEqual(decided);
+    // Stated true: it must be published.
+    const { engine: listed } = await engineFor(undefined, projection, typed(true));
+    await expect(
+      listed.validateWatch(watch(), policyTransport()),
+    ).rejects.toMatchObject({ code: "PolicyMismatch" });
+    await expect(
+      listed.validateWatch(watch(), policyTransport(published)),
+    ).resolves.toEqual(decided);
+  });
+
   it.each([{ wrongUri: true }, { badMac: true }, { tamper: true }])(
     "rejects unauthenticated policy metadata: %j",
     async (options) => {

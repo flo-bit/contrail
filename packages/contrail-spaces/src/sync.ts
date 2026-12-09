@@ -843,10 +843,15 @@ export class SpacesSyncEngine {
         (candidate) =>
           candidate.$type === "com.atproto.memberspace.policy" &&
           Boolean(policy.publicRead) === Boolean(candidate.publicRead) &&
-          Boolean(policy.publicWrite) === Boolean(candidate.publicWrite),
+          Boolean(policy.publicWrite) === Boolean(candidate.publicWrite) &&
+          // Checked only when the Space type states it.
+          (candidate.publishMembers === undefined ||
+            Boolean(policy.publishMembers) === candidate.publishMembers),
       );
       if (!match)
-        mismatch("Space publicRead/publicWrite does not match configuration");
+        mismatch(
+          "Space publicRead/publicWrite/publishMembers does not match configuration",
+        );
       return { policy: policy.$type, publicRead: policy.publicRead === true };
     }
     if (
