@@ -1,5 +1,5 @@
 import type { Did } from "@atcute/lexicons";
-import { parseResourceUri } from "@atcute/lexicons/syntax";
+import { parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import type { ContrailConfig, Database, IngestEvent } from "./types";
 import { recordsTableName, resolveCollectionKey } from "./types";
 import { getPDS } from "./client";
@@ -365,7 +365,7 @@ export async function runModerationRecounts(
       let records: Array<{ uri: string; record: unknown }> = [];
       let next: string | null = null;
       if (row.subject.startsWith("at://")) {
-        const collection = parseResourceUri(row.subject).collection;
+        const collection = parsePublicResourceUri(row.subject).collection;
         const key = collection && resolveCollectionKey(config, collection);
         if (key && childShorts.includes(key)) {
           childShort = key;

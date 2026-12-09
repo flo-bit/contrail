@@ -2,7 +2,11 @@
   "$schema": "https://unpkg.com/@changesets/config@3.1.1/schema.json",
   "changelog": "@changesets/cli/changelog",
   "commit": false,
-  "fixed": [["@atmo-dev/contrail"]],
+  "fixed": [
+    [
+      "@atmo-dev/contrail"
+    ]
+  ],
   "linked": [],
   "access": "public",
   "baseBranch": "main",
@@ -11,5 +15,8 @@
   "privatePackages": {
     "version": false,
     "tag": false
+  },
+  "___experimentalUnsafeOptions_WILL_CHANGE_IN_PATCH": {
+    "onlyUpdatePeerDependentsWhenOutOfRange": true
   }
 }

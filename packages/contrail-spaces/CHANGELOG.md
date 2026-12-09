@@ -1,5 +1,9 @@
 # @atmo-dev/contrail-spaces
 
+## 0.1.0-alpha.3
+
+No code changes. Tested with `@atmo-dev/contrail` 0.41.0, which moves to `@atcute/lexicons` 3 and the other `@atcute/*` majors. Published to the `alpha` dist-tag instead of `latest`.
+
 ## 0.1.0-alpha.2
 
 No code changes. The README names the published core release (0.40.0) instead of a branch, and installs this version. Also the first release published from CI with npm trusted publishing and provenance.
