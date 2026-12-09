@@ -1,5 +1,5 @@
 import { parseCid } from "@atproto/lex-data";
-import { jsonToLex, lexToJson } from "@atproto/lex-json";
+import { lexToJson } from "@atproto/lex-json";
 import {
   RepoCommit,
   serializeRecord,
@@ -8,12 +8,7 @@ import {
   verifyRepoStarFull,
   type SpaceCommit,
 } from "@atproto/space";
-import type {
-  DidString,
-  NsidString,
-  RecordKeyString,
-  SpaceRefString,
-} from "@atproto/syntax";
+import type { DidString, SpaceRefString } from "@atproto/syntax";
 import {
   createIngestEvent,
   ingestRecords,
@@ -353,6 +348,46 @@ function collectionAllowed(
   );
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+/** Whether `result` only removes from `source` (JSON values): an object may
+ * drop keys and keep the rest as removals of the originals; an array may drop
+ * items and keep the others, in order, exactly equal; anything else must be
+ * equal. No key, item or value can be added or changed. */
+export function isRemovalOf(result: unknown, source: unknown): boolean {
+  if (Array.isArray(result)) {
+    if (!Array.isArray(source)) return false;
+    let index = 0;
+    for (const item of result) {
+      while (
+        index < source.length &&
+        !(isRemovalOf(item, source[index]) && isRemovalOf(source[index], item))
+      )
+        index++;
+      if (index === source.length) return false;
+      index++;
+    }
+    return true;
+  }
+  if (isPlainObject(result)) {
+    if (!isPlainObject(source)) return false;
+    return Object.keys(result).every(
+      (key) =>
+        Object.prototype.hasOwnProperty.call(source, key) &&
+        isRemovalOf(result[key], source[key]),
+    );
+  }
+  if (result !== null && typeof result === "object") return false;
+  return Object.is(result, source);
+}
+
 export class SpacesSyncEngine {
   readonly identities: SpaceIdentityResolver;
   private readonly logger: Pick<Console, "log" | "warn" | "error">;
@@ -375,13 +410,12 @@ export class SpacesSyncEngine {
 
   /** Run a collection's `prepareRecord` hook on a value whose source CID is
    * already verified. `value` is what to project (null: leave it out);
-   * `prepared` is true when that differs from the author's record. A hook that
-   * throws or returns something that is not a record leaves the record out. */
+   * `prepared` is true when that differs from the author's record. The hook
+   * may only remove: a result that is not a removal of the record (see
+   * `isRemovalOf`), or a hook that throws, leaves the record out. */
   private async prepareValue(
     collection: string,
-    rkey: string,
     value: Record<string, unknown>,
-    sourceCid: string,
   ): Promise<{ value: Record<string, unknown> | null; prepared: boolean }> {
     const hook = this.config.prepareRecord?.[collection];
     if (!hook) return { value, prepared: false };
@@ -395,25 +429,15 @@ export class SpacesSyncEngine {
       return { value: null, prepared: true };
     }
     if (result === null) return { value: null, prepared: true };
-    if (!result || typeof result !== "object" || Array.isArray(result)) {
-      this.logger.warn("[spaces] prepareRecord returned a non-record");
+    if (!isPlainObject(result) || !isRemovalOf(result, value)) {
+      // Never a new or changed value: a redirected strong reference or an
+      // added blob citation would be served under the author's source CID.
+      this.logger.warn("[spaces] prepareRecord returned more than a removal");
       return { value: null, prepared: true };
     }
-    try {
-      const serialized = await serializeRecord(
-        collection as NsidString,
-        rkey as RecordKeyString,
-        jsonToLex(result as Parameters<typeof jsonToLex>[0]) as Parameters<
-          typeof serializeRecord
-        >[2],
-      );
-      // Unchanged: project the author's record exactly as before.
-      if (serialized.cid.toString() === sourceCid)
-        return { value, prepared: false };
-    } catch {
-      return { value: null, prepared: true };
-    }
-    return { value: result as Record<string, unknown>, prepared: true };
+    // Unchanged: project the author's record exactly as before.
+    if (isRemovalOf(value, result)) return { value, prepared: false };
+    return { value: result, prepared: true };
   }
 
   private scope(watch: SpaceWatch) {
@@ -1742,12 +1766,7 @@ export class SpacesSyncEngine {
       // The app's hook sees only a value whose CID was verified above. A
       // cleaned value keeps that source CID; null leaves the record out.
       const { value, prepared } = source
-        ? await this.prepareValue(
-            operation.collection,
-            operation.rkey,
-            source,
-            operation.cid!,
-          )
+        ? await this.prepareValue(operation.collection, source)
         : { value: undefined, prepared: false };
       const event = createIngestEvent({
         uri: formatSpaceRecordUri({
@@ -1949,9 +1968,7 @@ export class SpacesSyncEngine {
       const cid = record.cid.toString();
       const prep = await this.prepareValue(
         record.collection,
-        record.rkey,
         lexToJson(record.record) as Record<string, unknown>,
-        cid,
       );
       if (prep.value === null) continue; // left out, as an invalid record is
       const event = createIngestEvent({

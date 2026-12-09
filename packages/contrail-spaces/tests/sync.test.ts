@@ -32,6 +32,7 @@ import { SpaceCredentialTransport, type RepoOp } from "../src/protocol";
 import { createSpaceRecordValidation } from "../src/validation";
 import {
   DEFAULT_SPACES_SYNC_BUDGET,
+  isRemovalOf,
   resolveSpacesSyncBudget,
   SpacesSyncEngine,
 } from "../src/sync";
@@ -307,6 +308,7 @@ async function validatedProjections(verifyCid = true) {
               required: ["text"],
               properties: {
                 text: { type: "string" },
+                subject: { type: "string" },
                 data: { type: "bytes" },
                 ref: { type: "cid-link" },
               },
@@ -909,8 +911,14 @@ describe("Spaces incremental synchronization", () => {
 describe("prepareRecord", () => {
   const scope = { kind: "isolated" as const, key: spaceProjectionKey(SPACE, 1) };
   // `data` must be bytes: a number fails strict validation.
-  const sourceValue = { $type: COLLECTION, text: "keep me", data: 123 };
-  const cleaned = { $type: COLLECTION, text: "keep me" };
+  const SUBJECT = "at://did:plc:alice/garden.atmo.circle.event/one";
+  const sourceValue = {
+    $type: COLLECTION,
+    text: "keep me",
+    subject: SUBJECT,
+    data: 123,
+  };
+  const cleaned = { $type: COLLECTION, text: "keep me", subject: SUBJECT };
   const strip = (record: Record<string, unknown>) => {
     const { data: _data, ...rest } = record;
     return rest;
@@ -1029,9 +1037,64 @@ describe("prepareRecord", () => {
   });
 
   it("still validates the cleaned value strictly", async () => {
-    const one = await setup(true, (record) => ({ ...record, data: "still wrong" }));
+    // A removal, but of a required field.
+    const one = await setup(true, (record) => {
+      const { text: _text, ...rest } = record;
+      return rest;
+    });
     await runIncremental(one.engine, one.db, one.source, one.commit);
     expect(await rows(one.db, one.config)).toEqual([]);
+  });
+
+  it.each([
+    [
+      "redirects a strong reference",
+      (record: Record<string, unknown>) => ({
+        ...strip(record),
+        subject: "at://did:plc:mallory/garden.atmo.circle.event/other",
+      }),
+    ],
+    [
+      "adds a blob citation",
+      (record: Record<string, unknown>) => ({
+        ...strip(record),
+        ref: { $link: "bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm" },
+      }),
+    ],
+    ["changes a kept value", (record: Record<string, unknown>) => ({ ...strip(record), text: "edited" })],
+  ])("leaves a record out when the hook %s, keeping its source CID", async (_name, hook) => {
+    const one = await setup(true, hook);
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([]);
+    expect(
+      await one.db
+        .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
+        .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
+        .first(),
+    ).toEqual({ operation: "delete", cid: one.source.cid.toString() });
+
+    const two = await setup(true, hook);
+    await recovery(two.engine)(
+      watch(),
+      WRITER,
+      starTransport(two.commit, [two.source]),
+      async () => {},
+    );
+    expect(await rows(two.db, two.config)).toEqual([]);
+  });
+
+  it("accepts only removals", () => {
+    const source = { a: 1, list: [{ x: 1 }, 2, "three"], nested: { keep: true, drop: "x" } };
+    expect(isRemovalOf({}, source)).toBe(true);
+    expect(isRemovalOf({ list: [{ x: 1 }, "three"], nested: { keep: true } }, source)).toBe(true);
+    expect(isRemovalOf(source, source)).toBe(true);
+    expect(isRemovalOf({ list: ["three", 2] }, source)).toBe(false); // reordered
+    expect(isRemovalOf({ list: [{}] }, source)).toBe(false); // array items stay whole
+    expect(isRemovalOf({ list: [2, 2] }, source)).toBe(false); // duplicated
+    expect(isRemovalOf({ a: "1" }, source)).toBe(false);
+    expect(isRemovalOf({ b: 1 }, source)).toBe(false);
+    expect(isRemovalOf({ nested: { keep: true, extra: 1 } }, source)).toBe(false);
+    expect(isRemovalOf({ a: null }, source)).toBe(false);
   });
 
   it("leaves a record out when the hook throws, and logs no detail", async () => {
