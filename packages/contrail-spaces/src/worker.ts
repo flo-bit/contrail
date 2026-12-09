@@ -242,8 +242,10 @@ export interface SpacesWorkerOptions<
   lexicons?: readonly object[];
   /** Clean a private record before strict Lexicon validation, keyed by
    * collection NSID. The hook gets a copy of the author's record after its
-   * CID is verified and returns the value to project, or null to leave the
-   * record out. The projection keeps the author's source CID. */
+   * CID is verified and returns, synchronously, that record with parts
+   * removed, or null to leave it out. Nothing may be added or changed, and a
+   * returned Promise counts as a failure. The projection keeps the author's
+   * source CID. */
   prepareRecord?: Readonly<Record<string, PrepareSpaceRecord>>;
   spaceTypes: Record<string, SpaceTypeConfig>;
   service: {

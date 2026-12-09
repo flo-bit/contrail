@@ -1112,6 +1112,85 @@ describe("prepareRecord", () => {
     expect(lines).toEqual(["[spaces] prepareRecord failed: Error"]);
   });
 
+  it.each([
+    ["resolves", () => Promise.resolve({ $type: COLLECTION, text: "keep me" })],
+    ["never settles", () => new Promise(() => {})],
+  ])("leaves a record out when the hook returns a promise that %s", async (_name, hook) => {
+    const lines: string[] = [];
+    const write = (...values: unknown[]) => void lines.push(values.join(" "));
+    const one = await setup(true, hook, { log: write, warn: write, error: write });
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([]);
+    expect(lines).toEqual(["[spaces] prepareRecord returned a promise"]);
+    expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
+  });
+
+  it("still rejects a tampered value in a batch that holds a cleaned one", async () => {
+    const one = await setup(true, strip);
+    const real = await serializeRecord(COLLECTION, "two", { $type: COLLECTION, text: "real" });
+    await one.db.batch([
+      activateIsolatedPartitionStatement(one.db, { scope, partition: WRITER, generation: 1 }),
+    ]);
+    await expect(
+      incremental(one.engine)(
+        watch(),
+        localState(),
+        opsTransport(
+          [
+            {
+              rev: T3,
+              collection: COLLECTION,
+              rkey: "one",
+              cid: one.source.cid.toString(),
+              prev: null,
+              value: sourceValue,
+            },
+            {
+              rev: T3,
+              collection: COLLECTION,
+              rkey: "two",
+              cid: real.cid.toString(),
+              prev: null,
+              value: { $type: COLLECTION, text: "fake" },
+            },
+          ],
+          RepoCommit.fromRecords([one.source, real]).toCommit({
+            space: SPACE,
+            repo: WRITER,
+            rev: T3,
+          }),
+        ),
+        async () => {},
+      ),
+    ).rejects.toThrow("Incremental record CID verification failed");
+    expect(await rows(one.db, one.config)).toEqual([]);
+    expect(await getRepoState(one.db, watch(), WRITER)).toBeNull();
+  });
+
+  it("applies a changed hook when the record is next synced", async () => {
+    const one = await setup(true, strip);
+    const star = () => starTransport(one.commit, [one.source]);
+    await recovery(one.engine)(watch(), WRITER, star(), async () => {});
+    expect(await rows(one.db, one.config)).toEqual([
+      { cid: one.source.cid.toString(), record: cleaned },
+    ]);
+    const later = new SpacesSyncEngine(one.db, {
+      ...one.engine.config,
+      prepareRecord: {
+        [COLLECTION]: (record) => {
+          const { subject: _subject, ...rest } = strip(record);
+          return rest;
+        },
+      },
+    });
+    vi.spyOn(later.identities, "resolvePds").mockResolvedValue("https://writer.test");
+    vi.spyOn(later.identities, "resolveKemKey").mockResolvedValue(kem.did() as DidString);
+    await recovery(later)(watch(), WRITER, star(), async () => {});
+    expect(await rows(one.db, one.config)).toEqual([
+      { cid: one.source.cid.toString(), record: { $type: COLLECTION, text: "keep me" } },
+    ]);
+  });
+
   it("projects an unchanged record exactly as without a hook", async () => {
     const value = { $type: COLLECTION, text: "fine" };
     const { config, prepared } = await validatedProjections(true);

@@ -170,14 +170,12 @@ export function resolveSpacesSyncBudget(
 export type NotificationRegistrationMode = "enabled" | "disabled";
 
 /** Cleans one private record before strict Lexicon validation. It gets a copy
- * of the author's verified value and returns the value to project, or null to
- * leave the record out. See `SpacesWorkerOptions.prepareRecord`. */
+ * of the author's verified value and returns, synchronously, that value with
+ * parts removed, or null to leave the record out. A returned Promise counts as
+ * a failure. See `SpacesWorkerOptions.prepareRecord`. */
 export type PrepareSpaceRecord = (
   record: Record<string, unknown>,
-) =>
-  | Record<string, unknown>
-  | null
-  | Promise<Record<string, unknown> | null>;
+) => Record<string, unknown> | null;
 
 export interface SpacesSyncConfig {
   projection: ContrailConfig;
@@ -412,20 +410,32 @@ export class SpacesSyncEngine {
    * already verified. `value` is what to project (null: leave it out);
    * `prepared` is true when that differs from the author's record. The hook
    * may only remove: a result that is not a removal of the record (see
-   * `isRemovalOf`), or a hook that throws, leaves the record out. */
-  private async prepareValue(
+   * `isRemovalOf`), a returned Promise, or a hook that throws, leaves the
+   * record out. */
+  private prepareValue(
     collection: string,
     value: Record<string, unknown>,
-  ): Promise<{ value: Record<string, unknown> | null; prepared: boolean }> {
+  ): { value: Record<string, unknown> | null; prepared: boolean } {
     const hook = this.config.prepareRecord?.[collection];
     if (!hook) return { value, prepared: false };
     let result: unknown;
     try {
-      result = await hook(structuredClone(value));
+      result = hook(structuredClone(value));
     } catch (error) {
       this.logger.warn(
         `[spaces] prepareRecord failed: ${describeFailure(error)}`,
       );
+      return { value: null, prepared: true };
+    }
+    // Synchronous only: an awaited hook has no deadline and would hold the
+    // writer's sync lease and the cron budget.
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      typeof (result as { then?: unknown }).then === "function"
+    ) {
+      void Promise.resolve(result).catch(() => {});
+      this.logger.warn("[spaces] prepareRecord returned a promise");
       return { value: null, prepared: true };
     }
     if (result === null) return { value: null, prepared: true };
@@ -1766,7 +1776,7 @@ export class SpacesSyncEngine {
       // The app's hook sees only a value whose CID was verified above. A
       // cleaned value keeps that source CID; null leaves the record out.
       const { value, prepared } = source
-        ? await this.prepareValue(operation.collection, source)
+        ? this.prepareValue(operation.collection, source)
         : { value: undefined, prepared: false };
       const event = createIngestEvent({
         uri: formatSpaceRecordUri({
@@ -1966,7 +1976,7 @@ export class SpacesSyncEngine {
     for (const record of recovered.records) {
       if (!collectionAllowed(this.config, watch, record.collection)) continue;
       const cid = record.cid.toString();
-      const prep = await this.prepareValue(
+      const prep = this.prepareValue(
         record.collection,
         lexToJson(record.record) as Record<string, unknown>,
       );
