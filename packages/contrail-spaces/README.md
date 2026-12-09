@@ -125,6 +125,17 @@ await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, writers, f
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
 ```
 
+`listSpaceRecords` returns at most `limit` records (default 50, at most 200), newest record time first, and a `cursor` whenever the page is full. Pass it back for the next page; a page without `cursor` is the last. A full last page still returns one, so the page after it can be empty. The cursor is a position in that order (record time, then URI), not an offset: a record written while you page does not shift the pages, and appears only if its time sorts after the cursor.
+
+```ts
+let cursor: string | undefined;
+do {
+  const page = await runtime.listSpaceRecords({ userDid, space, collection: RSVP, limit: 200, cursor });
+  rsvps.push(...page.records);
+  cursor = page.cursor;
+} while (cursor);
+```
+
 ### Reading a public Space without a person
 
 ```ts

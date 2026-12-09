@@ -198,7 +198,7 @@ async function fixture(
   const runtime = worker.integrated(env, {
     waitUntil() {},
   } as unknown as ExecutionContext);
-  return { db, runtime, requests, worker, env };
+  return { db, runtime, requests, worker, env, projection };
 }
 
 const part = (value: object) =>
@@ -294,6 +294,56 @@ describe("read grants", () => {
     await expect(
       runtime.getSpaceState({ userDid: outsider, space }),
     ).rejects.toMatchObject({ code: "Forbidden" });
+  });
+});
+
+describe("paging records", () => {
+  it("pages past the 200-record limit with the returned cursor", async () => {
+    const { db, runtime, projection } = await fixture();
+    const events = Array.from({ length: 249 }, (_, index) =>
+      createIngestEvent({
+        uri: `${space}/${guest}/${collection}/r${index}`,
+        did: guest,
+        collection,
+        rkey: `r${index}`,
+        operation: "create",
+        cid: "test-cid",
+        value: { $type: collection, text: `rsvp ${index}` },
+        // Several share a time, so the cursor's tie-break on URI matters.
+        timeUs: 2_000_000 + Math.floor(index / 3),
+      }),
+    );
+    await ingestRecords(db, events, projection, {
+      projection: createIsolatedProjection({
+        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
+        partition: guest,
+        generation: 1,
+        activate: true,
+      }),
+      skipDiagnostics: true,
+    });
+    await expect(
+      runtime.listSpaceRecords({ userDid: guest, space, collection, limit: 201 }),
+    ).rejects.toMatchObject({ code: "InvalidRequest" });
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const page = await runtime.listSpaceRecords<{ uri: string }>({
+        userDid: guest,
+        space,
+        collection,
+        limit: 200,
+        cursor,
+      });
+      seen.push(...page.records.map((record) => record.uri));
+      cursor = page.cursor;
+      pages++;
+    } while (cursor);
+    expect(pages).toBe(2);
+    expect(seen).toHaveLength(250); // the fixture's record and these 249
+    expect(new Set(seen).size).toBe(250);
   });
 });
 
