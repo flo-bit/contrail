@@ -252,6 +252,24 @@ A writer with more than `maxIncrementalOperations` (up to 1000) new operations i
 
 Synchronization authenticates each MAC-bearing response with a fresh HPKE P-256 KEM exchange, verifies `commit` MACs on every `listRepoOps` page, validates STAR archives completely, validates records strictly against the pinned Lexicons (`at:space/...` URIs, datetimes, formats), and checks whole-repo LtHash state before committing private records. Schema-invalid current records are excluded from the private projection: an authenticated invalid update retracts the previous visible value and its derived state while atomically retaining its source CID/revision and advancing the checkpoint. A failed replacement leaves the last verified writer generation visible.
 
+### Cleaning a record before validation
+
+A record the pinned Lexicon refuses is left out whole. To keep it and drop only the part the Lexicon refuses (an event whose pictures a newer calendar Lexicon rejects, say), give that collection a `prepareRecord` hook:
+
+```ts
+createSpacesWorker({
+  // ...
+  prepareRecord: {
+    // Your own function: returns the event without the pictures it refuses.
+    'community.lexicon.calendar.event': (event) => withoutRefusedPictures(event),
+  },
+});
+```
+
+It runs on every sync path (incremental operations and full recovery), on a copy of the author's record, after that record's CID has been checked against the authenticated repo and before strict validation. Return the value to project, or `null` to leave the record out. The returned value is still validated strictly; if it fails, or the hook throws, the record is left out as an invalid one is. Collections without a hook behave as before, and a hook that returns the record unchanged changes nothing.
+
+What the projection holds for a cleaned record: `record` is the cleaned value, and `cid` stays the **author's source CID**, so strong references to it (an RSVP's `subject`) still match and the repo checkpoint (LtHash, commit, revision) is the author's repo, unchanged. The cleaned value no longer hashes to that CID, so a reader cannot re-verify it against `cid`; sync verifies every source CID itself before the hook runs, and Contrail's own CID re-check is skipped only for batches that hold a cleaned value. A blob the hook removed is no longer cited by the projected record, so `getSpaceBlob` will not serve it. The hook affects private projections only.
+
 ### Failure handling
 
 A writer's host is authoritative for that writer's repo and nothing else.

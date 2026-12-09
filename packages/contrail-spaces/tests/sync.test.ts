@@ -253,10 +253,12 @@ async function engineFor(
     recoveryBatchSize?: number;
   },
   config = projection,
+  extra: Partial<ConstructorParameters<typeof SpacesSyncEngine>[1]> = {},
 ) {
   const db = createSqliteDatabase(":memory:");
   await initSpacesStorage(db, config);
   const engine = new SpacesSyncEngine(db, {
+    ...extra,
     projection: config,
     spaceTypes: {
       "garden.atmo.circle": {
@@ -279,6 +281,12 @@ async function engineFor(
 }
 
 async function validatedProjection(verifyCid = true) {
+  return (await validatedProjections(verifyCid)).config;
+}
+
+/** The projection, and the same one without core's CID re-check as the worker
+ * builds it for `prepareRecord`. */
+async function validatedProjections(verifyCid = true) {
   const config = resolveConfig({
     namespace: "garden.atmo.circle",
     profiles: [],
@@ -311,7 +319,12 @@ async function validatedProjection(verifyCid = true) {
   );
   await validation.ready;
   bindRecordValidationProvider(config, validation.validate);
-  return config;
+  const prepared = {
+    ...config,
+    validation: { ...config.validation, verifyCid: false },
+  };
+  bindRecordValidationProvider(prepared, validation.validate);
+  return { config, prepared };
 }
 
 type RecoverRepo = (
@@ -890,6 +903,179 @@ describe("Spaces incremental synchronization", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe("prepareRecord", () => {
+  const scope = { kind: "isolated" as const, key: spaceProjectionKey(SPACE, 1) };
+  // `data` must be bytes: a number fails strict validation.
+  const sourceValue = { $type: COLLECTION, text: "keep me", data: 123 };
+  const cleaned = { $type: COLLECTION, text: "keep me" };
+  const strip = (record: Record<string, unknown>) => {
+    const { data: _data, ...rest } = record;
+    return rest;
+  };
+
+  async function setup(
+    verifyCid: boolean,
+    hook: (record: Record<string, unknown>) => unknown,
+    logger?: Pick<Console, "log" | "warn" | "error">,
+  ) {
+    const { config, prepared } = await validatedProjections(verifyCid);
+    const { db, engine } = await engineFor(undefined, config, {
+      prepareRecord: { [COLLECTION]: hook as never },
+      preparedProjection: prepared,
+      ...(logger ? { logger } : {}),
+    });
+    const source = await serializeRecord(COLLECTION, "one", sourceValue);
+    const commit = RepoCommit.fromRecords([source]).toCommit({
+      space: SPACE,
+      repo: WRITER,
+      rev: T3,
+    });
+    return { config, db, engine, source, commit };
+  }
+
+  async function rows(db: SpacesSyncEngine["db"], config: Parameters<typeof queryIsolatedRecords>[1]) {
+    return (
+      await queryIsolatedRecords(db, config, { scope, collection: COLLECTION })
+    ).records.map((row) => ({ cid: row.cid, record: JSON.parse(row.record!) }));
+  }
+
+  async function runIncremental(
+    engine: SpacesSyncEngine,
+    db: SpacesSyncEngine["db"],
+    source: Awaited<ReturnType<typeof serializeRecord>>,
+    commit: SpaceCommit,
+  ) {
+    await db.batch([
+      activateIsolatedPartitionStatement(db, { scope, partition: WRITER, generation: 1 }),
+    ]);
+    await incremental(engine)(
+      watch(),
+      localState(),
+      opsTransport(
+        [
+          {
+            rev: T3,
+            collection: COLLECTION,
+            rkey: "one",
+            cid: source.cid.toString(),
+            prev: null,
+            value: sourceValue,
+          },
+        ],
+        commit,
+      ),
+      async () => {},
+    );
+  }
+
+  it.each([true, false])(
+    "projects the cleaned value under the author's source CID, incrementally and on recovery (verifyCid=%s)",
+    async (verifyCid) => {
+      const seen: unknown[] = [];
+      const hook = (record: Record<string, unknown>) => {
+        seen.push(record);
+        return strip(record);
+      };
+      const one = await setup(verifyCid, hook);
+      await runIncremental(one.engine, one.db, one.source, one.commit);
+      const expected = [{ cid: one.source.cid.toString(), record: cleaned }];
+      expect(await rows(one.db, one.config)).toEqual(expected);
+      expect(seen).toEqual([sourceValue]);
+      expect(
+        await one.db
+          .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
+          .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
+          .first(),
+      ).toEqual({ operation: "create", cid: one.source.cid.toString() });
+      // The checkpoint is the author's repo, not the cleaned value.
+      expect((await getRepoState(one.db, watch(), WRITER))?.commitHash).toEqual(
+        one.commit.data,
+      );
+
+      const two = await setup(verifyCid, hook);
+      await recovery(two.engine)(
+        watch(),
+        WRITER,
+        starTransport(two.commit, [two.source]),
+        async () => {},
+      );
+      expect(await rows(two.db, two.config)).toEqual(expected);
+    },
+  );
+
+  it("leaves a record out when the hook returns null, keeping its source CID in the tombstone", async () => {
+    const one = await setup(true, () => null);
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([]);
+    expect(
+      await one.db
+        .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
+        .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
+        .first(),
+    ).toEqual({ operation: "delete", cid: one.source.cid.toString() });
+    expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
+
+    const two = await setup(true, () => null);
+    await recovery(two.engine)(
+      watch(),
+      WRITER,
+      starTransport(two.commit, [two.source]),
+      async () => {},
+    );
+    expect(await rows(two.db, two.config)).toEqual([]);
+  });
+
+  it("still validates the cleaned value strictly", async () => {
+    const one = await setup(true, (record) => ({ ...record, data: "still wrong" }));
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([]);
+  });
+
+  it("leaves a record out when the hook throws, and logs no detail", async () => {
+    const lines: string[] = [];
+    const write = (...values: unknown[]) => void lines.push(values.join(" "));
+    const one = await setup(
+      true,
+      () => {
+        throw new Error(`secret ${WRITER}`);
+      },
+      { log: write, warn: write, error: write },
+    );
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([]);
+    expect(lines).toEqual(["[spaces] prepareRecord failed: Error"]);
+  });
+
+  it("projects an unchanged record exactly as without a hook", async () => {
+    const value = { $type: COLLECTION, text: "fine" };
+    const { config, prepared } = await validatedProjections(true);
+    const { db, engine } = await engineFor(undefined, config, {
+      prepareRecord: { [COLLECTION]: (record) => ({ ...record }) },
+      preparedProjection: prepared,
+    });
+    const source = await serializeRecord(COLLECTION, "one", value);
+    await recovery(engine)(
+      watch(),
+      WRITER,
+      starTransport(
+        RepoCommit.fromRecords([source]).toCommit({ space: SPACE, repo: WRITER, rev: T3 }),
+        [source],
+      ),
+      async () => {},
+    );
+    expect(await rows(db, config)).toEqual([
+      { cid: source.cid.toString(), record: value },
+    ]);
+  });
+
+  it("requires the prepared projection", async () => {
+    const config = await validatedProjection(true);
+    await expect(
+      engineFor(undefined, config, { prepareRecord: { [COLLECTION]: () => null } }),
+    ).rejects.toThrow("prepareRecord requires preparedProjection");
   });
 });
 
