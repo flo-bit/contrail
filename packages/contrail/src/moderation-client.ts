@@ -1,7 +1,7 @@
 import type {} from "@atcute/atproto";
 import type { Client } from "@atcute/client";
 import {
-  parseResourceUri,
+  parsePublicResourceUri,
   type AtprotoAudience,
   type Did,
   type Nsid,
@@ -303,7 +303,7 @@ export async function deleteModerationAction(options: {
   did: Did;
   uri: string;
 }) {
-  const parsed = parseResourceUri(options.uri);
+  const parsed = parsePublicResourceUri(options.uri);
   if (
     parsed.repo !== options.did ||
     parsed.collection !== MODERATION_ACTION_NSID ||

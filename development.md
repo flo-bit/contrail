@@ -36,3 +36,5 @@ pnpm changeset
 pnpm changeset version
 pnpm release
 ```
+
+`pnpm release` (CI only) publishes each public package whose version is not on npm yet, via `scripts/release.mjs` instead of `changeset publish`: stable versions go to `latest`, prereleases to their id (`0.1.0-alpha.3` → `alpha`), or to the tag in `.changeset/pre.json` in pre mode. `@atmo-dev/contrail-spaces` is versioned by hand in its `package.json` with a `none` changeset.

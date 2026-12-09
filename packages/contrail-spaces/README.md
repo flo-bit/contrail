@@ -5,11 +5,11 @@ Experimental PDS-hosted Spaces synchronization, isolated Contrail projections, a
 Compatibility tuple:
 
 - Contrail: `@atmo-dev/contrail` **0.40.0 or later**, a peer dependency. It is the first release with `resolveProfiles(..., { indexedOnly: true })`; 0.39.0 does not have it. The package itself never calls it: your `people.lookup` does, through your own core. On an older core that option is ignored and a profile lookup is written into the public index, which is why the peer range warns at install.
-- Extension: `0.1.0-alpha.2`
+- Extension: `0.1.0-alpha.3`
 - ATProto Spaces: released `@atproto/space` `0.1.0` (public beta), with `@atproto/crypto` `0.5.9`, `@atproto/syntax` `0.8.0`, `@atproto/lex-schema` `0.4.0`, `@atproto/lex-document` `0.2.0`, `@atproto/common-web` `0.5.21`, and `@atproto/lex-data` / `@atproto/lex-json` `0.1.11`. Pinned exactly, no workspace overrides. `@atproto/space` 0.1.0 has the same code as the November 24 alpha. Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]`, MACs use RFC 9421 HTTP Message Signatures with HPKE secret export, and notifications use webhook tokens registered through `authorizeSpaceSync`.
 
 ```sh
-pnpm add @atmo-dev/contrail-spaces@0.1.0-alpha.2 @atmo-dev/contrail@^0.40.0
+pnpm add @atmo-dev/contrail-spaces@alpha @atmo-dev/contrail@^0.40.0
 ```
 
 Pin the exact prerelease: the next one may change the API.

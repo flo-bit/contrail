@@ -16,8 +16,8 @@
 		"setup": "node scripts/setup.mjs"
 	},
 	"dependencies": {
-		"@atcute/atproto": "^4.0.4",
-		"@atcute/identity-resolver": "^2.0.3",
+		"@atcute/atproto": "^5.0.0",
+		"@atcute/identity-resolver": "^3.0.0",
 		"@atmo-dev/contrail": "workspace:*",
 		"@atmo-dev/contrail-spaces": "workspace:*",
 		"@atmo-dev/kit": "^0.33.0",

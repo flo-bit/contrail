@@ -1,4 +1,4 @@
-import { isCid, isDid, parseResourceUri } from "@atcute/lexicons/syntax";
+import { isCid, isDid, parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import type {
   ContrailConfig,
   Database,
@@ -41,7 +41,7 @@ export interface AccountUpdate {
 export function subjectDid(subject: string): string | null {
   if (isDid(subject)) return subject;
   try {
-    const parsed = parseResourceUri(subject);
+    const parsed = parsePublicResourceUri(subject);
     return isDid(parsed.repo) &&
       parsed.collection &&
       parsed.rkey &&

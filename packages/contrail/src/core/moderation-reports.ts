@@ -1,4 +1,4 @@
-import { isDid, isCid, parseResourceUri } from "@atcute/lexicons/syntax";
+import { isDid, isCid, parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import type { ContrailConfig, Database } from "./types";
 import {
   recordsTableName,
@@ -274,7 +274,7 @@ export function createModerationReports(options: ModerationReportsOptions) {
         throw new ModerationReportError(400, "InvalidRequest");
       if (body.actionUri !== undefined) {
         try {
-          const p = parseResourceUri(body.actionUri);
+          const p = parsePublicResourceUri(body.actionUri);
           if (
             p.collection !== MODERATION_ACTION_NSID ||
             !p.rkey ||
@@ -353,7 +353,7 @@ async function isIndexedSubject(
 ): Promise<boolean> {
   if (!uri.startsWith("at://"))
     return (await knownAccountDids(db, config, [did])).has(did);
-  const key = resolveCollectionKey(config, parseResourceUri(uri).collection!);
+  const key = resolveCollectionKey(config, parsePublicResourceUri(uri).collection!);
   return (
     !!key &&
     !!(await db
@@ -391,7 +391,7 @@ async function previews(
     if (row.subject_uri.startsWith("at://")) {
       const key = resolveCollectionKey(
         config,
-        parseResourceUri(row.subject_uri).collection!,
+        parsePublicResourceUri(row.subject_uri).collection!,
       );
       if (key) select(key, [row.subject_uri]);
     } else

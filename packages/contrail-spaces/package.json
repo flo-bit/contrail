@@ -1,6 +1,6 @@
 {
   "name": "@atmo-dev/contrail-spaces",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Experimental AT Protocol Spaces synchronization and private projections for Contrail",
   "license": "MIT",
   "repository": {
@@ -65,8 +65,8 @@
     "@atmo-dev/contrail": ">=0.40.1"
   },
   "devDependencies": {
-    "@atcute/crypto": "2.4.4",
-    "@atcute/xrpc-server": "^2.0.2",
+    "@atcute/crypto": "3.0.0",
+    "@atcute/xrpc-server": "^3.0.0",
     "@atmo-dev/contrail": "workspace:*",
     "@cloudflare/workers-types": "^5.20260804.1",
     "@types/node": "^26.1.2",

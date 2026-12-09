@@ -29,7 +29,7 @@ import { resolveActor } from "../identity";
 import type { FormattedRecord } from "./helpers";
 import { capitalize, fieldToParam, formatRecord, parseIntParam } from "./helpers";
 import { attachRecordLabels, selectAcceptedLabelers } from "../labels";
-import { parseResourceUri } from "@atcute/lexicons/syntax";
+import { parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import { visibleRecordSql, isAccountHidden } from "../moderation";
 import { resolveRequestDb, type DatabaseResolver } from "./index";
 
@@ -270,9 +270,9 @@ export function registerCollectionRoutes(
         const rawUri = c.req.query("uri");
         if (!rawUri) return c.json({ error: "uri parameter required" }, 400);
 
-        let parsed: ReturnType<typeof parseResourceUri>;
+        let parsed: ReturnType<typeof parsePublicResourceUri>;
         try {
-          parsed = parseResourceUri(rawUri);
+          parsed = parsePublicResourceUri(rawUri);
         } catch {
           return c.json(
             {
