@@ -1,5 +1,11 @@
 # @atmo-dev/contrail-spaces
 
+## 0.1.0
+
+### Minor Changes
+
+- 4eaa543: First regular release, `0.1.0`, on the `latest` dist-tag. No more `-alpha` prereleases; until 1.0 a minor version may change the API.
+
 ## 0.1.0-alpha.3
 
 No code changes. Tested with `@atmo-dev/contrail` 0.41.0, which moves to `@atcute/lexicons` 3 and the other `@atcute/*` majors. Published to the `alpha` dist-tag instead of `latest`.
