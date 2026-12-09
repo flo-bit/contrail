@@ -357,17 +357,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /** Whether `result` only removes from `source` (JSON values): an object may
  * drop keys and keep the rest as removals of the originals; an array may drop
- * items and keep the others, in order, exactly equal; anything else must be
+ * items, and each kept item must be a removal of a later original item than
+ * the one before (order kept, no item used twice); anything else must be
  * equal. No key, item or value can be added or changed. */
 export function isRemovalOf(result: unknown, source: unknown): boolean {
   if (Array.isArray(result)) {
     if (!Array.isArray(source)) return false;
     let index = 0;
     for (const item of result) {
-      while (
-        index < source.length &&
-        !(isRemovalOf(item, source[index]) && isRemovalOf(source[index], item))
-      )
+      // The earliest match leaves the most originals for the items after it.
+      while (index < source.length && !isRemovalOf(item, source[index]))
         index++;
       if (index === source.length) return false;
       index++;

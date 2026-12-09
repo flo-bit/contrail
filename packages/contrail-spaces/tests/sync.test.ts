@@ -1083,13 +1083,38 @@ describe("prepareRecord", () => {
     expect(await rows(two.db, two.config)).toEqual([]);
   });
 
+  it("lets a picture item lose a field, in order, but not change", () => {
+    const image = { $type: "blob", ref: { $link: "bafkreiaaa" }, mimeType: "image/png", size: 10 };
+    const other = { $type: "blob", ref: { $link: "bafkreibbb" }, mimeType: "image/jpeg", size: 20 };
+    const source = {
+      media: [
+        { image, alt: "a cat", aspect_ratio: { width: 0, height: 3 } },
+        { image: other, alt: "a dog" },
+      ],
+    };
+    // Stripped inside the first item, second kept whole.
+    expect(isRemovalOf({ media: [{ image, alt: "a cat" }, source.media[1]] }, source)).toBe(true);
+    // First item dropped, second stripped.
+    expect(isRemovalOf({ media: [{ image: other }] }, source)).toBe(true);
+    // A changed value inside a kept item.
+    expect(isRemovalOf({ media: [{ image, alt: "a dog" }] }, source)).toBe(false);
+    expect(
+      isRemovalOf({ media: [{ image: { ...image, ref: { $link: "bafkreiccc" } } }] }, source),
+    ).toBe(false);
+    // Reordered items, even when each alone is a removal.
+    expect(isRemovalOf({ media: [{ image: other }, { image }] }, source)).toBe(false);
+    // One original cannot back two kept items.
+    expect(isRemovalOf({ media: [{ image }, { alt: "a cat" }] }, source)).toBe(false);
+  });
+
   it("accepts only removals", () => {
     const source = { a: 1, list: [{ x: 1 }, 2, "three"], nested: { keep: true, drop: "x" } };
     expect(isRemovalOf({}, source)).toBe(true);
     expect(isRemovalOf({ list: [{ x: 1 }, "three"], nested: { keep: true } }, source)).toBe(true);
     expect(isRemovalOf(source, source)).toBe(true);
     expect(isRemovalOf({ list: ["three", 2] }, source)).toBe(false); // reordered
-    expect(isRemovalOf({ list: [{}] }, source)).toBe(false); // array items stay whole
+    expect(isRemovalOf({ list: [{}] }, source)).toBe(true); // inside an item too
+    expect(isRemovalOf({ list: [{ x: 2 }] }, source)).toBe(false); // changed in an item
     expect(isRemovalOf({ list: [2, 2] }, source)).toBe(false); // duplicated
     expect(isRemovalOf({ a: "1" }, source)).toBe(false);
     expect(isRemovalOf({ b: 1 }, source)).toBe(false);
