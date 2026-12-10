@@ -1,5 +1,16 @@
 # @atmo-dev/contrail-spaces
 
+## 0.2.0
+
+### Minor Changes
+
+- 550ae94: Add `prepareRecord`, an optional synchronous, removal-only per-collection hook that cleans a private record before strict Lexicon validation, so a record whose one field the Lexicon refuses can be kept without that field instead of disappearing. Applied on incremental sync and full recovery; the projection keeps the author's source CID. Without a hook nothing changes.
+- e1781bf: A memberspace Space type that states `publishMembers` in its `policy` now refuses a Space whose published policy differs (`PolicyMismatch`): at connection before it is watched, and at a later reconciliation by pausing it. Types that leave it out accept either value, as before.
+
+### Patch Changes
+
+- eeb7156: `/worker` also exports the `SpacePerson` and `SpacePeopleOptions` types, as the package root does.
+
 ## 0.1.1
 
 ### Patch Changes
