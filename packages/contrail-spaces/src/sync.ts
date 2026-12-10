@@ -410,7 +410,7 @@ export class SpacesSyncEngine {
    * `prepared` is true when that differs from the author's record. The hook
    * may only remove: a result that is not a removal of the record (see
    * `isRemovalOf`), a returned Promise, or a hook that throws, leaves the
-   * record out. */
+   * record out, as does an error while reading its result. */
   private prepareValue(
     collection: string,
     value: Record<string, unknown>,
@@ -419,22 +419,25 @@ export class SpacesSyncEngine {
     if (!hook) return { value, prepared: false };
     let result: unknown;
     try {
-      result = hook(structuredClone(value));
+      const output: unknown = hook(structuredClone(value));
+      // Synchronous only: an awaited hook has no deadline and would hold the
+      // writer's sync lease and the cron budget.
+      if (
+        output !== null &&
+        typeof output === "object" &&
+        typeof (output as { then?: unknown }).then === "function"
+      ) {
+        void Promise.resolve(output).catch(() => {});
+        this.logger.warn("[spaces] prepareRecord returned a promise");
+        return { value: null, prepared: true };
+      }
+      // Read the output once, as plain data: the removal check below and
+      // ingest then see the same value, whatever accessors it had.
+      result = structuredClone(output);
     } catch (error) {
       this.logger.warn(
         `[spaces] prepareRecord failed: ${describeFailure(error)}`,
       );
-      return { value: null, prepared: true };
-    }
-    // Synchronous only: an awaited hook has no deadline and would hold the
-    // writer's sync lease and the cron budget.
-    if (
-      result !== null &&
-      typeof result === "object" &&
-      typeof (result as { then?: unknown }).then === "function"
-    ) {
-      void Promise.resolve(result).catch(() => {});
-      this.logger.warn("[spaces] prepareRecord returned a promise");
       return { value: null, prepared: true };
     }
     if (result === null) return { value: null, prepared: true };

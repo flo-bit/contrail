@@ -1150,6 +1150,34 @@ describe("prepareRecord", () => {
     expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
   });
 
+  it("checks and projects one reading of the hook's output", async () => {
+    let reads = 0;
+    const one = await setup(true, (record) => ({
+      ...strip(record),
+      // Reads as the author's text once, then as something else.
+      get text() {
+        return reads++ ? "forged" : record.text;
+      },
+    }));
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([
+      { cid: one.source.cid.toString(), record: cleaned },
+    ]);
+  });
+
+  it.each([
+    ["its then", { get then() { throw new Error(`secret ${WRITER}`); } }],
+    ["a kept key", { get text() { throw new Error(`secret ${WRITER}`); } }],
+  ])("leaves a record out when reading %s from the hook's output throws", async (_name, output) => {
+    const lines: string[] = [];
+    const write = (...values: unknown[]) => void lines.push(values.join(" "));
+    const one = await setup(true, () => output, { log: write, warn: write, error: write });
+    await runIncremental(one.engine, one.db, one.source, one.commit);
+    expect(await rows(one.db, one.config)).toEqual([]);
+    expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
+    expect(lines).toEqual(["[spaces] prepareRecord failed: Error"]);
+  });
+
   it("still rejects a tampered value in a batch that holds a cleaned one", async () => {
     const one = await setup(true, strip);
     const real = await serializeRecord(COLLECTION, "two", { $type: COLLECTION, text: "real" });
