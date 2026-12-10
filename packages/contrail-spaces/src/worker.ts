@@ -19,6 +19,7 @@ import {
   authorizeSpaceSync,
   describeFailure,
   SpaceCredentialMissingError,
+  SpaceIdentityResolver,
   SpaceProtocolError,
   type NotifyRegistration,
   type ProtocolOptions,
@@ -56,6 +57,7 @@ import {
   resolveSpacesSyncBudget,
   spaceTypePolicies,
   SpacesSyncEngine,
+  SyncDeadlineExceededError,
   type CredentialRenewal,
   type NotificationRegistrationMode,
   type SpacesSyncBudgetOptions,
@@ -119,9 +121,14 @@ export interface IntegratedSpacesRuntime {
   syncSpace(input: {
     userDid: string;
     space: string;
+    /** The writer just written for. With `wait: true`, the caller's own
+     * repo or the authority's (or any, for the authority) that is already
+     * synced here is synced alone, without the authority's writer listing or
+     * policy read; anything else takes a full pass. Leave it out after a
+     * policy change or a member removal to force a full pass now. */
     repo?: string;
-    /** Run the reconciliation before returning instead of in the background,
-     * for reading one's own write straight back. */
+    /** Sync before returning instead of in the background, for reading one's
+     * own write straight back. Without it a full pass is queued. */
     wait?: boolean;
   }): Promise<{ queued: boolean }>;
   /** Sync progress for a Space the user can read. */
@@ -926,6 +933,10 @@ export function createSpacesWorker<
     resolver: options.service.resolver,
   });
   const initialized = new WeakMap<object, Promise<void>>();
+  // DID documents are kept across `integrated()` calls (bounded, five
+  // minutes, refreshed after a failed request). Everything the resolver is
+  // made with comes from these options, never from an env or a request.
+  const identities = new SpaceIdentityResolver(options.protocol);
 
   const registrationModeFor = (env: Env): NotificationRegistrationMode =>
     typeof options.notificationRegistration === "function"
@@ -1009,6 +1020,7 @@ export function createSpacesWorker<
       syncBudget,
       maxRepoStarBytes: options.maxRepoStarBytes,
       protocol: options.protocol,
+      identities,
       onInvalidate:
         subscriptionsEnabled || options.onInvalidate
           ? (space) => invalidate(space, env)
@@ -1206,12 +1218,7 @@ export function createSpacesWorker<
                 generation: existingWatch.generation,
               })
             : null;
-        let authorityPds: string;
-        try {
-          authorityPds = await engine.identities.resolvePds(parsed.authorityDid);
-        } catch (error) {
-          throw runtimeFailure(error);
-        }
+        let authorityPds = "";
         const encryptionKey = stringBinding(env, encryptionBinding);
         const targetGeneration = existingWatch ? existingWatch.generation : 1;
         let notify: NotifyRegistration | undefined;
@@ -1225,13 +1232,22 @@ export function createSpacesWorker<
         }
         let transport;
         try {
-          transport = await authorizeSpaceSync({
-            authorityPds,
-            ...(anonymous ? {} : { delegationToken: input.delegation }),
-            spaceUri: parsed.uri,
-            notify,
-            fetch: options.protocol?.fetch,
-          });
+          // A host the authority has left must not refuse for it: on a
+          // failure the DID document is read again and a moved authority's
+          // new host asked once, before any grant is dropped.
+          transport = await engine.identities.withPds(
+            parsed.authorityDid,
+            (pds) => {
+              authorityPds = pds;
+              return authorizeSpaceSync({
+                authorityPds: pds,
+                ...(anonymous ? {} : { delegationToken: input.delegation }),
+                spaceUri: parsed.uri,
+                notify,
+                fetch: options.protocol?.fetch,
+              });
+            },
+          );
         } catch (error) {
           const refused =
             error instanceof SpaceProtocolError &&
@@ -1428,7 +1444,7 @@ export function createSpacesWorker<
       async syncSpace(input) {
         await ready();
         const method = `${namespace}.${SYNC_SPACE_METHOD}`;
-        const { parsed } = await activeWatch(
+        const { parsed, watch } = await activeWatch(
           input.userDid,
           input.space,
           method,
@@ -1437,9 +1453,90 @@ export function createSpacesWorker<
           throw invalidRequest("invalid repo DID");
         }
         const preferredRepo = validDid(input.repo) ? input.repo : undefined;
+        // One budget for the whole call, fast path and fallback together.
+        const deadline = Date.now() + 25_000;
+        if (
+          input.wait &&
+          preferredRepo &&
+          watch.status === "active" &&
+          (preferredRepo === input.userDid ||
+            preferredRepo === watch.authorityDid ||
+            input.userDid === watch.authorityDid)
+        ) {
+          // Reading one's own write back (or the owner's, or the owner
+          // reading any writer): sync that writer alone, with the usual MAC,
+          // LtHash and Lexicon checks, without the authority's writer listing
+          // or policy read. This is not what an authority-sent `#repoWrite`
+          // is: the authority is not asked whether the writer is still in the
+          // Space, so only the caller's own repo and the authority's qualify,
+          // and only a writer already synced here. A removal or a policy
+          // change is seen at the next full pass. Anything unusual takes the
+          // full pass below, which decides.
+          let outcome: string | undefined;
+          if (await getRepoState(db, watch, preferredRepo)) {
+            try {
+              ({ outcome } = await engine.syncRepo(
+                parsed.uri,
+                preferredRepo,
+                undefined,
+                { deadline, waitForLease: true },
+              ));
+            } catch (error) {
+              // No credential here, or it was revoked: the Space went idle,
+              // as a full pass would have made it. Out of time: do not start
+              // a full pass on top. Anything else the full pass decides.
+              if (
+                error instanceof SpaceCredentialMissingError ||
+                (error instanceof SpaceProtocolError &&
+                  error.code === "CredentialRevoked")
+              )
+                throw runtimeFailure(error);
+              if (error instanceof SyncDeadlineExceededError) {
+                await enqueue(
+                  env,
+                  ctx,
+                  { kind: "reconcile", space: parsed.uri, preferredRepo },
+                  () => engine.reconcileSpace(parsed.uri, { preferredRepo }),
+                );
+                throw runtimeFailure(error);
+              }
+            }
+          }
+          if (outcome === "failed") {
+            // The writer's host failed: it is on the retry list with backoff,
+            // as in a full pass. Make the Space due when that retry is.
+            const failure = (await listRepoFailures(db, watch)).find(
+              (item) => item.repoDid === preferredRepo,
+            );
+            if (failure && failure.retryAfter < watch.nextReconcileAt) {
+              await updateWatch(db, parsed.uri, {
+                nextReconcileAt: Math.max(Date.now(), failure.retryAfter),
+                expectedGeneration: watch.generation,
+                expectedStatus: "active",
+              });
+            }
+          }
+          if (
+            outcome === "synced" ||
+            outcome === "unchanged" ||
+            outcome === "behind" ||
+            outcome === "failed"
+          ) {
+            // The other writers follow on the Space's own schedule; one is
+            // started now only if it is due anyway.
+            if (watch.nextReconcileAt > Date.now()) return { queued: false };
+            await enqueue(
+              env,
+              ctx,
+              { kind: "reconcile", space: parsed.uri },
+              () => engine.reconcileSpace(parsed.uri),
+            );
+            return { queued: false };
+          }
+        }
         if (input.wait) {
           try {
-            await engine.reconcileSpace(parsed.uri, { preferredRepo });
+            await engine.reconcileSpace(parsed.uri, { preferredRepo, deadline });
           } catch (error) {
             throw runtimeFailure(error);
           }

@@ -138,6 +138,15 @@ For a public group's name and picture. It works only when the authority issues a
 
 `wait: true` on `authorizeSpace` and `syncSpace` runs the reconciliation before returning, so the first read after connecting a Space, or after one's own write, is not empty.
 
+**After one's own write**, call `syncSpace({ userDid, space, repo: userDid, wait: true })` once the person's server has answered. When `repo` is the caller's own (or the Space owner's, or the caller is the owner) and that writer is already synced here, only their repo is read (`listRepoOps`, falling back to its archive), with the same MAC, LtHash and Lexicon checks as any sync: no writer listing and no policy read. The authority is not asked whether the writer is still in the Space, and the Space checkpoint does not move; the rest of the Space follows on its own schedule (started in the background if it is due). Anything else (another writer, one not synced here yet, a busy writer, a Space-level failure) takes the full pass, all within one 25-second budget. Two consequences:
+
+- `wait: false` always queues a full pass. To sync only the writer in the background (an optimistic page), call `syncSpace({ ..., repo, wait: true })` inside `waitUntil`.
+- After changing a Space's policy or removing a member, call `syncSpace({ userDid, space, wait: true })` **without `repo`** (and `revokeAccess` for the person removed): that runs the full pass now, which applies removals and the policy.
+
+There is no way to put a record into the projection before its writer's host serves it: see [`own-writes.md`](./own-writes.md).
+
+DID documents are kept for five minutes across `integrated()` calls of one `createSpacesWorker` (at most 1024), so creating a runtime per request costs no identity lookups. A kept document can name a host the account has since left. So before an answer from a host deletes, pauses, drops a credential or grant, or hides a writer, the DID document is fetched again; if the account moved, its new host is asked once and its answer counts. A DID that cannot be resolved then counts as an outage, never a refusal.
+
 ### Spaces a person can read
 
 ```ts
