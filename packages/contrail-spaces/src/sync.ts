@@ -169,8 +169,23 @@ export function resolveSpacesSyncBudget(
 
 export type NotificationRegistrationMode = "enabled" | "disabled";
 
+/** Cleans one private record before strict Lexicon validation. It gets a copy
+ * of the author's verified value and returns, synchronously, that value with
+ * parts removed, or null to leave the record out. A returned Promise counts as
+ * a failure. See `SpacesWorkerOptions.prepareRecord`. */
+export type PrepareSpaceRecord = (
+  record: Record<string, unknown>,
+) => Record<string, unknown> | null;
+
 export interface SpacesSyncConfig {
   projection: ContrailConfig;
+  /** Per-collection cleaning before strict validation, keyed by NSID. */
+  prepareRecord?: Readonly<Record<string, PrepareSpaceRecord>>;
+  /** `projection` bound to the same record validator, with core's CID re-check
+   * off. Required with `prepareRecord`: a cleaned value keeps its author's
+   * source CID, which this engine has already verified, so it no longer hashes
+   * to that CID. Used only for batches that hold a cleaned value. */
+  preparedProjection?: ContrailConfig;
   spaceTypes: Record<string, SpaceTypeConfig>;
   serviceAudience: string;
   /** Public base URL serving `confirmRegistration` and `notifySpaceUpdate`. */
@@ -343,6 +358,45 @@ function collectionAllowed(
   );
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+/** Whether `result` only removes from `source` (JSON values): an object may
+ * drop keys and keep the rest as removals of the originals; an array may drop
+ * items, and each kept item must be a removal of a later original item than
+ * the one before (order kept, no item used twice); anything else must be
+ * equal. No key, item or value can be added or changed. */
+export function isRemovalOf(result: unknown, source: unknown): boolean {
+  if (Array.isArray(result)) {
+    if (!Array.isArray(source)) return false;
+    let index = 0;
+    for (const item of result) {
+      // The earliest match leaves the most originals for the items after it.
+      while (index < source.length && !isRemovalOf(item, source[index]))
+        index++;
+      if (index === source.length) return false;
+      index++;
+    }
+    return true;
+  }
+  if (isPlainObject(result)) {
+    if (!isPlainObject(source)) return false;
+    return Object.keys(result).every(
+      (key) =>
+        Object.prototype.hasOwnProperty.call(source, key) &&
+        isRemovalOf(result[key], source[key]),
+    );
+  }
+  if (result !== null && typeof result === "object") return false;
+  return Object.is(result, source);
+}
+
 export class SpacesSyncEngine {
   readonly identities: SpaceIdentityResolver;
   private readonly logger: Pick<Console, "log" | "warn" | "error">;
@@ -356,6 +410,59 @@ export class SpacesSyncEngine {
       config.identities ?? new SpaceIdentityResolver(config.protocol);
     this.logger = config.logger ?? console;
     this.budget = resolveSpacesSyncBudget(config.syncBudget);
+    if (
+      Object.keys(config.prepareRecord ?? {}).length &&
+      !config.preparedProjection
+    ) {
+      throw new TypeError("prepareRecord requires preparedProjection");
+    }
+  }
+
+  /** Run a collection's `prepareRecord` hook on a value whose source CID is
+   * already verified. `value` is what to project (null: leave it out);
+   * `prepared` is true when that differs from the author's record. The hook
+   * may only remove: a result that is not a removal of the record (see
+   * `isRemovalOf`), a returned Promise, or a hook that throws, leaves the
+   * record out, as does an error while reading its result. */
+  private prepareValue(
+    collection: string,
+    value: Record<string, unknown>,
+  ): { value: Record<string, unknown> | null; prepared: boolean } {
+    const hook = this.config.prepareRecord?.[collection];
+    if (!hook) return { value, prepared: false };
+    let result: unknown;
+    try {
+      const output: unknown = hook(structuredClone(value));
+      // Synchronous only: an awaited hook has no deadline and would hold the
+      // writer's sync lease and the cron budget.
+      if (
+        output !== null &&
+        typeof output === "object" &&
+        typeof (output as { then?: unknown }).then === "function"
+      ) {
+        void Promise.resolve(output).catch(() => {});
+        this.logger.warn("[spaces] prepareRecord returned a promise");
+        return { value: null, prepared: true };
+      }
+      // Read the output once, as plain data: the removal check below and
+      // ingest then see the same value, whatever accessors it had.
+      result = structuredClone(output);
+    } catch (error) {
+      this.logger.warn(
+        `[spaces] prepareRecord failed: ${describeFailure(error)}`,
+      );
+      return { value: null, prepared: true };
+    }
+    if (result === null) return { value: null, prepared: true };
+    if (!isPlainObject(result) || !isRemovalOf(result, value)) {
+      // Never a new or changed value: a redirected strong reference or an
+      // added blob citation would be served under the author's source CID.
+      this.logger.warn("[spaces] prepareRecord returned more than a removal");
+      return { value: null, prepared: true };
+    }
+    // Unchanged: project the author's record exactly as before.
+    if (isRemovalOf(value, result)) return { value, prepared: false };
+    return { value: result, prepared: true };
   }
 
   private scope(watch: SpaceWatch) {
@@ -816,10 +923,15 @@ export class SpacesSyncEngine {
         (candidate) =>
           candidate.$type === "com.atproto.memberspace.policy" &&
           Boolean(policy.publicRead) === Boolean(candidate.publicRead) &&
-          Boolean(policy.publicWrite) === Boolean(candidate.publicWrite),
+          Boolean(policy.publicWrite) === Boolean(candidate.publicWrite) &&
+          // Checked only when the Space type states it.
+          (candidate.publishMembers === undefined ||
+            Boolean(policy.publishMembers) === candidate.publishMembers),
       );
       if (!match)
-        mismatch("Space publicRead/publicWrite does not match configuration");
+        mismatch(
+          "Space publicRead/publicWrite/publishMembers does not match configuration",
+        );
       return { policy: policy.$type, publicRead: policy.publicRead === true };
     }
     if (
@@ -1721,6 +1833,7 @@ export class SpacesSyncEngine {
     // the last operation for each path. Earlier value-less creates/updates are
     // thereby omitted only after a later operation confirms they were stale.
     const events: IngestEvent[] = [];
+    let anyPrepared = false;
     const operations = [...finalProjectionOps.values()]
       .sort((left, right) => left.order - right.order)
       .map(({ operation }) => operation);
@@ -1744,9 +1857,14 @@ export class SpacesSyncEngine {
         }
       }
       const observedAt = Date.now() * 1000;
-      const value = operation.cid
+      const source = operation.cid
         ? (lexToJson(operation.value!) as Record<string, unknown>)
         : undefined;
+      // The app's hook sees only a value whose CID was verified above. A
+      // cleaned value keeps that source CID; null leaves the record out.
+      const { value, prepared } = source
+        ? this.prepareValue(operation.collection, source)
+        : { value: undefined, prepared: false };
       const event = createIngestEvent({
         uri: formatSpaceRecordUri({
           spaceUri: watch.spaceUri,
@@ -1763,9 +1881,9 @@ export class SpacesSyncEngine {
             : "create"
           : "delete",
         cid: operation.cid,
-        value,
+        value: value ?? source,
         timeUs: recordTimeUs(
-          operation.value,
+          prepared && value ? value : operation.value,
           operation.collection,
           this.config.projection,
           observedAt,
@@ -1777,12 +1895,17 @@ export class SpacesSyncEngine {
           time_us: observedAt,
         },
       });
-      if (value) {
-        const failure = await validateCanonicalRecord(
-          this.config.projection,
-          event,
-          value,
-        );
+      if (source) {
+        const failure =
+          value === null
+            ? "lexicon_validation"
+            : await validateCanonicalRecord(
+                prepared
+                  ? this.config.preparedProjection!
+                  : this.config.projection,
+                event,
+                value!,
+              );
         if (failure === "lexicon_validation") {
           // MAC, whole-repo LtHash and this value's CID are already verified.
           // Exclude an invalid current record instead of keeping its previous
@@ -1794,6 +1917,7 @@ export class SpacesSyncEngine {
         if (failure) {
           throw new Error(`Incremental record validation failed: ${failure}`);
         }
+        if (prepared) anyPrepared = true;
       }
       events.push(event);
     }
@@ -1806,7 +1930,12 @@ export class SpacesSyncEngine {
       commitHash: commit.data,
     });
     if (events.length) {
-      await ingestRecords(this.db, events, this.config.projection, {
+      // Every CID here was verified against its source above; a cleaned value
+      // no longer hashes to its source CID, so core must not re-check it.
+      const ingestConfig = anyPrepared
+        ? this.config.preparedProjection!
+        : this.config.projection;
+      await ingestRecords(this.db, events, ingestConfig, {
         projection: createIsolatedProjection({
           scope: this.scope(watch),
           partition: local.repoDid,
@@ -1926,37 +2055,44 @@ export class SpacesSyncEngine {
       }
     }
     const events: IngestEvent[] = [];
+    const prepared = new Set<IngestEvent>();
     const observedAt = Date.now() * 1000;
     for (const record of recovered.records) {
       if (!collectionAllowed(this.config, watch, record.collection)) continue;
-      events.push(
-        createIngestEvent({
-          uri: formatSpaceRecordUri({
-            spaceUri: watch.spaceUri,
-            writerDid: repoDid,
-            collection: record.collection,
-            rkey: record.rkey,
-          }),
-          did: repoDid,
+      const cid = record.cid.toString();
+      const prep = this.prepareValue(
+        record.collection,
+        lexToJson(record.record) as Record<string, unknown>,
+      );
+      if (prep.value === null) continue; // left out, as an invalid record is
+      const event = createIngestEvent({
+        uri: formatSpaceRecordUri({
+          spaceUri: watch.spaceUri,
+          writerDid: repoDid,
           collection: record.collection,
           rkey: record.rkey,
-          operation: "create",
-          cid: record.cid.toString(),
-          value: lexToJson(record.record),
-          timeUs: recordTimeUs(
-            record.record,
-            record.collection,
-            this.config.projection,
-            observedAt,
-          ),
-          indexedAt: observedAt,
-          source: {
-            id: `space:${watch.spaceUri}:${watch.generation}`,
-            revision: recovered.commit.rev,
-            time_us: observedAt,
-          },
         }),
-      );
+        did: repoDid,
+        collection: record.collection,
+        rkey: record.rkey,
+        operation: "create",
+        cid,
+        value: prep.value,
+        timeUs: recordTimeUs(
+          prep.prepared ? prep.value : record.record,
+          record.collection,
+          this.config.projection,
+          observedAt,
+        ),
+        indexedAt: observedAt,
+        source: {
+          id: `space:${watch.spaceUri}:${watch.generation}`,
+          revision: recovered.commit.rev,
+          time_us: observedAt,
+        },
+      });
+      if (prep.prepared) prepared.add(event);
+      events.push(event);
     }
 
     const target = {
@@ -1973,7 +2109,11 @@ export class SpacesSyncEngine {
     for (let offset = 0; offset < events.length; offset += chunkSize) {
       await assertLease();
       const chunk = events.slice(offset, offset + chunkSize);
-      await ingestRecords(this.db, chunk, this.config.projection, {
+      // verifyRepoStarFull checked every CID; see incrementalRepo.
+      const ingestConfig = chunk.some((event) => prepared.has(event))
+        ? this.config.preparedProjection!
+        : this.config.projection;
+      await ingestRecords(this.db, chunk, ingestConfig, {
         projection: createIsolatedProjection(target),
         authoritativeSourceObservation: true,
         skipDiagnostics: true,

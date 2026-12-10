@@ -15,6 +15,7 @@ export type {
 export type {
   CredentialRenewal,
   NotificationRegistrationMode,
+  PrepareSpaceRecord,
   SpaceTypeConfig,
   SpacesSyncBudgetOptions,
 } from "./sync";

@@ -4,7 +4,7 @@ Experimental PDS-hosted Spaces synchronization, isolated Contrail projections, a
 
 Compatibility tuple:
 
-- Contrail: `@atmo-dev/contrail` **0.40.0 or later**, a peer dependency. It is the first release with `resolveProfiles(..., { indexedOnly: true })`; 0.39.0 does not have it. The package itself never calls it: your `people.lookup` does, through your own core. On an older core that option is ignored and a profile lookup is written into the public index, which is why the peer range warns at install.
+- Contrail: `@atmo-dev/contrail` **0.40.1 or later**, a peer dependency. 0.40.0 is the first release with `resolveProfiles(..., { indexedOnly: true })` (0.39.0 does not have it), and 0.40.1 stores a record only under its own URI. The package itself never calls it: your `people.lookup` does, through your own core. On an older core that option is ignored and a profile lookup is written into the public index, which is why the peer range warns at install.
 - Extension: `0.1.x`
 - ATProto Spaces: released `@atproto/space` `0.1.0` (public beta), with `@atproto/crypto` `0.5.9`, `@atproto/syntax` `0.8.0`, `@atproto/lex-schema` `0.4.0`, `@atproto/lex-document` `0.2.0`, `@atproto/common-web` `0.5.21`, and `@atproto/lex-data` / `@atproto/lex-json` `0.1.11`. Pinned exactly, no workspace overrides. `@atproto/space` 0.1.0 has the same code as the November 24 alpha. Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]`, MACs use RFC 9421 HTTP Message Signatures with HPKE secret export, and notifications use webhook tokens registered through `authorizeSpaceSync`.
 
@@ -54,6 +54,12 @@ const { space } = await createSpace(ownerSession, {
 ```
 
 Both public-access flags default to false. The runtime checks the authority's `com.atproto.space.policy/self` record with a fresh HPKE KEM exchange, RFC 9421 record MAC (`Accept-Signature` / `Atproto-Space-Record`), exact URI, and CID verification. It never calls owner-only `getSpace` with a Space credential. Unpublished or mismatched policies fail closed; publishing the member list is not required.
+
+`publicRead` and `publicWrite` in the type's policy are compared with the published ones (absent means false). `publishMembers` is compared only when the type states it: with `publishMembers: false`, a Space whose policy publishes its member list (one event's guest list made public, say) is `PolicyMismatch`. At connection (`authorizeSpace`) that refuses the Space before it is watched; at a later reconciliation it pauses a watched Space, like any other mismatch. Leave it out to accept either.
+
+```ts
+policy: { $type: 'com.atproto.memberspace.policy', publishMembers: false },
+```
 
 A refusal from the authority (see [Failures](#what-a-failure-means)) during `authorizeSpaceSync` invalidates that viewer's previous exact-Space read lease and their lapsed ones. Other viewers, other Spaces, and newer concurrent grants remain intact. Token problems and outages revoke nothing; ambiguous authorization loss never purges verified records.
 
@@ -117,6 +123,17 @@ await runtime.getAccess({ userDid, space });      // { read, grantedAt?, expires
 await runtime.listSpaceRecords({ userDid, space, collection });
 await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, writers, failedWriters, ... }
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
+```
+
+`listSpaceRecords` returns at most `limit` records (default 50, at most 200) and a `cursor` whenever the page is full. Pass it back for the next page; a page without `cursor` is the last. A full last page still returns one, so the page after it can be empty. By default records come newest record time first, then by URI; with `search`, the best match comes first. Treat the cursor as an opaque position in the current sort order, not an offset. Pages are read from the current index, so a write that changes the order of results, including one that changes search ranks, can cause records to be skipped or repeated.
+
+```ts
+let cursor: string | undefined;
+do {
+  const page = await runtime.listSpaceRecords({ userDid, space, collection: RSVP, limit: 200, cursor });
+  rsvps.push(...page.records);
+  cursor = page.cursor;
+} while (cursor);
 ```
 
 ### Reading a public Space without a person
@@ -260,6 +277,24 @@ maxRepoStarBytes: 16 * 1024 * 1024,
 A writer with more than `maxIncrementalOperations` (up to 1000) new operations is recovered from its full `application/vnd.dasl.star` archive instead. Incremental operations and their checkpoint commit in one batch, so keep this near the default on runtimes with small transaction limits. An archive download is bounded by `maxRepoStarBytes` and by a 20-second wait for headers and for each chunk, not by a total duration.
 
 Synchronization authenticates each MAC-bearing response with a fresh HPKE P-256 KEM exchange, verifies `commit` MACs on every `listRepoOps` page, validates STAR archives completely, validates records strictly against the pinned Lexicons (`at:space/...` URIs, datetimes, formats), and checks whole-repo LtHash state before committing private records. Schema-invalid current records are excluded from the private projection: an authenticated invalid update retracts the previous visible value and its derived state while atomically retaining its source CID/revision and advancing the checkpoint. A failed replacement leaves the last verified writer generation visible.
+
+### Cleaning a record before validation
+
+A record the pinned Lexicon refuses is left out whole. To keep it and drop only the part the Lexicon refuses (an event whose pictures a newer calendar Lexicon rejects, say), give that collection a `prepareRecord` hook:
+
+```ts
+createSpacesWorker({
+  // ...
+  prepareRecord: {
+    // Your own function: returns the event without the pictures it refuses.
+    'community.lexicon.calendar.event': (event) => withoutRefusedPictures(event),
+  },
+});
+```
+
+It runs on every sync path (incremental operations and full recovery), on a copy of the author's record, after that record's CID has been checked against the authenticated repo and before strict validation. Return the value to project, or `null` to leave the record out. The hook may only **remove**: an object may drop keys, an array may drop items, a kept array item may itself drop keys (a picture losing its `alt`), kept items stay in their order, and every value kept must be exactly as the author wrote it. A hook cannot add or change a key or value, so it cannot point a strong reference somewhere else or cite a blob the author did not. A result that does anything else is treated as a failure. The hook is synchronous: it runs inside a writer's sync, which has no time to wait on it, so a returned Promise is a failure too. The returned value is still validated strictly; if it fails, the hook fails, or the hook throws, the record is left out as an invalid one is. Collections without a hook behave as before, and a hook that returns the record unchanged changes nothing.
+
+What the projection holds for a cleaned record: `record` is the cleaned value, and `cid` stays the **author's source CID**, so strong references to it (an RSVP's `subject`) still match and the repo checkpoint (LtHash, commit, revision) is the author's repo, unchanged. The cleaned value no longer hashes to that CID, so a reader cannot re-verify it against `cid`; sync verifies every source CID itself before the hook runs, and Contrail's own CID re-check is skipped only for batches that hold a cleaned value. A blob the hook removed is no longer cited by the projected record, so `getSpaceBlob` will not serve it. The hook affects private projections only. It runs when a record is synced: a changed hook applies to stored records at their next update or full recovery, not at once.
 
 ### Failure handling
 

@@ -785,4 +785,30 @@ describe("Spaces Worker private query boundary", () => {
       }),
     ).not.toThrow();
   });
+
+  it("refuses a prepareRecord hook that is no function or names no Space collection", () => {
+    const base = {
+      projection,
+      lexicons,
+      service: { endpoint: "https://spaces.atmo.garden", audience },
+      spaceTypes: {
+        "garden.atmo.circle": {
+          collections: [collection],
+          policy: { $type: "com.atproto.memberspace.policy" as const },
+        },
+      },
+    };
+    expect(() =>
+      createSpacesWorker({
+        ...base,
+        prepareRecord: { "garden.atmo.other": (record) => record },
+      }),
+    ).toThrow(/unknown Space collection/);
+    expect(() =>
+      createSpacesWorker({
+        ...base,
+        prepareRecord: { [collection]: "strip" as never },
+      }),
+    ).toThrow(/must be a function/);
+  });
 });

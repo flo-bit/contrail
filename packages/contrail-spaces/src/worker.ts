@@ -60,6 +60,7 @@ import {
   SyncDeadlineExceededError,
   type CredentialRenewal,
   type NotificationRegistrationMode,
+  type PrepareSpaceRecord,
   type SpacesSyncBudgetOptions,
   type SpaceTypeConfig,
 } from "./sync";
@@ -246,6 +247,13 @@ export interface SpacesWorkerOptions<
 > {
   projection: ContrailConfig;
   lexicons?: readonly object[];
+  /** Clean a private record before strict Lexicon validation, keyed by
+   * collection NSID. The hook gets a copy of the author's record after its
+   * CID is verified and returns, synchronously, that record with parts
+   * removed, or null to leave it out. Nothing may be added or changed, and a
+   * returned Promise counts as a failure. The projection keeps the author's
+   * source CID. */
+  prepareRecord?: Readonly<Record<string, PrepareSpaceRecord>>;
   spaceTypes: Record<string, SpaceTypeConfig>;
   service: {
     endpoint: string;
@@ -325,6 +333,8 @@ export interface SpacesWorkerOptions<
 }
 
 export type SpacesLogger = Pick<Console, "log" | "warn" | "error">;
+export type { PrepareSpaceRecord } from "./sync";
+export type { SpacePeopleOptions, SpacePerson } from "./people";
 
 type SyncMessage =
   | { kind: "reconcile"; space: string; preferredRepo?: string }
@@ -846,6 +856,29 @@ export function createSpacesWorker<
   );
   bindRecordValidationProvider(projection, validation.validate);
   prepareRecordValidation(projection);
+  const prepareRecord = options.prepareRecord ?? {};
+  const spaceCollections = new Set(
+    Object.values(options.spaceTypes).flatMap((type) => type.collections),
+  );
+  for (const [nsid, hook] of Object.entries(prepareRecord)) {
+    if (typeof hook !== "function") {
+      throw new TypeError(`prepareRecord for ${nsid} must be a function`);
+    }
+    if (!spaceCollections.has(nsid)) {
+      throw new TypeError(`prepareRecord names unknown Space collection ${nsid}`);
+    }
+  }
+  // Same collections and validator, without core's CID re-check: a cleaned
+  // value keeps its source CID, which sync verifies itself before ingest.
+  let preparedProjection: ContrailConfig | undefined;
+  if (Object.keys(prepareRecord).length) {
+    preparedProjection = {
+      ...projection,
+      validation: { ...projection.validation, verifyCid: false },
+    };
+    bindRecordValidationProvider(preparedProjection, validation.validate);
+    prepareRecordValidation(preparedProjection);
+  }
   for (const [spaceType, type] of Object.entries(options.spaceTypes)) {
     if (type.authority !== undefined && typeof type.authority !== "function") {
       throw new TypeError(`Space type ${spaceType} authority must be a function`);
@@ -1002,6 +1035,8 @@ export function createSpacesWorker<
     const engine = new SpacesSyncEngine(db, {
       logger,
       projection,
+      prepareRecord,
+      preparedProjection,
       spaceTypes: options.spaceTypes,
       serviceAudience: options.service.audience,
       serviceEndpoint: options.service.endpoint,
