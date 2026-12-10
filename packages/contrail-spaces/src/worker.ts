@@ -19,6 +19,7 @@ import {
   authorizeSpaceSync,
   describeFailure,
   SpaceCredentialMissingError,
+  SpaceIdentityResolver,
   SpaceProtocolError,
   type NotifyRegistration,
   type ProtocolOptions,
@@ -926,6 +927,10 @@ export function createSpacesWorker<
     resolver: options.service.resolver,
   });
   const initialized = new WeakMap<object, Promise<void>>();
+  // DID documents are kept across `integrated()` calls (bounded, five
+  // minutes, refreshed after a failed request). Everything the resolver is
+  // made with comes from these options, never from an env or a request.
+  const identities = new SpaceIdentityResolver(options.protocol);
 
   const registrationModeFor = (env: Env): NotificationRegistrationMode =>
     typeof options.notificationRegistration === "function"
@@ -1009,6 +1014,7 @@ export function createSpacesWorker<
       syncBudget,
       maxRepoStarBytes: options.maxRepoStarBytes,
       protocol: options.protocol,
+      identities,
       onInvalidate:
         subscriptionsEnabled || options.onInvalidate
           ? (space) => invalidate(space, env)
@@ -1428,7 +1434,7 @@ export function createSpacesWorker<
       async syncSpace(input) {
         await ready();
         const method = `${namespace}.${SYNC_SPACE_METHOD}`;
-        const { parsed } = await activeWatch(
+        const { parsed, watch } = await activeWatch(
           input.userDid,
           input.space,
           method,
@@ -1437,6 +1443,49 @@ export function createSpacesWorker<
           throw invalidRequest("invalid repo DID");
         }
         const preferredRepo = validDid(input.repo) ? input.repo : undefined;
+        if (input.wait && preferredRepo && watch.status === "active") {
+          // Reading one's own write back: bring that writer current the way
+          // a notification would (MAC, LtHash and Lexicon checks as always),
+          // without the authority's writer listing or policy read. Only a
+          // writer already synced here: a new one waits for the authority's
+          // listing. A Space-level failure, a busy writer or a Space that is
+          // no longer active falls through to the full pass, which decides.
+          let synced = false;
+          if (await getRepoState(db, watch, preferredRepo)) {
+            try {
+              const { outcome } = await engine.syncRepo(
+                parsed.uri,
+                preferredRepo,
+                undefined,
+                { deadline: Date.now() + 25_000 },
+              );
+              // A writer's host failing is recorded for that writer with
+              // backoff, as in a full pass; asking again now would not help.
+              synced =
+                outcome === "synced" ||
+                outcome === "unchanged" ||
+                outcome === "behind" ||
+                outcome === "failed";
+            } catch (error) {
+              // No credential here: the Space went idle, as a full pass
+              // would have made it. Anything else the full pass decides.
+              if (error instanceof SpaceCredentialMissingError)
+                throw runtimeFailure(error);
+            }
+          }
+          if (synced) {
+            // The other writers follow on the Space's own schedule; one is
+            // started now only if it is due anyway.
+            if (watch.nextReconcileAt > Date.now()) return { queued: false };
+            await enqueue(
+              env,
+              ctx,
+              { kind: "reconcile", space: parsed.uri },
+              () => engine.reconcileSpace(parsed.uri),
+            );
+            return { queued: false };
+          }
+        }
         if (input.wait) {
           try {
             await engine.reconcileSpace(parsed.uri, { preferredRepo });

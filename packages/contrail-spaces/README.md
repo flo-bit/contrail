@@ -138,6 +138,10 @@ For a public group's name and picture. It works only when the authority issues a
 
 `wait: true` on `authorizeSpace` and `syncSpace` runs the reconciliation before returning, so the first read after connecting a Space, or after one's own write, is not empty.
 
+**After one's own write**, call `syncSpace({ userDid, space, repo: userDid, wait: true })` once the person's server has answered. When that writer is already synced here, only their repo is read (`listRepoOps`, falling back to its archive), with the same MAC, LtHash and Lexicon checks as any sync: no writer listing and no policy read. The Space checkpoint does not move; the rest of the Space follows on its own schedule (started in the background if it is due). A writer this service has not synced yet, a busy writer or a Space-level failure takes the full pass. There is no way to put a record into the projection before its writer's host serves it: see [`own-writes.md`](./own-writes.md).
+
+DID documents are kept for five minutes across `integrated()` calls of one `createSpacesWorker` (at most 1024, refreshed after a failed request), so creating a runtime per request costs no identity lookups.
+
 ### Spaces a person can read
 
 ```ts

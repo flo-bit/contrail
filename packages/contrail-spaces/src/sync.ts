@@ -199,6 +199,9 @@ export interface SpacesSyncConfig {
   /** Maximum complete STAR archive buffered by the Worker (default 16 MiB). */
   maxRepoStarBytes?: number;
   protocol?: ProtocolOptions;
+  /** A resolver to share between engines, so DID documents are kept across
+   * calls. It must have been made with the same `protocol` options. */
+  identities?: SpaceIdentityResolver;
   logger?: Pick<Console, "log" | "warn" | "error">;
   onInvalidate?: (spaceUri: string) => void | Promise<void>;
 }
@@ -340,7 +343,8 @@ export class SpacesSyncEngine {
     readonly db: Database,
     readonly config: SpacesSyncConfig,
   ) {
-    this.identities = new SpaceIdentityResolver(config.protocol);
+    this.identities =
+      config.identities ?? new SpaceIdentityResolver(config.protocol);
     this.logger = config.logger ?? console;
     this.budget = resolveSpacesSyncBudget(config.syncBudget);
   }

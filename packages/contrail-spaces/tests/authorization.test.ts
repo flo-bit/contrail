@@ -480,4 +480,89 @@ describe("Space reauthorization failures", () => {
     });
     expect(queued).toEqual([{ kind: "reconcile", space }]);
   });
+
+  it("keeps DID documents across integrated() calls", async () => {
+    const projection = resolveConfig({
+      namespace: "garden.atmo.circle",
+      profiles: [],
+      collections: { note: { collection, validate: true } },
+    });
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, projection);
+    const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
+    await advanceSpaceRev(db, watch, { spaceRev: "3m22222222225" });
+    const part = (value: object) =>
+      Buffer.from(JSON.stringify(value)).toString("base64url");
+    let lookups = 0;
+    const worker = createSpacesWorker({
+      projection,
+      lexicons,
+      service: {
+        endpoint: "https://provider.example",
+        audience: "did:web:provider.example#spaces",
+      },
+      spaceTypes: {
+        "garden.atmo.circle": {
+          collections: [collection],
+          policy: { $type: "com.atproto.memberspace.policy" },
+        },
+      },
+      protocol: {
+        async fetch(input) {
+          const request = input instanceof Request ? input : new Request(input);
+          const url = new URL(request.url);
+          if (url.hostname === "plc.directory") {
+            lookups++;
+            return Response.json({
+              id: owner,
+              verificationMethod: [kemMethod(owner)],
+              service: [
+                {
+                  id: "#atproto_pds",
+                  type: "AtprotoPersonalDataServer",
+                  serviceEndpoint: "https://pds.example",
+                },
+              ],
+            });
+          }
+          if (isPolicyRead(url))
+            return publishedPolicy(request, space, {
+              $type: "com.atproto.memberspace.policy",
+              publishPolicy: true,
+            });
+          const body = (await request.json()) as { credentialKey: string };
+          const now = Math.floor(Date.now() / 1000);
+          return Response.json({
+            credential: `${part({
+              typ: "atproto-space-credential+jwt",
+              kid: "#atproto",
+            })}.${part({
+              iss: owner,
+              sub: space,
+              iat: now,
+              exp: now + 600,
+              jti: "cred-1",
+              cnf: { kid: body.credentialKey },
+            })}.signature`,
+            spaceRev: "3m22222222225",
+          });
+        },
+      },
+    });
+    const env = {
+      DB: db,
+      SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey,
+      SPACES_QUEUE: { async send() {} },
+    };
+    const ctx = { waitUntil() {} } as unknown as ExecutionContext;
+    const delegation = `${part({})}.${part({ iss: viewer, sub: space, exp: Date.now() / 1000 + 60 })}.signature`;
+    for (let call = 0; call < 2; call++) {
+      await worker.integrated(env, ctx).authorizeSpace({
+        userDid: viewer,
+        space,
+        delegation,
+      });
+    }
+    expect(lookups).toBe(1);
+  });
 });
