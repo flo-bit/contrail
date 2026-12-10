@@ -1,6 +1,6 @@
 {
   "name": "@atmo-dev/contrail-spaces",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Experimental AT Protocol Spaces synchronization and private projections for Contrail",
   "license": "MIT",
   "repository": {
