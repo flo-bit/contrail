@@ -147,10 +147,26 @@ export function describeFailure(error: unknown): string {
   return error instanceof Error ? error.name : "unknown failure";
 }
 
+/** How long a fetched DID document counts as fresh: a failure within this
+ * window is not worth another lookup. */
+const IDENTITY_FRESH_MS = 10_000;
+const IDENTITY_TTL_MS = 5 * 60_000;
+const IDENTITY_CACHE_SIZE = 1024;
+
+/** An error that says nothing about the host a DID document named. */
+function localFailure(error: unknown): boolean {
+  return (
+    error instanceof SpaceCredentialMissingError ||
+    (error instanceof SpaceProtocolError && error.code === "HostNotAllowed") ||
+    (error instanceof DOMException &&
+      (error.name === "AbortError" || error.name === "TimeoutError"))
+  );
+}
+
 export class SpaceIdentityResolver {
   private readonly cache = new Map<
     string,
-    { document: DidDocument; expiresAt: number }
+    { document: DidDocument; fetchedAt: number }
   >();
   constructor(readonly options: ProtocolOptions = {}) {}
   private async resolveDid(
@@ -158,8 +174,12 @@ export class SpaceIdentityResolver {
     forceRefresh = false,
   ): Promise<DidDocument> {
     const cached = this.cache.get(did);
-    if (!forceRefresh && cached && cached.expiresAt > Date.now())
+    if (!forceRefresh && cached && cached.fetchedAt + IDENTITY_TTL_MS > Date.now()) {
+      // Least recently used goes first.
+      this.cache.delete(did);
+      this.cache.set(did, cached);
       return cached.document;
+    }
     let url: URL;
     if (did.startsWith("did:plc:")) {
       url = new URL(
@@ -187,12 +207,37 @@ export class SpaceIdentityResolver {
     if (!isValidDidDoc(document) || document.id !== did)
       throw new Error(`Invalid DID document for ${did}`);
     this.cache.delete(did);
-    if (this.cache.size >= 1024)
+    if (this.cache.size >= IDENTITY_CACHE_SIZE)
       this.cache.delete(this.cache.keys().next().value!);
-    // Callers force a refresh after a failed request, so a moved host or
-    // rotated key is picked up without waiting for this to expire.
-    this.cache.set(did, { document, expiresAt: Date.now() + 5 * 60_000 });
+    // A document is kept across calls, so a host the DID has left can answer
+    // from it: `withPds` and `moved` look again before such an answer is
+    // believed.
+    this.cache.set(did, { document, fetchedAt: Date.now() });
     return document;
+  }
+  /** `did`'s PDS from a fresh DID document when it is no longer `used`,
+   * else null. A document fetched moments ago counts as fresh. Throws when the DID cannot be resolved: an answer from a host it may
+   * have left is then not to be acted on. */
+  async movedFrom(did: string, used: string): Promise<string | null> {
+    const cached = this.cache.get(did);
+    const fresh =
+      cached !== undefined && Date.now() - cached.fetchedAt < IDENTITY_FRESH_MS;
+    const current = await this.resolvePds(did, !fresh);
+    return current !== used ? current : null;
+  }
+  /** Call `did`'s host. When the call fails, check the DID document again
+   * and, if the account moved, call its new host once. A refusal, deletion
+   * or credential answer is thereby never taken from a host the DID left. */
+  async withPds<T>(did: string, call: (pds: string) => Promise<T>): Promise<T> {
+    const pds = await this.resolvePds(did);
+    try {
+      return await call(pds);
+    } catch (error) {
+      if (localFailure(error)) throw error;
+      const moved = await this.movedFrom(did, pds);
+      if (!moved) throw error;
+      return call(moved);
+    }
   }
   /** The PDS and the handle a DID document claims. The handle is a claim
    * only: verify that it resolves back to the DID before showing it. */
@@ -240,7 +285,19 @@ export class SpaceIdentityResolver {
     return key;
   }
   async resolveKemKey(did: string, forceRefresh = false): Promise<DidString> {
-    const doc = await this.resolveDid(did, forceRefresh);
+    let doc = await this.resolveDid(did, forceRefresh);
+    const cached = this.cache.get(did);
+    if (
+      !forceRefresh &&
+      !doc.verificationMethod?.some(
+        (method) =>
+          method.id === `${did}#atproto_kem` || method.id === "#atproto_kem",
+      ) &&
+      cached &&
+      Date.now() - cached.fetchedAt >= IDENTITY_FRESH_MS
+    )
+      // A key added since this document was fetched.
+      doc = await this.resolveDid(did, true);
     const key = doc.verificationMethod?.find(
       (method) =>
         method.id === `${did}#atproto_kem` || method.id === "#atproto_kem",

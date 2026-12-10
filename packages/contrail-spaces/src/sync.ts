@@ -289,6 +289,15 @@ function spaceClaim(error: unknown): error is SpaceProtocolError {
   );
 }
 
+/** An answer a writer's old host gives once the account moved away. */
+function writerHostLeft(error: SpaceProtocolError): boolean {
+  return (
+    error.repoNotFound ||
+    WRITER_UNAVAILABLE.has(error.code) ||
+    spaceClaim(error)
+  );
+}
+
 function watchBackoff(failures: number): number {
   return Math.min(
     WATCH_FAILURE_MAX_BACKOFF_MS,
@@ -308,7 +317,7 @@ class SyncLeaseLostError extends Error {
   }
 }
 
-class SyncDeadlineExceededError extends Error {
+export class SyncDeadlineExceededError extends Error {
   constructor() {
     super("Space reconciliation deadline reached during incremental sync");
     this.name = "SyncDeadlineExceededError";
@@ -434,11 +443,21 @@ export class SpacesSyncEngine {
     // Renews the credential when the application can, and never pauses the
     // Space when it cannot: that is for reconciliation to decide.
     const { transport } = await this.transport(watch, { keepActive: true });
-    return getSpaceBlob(
-      transport,
-      await this.identities.resolvePds(input.repo),
-      { space: watch.spaceUri, ...input },
-    );
+    const missing = new Error("Blob not found");
+    try {
+      // A host the writer left answers "not found" too: look again first.
+      return await this.identities.withPds(input.repo, async (pds) => {
+        const bytes = await getSpaceBlob(transport, pds, {
+          space: watch.spaceUri,
+          ...input,
+        });
+        if (bytes === null) throw missing;
+        return bytes;
+      });
+    } catch (error) {
+      if (error === missing) return null;
+      throw error;
+    }
   }
 
   /** Exchange an application-minted delegation for a new sync credential
@@ -469,9 +488,7 @@ export class SpacesSyncEngine {
       return renewal;
     };
     try {
-      let renewal = await mintDelegation();
-      if (!renewal) return false;
-      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
+      let renewal: CredentialRenewal | null = null;
       let notify: NotifyRegistration | undefined;
       if (this.notificationsEnabled()) {
         const token = await spaceNotifyToken({
@@ -481,40 +498,57 @@ export class SpacesSyncEngine {
         });
         notify = { endpoint: this.config.serviceEndpoint!, token };
       }
-      let transport: SpaceCredentialTransport;
       let registeredNotify = Boolean(notify);
-      try {
-        transport = await authorizeSpaceSync({
-          authorityPds,
-          delegationToken: renewal.delegation,
-          spaceUri: watch.spaceUri,
-          notify,
-          fetch: this.config.protocol?.fetch,
-        });
-      } catch (error) {
-        if (
-          notify &&
-          error instanceof SpaceProtocolError &&
-          error.code === "RegistrationNotConfirmed"
-        ) {
-          this.logger.warn(
-            "[spaces] webhook notification registration was not confirmed; retrying sync authorization without notify",
-          );
-          // Upstream PDS consumes the single-use delegation token before calling
-          // confirmRegistration, so mint a fresh delegation for the fallback.
+      // A host the authority left must not refuse the renewal for it.
+      const exchanged = await this.identities.withPds(
+        watch.authorityDid,
+        async (authorityPds) => {
           renewal = await mintDelegation();
-          if (!renewal) return false;
-          registeredNotify = false;
-          transport = await authorizeSpaceSync({
-            authorityPds,
-            delegationToken: renewal.delegation,
-            spaceUri: watch.spaceUri,
-            fetch: this.config.protocol?.fetch,
-          });
-        } else {
-          throw error;
-        }
-      }
+          if (!renewal) return null;
+          registeredNotify = Boolean(notify);
+          try {
+            return {
+              authorityPds,
+              transport: await authorizeSpaceSync({
+                authorityPds,
+                delegationToken: renewal.delegation,
+                spaceUri: watch.spaceUri,
+                notify,
+                fetch: this.config.protocol?.fetch,
+              }),
+            };
+          } catch (error) {
+            if (
+              notify &&
+              error instanceof SpaceProtocolError &&
+              error.code === "RegistrationNotConfirmed"
+            ) {
+              this.logger.warn(
+                "[spaces] webhook notification registration was not confirmed; retrying sync authorization without notify",
+              );
+              // Upstream PDS consumes the single-use delegation token before
+              // calling confirmRegistration, so mint a fresh delegation for the
+              // fallback.
+              renewal = await mintDelegation();
+              if (!renewal) return null;
+              registeredNotify = false;
+              return {
+                authorityPds,
+                transport: await authorizeSpaceSync({
+                  authorityPds,
+                  delegationToken: renewal.delegation,
+                  spaceUri: watch.spaceUri,
+                  fetch: this.config.protocol?.fetch,
+                }),
+              };
+            }
+            throw error;
+          }
+        },
+      );
+      if (!exchanged || !renewal) return false;
+      const { authorityPds, transport } = exchanged;
+      renewal = renewal as CredentialRenewal;
       await saveCredential(this.db, {
         spaceUri: watch.spaceUri,
         generation: watch.generation,
@@ -551,10 +585,11 @@ export class SpacesSyncEngine {
     transport: SpaceCredentialTransport,
   ): Promise<void> {
     try {
-      await listWriters(
-        transport,
-        await this.identities.resolvePds(watch.authorityDid),
-        { space: watch.spaceUri, limit: 1 },
+      await this.identities.withPds(watch.authorityDid, (authorityPds) =>
+        listWriters(transport, authorityPds, {
+          space: watch.spaceUri,
+          limit: 1,
+        }),
       );
     } catch (error) {
       if (spaceClaim(error)) throw error;
@@ -569,12 +604,13 @@ export class SpacesSyncEngine {
     const watch = await getSpaceWatch(this.db, spaceUri);
     if (!watch || watch.status === "hidden") return false;
     try {
-      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
-      await authorizeSpaceSync({
-        authorityPds,
-        spaceUri: watch.spaceUri,
-        fetch: this.config.protocol?.fetch,
-      });
+      await this.identities.withPds(watch.authorityDid, (authorityPds) =>
+        authorizeSpaceSync({
+          authorityPds,
+          spaceUri: watch.spaceUri,
+          fetch: this.config.protocol?.fetch,
+        }),
+      );
       return false;
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) {
@@ -670,14 +706,18 @@ export class SpacesSyncEngine {
     if (type.skey !== undefined && parsed.skey !== type.skey) {
       throw new Error(`Unsupported Space key for ${parsed.type}`);
     }
-    const authorityPds = await this.identities.resolvePds(parsed.authorityDid);
+    let authorityPds = "";
     const read = async (forceRefresh: boolean) => {
       const kemDidKey = await this.identities.resolveKemKey(
         parsed.authorityDid,
         forceRefresh,
       );
-      return getPublishedSpacePolicy(transport, authorityPds, watch.spaceUri, {
-        kemDidKey,
+      // A host the authority left answers "no policy" too: look again first.
+      return this.identities.withPds(parsed.authorityDid, (pds) => {
+        authorityPds = pds;
+        return getPublishedSpacePolicy(transport, pds, watch.spaceUri, {
+          kemDidKey,
+        });
       });
     };
     let published: unknown;
@@ -821,7 +861,13 @@ export class SpacesSyncEngine {
 
   async reconcileSpace(
     spaceUri: string,
-    options: { deadline?: number; preferredRepo?: string; full?: boolean } = {},
+    options: {
+      deadline?: number;
+      preferredRepo?: string;
+      full?: boolean;
+      /** Set on the one retry after the authority's host changed. */
+      movedRetry?: boolean;
+    } = {},
   ): Promise<void> {
     const found = await getSpaceWatch(this.db, spaceUri);
     if (!found || found.status === "hidden") return;
@@ -848,8 +894,9 @@ export class SpacesSyncEngine {
     let watch = found;
     const deadline = options.deadline ?? Date.now() + 25_000;
     let credential: LoadedCredentialTransport | undefined;
+    let authorityPds: string | undefined;
     try {
-      const authorityPds = await this.identities.resolvePds(watch.authorityDid);
+      authorityPds = await this.identities.resolvePds(watch.authorityDid);
       credential = await this.transport(watch, {
         authorityPds,
         checkNotificationRegistration: true,
@@ -1117,6 +1164,32 @@ export class SpacesSyncEngine {
         expectedStatus: "active",
       });
     } catch (error) {
+      if (
+        authorityPds &&
+        error instanceof SpaceProtocolError &&
+        (error.deleted || error.outcome !== "unavailable")
+      ) {
+        // Before deleting, pausing or dropping anything on this answer: was
+        // it from a host the authority has left? Then ask its new host once.
+        let moved: string | null;
+        try {
+          moved = await this.identities.movedFrom(
+            watch.authorityDid,
+            authorityPds,
+          );
+        } catch (lookup) {
+          // Cannot tell: act on nothing, back off like an outage.
+          error = lookup;
+          moved = null;
+        }
+        if (moved && !options.movedRetry)
+          return this.reconcileSpace(spaceUri, {
+            ...options,
+            deadline,
+            movedRetry: true,
+          });
+        if (moved) error = new Error("The authority's host changed again");
+      }
       if (error instanceof SpaceProtocolError && error.deleted) {
         await this.deleteSpace(watch);
         return;
@@ -1288,7 +1361,12 @@ export class SpacesSyncEngine {
       spaceRev?: string;
       prevSpaceRev?: string;
     },
-    options: { deadline?: number } = {},
+    options: {
+      deadline?: number;
+      /** Wait briefly for another worker's sync of this writer to finish
+       * rather than answer "busy" at once. */
+      waitForLease?: boolean;
+    } = {},
   ): Promise<SyncRepoResult> {
     const watch = await getSpaceWatch(this.db, spaceUri);
     if (!watch || watch.status !== "active")
@@ -1333,7 +1411,10 @@ export class SpacesSyncEngine {
         break;
       // Another worker is syncing this writer, possibly from before the
       // notified write. Wait briefly for it rather than dropping the update.
-      const delay = advertised?.rev ? CHASE_DELAYS_MS[attempt] : undefined;
+      const delay =
+        advertised?.rev || options.waitForLease
+          ? CHASE_DELAYS_MS[attempt]
+          : undefined;
       if (
         delay === undefined ||
         (options.deadline !== undefined &&
@@ -1773,16 +1854,12 @@ export class SpacesSyncEngine {
     } catch (error) {
       if (options.signal?.aborted) throw error;
       if (error instanceof SpaceProtocolError) {
-        if (error.repoNotFound) {
+        if (writerHostLeft(error)) {
           // A writer who recently migrated PDS may hit a cached old host that
-          // answers RepoNotFound; refresh identity once before treating empty.
-          const refreshedPds = await this.identities.resolvePds(
-            input.repo,
-            true,
-          );
-          if (refreshedPds !== writerPds) {
-            return read(refreshedPds, false);
-          }
+          // answers RepoNotFound, RepoDeactivated or a refusal; look again
+          // before believing it.
+          const moved = await this.identities.movedFrom(input.repo, writerPds);
+          if (moved) return read(moved, false);
         }
         throw error;
       }
@@ -1824,14 +1901,15 @@ export class SpacesSyncEngine {
     try {
       recovered = await recover(false);
     } catch (error) {
-      if (error instanceof SpaceProtocolError && error.repoNotFound) {
-        const refreshedPds = await this.identities.resolvePds(repoDid, true);
-        if (refreshedPds !== writerPds) {
-          writerPds = refreshedPds;
-          recovered = await recover(false);
-        } else {
-          throw error;
-        }
+      const moved =
+        error instanceof SpaceProtocolError && writerHostLeft(error)
+          ? await this.identities.movedFrom(repoDid, writerPds)
+          : null;
+      if (moved) {
+        writerPds = moved;
+        recovered = await recover(false);
+      } else if (error instanceof SpaceProtocolError && error.repoNotFound) {
+        throw error;
       } else if (error instanceof SpaceCredentialMissingError) {
         throw error;
       } else if (

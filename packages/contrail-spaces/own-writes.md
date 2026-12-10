@@ -46,11 +46,29 @@ writer's repo:
 | `listWriters`                         | 2 pages every call      | not read on this path       |
 | Writer's `listRepoOps` (MAC, LtHash)  | 1                       | 1                           |
 
-`syncSpace({ repo, wait: true })` for a writer already synced here runs only that writer's sync,
-exactly as a `#repoWrite` notification does. It does not move the Space checkpoint, so nothing
-the authority lists can be skipped. Policy changes, removals and other writers are picked up by
-the next full pass on the Space's schedule, as they already are for notifications. A writer not
-yet synced, a busy writer or a Space-level failure takes the full pass, as before.
+`syncSpace({ repo, wait: true })` syncs that writer alone when `repo` is the caller's own or the
+Space owner's (or the caller is the owner) and the writer is already synced here. It uses the
+same verification as any sync and does not move the Space checkpoint.
 
-What the app should do: nothing new. Keep calling `syncSpace({ userDid, space, repo: userDid,
-wait: true })` after the person's server answered the write.
+It is **not** what an authority-sent `#repoWrite` notification is. The authority sends
+`#repoWrite` only for a current writer; the fast path does not ask whether the writer is still in
+the Space. That is why it is limited to the caller's own repo and the owner's: a reader cannot use
+it to pull in records of a writer who was removed. What remains: a member removed elsewhere,
+whose read grant has not lapsed yet, can bring their own repo current in the shared projection
+(other readers see it) until the grant lapses or the next full pass applies `#repoRemoved`. That
+needs their own host to have taken a write into a Space they no longer belong to; a host that
+enforces membership does not. An app that removes the member itself closes it at once with
+`revokeAccess` and a full `syncSpace` (below).
+
+Policy changes and removals are applied by the next full pass, on the Space's schedule. Any other
+writer, a writer not synced yet, a busy writer (after a short wait) or a Space-level failure
+takes the full pass within the same 25-second budget, as before.
+
+What the app should do:
+
+- Keep calling `syncSpace({ userDid, space, repo: userDid, wait: true })` after the person's
+  server answered the write.
+- `wait: false` queues a full pass. For a cheap background read-back (an optimistic page), call
+  `syncSpace({ ..., repo, wait: true })` inside `waitUntil` instead.
+- After changing a Space's policy or removing a member, call `syncSpace({ userDid, space,
+  wait: true })` without `repo` (and `revokeAccess` for the person removed) to apply it now.
