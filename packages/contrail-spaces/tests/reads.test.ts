@@ -326,24 +326,21 @@ describe("paging records", () => {
       runtime.listSpaceRecords({ userDid: guest, space, collection, limit: 201 }),
     ).rejects.toMatchObject({ code: "InvalidRequest" });
 
-    const seen: string[] = [];
-    let cursor: string | undefined;
-    let pages = 0;
-    do {
-      const page = await runtime.listSpaceRecords<{ uri: string }>({
+    const page = (cursor?: string) =>
+      runtime.listSpaceRecords<{ uri: string }>({
         userDid: guest,
         space,
         collection,
         limit: 200,
         cursor,
       });
-      seen.push(...page.records.map((record) => record.uri));
-      cursor = page.cursor;
-      pages++;
-    } while (cursor);
-    expect(pages).toBe(2);
-    expect(seen).toHaveLength(250); // the fixture's record and these 249
-    expect(new Set(seen).size).toBe(250);
+    const first = await page();
+    const second = await page(first.cursor);
+    expect([first.records.length, second.records.length]).toEqual([200, 50]);
+    expect(second.cursor).toBeUndefined();
+    // The fixture's record and these 249, each once.
+    const uris = [...first.records, ...second.records].map((record) => record.uri);
+    expect(new Set(uris).size).toBe(250);
   });
 });
 

@@ -574,8 +574,19 @@ describe("Spaces incremental synchronization", () => {
   it.each([true, false])(
     "rejects mismatched values before projection/checkpoint writes (verifyCid=%s)",
     async (verifyCid) => {
-      const config = await validatedProjection(verifyCid);
-      const { db, engine } = await engineFor(undefined, config);
+      const { config, prepared } = await validatedProjections(verifyCid);
+      // Also with a prepareRecord hook, and a cleaned record in the batch.
+      const seen: unknown[] = [];
+      const { db, engine } = await engineFor(undefined, config, {
+        prepareRecord: {
+          [COLLECTION]: (record) => {
+            seen.push(record.text);
+            const { data: _data, ...rest } = record;
+            return rest;
+          },
+        },
+        preparedProjection: prepared,
+      });
       const before = { $type: COLLECTION, text: "verified" };
       const oldRecord = await serializeRecord(COLLECTION, "one", before);
       const oldCommit = RepoCommit.fromRecords([oldRecord]).toCommit({
@@ -613,7 +624,9 @@ describe("Spaces incremental synchronization", () => {
         $type: COLLECTION,
         text: "updated",
       });
-      const commit = RepoCommit.fromRecords([updated]).toCommit({
+      const strippedValue = { $type: COLLECTION, text: "stripped", data: 1 };
+      const stripped = await serializeRecord(COLLECTION, "two", strippedValue);
+      const commit = RepoCommit.fromRecords([updated, stripped]).toCommit({
         space: SPACE,
         repo: WRITER,
         rev: T4,
@@ -624,6 +637,14 @@ describe("Spaces incremental synchronization", () => {
           checkpoint,
           opsTransport(
             [
+              {
+                rev: T4,
+                collection: COLLECTION,
+                rkey: "two",
+                cid: stripped.cid.toString(),
+                prev: null,
+                value: strippedValue,
+              },
               {
                 rev: T4,
                 collection: COLLECTION,
@@ -638,6 +659,8 @@ describe("Spaces incremental synchronization", () => {
           async () => {},
         ),
       ).rejects.toThrow(/record CID verification failed/);
+      // The hook cleaned the first record and never saw the forged value.
+      expect(seen).toEqual(["verified", "stripped"]);
       expect(await getRepoState(db, watch(), WRITER)).toEqual(checkpoint);
       const result = await queryIsolatedRecords(db, config, {
         scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
@@ -910,8 +933,8 @@ describe("Spaces incremental synchronization", () => {
 
 describe("prepareRecord", () => {
   const scope = { kind: "isolated" as const, key: spaceProjectionKey(SPACE, 1) };
-  // `data` must be bytes: a number fails strict validation.
   const SUBJECT = "at://did:plc:alice/garden.atmo.circle.event/one";
+  // `data` must be bytes: this number fails strict validation until removed.
   const sourceValue = {
     $type: COLLECTION,
     text: "keep me",
@@ -923,312 +946,123 @@ describe("prepareRecord", () => {
     const { data: _data, ...rest } = record;
     return rest;
   };
+  type Hook = (record: Record<string, unknown>) => unknown;
+  type Synced = { cids: Record<string, string>; commit: SpaceCommit };
 
   async function setup(
-    verifyCid: boolean,
-    hook: (record: Record<string, unknown>) => unknown,
-    logger?: Pick<Console, "log" | "warn" | "error">,
+    hook: Hook,
+    extra: Partial<ConstructorParameters<typeof SpacesSyncEngine>[1]> = {},
   ) {
-    const { config, prepared } = await validatedProjections(verifyCid);
-    const { db, engine } = await engineFor(undefined, config, {
+    const { config, prepared } = await validatedProjections();
+    const { engine } = await engineFor(undefined, config, {
       prepareRecord: { [COLLECTION]: hook as never },
       preparedProjection: prepared,
-      ...(logger ? { logger } : {}),
+      ...extra,
     });
-    const source = await serializeRecord(COLLECTION, "one", sourceValue);
-    const commit = RepoCommit.fromRecords([source]).toCommit({
+    return engine;
+  }
+
+  /** Sync `records` (rkey: value) as the writer's whole repo, by full
+   * recovery or incrementally: as creates, or as updates of `after`. */
+  async function sync(
+    engine: SpacesSyncEngine,
+    mode: "incremental" | "recovery",
+    records: Record<string, NonNullable<RepoOp["value"]>>,
+    after?: Synced,
+  ): Promise<Synced> {
+    const rev = after ? T4 : T3;
+    const serialized = await Promise.all(
+      Object.entries(records).map(([rkey, value]) =>
+        serializeRecord(COLLECTION, rkey, value),
+      ),
+    );
+    const commit = RepoCommit.fromRecords(serialized).toCommit({
       space: SPACE,
       repo: WRITER,
-      rev: T3,
+      rev,
     });
-    return { config, db, engine, source, commit };
-  }
-
-  async function rows(db: SpacesSyncEngine["db"], config: Parameters<typeof queryIsolatedRecords>[1]) {
-    return (
-      await queryIsolatedRecords(db, config, { scope, collection: COLLECTION })
-    ).records.map((row) => ({ cid: row.cid, record: JSON.parse(row.record!) }));
-  }
-
-  async function runIncremental(
-    engine: SpacesSyncEngine,
-    db: SpacesSyncEngine["db"],
-    source: Awaited<ReturnType<typeof serializeRecord>>,
-    commit: SpaceCommit,
-  ) {
-    await db.batch([
-      activateIsolatedPartitionStatement(db, { scope, partition: WRITER, generation: 1 }),
-    ]);
+    const cids = Object.fromEntries(
+      serialized.map((record) => [record.rkey, record.cid.toString()]),
+    );
+    if (mode === "recovery") {
+      await recovery(engine)(
+        watch(),
+        WRITER,
+        starTransport(commit, serialized),
+        async () => {},
+      );
+      return { cids, commit };
+    }
+    if (!after) {
+      await engine.db.batch([
+        activateIsolatedPartitionStatement(engine.db, {
+          scope,
+          partition: WRITER,
+          generation: 1,
+        }),
+      ]);
+    }
     await incremental(engine)(
       watch(),
-      localState(),
+      after ? (await getRepoState(engine.db, watch(), WRITER))! : localState(),
       opsTransport(
-        [
-          {
-            rev: T3,
-            collection: COLLECTION,
-            rkey: "one",
-            cid: source.cid.toString(),
-            prev: null,
-            value: sourceValue,
-          },
-        ],
+        Object.entries(records).map(([rkey, value]) => ({
+          rev,
+          collection: COLLECTION,
+          rkey,
+          cid: cids[rkey],
+          prev: after?.cids[rkey] ?? null,
+          value,
+        })),
         commit,
       ),
       async () => {},
     );
+    return { cids, commit };
   }
 
-  it.each([true, false])(
-    "projects the cleaned value under the author's source CID, incrementally and on recovery (verifyCid=%s)",
-    async (verifyCid) => {
-      const seen: unknown[] = [];
-      const hook = (record: Record<string, unknown>) => {
-        seen.push(record);
-        return strip(record);
-      };
-      const one = await setup(verifyCid, hook);
-      await runIncremental(one.engine, one.db, one.source, one.commit);
-      const expected = [{ cid: one.source.cid.toString(), record: cleaned }];
-      expect(await rows(one.db, one.config)).toEqual(expected);
-      expect(seen).toEqual([sourceValue]);
-      expect(
-        await one.db
-          .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
-          .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
-          .first(),
-      ).toEqual({ operation: "create", cid: one.source.cid.toString() });
-      // The checkpoint is the author's repo, not the cleaned value.
-      expect((await getRepoState(one.db, watch(), WRITER))?.commitHash).toEqual(
-        one.commit.data,
-      );
-
-      const two = await setup(verifyCid, hook);
-      await recovery(two.engine)(
-        watch(),
-        WRITER,
-        starTransport(two.commit, [two.source]),
-        async () => {},
-      );
-      expect(await rows(two.db, two.config)).toEqual(expected);
-    },
-  );
-
-  it("leaves a record out when the hook returns null, keeping its source CID in the tombstone", async () => {
-    const one = await setup(true, () => null);
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([]);
-    expect(
-      await one.db
-        .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
-        .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
-        .first(),
-    ).toEqual({ operation: "delete", cid: one.source.cid.toString() });
-    expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
-
-    const two = await setup(true, () => null);
-    await recovery(two.engine)(
-      watch(),
-      WRITER,
-      starTransport(two.commit, [two.source]),
-      async () => {},
+  /** The visible records, by rkey. */
+  async function rows(engine: SpacesSyncEngine) {
+    const { records } = await queryIsolatedRecords(
+      engine.db,
+      engine.config.projection,
+      { scope, collection: COLLECTION },
     );
-    expect(await rows(two.db, two.config)).toEqual([]);
-  });
+    return Object.fromEntries(
+      records.map((row) => [
+        row.uri.split("/").pop(),
+        { cid: row.cid, record: JSON.parse(row.record!) },
+      ]),
+    );
+  }
 
-  it("still validates the cleaned value strictly", async () => {
-    // A removal, but of a required field.
-    const one = await setup(true, (record) => {
-      const { text: _text, ...rest } = record;
-      return rest;
+  it("projects the cleaned value under the author's source CID, and a changed hook's at the next recovery", async () => {
+    const seen: unknown[] = [];
+    const engine = await setup((record) => {
+      seen.push(record);
+      return strip(record);
     });
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([]);
-  });
-
-  it.each([
-    [
-      "redirects a strong reference",
-      (record: Record<string, unknown>) => ({
-        ...strip(record),
-        subject: "at://did:plc:mallory/garden.atmo.circle.event/other",
-      }),
-    ],
-    [
-      "adds a blob citation",
-      (record: Record<string, unknown>) => ({
-        ...strip(record),
-        ref: { $link: "bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm" },
-      }),
-    ],
-    ["changes a kept value", (record: Record<string, unknown>) => ({ ...strip(record), text: "edited" })],
-  ])("leaves a record out when the hook %s, keeping its source CID", async (_name, hook) => {
-    const one = await setup(true, hook);
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([]);
-    expect(
-      await one.db
-        .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
-        .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
-        .first(),
-    ).toEqual({ operation: "delete", cid: one.source.cid.toString() });
-
-    const two = await setup(true, hook);
-    await recovery(two.engine)(
-      watch(),
-      WRITER,
-      starTransport(two.commit, [two.source]),
-      async () => {},
-    );
-    expect(await rows(two.db, two.config)).toEqual([]);
-  });
-
-  it("lets a picture item lose a field, in order, but not change", () => {
-    const image = { $type: "blob", ref: { $link: "bafkreiaaa" }, mimeType: "image/png", size: 10 };
-    const other = { $type: "blob", ref: { $link: "bafkreibbb" }, mimeType: "image/jpeg", size: 20 };
-    const source = {
-      media: [
-        { image, alt: "a cat", aspect_ratio: { width: 0, height: 3 } },
-        { image: other, alt: "a dog" },
-      ],
+    // `two` meets the hook too, which leaves it as it is.
+    const kept = { $type: COLLECTION, text: "untouched" };
+    const synced = await sync(engine, "incremental", {
+      one: sourceValue,
+      two: kept,
+    });
+    expect(seen).toEqual([sourceValue, kept]);
+    const expected = {
+      one: { cid: synced.cids.one, record: cleaned },
+      two: { cid: synced.cids.two, record: kept },
     };
-    // Stripped inside the first item, second kept whole.
-    expect(isRemovalOf({ media: [{ image, alt: "a cat" }, source.media[1]] }, source)).toBe(true);
-    // First item dropped, second stripped.
-    expect(isRemovalOf({ media: [{ image: other }] }, source)).toBe(true);
-    // A changed value inside a kept item.
-    expect(isRemovalOf({ media: [{ image, alt: "a dog" }] }, source)).toBe(false);
-    expect(
-      isRemovalOf({ media: [{ image: { ...image, ref: { $link: "bafkreiccc" } } }] }, source),
-    ).toBe(false);
-    // Reordered items, even when each alone is a removal.
-    expect(isRemovalOf({ media: [{ image: other }, { image }] }, source)).toBe(false);
-    // One original cannot back two kept items.
-    expect(isRemovalOf({ media: [{ image }, { alt: "a cat" }] }, source)).toBe(false);
-  });
-
-  it("accepts only removals", () => {
-    const source = { a: 1, list: [{ x: 1 }, 2, "three"], nested: { keep: true, drop: "x" } };
-    expect(isRemovalOf({}, source)).toBe(true);
-    expect(isRemovalOf({ list: [{ x: 1 }, "three"], nested: { keep: true } }, source)).toBe(true);
-    expect(isRemovalOf(source, source)).toBe(true);
-    expect(isRemovalOf({ list: ["three", 2] }, source)).toBe(false); // reordered
-    expect(isRemovalOf({ list: [{}] }, source)).toBe(true); // inside an item too
-    expect(isRemovalOf({ list: [{ x: 2 }] }, source)).toBe(false); // changed in an item
-    expect(isRemovalOf({ list: [2, 2] }, source)).toBe(false); // duplicated
-    expect(isRemovalOf({ a: "1" }, source)).toBe(false);
-    expect(isRemovalOf({ b: 1 }, source)).toBe(false);
-    expect(isRemovalOf({ nested: { keep: true, extra: 1 } }, source)).toBe(false);
-    expect(isRemovalOf({ a: null }, source)).toBe(false);
-  });
-
-  it("leaves a record out when the hook throws, and logs no detail", async () => {
-    const lines: string[] = [];
-    const write = (...values: unknown[]) => void lines.push(values.join(" "));
-    const one = await setup(
-      true,
-      () => {
-        throw new Error(`secret ${WRITER}`);
-      },
-      { log: write, warn: write, error: write },
+    expect(await rows(engine)).toEqual(expected);
+    // The checkpoint is the author's repo, not the cleaned value.
+    expect((await getRepoState(engine.db, watch(), WRITER))?.commitHash).toEqual(
+      synced.commit.data,
     );
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([]);
-    expect(lines).toEqual(["[spaces] prepareRecord failed: Error"]);
-  });
 
-  it.each([
-    ["resolves", () => Promise.resolve({ $type: COLLECTION, text: "keep me" })],
-    ["never settles", () => new Promise(() => {})],
-  ])("leaves a record out when the hook returns a promise that %s", async (_name, hook) => {
-    const lines: string[] = [];
-    const write = (...values: unknown[]) => void lines.push(values.join(" "));
-    const one = await setup(true, hook, { log: write, warn: write, error: write });
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([]);
-    expect(lines).toEqual(["[spaces] prepareRecord returned a promise"]);
-    expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
-  });
-
-  it("checks and projects one reading of the hook's output", async () => {
-    let reads = 0;
-    const one = await setup(true, (record) => ({
-      ...strip(record),
-      // Reads as the author's text once, then as something else.
-      get text() {
-        return reads++ ? "forged" : record.text;
-      },
-    }));
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([
-      { cid: one.source.cid.toString(), record: cleaned },
-    ]);
-  });
-
-  it.each([
-    ["its then", { get then() { throw new Error(`secret ${WRITER}`); } }],
-    ["a kept key", { get text() { throw new Error(`secret ${WRITER}`); } }],
-  ])("leaves a record out when reading %s from the hook's output throws", async (_name, output) => {
-    const lines: string[] = [];
-    const write = (...values: unknown[]) => void lines.push(values.join(" "));
-    const one = await setup(true, () => output, { log: write, warn: write, error: write });
-    await runIncremental(one.engine, one.db, one.source, one.commit);
-    expect(await rows(one.db, one.config)).toEqual([]);
-    expect((await getRepoState(one.db, watch(), WRITER))?.rev).toBe(T3);
-    expect(lines).toEqual(["[spaces] prepareRecord failed: Error"]);
-  });
-
-  it("still rejects a tampered value in a batch that holds a cleaned one", async () => {
-    const one = await setup(true, strip);
-    const real = await serializeRecord(COLLECTION, "two", { $type: COLLECTION, text: "real" });
-    await one.db.batch([
-      activateIsolatedPartitionStatement(one.db, { scope, partition: WRITER, generation: 1 }),
-    ]);
-    await expect(
-      incremental(one.engine)(
-        watch(),
-        localState(),
-        opsTransport(
-          [
-            {
-              rev: T3,
-              collection: COLLECTION,
-              rkey: "one",
-              cid: one.source.cid.toString(),
-              prev: null,
-              value: sourceValue,
-            },
-            {
-              rev: T3,
-              collection: COLLECTION,
-              rkey: "two",
-              cid: real.cid.toString(),
-              prev: null,
-              value: { $type: COLLECTION, text: "fake" },
-            },
-          ],
-          RepoCommit.fromRecords([one.source, real]).toCommit({
-            space: SPACE,
-            repo: WRITER,
-            rev: T3,
-          }),
-        ),
-        async () => {},
-      ),
-    ).rejects.toThrow("Incremental record CID verification failed");
-    expect(await rows(one.db, one.config)).toEqual([]);
-    expect(await getRepoState(one.db, watch(), WRITER)).toBeNull();
-  });
-
-  it("applies a changed hook when the record is next synced", async () => {
-    const one = await setup(true, strip);
-    const star = () => starTransport(one.commit, [one.source]);
-    await recovery(one.engine)(watch(), WRITER, star(), async () => {});
-    expect(await rows(one.db, one.config)).toEqual([
-      { cid: one.source.cid.toString(), record: cleaned },
-    ]);
-    const later = new SpacesSyncEngine(one.db, {
-      ...one.engine.config,
+    // A changed hook applies when a record is next synced: here a full
+    // recovery of the same records, under the same CIDs.
+    const later = new SpacesSyncEngine(engine.db, {
+      ...engine.config,
       prepareRecord: {
         [COLLECTION]: (record) => {
           const { subject: _subject, ...rest } = strip(record);
@@ -1238,39 +1072,132 @@ describe("prepareRecord", () => {
     });
     vi.spyOn(later.identities, "resolvePds").mockResolvedValue("https://writer.test");
     vi.spyOn(later.identities, "resolveKemKey").mockResolvedValue(kem.did() as DidString);
-    await recovery(later)(watch(), WRITER, star(), async () => {});
-    expect(await rows(one.db, one.config)).toEqual([
-      { cid: one.source.cid.toString(), record: { $type: COLLECTION, text: "keep me" } },
-    ]);
+    await sync(later, "recovery", { one: sourceValue, two: kept });
+    expect(await rows(engine)).toEqual({
+      ...expected,
+      one: { cid: synced.cids.one, record: { $type: COLLECTION, text: "keep me" } },
+    });
   });
 
-  it("projects an unchanged record exactly as without a hook", async () => {
-    const value = { $type: COLLECTION, text: "fine" };
-    const { config, prepared } = await validatedProjections(true);
-    const { db, engine } = await engineFor(undefined, config, {
-      prepareRecord: { [COLLECTION]: (record) => ({ ...record }) },
-      preparedProjection: prepared,
+  it.each(["incremental", "recovery"] as const)(
+    "projects a record the hook leaves unchanged as without a hook (%s)",
+    async (mode) => {
+      const engine = await setup((record) => ({ ...record }));
+      // Refuse everything on the path for cleaned values: an unchanged
+      // record must not take it.
+      bindRecordValidationProvider(engine.config.preparedProjection!, () => false);
+      const value = { $type: COLLECTION, text: "fine" };
+      const synced = await sync(engine, mode, { one: value });
+      expect(await rows(engine)).toEqual({
+        one: { cid: synced.cids.one, record: value },
+      });
+    },
+  );
+
+  it("checks and projects one reading of the hook's output", async () => {
+    let reads = 0;
+    const engine = await setup((record) => ({
+      ...strip(record),
+      // Reads as the author's text once, then as something else.
+      get text() {
+        return reads++ ? "forged" : record.text;
+      },
+    }));
+    const synced = await sync(engine, "incremental", { one: sourceValue });
+    expect(await rows(engine)).toEqual({
+      one: { cid: synced.cids.one, record: cleaned },
     });
-    const source = await serializeRecord(COLLECTION, "one", value);
-    await recovery(engine)(
-      watch(),
-      WRITER,
-      starTransport(
-        RepoCommit.fromRecords([source]).toCommit({ space: SPACE, repo: WRITER, rev: T3 }),
-        [source],
-      ),
-      async () => {},
+  });
+
+  const fail = () => {
+    throw new Error(`secret ${WRITER}`);
+  };
+  it.each<[string, Hook, boolean]>([
+    ["returns null", () => null, false],
+    // A removal, but of a required field, from an otherwise valid value.
+    [
+      "removes a required field",
+      (record) => {
+        const { text: _text, ...rest } = strip(record);
+        return rest;
+      },
+      false,
+    ],
+    [
+      "redirects a strong reference",
+      (record) => ({
+        ...strip(record),
+        subject: "at://did:plc:mallory/garden.atmo.circle.event/other",
+      }),
+      true,
+    ],
+    ["throws", fail, true],
+    ["throws when its output's then is read", () => ({ get then() { return fail(); } }), true],
+    ["throws when its output's keys are read", () => ({ get text() { return fail(); } }), true],
+    ["returns a promise that never settles", () => new Promise(() => {}), true],
+    ["returns a rejected promise", () => Promise.reject(new Error("no")), true],
+  ])("leaves a record out when the hook %s", async (_name, hook, warns) => {
+    const lines: string[] = [];
+    const write = (...values: unknown[]) => void lines.push(values.join(" "));
+    const logger = { log: write, warn: write, error: write };
+    // Only the update meets the hook; the version before it is kept.
+    const engine = await setup(
+      (record) => (record.text === "before" ? record : hook(record)),
+      { logger },
     );
-    expect(await rows(db, config)).toEqual([
-      { cid: source.cid.toString(), record: value },
-    ]);
+    const before = await sync(engine, "recovery", {
+      one: { $type: COLLECTION, text: "before" },
+    });
+    const update = await sync(engine, "incremental", { one: sourceValue }, before);
+    // The previous version is retracted, the tombstone keeps the source CID,
+    // and the checkpoint moves on.
+    expect(await rows(engine)).toEqual({});
+    expect(
+      await engine.db
+        .prepare("SELECT operation, cid FROM isolated_record_versions WHERE uri = ?")
+        .bind(`${SPACE}/${WRITER}/${COLLECTION}/one`)
+        .first(),
+    ).toEqual({ operation: "delete", cid: update.cids.one });
+    expect((await getRepoState(engine.db, watch(), WRITER))?.rev).toBe(T4);
+    // A full recovery leaves it out too.
+    const fresh = await setup(hook, { logger });
+    await sync(fresh, "recovery", { one: sourceValue });
+    expect(await rows(fresh)).toEqual({});
+    // A failing hook is logged, without its message or the writer.
+    expect(lines.some((line) => line.includes("prepareRecord"))).toBe(warns);
+    expect(lines.join("\n")).not.toContain(WRITER);
+  });
+
+  it("accepts only removals, also inside kept array items", () => {
+    const image = { $type: "blob", ref: { $link: "bafkreiaaa" }, size: 10 };
+    const source = {
+      text: "a",
+      media: [{ image, alt: "a cat" }, { alt: "a dog" }, "three"],
+    };
+    const cases: Array<[unknown, boolean]> = [
+      [source, true],
+      [{}, true],
+      // Items dropped, and a kept one stripped (a picture losing its alt).
+      [{ media: [{ image }, "three"] }, true],
+      [{ text: "b" }, false],
+      [{ text: null }, false],
+      [{ text: "a", ref: { $link: "bafkreibbb" } }, false], // a blob added
+      [{ media: [{ image: { ...image, ref: { $link: "bafkreibbb" } } }] }, false],
+      [{ media: [{ image, alt: "a dog" }] }, false], // mixed from two items
+      [{ media: ["three", { alt: "a dog" }] }, false], // reordered
+      [{ media: [{ alt: "a dog" }, { alt: "a dog" }] }, false], // one item twice
+      [{ media: {} }, false],
+    ];
+    for (const [result, expected] of cases)
+      expect(isRemovalOf(result, source), JSON.stringify(result)).toBe(expected);
   });
 
   it("requires the prepared projection", async () => {
-    const config = await validatedProjection(true);
     await expect(
-      engineFor(undefined, config, { prepareRecord: { [COLLECTION]: () => null } }),
-    ).rejects.toThrow("prepareRecord requires preparedProjection");
+      engineFor(undefined, await validatedProjection(), {
+        prepareRecord: { [COLLECTION]: () => null },
+      }),
+    ).rejects.toThrow(TypeError);
   });
 });
 
@@ -1377,45 +1304,38 @@ describe("Space policy and authorization checks", () => {
       ),
     ).rejects.toMatchObject({ code: "PolicyMismatch" });
   });
-  it("checks publishMembers only when the Space type states it", async () => {
-    const typed = (publishMembers?: boolean) => ({
-      spaceTypes: {
-        "garden.atmo.circle": {
-          collections: [COLLECTION],
-          policy: {
-            $type: "com.atproto.memberspace.policy" as const,
-            ...(publishMembers === undefined ? {} : { publishMembers }),
-          },
-        },
-      },
-    });
-    const published = { ...MEMBERS_POLICY, publishMembers: true };
-    const decided = {
-      policy: "com.atproto.memberspace.policy",
-      publicRead: false,
-    };
-    // Unstated: either value is accepted, as before.
-    const { engine: open } = await engineFor(undefined, projection, typed());
-    await expect(
-      open.validateWatch(watch(), policyTransport(published)),
-    ).resolves.toEqual(decided);
-    // Stated false: a published member list is a mismatch; absent means false.
-    const { engine: closed } = await engineFor(undefined, projection, typed(false));
-    await expect(
-      closed.validateWatch(watch(), policyTransport(published)),
-    ).rejects.toMatchObject({ code: "PolicyMismatch", outcome: "refused" });
-    await expect(
-      closed.validateWatch(watch(), policyTransport()),
-    ).resolves.toEqual(decided);
-    // Stated true: it must be published.
-    const { engine: listed } = await engineFor(undefined, projection, typed(true));
-    await expect(
-      listed.validateWatch(watch(), policyTransport()),
-    ).rejects.toMatchObject({ code: "PolicyMismatch" });
-    await expect(
-      listed.validateWatch(watch(), policyTransport(published)),
-    ).resolves.toEqual(decided);
-  });
+  it.each<[boolean | undefined, boolean | undefined, boolean]>([
+    [undefined, true, true], // unstated: either value, as before
+    [false, true, false],
+    [false, undefined, true], // absent from the published policy is false
+    [true, undefined, false],
+    [true, true, true],
+  ])(
+    "checks publishMembers only when the Space type states it (type %s, published %s)",
+    async (stated, published, accepted) => {
+      const policy = {
+        $type: "com.atproto.memberspace.policy" as const,
+        ...(stated === undefined ? {} : { publishMembers: stated }),
+      };
+      const { engine } = await engineFor(undefined, projection, {
+        spaceTypes: { "garden.atmo.circle": { collections: [COLLECTION], policy } },
+      });
+      const result = engine.validateWatch(
+        watch(),
+        policyTransport(
+          published === undefined
+            ? MEMBERS_POLICY
+            : { ...MEMBERS_POLICY, publishMembers: published },
+        ),
+      );
+      await (accepted
+        ? expect(result).resolves.toEqual({
+            policy: "com.atproto.memberspace.policy",
+            publicRead: false,
+          })
+        : expect(result).rejects.toMatchObject({ code: "PolicyMismatch", outcome: "refused" }));
+    },
+  );
 
   it.each([{ wrongUri: true }, { badMac: true }, { tamper: true }])(
     "rejects unauthenticated policy metadata: %j",
