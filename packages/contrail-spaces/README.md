@@ -55,7 +55,7 @@ const { space } = await createSpace(ownerSession, {
 
 Both public-access flags default to false. The runtime checks the authority's `com.atproto.space.policy/self` record with a fresh HPKE KEM exchange, RFC 9421 record MAC (`Accept-Signature` / `Atproto-Space-Record`), exact URI, and CID verification. It never calls owner-only `getSpace` with a Space credential. Unpublished or mismatched policies fail closed; publishing the member list is not required.
 
-`publicRead` and `publicWrite` in the type's policy are compared with the published ones (absent means false). `publishMembers` is compared only when the type states it: with `publishMembers: false`, a Space whose policy publishes its member list (one event's guest list made public, say) is `PolicyMismatch`, at connection and at every later reconciliation, which pauses it like any other mismatch. Leave it out to accept either.
+`publicRead` and `publicWrite` in the type's policy are compared with the published ones (absent means false). `publishMembers` is compared only when the type states it: with `publishMembers: false`, a Space whose policy publishes its member list (one event's guest list made public, say) is `PolicyMismatch`. At connection (`authorizeSpace`) that refuses the Space before it is watched; at a later reconciliation it pauses a watched Space, like any other mismatch. Leave it out to accept either.
 
 ```ts
 policy: { $type: 'com.atproto.memberspace.policy', publishMembers: false },
@@ -125,7 +125,7 @@ await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, writers, f
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
 ```
 
-`listSpaceRecords` returns at most `limit` records (default 50, at most 200), newest record time first, and a `cursor` whenever the page is full. Pass it back for the next page; a page without `cursor` is the last. A full last page still returns one, so the page after it can be empty. The cursor is a position in that order (record time, then URI), not an offset: a record written while you page does not shift the pages, and appears only if its time sorts after the cursor.
+`listSpaceRecords` returns at most `limit` records (default 50, at most 200) and a `cursor` whenever the page is full. Pass it back for the next page; a page without `cursor` is the last. A full last page still returns one, so the page after it can be empty. By default records come newest record time first, then by URI; with `search`, the best match comes first. Treat the cursor as opaque: it is a position in that order, not an offset, so a record written while you page does not shift the pages, and appears only if it sorts after the cursor.
 
 ```ts
 let cursor: string | undefined;
