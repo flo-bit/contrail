@@ -125,7 +125,7 @@ await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, writers, f
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
 ```
 
-`listSpaceRecords` returns at most `limit` records (default 50, at most 200) and a `cursor` whenever the page is full. Pass it back for the next page; a page without `cursor` is the last. A full last page still returns one, so the page after it can be empty. By default records come newest record time first, then by URI; with `search`, the best match comes first. Treat the cursor as opaque: it is a position in that order, not an offset, so a record written while you page does not shift the pages, and appears only if it sorts after the cursor.
+`listSpaceRecords` returns at most `limit` records (default 50, at most 200) and a `cursor` whenever the page is full. Pass it back for the next page; a page without `cursor` is the last. A full last page still returns one, so the page after it can be empty. By default records come newest record time first, then by URI; with `search`, the best match comes first. Treat the cursor as an opaque position in the current sort order, not an offset. Pages are read from the current index, so a write that changes the order of results, including one that changes search ranks, can cause records to be skipped or repeated.
 
 ```ts
 let cursor: string | undefined;
