@@ -8,6 +8,16 @@ import {
   resolveConfig,
 } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { jsonToLex } from "@atproto/lex-json";
+import {
+  COMMIT_MAC_PROFILE,
+  createCommitMacHeaders,
+  decapsulate,
+  parseMacRequest,
+  RepoCommit,
+  serializeRecord,
+  writeRepoStar,
+} from "@atproto/space";
 import { describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import { rawCid } from "./fixtures/raw-cid";
@@ -25,6 +35,7 @@ import type { SpaceTypeConfig } from "../src/sync";
 import type { AuthorityPolicyInput } from "../src/policy";
 import {
   isPolicyRead,
+  kem,
   kemMethod,
   publishedPolicy,
 } from "./fixtures/published-policy";
@@ -113,6 +124,48 @@ interface Authority {
   /** The connection to the host fails: for authorizeSpaceSync, or for the
    * published policy read. */
   outage?: "authorize" | "policy";
+  /** The authority's own records in the Space (rkey: JSON value), which
+   * makes it the Space's one writer. */
+  records?: Record<string, Record<string, unknown>>;
+}
+
+/** The authority's repo in `space` holding `records`: its listWriters
+ * entry, and the archive its host serves. */
+async function authorityRepo(space: string, records: Record<string, Record<string, unknown>>) {
+  const serialized = await Promise.all(
+    Object.entries(records).map(([rkey, value]) =>
+      serializeRecord(collection as never, rkey as never, jsonToLex(value as never) as never),
+    ),
+  );
+  const commit = RepoCommit.fromRecords(serialized).toCommit({
+    space: space as never,
+    repo: space.split("/")[1] as never,
+    rev: "3kaaaaaaaaaaa" as never,
+  });
+  return {
+    entry: {
+      $type: "com.atproto.space.defs#repoWrite",
+      repo: commit.repo,
+      repoRev: commit.rev,
+      data: { $bytes: Buffer.from(commit.data).toString("base64") },
+      spaceRev: commit.rev,
+    },
+    async archive(request: Request) {
+      const mac = parseMacRequest(
+        request.headers.get("accept-signature") ?? undefined,
+        COMMIT_MAC_PROFILE,
+      )!;
+      const sharedSecret = decapsulate(kem, mac.keyShare);
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of writeRepoStar(commit, serialized)) chunks.push(chunk);
+      return new Response(Buffer.concat(chunks), {
+        headers: {
+          "content-type": "application/vnd.dasl.star",
+          ...createCommitMacHeaders(commit, { ...mac, sharedSecret }).headers,
+        },
+      });
+    },
+  };
 }
 
 async function fixture(
@@ -186,8 +239,11 @@ async function fixture(
             return Response.json({ error: "RecordNotFound" }, { status: 400 });
           return publishedPolicy(request, space, policy);
         }
+        const records = authorities[space]?.records;
+        const repo = records && (await authorityRepo(space, records));
         if (url.pathname.endsWith("listWriters"))
-          return Response.json({ repos: [] });
+          return Response.json({ repos: repo ? [repo.entry] : [] });
+        if (url.pathname.endsWith("getRepo") && repo) return repo.archive(request);
         if (url.pathname.endsWith("getBlob")) return new Response(picture);
         return new Response("unexpected", { status: 500 });
       },
@@ -422,6 +478,41 @@ describe("the policy is decided per Space", () => {
         delegation: delegationFor(reader, eventSpace),
       }),
     ).rejects.toMatchObject({ code: "PolicyChanged" });
+  });
+
+  it("refuses a published member list the type rules out: at connection, and later by pausing", async () => {
+    const listed = { ...MEMBERSPACE, publishMembers: true };
+    const authorities: Record<string, Authority> = { [eventSpace]: { policy: listed } };
+    const { db, runtime } = await fixture(
+      {
+        [type]: {
+          ...memberspaceOnly,
+          policy: { $type: "com.atproto.memberspace.policy", publishMembers: false },
+        },
+      },
+      authorities,
+    );
+    const connect = () =>
+      runtime.authorizeSpace({
+        userDid: reader,
+        space: eventSpace,
+        delegation: delegationFor(reader, eventSpace),
+        wait: true,
+      });
+    // At connection the Space is refused before it is watched.
+    await expect(connect()).rejects.toMatchObject({
+      code: "PolicyMismatch",
+      outcome: "refused",
+    });
+    expect(await getSpaceWatch(db, eventSpace)).toBeNull();
+    // Once watched, a Space that starts publishing its list is paused.
+    authorities[eventSpace].policy = MEMBERSPACE;
+    await connect();
+    authorities[eventSpace].policy = listed;
+    await expect(
+      runtime.syncSpace({ userDid: host, space: eventSpace, wait: true }),
+    ).rejects.toMatchObject({ code: "PolicyMismatch", outcome: "refused" });
+    expect(await getSpaceWatch(db, eventSpace)).toMatchObject({ status: "paused" });
   });
 
   it("rejects a Space type with neither a policy nor an authority hook", () => {
@@ -998,5 +1089,64 @@ describe("a group member losing access", () => {
     expect(await getSpaceWatch(db, eventSpace)).toMatchObject({ status: "paused" });
     await runtime.syncSpace({ userDid: host, space: `${eventSpace}2`, wait: true });
     expect(await getSpaceWatch(db, `${eventSpace}2`)).toMatchObject({ status: "hidden" });
+  });
+});
+
+describe("a record cleaned before validation", () => {
+  it("projects it without the part the hook removed, and serves only the blobs it still cites", async () => {
+    const blob = (bytes: Uint8Array, mimeType: string) => ({
+      $type: "blob",
+      ref: { $link: rawCid(bytes) },
+      mimeType,
+      size: bytes.byteLength,
+    });
+    const notes = new TextEncoder().encode("not a picture");
+    const { runtime, requests } = await fixture(
+      { [type]: memberspaceOnly },
+      {
+        [eventSpace]: {
+          policy: MEMBERSPACE,
+          records: {
+            one: { $type: collection, name: "Party", picture: blob(picture, "image/png") },
+            two: { $type: collection, name: "Afterparty", picture: blob(notes, "text/plain") },
+          },
+        },
+      },
+      {
+        prepareRecord: {
+          // Keep an event without a picture its Lexicon would refuse.
+          [collection]: (event: Record<string, unknown>) => {
+            const { picture, ...rest } = event as { picture?: { mimeType: string } };
+            return picture?.mimeType.startsWith("image/") ? event : rest;
+          },
+        },
+      },
+    );
+    await runtime.authorizeSpace({
+      userDid: reader,
+      space: eventSpace,
+      delegation: delegationFor(reader, eventSpace),
+      wait: true,
+    });
+    const uri = (rkey: string) => `${eventSpace}/${host}/${collection}/${rkey}`;
+    const { record } = await runtime.getSpaceRecord<{ value: object }>({
+      userDid: reader,
+      space: eventSpace,
+      collection,
+      uri: uri("two"),
+    });
+    expect(record.value).toEqual({ $type: collection, name: "Afterparty" });
+    // The removed picture is not served, and no host is asked for it.
+    await expect(
+      runtime.getSpaceBlob({ userDid: reader, space: eventSpace, uri: uri("two"), cid: rawCid(notes) }),
+    ).rejects.toMatchObject({ code: "BlobNotFound" });
+    expect(requests.some(({ url }) => url.pathname.endsWith("getBlob"))).toBe(false);
+    const kept = await runtime.getSpaceBlob({
+      userDid: reader,
+      space: eventSpace,
+      uri: uri("one"),
+      cid: rawCid(picture),
+    });
+    expect(Buffer.from(kept.bytes).equals(Buffer.from(picture))).toBe(true);
   });
 });

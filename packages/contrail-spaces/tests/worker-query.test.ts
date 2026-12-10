@@ -786,7 +786,7 @@ describe("Spaces Worker private query boundary", () => {
     ).not.toThrow();
   });
 
-  it("accepts prepareRecord only as a function for a Space collection", () => {
+  it("refuses a prepareRecord hook that is no function or names no Space collection", () => {
     const base = {
       projection,
       lexicons,
@@ -810,11 +810,5 @@ describe("Spaces Worker private query boundary", () => {
         prepareRecord: { [collection]: "strip" as never },
       }),
     ).toThrow(/must be a function/);
-    expect(() =>
-      createSpacesWorker({
-        ...base,
-        prepareRecord: { [collection]: (record) => record },
-      }),
-    ).not.toThrow();
   });
 });
