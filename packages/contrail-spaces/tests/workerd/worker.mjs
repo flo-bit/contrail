@@ -224,6 +224,7 @@ export default {
     let offline = false;
     const provider = () =>
       createSpacesWorker({
+        scheduledReconcileMode: "public-only",
         ...config,
         protocol: {
           async fetch(input, init) {

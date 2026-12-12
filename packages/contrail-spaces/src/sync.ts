@@ -255,6 +255,7 @@ export interface SyncRepoResult {
 }
 
 export interface ReconcileOptions {
+  publicOnly?: boolean;
   limit?: number;
   deadline?: number;
 }
@@ -1103,9 +1104,11 @@ export class SpacesSyncEngine {
     // Paused Spaces are retried with backoff; the retry is a full pass, so it
     // succeeds only when the authority accepts a credential and its policy
     // verifies. Idle ones only when a credential can be renewed unattended.
-    const watches = await listDueWatches(this.db, Date.now(), limit, {
-      includeIdle: Boolean(this.config.renewCredential),
-    });
+    const watches = options.publicOnly
+      ? []
+      : await listDueWatches(this.db, Date.now(), limit, {
+          includeIdle: Boolean(this.config.renewCredential),
+        });
     const desired = await duePublic(this.db, Date.now(), limit);
     const jobs = [
       ...watches.map((watch) => ({
