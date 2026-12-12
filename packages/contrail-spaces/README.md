@@ -136,6 +136,33 @@ do {
 } while (cursor);
 ```
 
+### Batch reads in one Space
+
+Use `getSpaceRecords` instead of looping over `getSpaceRecord` for known addresses. For the other direction, declare the target field in the collection's `queryable` configuration (for example `queryable: { subject: {} }`) and use `filterIn`. A field called `uri` means the **value's** `uri`, not the address of the record.
+
+```ts
+const { records: parents } = await runtime.getSpaceRecords({
+  userDid, space, collection: POST, uris: parentUris,
+});
+
+let cursor: string | undefined;
+do {
+  const page = await runtime.listSpaceRecords({
+    userDid, space, collection: LABEL, did: groupDid,
+    filterIn: { field: 'uri', values: postUris }, limit: 200, cursor,
+  });
+  labels.push(...page.records);
+  cursor = page.cursor;
+} while (cursor);
+```
+
+- Both take up to 80 strings (each at most 8192 UTF-16 code units, duplicates included). Empty arrays match nothing but still require permission. Split larger inputs; deduplicate filter values before splitting. There is no cross-call snapshot. Bound the total work in your application and handle a budget overrun explicitly rather than treating a partial page as complete.
+- Exact results follow input order, including duplicates. A missing, hidden, other-collection or other-Space address has a `null` slot. This method returns just `records`, without reference hydration.
+- `filterIn` matches any supplied string exactly, once per matching row. Use `did` to require a particular writer. The limit and cursor are global across the values, with normal list ordering, references and pagination; keep the filter unchanged until the cursor disappears. Do not combine with search, scalar or range filters.
+- Both use the normal exact-Space permissions (including the existing get/list method names for managed policies) and visible writer generations. Each batch or page rechecks permission and Space generation before returning. Without `userDid` the same direct public edition must still be approved. A lost grant fails the whole call, never individual slots. Neither method accepts a scheduled snapshot grant.
+
+Initialization adds an index on `(scope_key, uri)` per isolated collection. Allow for the initial index build and extra storage on existing projections; no replay or reauthorization required. Typed mocks of `IntegratedSpacesRuntime` must implement `getSpaceRecords`.
+
 ### Reading a public Space without a person
 
 ```ts
