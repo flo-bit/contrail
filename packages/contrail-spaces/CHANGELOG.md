@@ -1,5 +1,11 @@
 # @atmo-dev/contrail-spaces
 
+## 0.5.1
+
+### Patch Changes
+
+- cc850b3: Reduce D1 round trips on a fresh Worker by checking SQLite's schema once and running only unmatched `CREATE` statements. Existing databases need no manual migration.
+
 ## 0.5.0
 
 ### Minor Changes
