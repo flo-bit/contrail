@@ -1,5 +1,11 @@
 # @atmo-dev/contrail-spaces
 
+## 0.4.0
+
+### Minor Changes
+
+- af2a3ae: Set `scheduledReconcileMode: 'public-only'` on `createSpacesWorker` to run scheduled public watches without starting ordinary reconciliations. The default remains `'mixed'`.
+
 ## 0.3.0
 
 ### Minor Changes
