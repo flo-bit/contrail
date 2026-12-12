@@ -38,7 +38,22 @@ export default {
       protocol: { plcUrl, hostFor: (id, origin) => id === did && origin === host ? host : null },
     });
     const runtime = provider.integrated(env, ctx);
-    const { follow, refresh } = await request.json();
+    const { follow, refresh, direct } = await request.json();
+    if (direct) {
+      if (direct === 'authorize') await runtime.authorizeSpace({ space, wait: true });
+      const { read } = await runtime.getAccess({ space });
+      const collection = 'org.atgrp.about';
+      const uri = `${space}/${did}/${collection}/self`;
+      const denied = error => {
+        if (error.code !== 'Forbidden') throw error;
+        return 'Forbidden';
+      };
+      const get = await runtime.getSpaceRecord({ space, collection, uri })
+        .then(({ record }) => record.value.description, denied);
+      const list = await runtime.listSpaceRecords({ space, collection })
+        .then(({ records }) => records.map(record => record.value.description), denied);
+      return Response.json({ read, get, list });
+    }
     if (follow) await runtime.follow({ space, mode: 'public', refreshMs: follow, maxAgeMs: 300000 });
     if (refresh) {
       const tasks = [];

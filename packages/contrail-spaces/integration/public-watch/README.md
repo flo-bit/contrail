@@ -66,6 +66,9 @@ minutes to start, especially when images are cold.
 - Repeat the change **after the verified public policy read, before forwarding
   `listWriters`**, using the real host for every response. Neither the new private
   record nor a stale edition may be returned. Restore and refresh again.
+- Authorize direct anonymous get/list reads. Advance the authority writer and
+  refresh the watch. The new snapshot must be readable, but the prior direct
+  grant must now deny both methods locally until a fresh authorization succeeds.
 
 ## Local evidence (2026-12-12)
 

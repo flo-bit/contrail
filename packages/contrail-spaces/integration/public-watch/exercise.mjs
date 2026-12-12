@@ -97,6 +97,24 @@ async function main() {
     await owner.updateAbout({ description: 'Public again' });
     await owner.setSpacePolicy(space, meta.policy);
     await refresh('Public again', 'invite', 3);
+
+    // Direct grants cover the approved writer set, not just the snapshot.
+    // Advancing a writer in a scheduled pass must not extend an old grant.
+    const authorize = async description => {
+      assert.deepEqual(await worker.run({ direct: 'authorize' }), {
+        read: true, get: description, list: [description],
+      });
+      assert.ok(worker.calls.includes('authorizeSpaceSync'));
+    };
+    await authorize('Public again');
+    await owner.updateAbout({ description: 'Writer advanced' });
+    await refresh('Writer advanced', 'invite');
+    assert.deepEqual(await worker.run({ direct: 'read' }), {
+      read: false, get: 'Forbidden', list: 'Forbidden',
+    });
+    assert.deepEqual(worker.calls, []);
+    await authorize('Writer advanced');
+    console.log('Direct get/list denied after writer advance; reauthorization restored both');
   } finally {
     await worker.dispose();
   }
