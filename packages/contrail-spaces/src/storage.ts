@@ -124,6 +124,24 @@ export async function initSpacesStorage(
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
+    // Desired state exists before any authority has answered. Its lease is
+    // deliberately usable only through the complete-snapshot reader.
+    `CREATE TABLE IF NOT EXISTS spaces_public_watches (
+      space_uri TEXT PRIMARY KEY,
+      refresh_ms ${bigint} NOT NULL,
+      max_age_ms ${bigint} NOT NULL,
+      due_at ${bigint} NOT NULL,
+      failures INTEGER NOT NULL DEFAULT 0,
+      attempt TEXT NOT NULL,
+      edition TEXT,
+      generation INTEGER,
+      checked_at ${bigint},
+      expires_at ${bigint},
+      authority_rev TEXT,
+      authority_hash BLOB
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_spaces_public_due
+      ON spaces_public_watches(due_at, space_uri)`,
     `CREATE TABLE IF NOT EXISTS spaces_repo_state (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -513,12 +531,20 @@ export async function updateWatch(
     guards.push("status = ?");
     bindings.push(input.expectedStatus);
   }
-  await db
+  const update = db
     .prepare(
       `UPDATE spaces_watches SET ${sets.join(", ")} WHERE ${guards.join(" AND ")}`,
     )
-    .bind(...bindings)
-    .run();
+    .bind(...bindings);
+  if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
+    // A refusal also fences a concurrent scheduled anonymous renewal.
+    await db.batch([
+      db.prepare(`UPDATE spaces_public_watches SET edition = NULL, attempt = ?
+        WHERE space_uri = ? AND EXISTS (SELECT 1 FROM spaces_watches WHERE ${guards.join(" AND ")})`)
+        .bind(crypto.randomUUID(), spaceUri, ...bindings.slice(sets.length)),
+      update,
+    ]);
+  } else await update.run();
 }
 
 function credentialContext(spaceUri: string, generation: number): string {
@@ -1140,7 +1166,7 @@ export async function recordRepoFailure(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
-  input: { error: string; retryInMs?: number; now?: number },
+  input: { error: string; retryInMs?: number; now?: number; fence?: Statement[] },
 ): Promise<SpaceRepoFailure> {
   const now = input.now ?? Date.now();
   const existing = await db
@@ -1159,7 +1185,7 @@ export async function recordRepoFailure(
         60_000 * 2 ** Math.min(failures - 1, 10),
       ));
   const lastError = input.error.slice(0, 500);
-  await db
+  const upsert = db
     .prepare(
       `INSERT INTO spaces_repo_failures
        (space_uri, space_generation, repo_did, failures, retry_after, last_error, updated_at)
@@ -1176,8 +1202,9 @@ export async function recordRepoFailure(
       retryAfter,
       lastError,
       now,
-    )
-    .run();
+    );
+  if (input.fence) await db.batch([upsert, ...input.fence]);
+  else await upsert.run();
   return { repoDid, failures, retryAfter, lastError };
 }
 
@@ -1198,8 +1225,11 @@ export async function clearRepoFailure(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
+  fence?: Statement[],
 ): Promise<void> {
-  await clearRepoFailureStatement(db, watch, repoDid).run();
+  const clear = clearRepoFailureStatement(db, watch, repoDid);
+  if (fence) await db.batch([clear, ...fence]);
+  else await clear.run();
 }
 
 /** Move the processed-space-revision checkpoint forward, never backward.
@@ -1378,6 +1408,7 @@ export async function renewSyncLease(
 export function syncLeaseFenceStatements(
   db: Database,
   input: {
+    publicAttempt?: string;
     spaceUri: string;
     generation: number;
     repoDid: string;
@@ -1391,6 +1422,8 @@ export function syncLeaseFenceStatements(
       SELECT 1 FROM spaces_sync_leases l JOIN spaces_watches w ON w.space_uri = l.space_uri
       WHERE l.space_uri = ? AND l.space_generation = ? AND l.repo_did = ? AND l.owner = ?
         AND l.expires_at > ? AND w.generation = l.space_generation AND w.status = 'active'
+        ${input.publicAttempt ? `AND EXISTS (SELECT 1 FROM spaces_public_watches p
+          WHERE p.space_uri = l.space_uri AND p.attempt = ?)` : ""}
     ) THEN 1 ELSE 0 END`,
       )
       .bind(
@@ -1399,6 +1432,7 @@ export function syncLeaseFenceStatements(
         input.repoDid,
         input.owner,
         Date.now(),
+        ...(input.publicAttempt ? [input.publicAttempt] : []),
       ),
     db.prepare("DELETE FROM spaces_transaction_guard"),
   ];
@@ -1429,6 +1463,9 @@ export async function hideDeletedSpace(
 ): Promise<void> {
   const nextGeneration = watch.generation + 1;
   await db.batch([
+    db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND EXISTS
+      (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)`)
+      .bind(watch.spaceUri, watch.spaceUri, watch.generation),
     db
       .prepare(
         `UPDATE spaces_watches SET status = 'hidden', generation = ?,

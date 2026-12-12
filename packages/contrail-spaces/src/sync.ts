@@ -27,6 +27,7 @@ import {
   rebuildIsolatedCountsStatements,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
+import { claimPublic, connectPublic, duePublic, failPublic, finishPublic, type DuePublicWatch } from "./public-watch";
 import {
   authorizeSpaceSync,
   describeFailure,
@@ -192,6 +193,7 @@ export interface SpacesSyncConfig {
   serviceEndpoint?: string;
   credentialEncryptionKey: string;
   reconcileIntervalMs?: number;
+  accessLeaseMs?: number;
   /** How often reconciliation lists every writer instead of only those
    * updated since the last processed space revision (default one hour). */
   fullReconcileIntervalMs?: number;
@@ -318,6 +320,13 @@ function watchBackoff(failures: number): number {
     WATCH_FAILURE_MAX_BACKOFF_MS,
     60_000 * 2 ** Math.min(failures - 1, 10),
   );
+}
+
+interface PublicPass {
+  attempt: string;
+  generation: number;
+  transport: SpaceCredentialTransport;
+  authority?: SpaceRepoState;
 }
 
 interface LoadedCredentialTransport {
@@ -807,6 +816,16 @@ export class SpacesSyncEngine {
   ): Promise<SpaceDecision> {
     const transport =
       suppliedTransport ?? (await this.transport(watch)).transport;
+    return this.validatePolicy(watch, transport);
+  }
+
+  private async validatePolicy(
+    watch: Pick<
+      SpaceWatch,
+      "spaceUri" | "authorityDid" | "spaceType" | "policy"
+    >,
+    transport: SpaceCredentialTransport,
+  ): Promise<SpaceDecision> {
     const parsed = parseSpaceUri(watch.spaceUri);
     const type = this.config.spaceTypes[parsed.type];
     if (!type) throw new Error(`Unsupported Space type: ${parsed.type}`);
@@ -868,7 +887,7 @@ export class SpacesSyncEngine {
   }
 
   private async decide(
-    watch: SpaceWatch,
+    watch: Pick<SpaceWatch, "spaceUri" | "authorityDid" | "spaceType">,
     type: SpaceTypeConfig,
     published: unknown,
     authorityPds: string,
@@ -947,6 +966,110 @@ export class SpacesSyncEngine {
     return { policy: policy.$type, publicRead: false };
   }
 
+  private async reconcilePublic(due: DuePublicWatch, deadline: number) {
+    const job = await claimPublic(this.db, due);
+    if (!job) return;
+    const parsed = parseSpaceUri(job.space_uri);
+    const existing = await getSpaceWatch(this.db, parsed.uri);
+    const generation = existing?.generation ?? 1;
+    const checkedAt = Date.now();
+    const delay = watchBackoff(Number(job.failures) + 1);
+    try {
+      const type = this.config.spaceTypes[parsed.type];
+      if (
+        !type ||
+        (type.skey !== undefined && parsed.skey !== type.skey) ||
+        existing?.status === "hidden"
+      ) {
+        await failPublic(this.db, job, delay, "partial");
+        return;
+      }
+      // Never use a stored viewer's transport or a delegation renewal hook.
+      const transport = await this.identities.withPds(
+        parsed.authorityDid,
+        (authorityPds) =>
+          authorizeSpaceSync({
+            authorityPds,
+            spaceUri: parsed.uri,
+            fetch: this.config.protocol?.fetch,
+          }),
+      );
+      const decision = await this.validatePolicy(
+        existing ?? {
+          spaceUri: parsed.uri,
+          authorityDid: parsed.authorityDid,
+          spaceType: parsed.type,
+          policy: null,
+        },
+        transport,
+      );
+      if (
+        !decision.publicRead ||
+        decision.policy === "com.atproto.managedspace.policy"
+      ) {
+        await failPublic(this.db, job, delay, "refused");
+        return;
+      }
+      const until = Math.min(
+        transport.expiresAt,
+        checkedAt + (this.config.accessLeaseMs ?? 15 * 60_000),
+      );
+      if (
+        Date.now() < Math.min(deadline, until) &&
+        (await connectPublic(
+          this.db,
+          parsed,
+          generation,
+          decision.policy,
+          job.attempt,
+        ))
+      ) {
+        const publicPass: PublicPass = {
+          attempt: job.attempt,
+          generation,
+          transport,
+        };
+        await this.reconcileSpace(parsed.uri, {
+          full: true,
+          deadline: Math.min(deadline, until),
+          publicPass,
+        });
+        if (
+          publicPass.authority &&
+          (await finishPublic(
+            this.db,
+            job,
+            publicPass.authority,
+            checkedAt,
+            until,
+          ))
+        )
+          return;
+      }
+      await failPublic(this.db, job, delay, "partial");
+    } catch (error) {
+      if (error instanceof SpaceProtocolError && error.deleted) {
+        // A first pass may already have connected and staged rows.
+        const watch = await getSpaceWatch(this.db, parsed.uri);
+        if (watch?.generation === generation && watch.status !== "hidden")
+          await this.deleteSpace(watch);
+        else if (!watch)
+          await this.db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND attempt = ?`)
+            .bind(parsed.uri, job.attempt).run();
+        return;
+      }
+      await failPublic(
+        this.db,
+        job,
+        delay,
+        error instanceof SpaceProtocolError &&
+          (error.outcome === "refused" || error.code === "CredentialRevoked")
+          ? "refused" : "outage",
+      );
+      throw error;
+    }
+  }
+
   async reconcileDue(options: ReconcileOptions = {}): Promise<number> {
     const limit = Math.min(Math.max(1, options.limit ?? 5), 50);
     const deadline = options.deadline ?? Date.now() + 25_000;
@@ -956,11 +1079,24 @@ export class SpacesSyncEngine {
     const watches = await listDueWatches(this.db, Date.now(), limit, {
       includeIdle: Boolean(this.config.renewCredential),
     });
+    const desired = await duePublic(this.db, Date.now(), limit);
+    const jobs = [
+      ...watches.map((watch) => ({
+        due: watch.nextReconcileAt,
+        run: () => this.reconcileSpace(watch.spaceUri, { deadline }),
+      })),
+      ...desired.map((watch) => ({
+        due: Number(watch.due_at),
+        run: () => this.reconcilePublic(watch, deadline),
+      })),
+    ]
+      .sort((a, b) => a.due - b.due)
+      .slice(0, limit);
     let completed = 0;
-    for (const watch of watches) {
+    for (const job of jobs) {
       if (Date.now() >= deadline) break;
       try {
-        await this.reconcileSpace(watch.spaceUri, { deadline });
+        await job.run();
         completed++;
       } catch (error) {
         this.logger.error(
@@ -977,12 +1113,21 @@ export class SpacesSyncEngine {
       deadline?: number;
       preferredRepo?: string;
       full?: boolean;
+      publicPass?: PublicPass;
       /** Set on the one retry after the authority's host changed. */
       movedRetry?: boolean;
     } = {},
   ): Promise<void> {
     const found = await getSpaceWatch(this.db, spaceUri);
     if (!found || found.status === "hidden") return;
+    const { publicPass } = options;
+    if (
+      publicPass &&
+      (found.generation !== publicPass.generation ||
+        found.status !== "active" ||
+        !found.publicRead)
+    )
+      return;
     if (found.status !== "active" && !this.config.renewCredential) {
       // Without renewal a paused or idle Space is retried only while it still
       // holds a credential; otherwise it waits for someone's authorizeSpace.
@@ -1009,32 +1154,35 @@ export class SpacesSyncEngine {
     let authorityPds: string | undefined;
     try {
       authorityPds = await this.identities.resolvePds(watch.authorityDid);
-      credential = await this.transport(watch, {
-        authorityPds,
-        checkNotificationRegistration: true,
-      });
-      const { transport } = credential;
-      const decision = await this.validateWatch(watch, transport);
-      // The authority accepted the credential and its policy verified: an
-      // idle or paused Space syncs again.
-      await updateWatch(this.db, watch.spaceUri, {
-        status: "active",
-        publicRead: decision.publicRead,
-        ...(decision.publicRead ? {} : { publicUntil: null }),
-        expectedGeneration: watch.generation,
-        expectedStatus: watch.status,
-      });
-      if (watch.status !== "active") {
-        const refreshed = await getSpaceWatch(this.db, spaceUri);
-        if (
-          !refreshed ||
-          refreshed.status !== "active" ||
-          refreshed.generation !== watch.generation
-        )
-          return;
-        watch = refreshed;
+      if (!publicPass) {
+        credential = await this.transport(watch, {
+          authorityPds,
+          checkNotificationRegistration: true,
+        });
+        const { transport } = credential;
+        const decision = await this.validateWatch(watch, transport);
+        // The authority accepted the credential and its policy verified: an
+        // idle or paused Space syncs again.
+        await updateWatch(this.db, watch.spaceUri, {
+          status: "active",
+          publicRead: decision.publicRead,
+          ...(decision.publicRead ? {} : { publicUntil: null }),
+          expectedGeneration: watch.generation,
+          expectedStatus: watch.status,
+        });
+        if (watch.status !== "active") {
+          const refreshed = await getSpaceWatch(this.db, spaceUri);
+          if (
+            !refreshed ||
+            refreshed.status !== "active" ||
+            refreshed.generation !== watch.generation
+          )
+            return;
+          watch = refreshed;
+        }
       }
-
+      const transport = publicPass?.transport ?? credential!.transport;
+      const targets = new Map<string, { rev: string; hash: Uint8Array }>();
       const local = new Map(
         (await listRepoStates(this.db, watch)).map((state) => [
           state.repoDid,
@@ -1075,7 +1223,7 @@ export class SpacesSyncEngine {
             watch.spaceUri,
             repoDid,
             undefined,
-            { deadline },
+            { deadline, publicPass },
           );
           if (outcome === "deleted" || outcome === "skipped") {
             pass.halted = pass.stopped = true;
@@ -1105,7 +1253,7 @@ export class SpacesSyncEngine {
           watch.spaceUri,
           repoDid,
           undefined,
-          { deadline },
+          { deadline, publicPass },
         );
         if (outcome === "skipped") {
           pass.halted = pass.stopped = true;
@@ -1136,6 +1284,7 @@ export class SpacesSyncEngine {
         Date.now() - watch.lastFullReconcileAt >=
           (this.config.fullReconcileIntervalMs ?? 60 * 60_000);
       let cursor = full ? undefined : (watch.spaceRev ?? undefined);
+      let listedRev: string | undefined;
       let listed = false;
       while (!pass.stopped) {
         if (Date.now() >= deadline) {
@@ -1178,10 +1327,13 @@ export class SpacesSyncEngine {
         const removed: string[] = [];
         for (const entry of latestByRepo.values()) {
           if (entry.$type === "com.atproto.space.defs#repoRemoved") {
+            targets.delete(entry.repo);
             seenActiveWriters.delete(entry.repo);
             removed.push(entry.repo);
             continue;
           }
+          if (publicPass)
+            targets.set(entry.repo, { rev: entry.repoRev, hash: entry.data });
           seenActiveWriters.add(entry.repo);
           const state = local.get(entry.repo);
           if (
@@ -1200,7 +1352,9 @@ export class SpacesSyncEngine {
         if (pass.stopped) break;
         for (const repoDid of removed) if (!(await remove(repoDid))) break;
         if (pass.stopped) break;
-        if (pageRev && !pass.unfinished)
+        if (pageRev && (!listedRev || revBefore(listedRev, pageRev)))
+          listedRev = pageRev;
+        if (!publicPass && pageRev && !pass.unfinished)
           await advanceSpaceRev(this.db, watch, { spaceRev: pageRev });
         const next = page.repos.length ? page.cursor : undefined;
         if (!next) {
@@ -1241,13 +1395,48 @@ export class SpacesSyncEngine {
       const now = Date.now();
       const latestWatch = await getSpaceWatch(this.db, watch.spaceUri);
       const remainingFailures = await listRepoFailures(this.db, watch);
+      if (publicPass) {
+        // A lease alone is not readiness. Require an exhaustive list and
+        // verified checkpoints matching every advertised rev AND hash.
+        if (
+          !listed ||
+          !listedRev ||
+          pass.unfinished ||
+          remainingFailures.length ||
+          !targets.has(watch.authorityDid)
+        )
+          return;
+        if (transport.spaceRev && revBefore(listedRev, transport.spaceRev))
+          return;
+        const states = await listRepoStates(this.db, watch);
+        if (
+          states.length !== targets.size ||
+          states.some((state) => {
+            const target = targets.get(state.repoDid);
+            return (
+              !target ||
+              target.rev !== state.rev ||
+              !bytesEqual(target.hash, state.commitHash)
+            );
+          })
+        )
+          return;
+        publicPass.authority = states.find(
+          (state) => state.repoDid === watch.authorityDid,
+        );
+        return;
+      }
       const earliestRetryAt = remainingFailures.reduce(
         (min, item) => Math.min(min, item.retryAfter),
         Number.POSITIVE_INFINITY,
       );
-      let nextReconcileAt = now + (this.config.reconcileIntervalMs ?? 5 * 60_000);
+      let nextReconcileAt =
+        now + (this.config.reconcileIntervalMs ?? 5 * 60_000);
       if (Number.isFinite(earliestRetryAt)) {
-        nextReconcileAt = Math.min(nextReconcileAt, Math.max(now, earliestRetryAt));
+        nextReconcileAt = Math.min(
+          nextReconcileAt,
+          Math.max(now, earliestRetryAt),
+        );
       }
       if (
         this.notificationsEnabled() &&
@@ -1255,7 +1444,8 @@ export class SpacesSyncEngine {
         latestWatch?.registrationExpiresAt
       ) {
         const renewAt =
-          Date.parse(latestWatch.registrationExpiresAt) - this.renewalWindowMs();
+          Date.parse(latestWatch.registrationExpiresAt) -
+          this.renewalWindowMs();
         if (Number.isFinite(renewAt)) {
           nextReconcileAt = Math.min(
             nextReconcileAt,
@@ -1302,6 +1492,7 @@ export class SpacesSyncEngine {
           });
         if (moved) error = new Error("The authority's host changed again");
       }
+      if (publicPass) throw error;
       if (error instanceof SpaceProtocolError && error.deleted) {
         await this.deleteSpace(watch);
         return;
@@ -1317,11 +1508,12 @@ export class SpacesSyncEngine {
       let status: WatchStatus = watch.status;
       if (outcome === "refused") status = "paused";
       else if (outcome === "reauthorize") {
-        if (credential) await dropCredential(this.db, {
-          spaceUri: watch.spaceUri,
-          generation: watch.generation,
-          encryptedValue: credential.encryptedValue,
-        });
+        if (credential)
+          await dropCredential(this.db, {
+            spaceUri: watch.spaceUri,
+            generation: watch.generation,
+            encryptedValue: credential.encryptedValue,
+          });
         if (watch.status === "active") status = "idle";
       } else if (
         error instanceof SpaceCredentialMissingError &&
@@ -1355,16 +1547,20 @@ export class SpacesSyncEngine {
     spaceUri: string,
     repoDid: string,
     advertised?: { spaceRev?: string; prevSpaceRev?: string },
-    options: { deadline?: number } = {},
+    options: { deadline?: number; publicPass?: PublicPass } = {},
   ): Promise<SyncRepoResult> {
     const watch = await getSpaceWatch(this.db, spaceUri);
-    if (!watch || watch.status !== "active")
+    if (
+      !watch ||
+      watch.status !== "active" ||
+      (options.publicPass && watch.generation !== options.publicPass.generation)
+    )
       return { outcome: "skipped", catchUp: false };
     const alreadyPast = (checkpointRev: string | null): boolean =>
       Boolean(
         advertised?.spaceRev &&
-          checkpointRev &&
-          !revBefore(checkpointRev, advertised.spaceRev),
+        checkpointRev &&
+        !revBefore(checkpointRev, advertised.spaceRev),
       );
     // Ignore stale/duplicate removal notices whose spaceRev is already at or
     // behind the processed checkpoint so delayed deliveries never wipe newer data.
@@ -1422,6 +1618,7 @@ export class SpacesSyncEngine {
         generation: watch.generation,
         repoDid,
         owner,
+        publicAttempt: options.publicPass?.attempt,
       });
     try {
       const currentWatch = await getSpaceWatch(this.db, spaceUri);
@@ -1438,7 +1635,7 @@ export class SpacesSyncEngine {
         await assertLease();
         await this.removeWriter(watch, state, fence, { clearFailure: true });
       } else {
-        await clearRepoFailure(this.db, watch, repoDid);
+        await clearRepoFailure(this.db, watch, repoDid, options.publicPass ? fence() : undefined);
       }
       return await settle("removed");
     } catch (error) {
@@ -1478,10 +1675,15 @@ export class SpacesSyncEngine {
       /** Wait briefly for another worker's sync of this writer to finish
        * rather than answer "busy" at once. */
       waitForLease?: boolean;
+      publicPass?: PublicPass;
     } = {},
   ): Promise<SyncRepoResult> {
     const watch = await getSpaceWatch(this.db, spaceUri);
-    if (!watch || watch.status !== "active")
+    if (
+      !watch ||
+      watch.status !== "active" ||
+      (options.publicPass && watch.generation !== options.publicPass.generation)
+    )
       return { outcome: "skipped", catchUp: false };
     // Once the writer is current or on the retry list the notification is
     // processed, and the checkpoint may move if nothing before it was missed.
@@ -1557,6 +1759,7 @@ export class SpacesSyncEngine {
         generation: watch.generation,
         repoDid,
         owner,
+        publicAttempt: options.publicPass?.attempt,
       });
     let credential: LoadedCredentialTransport | undefined;
     let hostContacted = false;
@@ -1568,8 +1771,8 @@ export class SpacesSyncEngine {
         currentWatch.status !== "active"
       )
         return { outcome: "skipped", catchUp: false };
-      credential = await this.transport(watch);
-      const { transport } = credential;
+      if (!options.publicPass) credential = await this.transport(watch);
+      const transport = options.publicPass?.transport ?? credential!.transport;
       await assertLease();
       hostContacted = true;
       let behind = false;
@@ -1614,7 +1817,7 @@ export class SpacesSyncEngine {
           retryInMs: 30_000,
         });
       } else {
-        await clearRepoFailure(this.db, watch, repoDid);
+        await clearRepoFailure(this.db, watch, repoDid, options.publicPass ? fence() : undefined);
       }
       await this.config.onInvalidate?.(spaceUri);
       return await settle(behind ? "behind" : "synced");
@@ -1636,7 +1839,10 @@ export class SpacesSyncEngine {
           // credential or deny access to it. Believe that only from the
           // authority.
           try {
-            await this.confirmWithAuthority(watch, credential!.transport);
+            await this.confirmWithAuthority(
+              watch,
+              options.publicPass?.transport ?? credential!.transport,
+            );
           } catch (confirmed) {
             spaceError = confirmed;
           }
@@ -1667,6 +1873,7 @@ export class SpacesSyncEngine {
       const failure = await recordRepoFailure(this.db, watch, repoDid, {
         error: message,
         retryInMs: takedown ? REPO_FAILURE_MAX_BACKOFF_MS : undefined,
+        fence: options.publicPass ? fence() : undefined,
       });
       this.logger.warn(
         `[spaces] a writer's sync failed (${failure.failures}x): ${describeFailure(error)}`,

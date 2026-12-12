@@ -72,10 +72,11 @@ try {
     policy: true,
     signature: true,
     privateD1: true,
+    publicWatch: true,
     blob: true,
   });
   console.log(
-    "workerd passed: P-256/KEM, tagged HTTP signatures, published-policy verification, STAR/MAC verification, blob CID verification, isolated D1 initialization",
+    "workerd passed: P-256/KEM, tagged HTTP signatures, published-policy verification, STAR/MAC verification, blob CID verification, isolated D1 initialization and scheduled public snapshots",
   );
 } catch (error) {
   console.error(error);

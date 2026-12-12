@@ -1,4 +1,4 @@
-import { P256Keypair } from "@atproto/crypto";
+import { P256Keypair, formatMultikey } from "@atproto/crypto";
 import {
   COMMIT_MAC_PROFILE,
   createCommitMacHeaders,
@@ -22,7 +22,7 @@ import { createSpacesWorker } from "../../dist/worker.js";
 
 const collection = "garden.example.note";
 const space = "at:space/did:plc:alice/garden.example.circle/self";
-const provider = createSpacesWorker({
+const config = {
   projection: {
     namespace: "garden.example.circle",
     profiles: [],
@@ -48,14 +48,14 @@ const provider = createSpacesWorker({
   spaceTypes: {
     "garden.example.circle": {
       collections: [collection],
-      policy: { $type: "com.atproto.memberspace.policy" },
+      policy: { $type: "com.atproto.memberspace.policy", publicRead: true },
     },
   },
   service: {
     endpoint: "https://spaces.example",
     audience: "did:web:spaces.example#spaces",
   },
-});
+};
 const picture = new TextEncoder().encode("not really a picture");
 /** CIDv1, raw codec, sha-256, base32: what a PDS gives an uploaded blob. */
 async function rawCid(bytes) {
@@ -100,6 +100,46 @@ export default {
       sharedSecret,
       headers: new Headers(commitHeaders),
     });
+    const respond = async (request) => {
+      if (new URL(request.url).pathname.endsWith("getRecord")) {
+        const parsedReq = parseMacRequest(
+          request.headers.get("accept-signature") ?? undefined,
+          RECORD_MAC_PROFILE,
+        );
+        const secret = decapsulate(kem, parsedReq.keyShare);
+        const value = {
+          $type: "com.atproto.space.policy",
+          policy: {
+            $type: "com.atproto.memberspace.policy",
+            publishPolicy: true,
+            publicRead: true,
+          },
+        };
+        const policyRecord = await serializeRecord(
+          "com.atproto.space.policy",
+          "self",
+          value,
+        );
+        const uri = `${space}/did:plc:alice/com.atproto.space.policy/self`;
+        const { headers: recordHeaders } = createRecordMacHeaders(
+          uri,
+          policyRecord.cid,
+          { ...parsedReq, sharedSecret: secret },
+        );
+        return Response.json(
+          { uri, cid: policyRecord.cid.toString(), value },
+          { headers: recordHeaders },
+        );
+      }
+      if (new URL(request.url).pathname.endsWith("getBlob")) {
+        return new Response(
+          new URL(request.url).searchParams.get("repo") === "did:plc:alice"
+            ? picture
+            : new TextEncoder().encode("something else"),
+        );
+      }
+      return Response.json({ signed: true });
+    };
     const transport = new SpaceCredentialTransport(
       "local-credential",
       kem,
@@ -109,43 +149,7 @@ export default {
           Object.fromEntries(request.headers.entries()),
           kem.did(),
         );
-        if (new URL(request.url).pathname.endsWith("getRecord")) {
-          const parsedReq = parseMacRequest(
-            request.headers.get("accept-signature") ?? undefined,
-            RECORD_MAC_PROFILE,
-          );
-          const secret = decapsulate(kem, parsedReq.keyShare);
-          const value = {
-            $type: "com.atproto.space.policy",
-            policy: {
-              $type: "com.atproto.memberspace.policy",
-              publishPolicy: true,
-            },
-          };
-          const policyRecord = await serializeRecord(
-            "com.atproto.space.policy",
-            "self",
-            value,
-          );
-          const uri = `${space}/did:plc:alice/com.atproto.space.policy/self`;
-          const { headers: recordHeaders } = createRecordMacHeaders(
-            uri,
-            policyRecord.cid,
-            { ...parsedReq, sharedSecret: secret },
-          );
-          return Response.json(
-            { uri, cid: policyRecord.cid.toString(), value },
-            { headers: recordHeaders },
-          );
-        }
-        if (new URL(request.url).pathname.endsWith("getBlob")) {
-          return new Response(
-            new URL(request.url).searchParams.get("repo") === "did:plc:alice"
-              ? picture
-              : new TextEncoder().encode("something else"),
-          );
-        }
-        return Response.json({ signed: true });
+        return respond(request);
       },
     );
     const cid = await rawCid(picture);
@@ -175,21 +179,133 @@ export default {
       space,
       { kemDidKey: kem.did() },
     );
-    const listed = await provider
-      .integrated(
-        {
-          ...env,
-          SPACES_CREDENTIAL_ENCRYPTION_KEY:
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    const bindings = {
+      ...env,
+      SPACES_CREDENTIAL_ENCRYPTION_KEY:
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    };
+    const did = commit.repo;
+    const part = (value) =>
+      btoa(JSON.stringify(value))
+        .replace(/=/g, "")
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_");
+    let offline = false;
+    const provider = () =>
+      createSpacesWorker({
+        ...config,
+        protocol: {
+          async fetch(input, init) {
+            if (offline) throw new Error("unexpected network read");
+            const request = new Request(input, init);
+            const url = new URL(request.url);
+            if (url.hostname === "plc.directory")
+              return Response.json({
+                id: did,
+                verificationMethod: [
+                  {
+                    id: `${did}#atproto_kem`,
+                    controller: did,
+                    type: "Multikey",
+                    publicKeyMultibase: formatMultikey(
+                      "ES256",
+                      kem.publicKeyBytes(),
+                    ),
+                  },
+                ],
+                service: [
+                  {
+                    id: "#atproto_pds",
+                    type: "AtprotoPersonalDataServer",
+                    serviceEndpoint: "https://unused.example",
+                  },
+                ],
+              });
+            if (url.pathname.endsWith("authorizeSpaceSync")) {
+              const { delegationToken, credentialKey } = await request.json();
+              if (delegationToken) throw new Error("unexpected delegation");
+              const iat = Math.floor(Date.now() / 1000);
+              const header = part({
+                typ: "atproto-space-credential+jwt",
+                kid: "#atproto",
+              });
+              const claims = part({
+                iss: did,
+                sub: space,
+                iat,
+                exp: iat + 600,
+                jti: crypto.randomUUID(),
+                cnf: { kid: credentialKey },
+              });
+              return Response.json({
+                credential: `${header}.${claims}.signature`,
+                spaceRev: commit.rev,
+              });
+            }
+            if (url.pathname.endsWith("listWriters"))
+              return Response.json({
+                repos: [
+                  {
+                    $type: "com.atproto.space.defs#repoWrite",
+                    repo: did,
+                    repoRev: commit.rev,
+                    spaceRev: commit.rev,
+                    data: { $bytes: btoa(String.fromCharCode(...commit.data)) },
+                  },
+                ],
+              });
+            if (url.pathname.endsWith("getRepo")) {
+              const mac = parseMacRequest(
+                request.headers.get("accept-signature"),
+                COMMIT_MAC_PROFILE,
+              );
+              const secret = decapsulate(kem, mac.keyShare);
+              const chunks = [];
+              for await (const chunk of writeRepoStar(commit, [record]))
+                chunks.push(chunk);
+              return new Response(new Blob(chunks), {
+                headers: {
+                  "content-type": "application/vnd.dasl.star",
+                  ...createCommitMacHeaders(commit, {
+                    ...mac,
+                    sharedSecret: secret,
+                  }).headers,
+                },
+              });
+            }
+            return respond(request);
+          },
         },
-        ctx,
-      )
-      .listSpaces({ userDid: "did:plc:alice" });
+      });
+    const runtime = provider().integrated(bindings, ctx);
+    const listed = await runtime.listSpaces({ userDid: did });
+    await runtime.follow({
+      space,
+      mode: "public",
+      refreshMs: 300_000,
+      maxAgeMs: 600_000,
+    });
+    const tasks = [];
+    await provider().scheduled({}, bindings, {
+      waitUntil(task) {
+        tasks.push(task);
+      },
+    });
+    await Promise.all(tasks);
+    offline = true;
+    const read = { space, uris: [`${space}/${did}/${collection}/one`] };
+    const snapshot = await provider()
+      .integrated(bindings, ctx)
+      .getPublicSnapshot(read);
+    await runtime.unfollow({ space });
+    const stopped = await runtime.getPublicSnapshot(read);
     return Response.json({
       star: verified.records.length === 1,
       policy: policy.publishPolicy === true,
       signature: (await signed.json()).signed,
       privateD1: listed.spaces.length === 0,
+      publicWatch:
+        snapshot?.records[0]?.value.text === "private" && stopped === null,
       blob: blob?.byteLength === picture.byteLength && tampered,
     });
   },
