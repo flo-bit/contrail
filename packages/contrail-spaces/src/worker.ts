@@ -66,7 +66,8 @@ import {
 } from "./sync";
 import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
-import { denyPublic, followPublic, publicEdition, unfollowPublic, type PublicFollow } from "./public-watch";
+import { followPublic, publicEdition, unfollowPublic, type PublicFollow } from "./public-watch";
+import { anonymousFence, denyPublic, directPolicyMatches } from "./anonymous";
 import { isSyncedSpacePolicy } from "./policy";
 
 const SYNC_SPACE_METHOD = "syncSpace";
@@ -1118,7 +1119,8 @@ export function createSpacesWorker<
       return (
         watch.publicRead &&
         watch.publicUntil !== null &&
-        watch.publicUntil > Date.now()
+        watch.publicUntil > Date.now() &&
+        await directPolicyMatches(db, watch.spaceUri, watch.generation)
       );
     }
     return hasAccessLease(db, {
@@ -1186,6 +1188,10 @@ export function createSpacesWorker<
       )
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
       return { parsed, watch };
+    };
+    const recheckAnonymous = async (userDid: string | undefined, watch: SpaceWatch) => {
+      if (!userDid && !(await directPolicyMatches(db, watch.spaceUri, watch.generation)))
+        throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
     };
     const assertCollectionForSpace = (watch: SpaceWatch, collection: string) => {
       if (!options.spaceTypes[watch.spaceType]?.collections.includes(collection)) {
@@ -1345,6 +1351,7 @@ export function createSpacesWorker<
         let authorityPds = "";
         const encryptionKey = stringBinding(env, encryptionBinding);
         const targetGeneration = existingWatch ? existingWatch.generation : 1;
+        const fence = anonymous ? await anonymousFence(db, parsed.uri, targetGeneration) : undefined;
         let notify: NotifyRegistration | undefined;
         if (!anonymous && registrationModeFor(env) === "enabled") {
           const token = await spaceNotifyToken({
@@ -1377,15 +1384,14 @@ export function createSpacesWorker<
             error instanceof SpaceProtocolError &&
             !error.deleted &&
             error.outcome === "refused";
-          if (
-            error instanceof SpaceProtocolError &&
-            error.deleted &&
-            existingWatch &&
-            existingWatch.status !== "hidden"
-          ) {
-            await hideDeletedSpace(db, existingWatch);
-            await purgeSpaceGeneration(db, projection, existingWatch);
-            await invalidate(parsed.uri, env);
+          if (error instanceof SpaceProtocolError && error.deleted) {
+            await denyPublic(db, parsed.uri, targetGeneration, true);
+            const current = await getSpaceWatch(db, parsed.uri);
+            if (current?.generation === targetGeneration && current.status !== "hidden") {
+              await hideDeletedSpace(db, current);
+              await purgeSpaceGeneration(db, projection, current);
+              await invalidate(parsed.uri, env);
+            }
           } else if (refused && anonymous) {
             // No longer open to anyone: stop serving it without a person.
             await denyPublic(db, parsed.uri, targetGeneration);
@@ -1437,16 +1443,16 @@ export function createSpacesWorker<
           // A new or rediscovered Space is decided afresh.
           policy: fresh ? null : existingWatch!.policy,
         };
-        let decision;
+        let decision, cid;
         try {
-          decision = await engine.validateWatch(provisionalWatch, transport);
+          ({decision, cid} = await engine.validatePolicy(provisionalWatch, transport));
         } catch (error) {
           if (
-            anonymous &&
             error instanceof SpaceProtocolError &&
-            error.outcome === "refused"
+            error.outcome === "refused" &&
+            (anonymous || error.code.startsWith("Policy") || error.deleted)
           ) {
-            await denyPublic(db, parsed.uri, targetGeneration);
+            await denyPublic(db, parsed.uri, targetGeneration, error.deleted);
           }
           // An outage reading the policy is reported as one: the authority
           // already issued an anonymous credential, so this tells nothing
@@ -1473,6 +1479,10 @@ export function createSpacesWorker<
             throw notPublic();
           }
         }
+        // Record verified policy loss before any fallible credential or
+        // personal lease write, including a concurrent viewer revocation.
+        if (!decision.publicRead) await denyPublic(db, parsed.uri, targetGeneration);
+        if (fence && (await anonymousFence(db, parsed.uri, targetGeneration)).epoch !== fence.epoch) throw notPublic();
         const watch =
           input.rediscover === true
             ? await rediscoverSpace(db, parsed.uri, decision)
@@ -1480,6 +1490,7 @@ export function createSpacesWorker<
                 spaceUri: parsed.uri,
                 policy: decision.policy,
                 publicRead: decision.publicRead,
+                anonymous: fence,
               });
         if (watch.policy !== decision.policy) {
           throw new SpacesRuntimeError(
@@ -1496,6 +1507,7 @@ export function createSpacesWorker<
           viewerDid: userDid ?? "",
           credential: await transport.serialize(),
           encryptionKey,
+          anonymous: fence,
         });
         const leaseExpiry = Math.min(
           transport.expiresAt,
@@ -1527,6 +1539,7 @@ export function createSpacesWorker<
           existingWatch.spaceRev !== null &&
           transport.spaceRev !== undefined &&
           !revBefore(existingWatch.spaceRev, transport.spaceRev) &&
+          (!anonymous || await directPolicyMatches(db, parsed.uri, watch.generation)) &&
           (await listRepoFailures(db, watch)).length === 0,
         );
         await updateWatch(db, parsed.uri, {
@@ -1534,7 +1547,7 @@ export function createSpacesWorker<
           error: null,
           consecutiveFailures: 0,
           publicRead: decision.publicRead,
-          ...(anonymous ? { publicUntil: leaseExpiry } : {}),
+          ...(fence ? { publicUntil: leaseExpiry, anonymous: { ...fence, cid } } : {}),
           ...(decision.publicRead ? {} : { publicUntil: null }),
           ...(alreadyCaughtUp ? {} : { nextReconcileAt: Date.now() }),
           ...(notify
@@ -1615,7 +1628,7 @@ export function createSpacesWorker<
               // a full pass on top. Anything else the full pass decides.
               if (
                 error instanceof SpaceCredentialMissingError ||
-                (error instanceof SpaceProtocolError &&
+                (error instanceof SpaceProtocolError && error.outcome === "refused" &&
                   error.code === "CredentialRevoked")
               )
                 throw runtimeFailure(error);
@@ -1896,6 +1909,7 @@ export function createSpacesWorker<
         } catch (error) {
           throw runtimeFailure(error);
         }
+        await recheckAnonymous(input.userDid, watch);
         if (!bytes) throw missing();
         return { bytes, mimeType: cited.mimeType, size: bytes.byteLength };
       },
@@ -2120,6 +2134,7 @@ export function createSpacesWorker<
           filters: input.filters ?? {},
           rangeFilters: input.rangeFilters ?? {},
         });
+        await recheckAnonymous(input.userDid, watch);
         return {
           records: result.records.map((row) =>
             parsedRecord(row as unknown as Record<string, unknown>),
@@ -2163,6 +2178,7 @@ export function createSpacesWorker<
           uri: input.uri,
           limit: 1,
         });
+        await recheckAnonymous(input.userDid, watch);
         const record = result.records[0];
         if (!record) throw new SpacesRuntimeError("RecordNotFound", 404);
         return {

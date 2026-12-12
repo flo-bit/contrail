@@ -108,14 +108,17 @@ export class SpaceProtocolError extends Error {
     if (REAUTHORIZE_CODES.has(this.code)) return "reauthorize";
     return "unavailable";
   }
+  get clientError(): boolean {
+    return this.status >= 400 && this.status < 500;
+  }
   get deleted(): boolean {
-    return this.code === "SpaceDeleted";
+    return this.clientError && this.code === "SpaceDeleted";
   }
   get notFound(): boolean {
-    return this.code === "SpaceNotFound" || this.status === 404;
+    return (this.clientError && this.code === "SpaceNotFound") || this.status === 404;
   }
   get repoNotFound(): boolean {
-    return this.code === "RepoNotFound";
+    return this.clientError && this.code === "RepoNotFound";
   }
 }
 
@@ -557,7 +560,7 @@ export async function getVerifiedSpaceRecord(
   try {
     record = await assertResponse(response);
   } catch (error) {
-    if (error instanceof SpaceProtocolError && error.code === "RecordNotFound")
+    if (error instanceof SpaceProtocolError && error.clientError && error.code === "RecordNotFound")
       return null;
     throw error;
   }
@@ -578,6 +581,15 @@ export async function getPublishedSpacePolicy(
   spaceUri: string,
   options: { kemDidKey: string },
 ): Promise<unknown> {
+  return (await getPublishedPolicyRecord(transport, authorityPds, spaceUri, options)).policy;
+}
+
+export async function getPublishedPolicyRecord(
+  transport: SpaceCredentialTransport,
+  authorityPds: string,
+  spaceUri: string,
+  options: { kemDidKey: string },
+) {
   const collection = "com.atproto.space.policy";
   const record = await getVerifiedSpaceRecord(
     transport,
@@ -596,7 +608,7 @@ export async function getPublishedSpacePolicy(
       "Published policy record verification failed",
     );
   }
-  return record.value.policy;
+  return { policy: record.value.policy, cid: record.cid };
 }
 
 /** A blob cited by a record in a writer's Space repo, at most `maxBytes`,

@@ -50,6 +50,7 @@ import {
   type SpaceWatch,
 } from "../src/storage";
 import { spaceProjectionKey } from "../src/uri";
+import { checkpointPolicy, POLICY_COLLECTION } from "../src/anonymous";
 
 const SPACE = "at:space/did:plc:alice/garden.atmo.circle/self" as SpaceRefString;
 const WRITER = "did:plc:bob" as DidString;
@@ -377,6 +378,69 @@ function opsTransport(
 }
 
 describe("Spaces incremental synchronization", () => {
+  it("binds unprojected policy changes and deletions to each verified authority checkpoint", async () => {
+    const { db, engine } = await engineFor();
+    const repo = watch().authorityDid as DidString;
+    let state = { ...localState(), repoDid: repo as string };
+    const policy = await serializeRecord(POLICY_COLLECTION, "self", {
+      $type: POLICY_COLLECTION,
+      policy: MEMBERS_POLICY,
+    });
+    const other = await serializeRecord(EXCLUDED_COLLECTION, "extra", {
+      text: "other",
+    });
+    for (const [rev, records, op, expected] of [
+      [
+        T2,
+        [policy],
+        {
+          collection: POLICY_COLLECTION,
+          rkey: "self",
+          cid: policy.cid.toString(),
+          prev: null,
+        },
+        policy.cid.toString(),
+      ],
+      [
+        T3,
+        [policy, other],
+        {
+          collection: EXCLUDED_COLLECTION,
+          rkey: "extra",
+          cid: other.cid.toString(),
+          prev: null,
+        },
+        policy.cid.toString(),
+      ],
+      [
+        T4,
+        [other],
+        {
+          collection: POLICY_COLLECTION,
+          rkey: "self",
+          cid: null,
+          prev: policy.cid.toString(),
+        },
+        null,
+      ],
+    ] as const) {
+      const commit = RepoCommit.fromRecords([...records]).toCommit({
+        space: SPACE,
+        repo,
+        rev,
+      });
+      const transport = transportFor(() =>
+        Response.json({ ops: [{ ...op, rev }], commit: encodedCommit(commit) }),
+      );
+      await incremental(engine)(watch(), state, transport, async () => {});
+      expect(await checkpointPolicy(db, state)).toBeNull();
+      state = (await getRepoState(db, watch(), repo))!;
+      expect(await checkpointPolicy(db, state)).toEqual({
+        policy_cid: expected,
+      });
+    }
+  });
+
   it("applies multi-page listRepoOps where every page carries commit and MAC", async () => {
     const { db, engine } = await engineFor();
     const first = await serializeRecord(COLLECTION, "one", { text: "first" });

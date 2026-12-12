@@ -11,6 +11,7 @@ import {
   type EncryptedValue,
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
+import { anonymousGuard, denialStatements, policyGrant, type AnonymousFence } from "./anonymous";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
@@ -124,6 +125,13 @@ export async function initSpacesStorage(
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
+    `CREATE TABLE IF NOT EXISTS spaces_anonymous (
+      space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
+      epoch INTEGER NOT NULL DEFAULT 0,
+      direct_cid TEXT, snapshot_cid TEXT,
+      repo_rev TEXT, repo_hash BLOB, policy_cid TEXT,
+      PRIMARY KEY (space_uri, generation)
+    )`,
     // Desired state exists before any authority has answered. Its lease is
     // deliberately usable only through the complete-snapshot reader.
     `CREATE TABLE IF NOT EXISTS spaces_public_watches (
@@ -282,6 +290,7 @@ export async function ensureSpaceWatch(
   input: {
     spaceUri: string;
     reconcileAt?: number;
+    anonymous?: AnonymousFence;
     /** The decision made for this Space. Kept once made: a different one is
      * the caller's to refuse (`PolicyChanged`). */
     policy?: SpacePolicyKind;
@@ -290,7 +299,7 @@ export async function ensureSpaceWatch(
 ): Promise<SpaceWatch> {
   const parsed = parseSpaceUri(input.spaceUri);
   const now = Date.now();
-  await db
+  const ensure = db
     .prepare(
       `INSERT INTO spaces_watches
        (space_uri, authority_did, space_type, generation, status,
@@ -319,8 +328,9 @@ export async function ensureSpaceWatch(
       now,
       now,
       input.publicRead === undefined ? 0 : 1,
-    )
-    .run();
+    );
+  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), ensure]);
+  else await ensure.run();
   const watch = await getSpaceWatch(db, input.spaceUri);
   if (!watch) throw new Error("Could not retain Space watch");
   if (watch.status === "hidden") {
@@ -472,6 +482,7 @@ export async function updateWatch(
     fullReconciledAt?: number | null;
     publicRead?: boolean;
     publicUntil?: number | null;
+    anonymous?: AnonymousFence & { cid: string };
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
@@ -536,14 +547,15 @@ export async function updateWatch(
       `UPDATE spaces_watches SET ${sets.join(", ")} WHERE ${guards.join(" AND ")}`,
     )
     .bind(...bindings);
-  if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
-    // A refusal also fences a concurrent scheduled anonymous renewal.
+  if (input.anonymous) {
     await db.batch([
-      db.prepare(`UPDATE spaces_public_watches SET edition = NULL, attempt = ?
-        WHERE space_uri = ? AND EXISTS (SELECT 1 FROM spaces_watches WHERE ${guards.join(" AND ")})`)
-        .bind(crypto.randomUUID(), spaceUri, ...bindings.slice(sets.length)),
+      ...anonymousGuard(db, spaceUri, input.anonymous),
+      policyGrant(db, spaceUri, input.anonymous.generation, "direct_cid", input.anonymous.cid),
       update,
     ]);
+  } else if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
+    const generation = input.expectedGeneration ?? (await getSpaceWatch(db, spaceUri))?.generation;
+    if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), update]);
   } else await update.run();
 }
 
@@ -587,6 +599,7 @@ export async function saveCredential(
     viewerDid: string;
     credential: StoredSpaceCredential;
     encryptionKey: string;
+    anonymous?: AnonymousFence;
   },
 ): Promise<void> {
   const encrypted = await encryptJson(
@@ -594,7 +607,7 @@ export async function saveCredential(
     input.encryptionKey,
     credentialContext(input.spaceUri, input.generation),
   );
-  await db
+  const save = db
     .prepare(
       `INSERT INTO spaces_credentials
        (space_uri, space_generation, viewer_did, encrypted_value, expires_at, updated_at)
@@ -612,8 +625,9 @@ export async function saveCredential(
       JSON.stringify(encrypted),
       input.credential.expiresAt,
       Date.now(),
-    )
-    .run();
+    );
+  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save]);
+  else await save.run();
 }
 
 export async function loadCredential(
@@ -667,6 +681,7 @@ export async function invalidateRevokedCredential(
   )`;
   const bindings = [input.spaceUri, input.generation, input.encryptedValue];
   await db.batch([
+    ...denialStatements(db, input.spaceUri, input.generation, input.encryptedValue),
     db
       .prepare(
         `UPDATE spaces_watches SET
@@ -1421,7 +1436,7 @@ export function syncLeaseFenceStatements(
         `INSERT INTO spaces_transaction_guard (ok) SELECT CASE WHEN EXISTS (
       SELECT 1 FROM spaces_sync_leases l JOIN spaces_watches w ON w.space_uri = l.space_uri
       WHERE l.space_uri = ? AND l.space_generation = ? AND l.repo_did = ? AND l.owner = ?
-        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status = 'active'
+        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status IN (${input.publicAttempt ? "'active', 'idle'" : "'active'"})
         ${input.publicAttempt ? `AND EXISTS (SELECT 1 FROM spaces_public_watches p
           WHERE p.space_uri = l.space_uri AND p.attempt = ?)` : ""}
     ) THEN 1 ELSE 0 END`,
@@ -1463,6 +1478,8 @@ export async function hideDeletedSpace(
 ): Promise<void> {
   const nextGeneration = watch.generation + 1;
   await db.batch([
+    db.prepare(`DELETE FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`)
+      .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND EXISTS
       (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)`)
       .bind(watch.spaceUri, watch.spaceUri, watch.generation),

@@ -80,7 +80,38 @@ export default {
       $type: collection,
       text: "private",
     });
-    const commit = RepoCommit.fromRecords([record]).toCommit({
+    const value = {
+      $type: "com.atproto.space.policy",
+      policy: {
+        $type: "com.atproto.memberspace.policy",
+        publishPolicy: true,
+        publicRead: true,
+      },
+    };
+    const policyRecord = await serializeRecord(
+      "com.atproto.space.policy",
+      "self",
+      value,
+    );
+    const keys = [
+      "one",
+      ...Array.from(
+        { length: 19 },
+        (_, i) => `row${String(i).padStart(2, "0")}`,
+      ),
+    ];
+    const records = [
+      policyRecord,
+      record,
+      ...(await Promise.all(
+        keys
+          .slice(1)
+          .map((key) =>
+            serializeRecord(collection, key, { $type: collection, text: key }),
+          ),
+      )),
+    ];
+    const commit = RepoCommit.fromRecords(records).toCommit({
       space,
       repo: "did:plc:alice",
       rev: "3h4oqw2vvxpwz",
@@ -93,7 +124,7 @@ export default {
       ...macRequest,
       sharedSecret: hostSecret,
     });
-    const verified = await verifyRepoStarFull(writeRepoStar(commit, [record]), {
+    const verified = await verifyRepoStarFull(writeRepoStar(commit, records), {
       space,
       repo: "did:plc:alice",
       keyShare,
@@ -107,19 +138,6 @@ export default {
           RECORD_MAC_PROFILE,
         );
         const secret = decapsulate(kem, parsedReq.keyShare);
-        const value = {
-          $type: "com.atproto.space.policy",
-          policy: {
-            $type: "com.atproto.memberspace.policy",
-            publishPolicy: true,
-            publicRead: true,
-          },
-        };
-        const policyRecord = await serializeRecord(
-          "com.atproto.space.policy",
-          "self",
-          value,
-        );
         const uri = `${space}/did:plc:alice/com.atproto.space.policy/self`;
         const { headers: recordHeaders } = createRecordMacHeaders(
           uri,
@@ -179,12 +197,25 @@ export default {
       space,
       { kemDidKey: kem.did() },
     );
+    let prepared = 0;
     const bindings = {
       ...env,
+      DB: {
+        prepare(sql) {
+          prepared++;
+          return env.DB.prepare(sql);
+        },
+        batch: (statements) => env.DB.batch(statements),
+      },
       SPACES_CREDENTIAL_ENCRYPTION_KEY:
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     };
     const did = commit.repo;
+    const other = RepoCommit.fromRecords([record]).toCommit({
+      space,
+      repo: "did:plc:bob",
+      rev: commit.rev,
+    });
     const part = (value) =>
       btoa(JSON.stringify(value))
         .replace(/=/g, "")
@@ -199,7 +230,8 @@ export default {
             if (offline) throw new Error("unexpected network read");
             const request = new Request(input, init);
             const url = new URL(request.url);
-            if (url.hostname === "plc.directory")
+            if (url.hostname === "plc.directory") {
+              const did = decodeURIComponent(url.pathname.slice(1));
               return Response.json({
                 id: did,
                 verificationMethod: [
@@ -221,6 +253,7 @@ export default {
                   },
                 ],
               });
+            }
             if (url.pathname.endsWith("authorizeSpaceSync")) {
               const { delegationToken, credentialKey } = await request.json();
               if (delegationToken) throw new Error("unexpected delegation");
@@ -244,15 +277,20 @@ export default {
             }
             if (url.pathname.endsWith("listWriters"))
               return Response.json({
-                repos: [
-                  {
-                    $type: "com.atproto.space.defs#repoWrite",
-                    repo: did,
-                    repoRev: commit.rev,
-                    spaceRev: commit.rev,
-                    data: { $bytes: btoa(String.fromCharCode(...commit.data)) },
-                  },
-                ],
+                repos: url.searchParams.has("cursor")
+                  ? []
+                  : [commit, other].map((writer) => ({
+                      $type: "com.atproto.space.defs#repoWrite",
+                      repo: writer.repo,
+                      repoRev: writer.rev,
+                      spaceRev: writer.rev,
+                      data: {
+                        $bytes: btoa(String.fromCharCode(...writer.data)),
+                      },
+                    })),
+                ...(url.searchParams.has("cursor")
+                  ? {}
+                  : { cursor: commit.rev }),
               });
             if (url.pathname.endsWith("getRepo")) {
               const mac = parseMacRequest(
@@ -261,12 +299,17 @@ export default {
               );
               const secret = decapsulate(kem, mac.keyShare);
               const chunks = [];
-              for await (const chunk of writeRepoStar(commit, [record]))
+              const writer =
+                url.searchParams.get("repo") === other.repo ? other : commit;
+              for await (const chunk of writeRepoStar(
+                writer,
+                writer === other ? [record] : records,
+              ))
                 chunks.push(chunk);
               return new Response(new Blob(chunks), {
                 headers: {
                   "content-type": "application/vnd.dasl.star",
-                  ...createCommitMacHeaders(commit, {
+                  ...createCommitMacHeaders(writer, {
                     ...mac,
                     sharedSecret: secret,
                   }).headers,
@@ -294,18 +337,28 @@ export default {
     await Promise.all(tasks);
     offline = true;
     const read = { space, uris: [`${space}/${did}/${collection}/one`] };
-    const snapshot = await provider()
-      .integrated(bindings, ctx)
-      .getPublicSnapshot(read);
+    const freshRuntime = provider().integrated(bindings, ctx);
+    const snapshot = await freshRuntime.getPublicSnapshot(read);
+    const start = Date.now();
+    prepared = 0;
+    const full = await freshRuntime.getPublicSnapshot({
+      space,
+      uris: keys.map((key) => `${space}/${did}/${collection}/${key}`),
+    });
+    const localRead = { prepared, ms: Date.now() - start };
     await runtime.unfollow({ space });
     const stopped = await runtime.getPublicSnapshot(read);
     return Response.json({
-      star: verified.records.length === 1,
+      localRead,
+      star: verified.records.length === records.length,
       policy: policy.publishPolicy === true,
       signature: (await signed.json()).signed,
       privateD1: listed.spaces.length === 0,
       publicWatch:
-        snapshot?.records[0]?.value.text === "private" && stopped === null,
+        snapshot?.records[0]?.value.text === "private" &&
+        stopped === null &&
+        full?.records.length === 20 &&
+        full.records.every(Boolean),
       blob: blob?.byteLength === picture.byteLength && tampered,
     });
   },
