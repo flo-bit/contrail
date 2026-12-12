@@ -787,6 +787,39 @@ describe("durable public watches", () => {
     }
   });
 
+  it.each(["exact", "filtered"])(
+    "withholds a named %s batch when the lease expires during the final lookup",
+    async (kind) => {
+      const { db, runtime } = await setup();
+      const grant = await runtime.authorizeSpace(member());
+      const expiry = Date.parse(grant.accessExpiresAt);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(expiry - 1);
+      const prepare = db.prepare.bind(db);
+      let lookups = 0;
+      const spy = vi.spyOn(db, "prepare").mockImplementation((sql) => {
+        if (sql.includes("FROM spaces_access_leases") && ++lookups === 2) {
+          // After binding the still-valid timestamp, before the await resumes.
+          queueMicrotask(() => clock.mockReturnValue(expiry));
+        }
+        return prepare(sql);
+      });
+      try {
+        const base = { space: groupSpace, collection, userDid: reader };
+        const result = kind === "exact"
+          ? runtime.getSpaceRecords({ ...base, uris: [uri] })
+          : runtime.listSpaceRecords({
+              ...base,
+              filterIn: { field: "name", values: ["Garden"] },
+            });
+        await expect(result).rejects.toMatchObject({ code: "Forbidden" });
+        expect(lookups).toBe(2);
+      } finally {
+        spy.mockRestore();
+        clock.mockRestore();
+      }
+    },
+  );
+
   it.each(["edition", "expiry", "generation", "revocation"] as const)(
     "withholds both batches on an in-flight %s change",
     async (race) => {
