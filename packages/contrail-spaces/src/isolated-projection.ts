@@ -49,6 +49,8 @@ export interface IsolatedQueryOptions {
   collection: string;
   did?: string;
   uri?: string;
+  uris?: readonly string[];
+  filterIn?: { field: string; values: readonly string[] };
   limit?: number;
   cursor?: string;
   filters?: Record<string, string>;
@@ -243,6 +245,7 @@ export async function initIsolatedProjection(
         indexed_at ${dialect.bigintType} NOT NULL${extraColumns ? `,\n        ${extraColumns}` : ""},
         PRIMARY KEY (scope_key, partition_key, partition_generation, uri)
       )`,
+      `CREATE INDEX IF NOT EXISTS idx_exact_${table} ON ${table}(scope_key, uri)`,
       `CREATE INDEX IF NOT EXISTS idx_${table}_scope_time
         ON ${table}(scope_key, time_us DESC, uri)`,
       `CREATE INDEX IF NOT EXISTS idx_${table}_scope_did
@@ -1042,6 +1045,27 @@ export async function queryIsolatedRecords(
     conditions.push("r.uri = ?");
     bindings.push(options.uri);
   }
+  // SQLite otherwise tends to walk the entire time index for an IN with
+  // ORDER BY ... LIMIT. Seek the scoped keys and sort only the matches.
+  let indexHint = "";
+  const values = options.uris ?? options.filterIn?.values;
+  if (values) {
+    if (!values.length) return { records: [] };
+    const field = options.filterIn?.field;
+    if (
+      field !== undefined &&
+      (!SAFE_KEY.test(field) ||
+        !Object.hasOwn(collection.queryable ?? {}, field))
+    )
+      throw new TypeError("invalid isolated query field");
+    const expression = field ? dialect.jsonExtract("r.record", field) : "r.uri";
+    const index = field
+      ? `idx_${table}_${safeSuffix(field)}`
+      : `idx_exact_${table}`;
+    if (dialect.engine === "sqlite") indexHint = ` INDEXED BY ${index}`;
+    conditions.push(`${expression} IN (${values.map(() => "?").join(",")})`);
+    bindings.push(...values);
+  }
   for (const [field, value] of Object.entries(options.filters ?? {})) {
     conditions.push(`${dialect.jsonExtract("r.record", field)} = ?`);
     bindings.push(value);
@@ -1171,11 +1195,11 @@ export async function queryIsolatedRecords(
 
   const sql = `SELECT r.uri, r.did, r.rkey, r.cid, r.record, r.time_us, r.indexed_at
       ${countSelect}${fieldSelect}${rankSelect}
-    FROM ${table} r
+    FROM ${table} r${indexHint}
     ${visibleJoin("r", "visible")}
     ${searchClause?.join ?? ""}
     WHERE ${conditions.join(" AND ")}
-    ORDER BY ${orderBy}
+    ${options.uris ? "" : `ORDER BY ${orderBy}`}
     LIMIT ?`;
   const response = await db
     .prepare(sql)
@@ -1207,6 +1231,9 @@ export async function queryIsolatedRecords(
     if (Object.keys(values).length) record.counts = values;
     return record;
   });
+
+  // Exact batches return only the requested rows, not their reference graph.
+  if (options.uris) return { records };
 
   let nextCursor: string | undefined;
   if (records.length === limit) {
