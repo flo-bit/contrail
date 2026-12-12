@@ -125,6 +125,11 @@ export async function initSpacesStorage(
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
+    `CREATE TABLE IF NOT EXISTS spaces_writer_clock (
+      space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
+      token TEXT NOT NULL, approved_epoch INTEGER, observed_at ${bigint} NOT NULL,
+      PRIMARY KEY (space_uri, generation)
+    )`,
     `CREATE TABLE IF NOT EXISTS spaces_anonymous (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
       epoch INTEGER NOT NULL DEFAULT 0,
@@ -1478,6 +1483,8 @@ export async function hideDeletedSpace(
 ): Promise<void> {
   const nextGeneration = watch.generation + 1;
   await db.batch([
+    db.prepare(`DELETE FROM spaces_writer_clock WHERE space_uri = ? AND generation = ?`)
+      .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`)
       .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND EXISTS

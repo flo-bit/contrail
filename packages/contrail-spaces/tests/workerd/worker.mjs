@@ -335,10 +335,16 @@ export default {
       },
     });
     await Promise.all(tasks);
+    await runtime.authorizeSpace({ space, wait: true });
     offline = true;
     const read = { space, uris: [`${space}/${did}/${collection}/one`] };
     const freshRuntime = provider().integrated(bindings, ctx);
     const snapshot = await freshRuntime.getPublicSnapshot(read);
+    const member = await freshRuntime.getSpaceRecord({
+      space,
+      collection,
+      uri: `${space}/${other.repo}/${collection}/one`,
+    });
     const start = Date.now();
     prepared = 0;
     const full = await freshRuntime.getPublicSnapshot({
@@ -355,6 +361,7 @@ export default {
       signature: (await signed.json()).signed,
       privateD1: listed.spaces.length === 0,
       publicWatch:
+        member.record.value.text === "private" &&
         snapshot?.records[0]?.value.text === "private" &&
         stopped === null &&
         full?.records.length === 20 &&

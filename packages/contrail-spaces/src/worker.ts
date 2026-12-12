@@ -67,7 +67,7 @@ import {
 import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
 import { followPublic, publicEdition, unfollowPublic, type PublicFollow } from "./public-watch";
-import { anonymousFence, denyPublic, directPolicyMatches } from "./anonymous";
+import { anonymousFence, denyPublic, directEdition } from "./anonymous";
 import { isSyncedSpacePolicy } from "./policy";
 
 const SYNC_SPACE_METHOD = "syncSpace";
@@ -1120,7 +1120,7 @@ export function createSpacesWorker<
         watch.publicRead &&
         watch.publicUntil !== null &&
         watch.publicUntil > Date.now() &&
-        await directPolicyMatches(db, watch.spaceUri, watch.generation)
+        Boolean(await directEdition(db, watch.spaceUri, watch.generation))
       );
     }
     return hasAccessLease(db, {
@@ -1187,10 +1187,12 @@ export function createSpacesWorker<
         !(await readAllowed(watch, userDid, parsed.uri, method))
       )
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
-      return { parsed, watch };
+      const edition = userDid ? undefined : await directEdition(db, watch.spaceUri, watch.generation);
+      if (edition === null) throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+      return { parsed, watch, edition };
     };
-    const recheckAnonymous = async (userDid: string | undefined, watch: SpaceWatch) => {
-      if (!userDid && !(await directPolicyMatches(db, watch.spaceUri, watch.generation)))
+    const recheckAnonymous = async (edition: string | undefined, watch: SpaceWatch) => {
+      if (edition !== undefined && (await directEdition(db, watch.spaceUri, watch.generation)) !== edition)
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
     };
     const assertCollectionForSpace = (watch: SpaceWatch, collection: string) => {
@@ -1539,7 +1541,7 @@ export function createSpacesWorker<
           existingWatch.spaceRev !== null &&
           transport.spaceRev !== undefined &&
           !revBefore(existingWatch.spaceRev, transport.spaceRev) &&
-          (!anonymous || await directPolicyMatches(db, parsed.uri, watch.generation)) &&
+          (!anonymous || await directEdition(db, parsed.uri, watch.generation)) &&
           (await listRepoFailures(db, watch)).length === 0,
         );
         await updateWatch(db, parsed.uri, {
@@ -1561,12 +1563,17 @@ export function createSpacesWorker<
           expectedGeneration: watch.generation,
         });
         if (!alreadyCaughtUp) {
+          // An approval is tied to this exact verified anonymous transport;
+          // do not send credentials or grant authority through a queue.
+          const direct = fence ? { fence, cid, transport } : undefined;
           if (input.wait) {
             try {
-              await engine.reconcileSpace(parsed.uri);
+              await engine.reconcileSpace(parsed.uri, { direct });
             } catch (error) {
               throw runtimeFailure(error);
             }
+          } else if (direct) {
+            ctx.waitUntil(engine.reconcileSpace(parsed.uri, { direct }));
           } else
             await enqueue(
               env,
@@ -1860,7 +1867,7 @@ export function createSpacesWorker<
       async getSpaceBlob(input) {
         await ready();
         const record = spaceRecordRef(input.uri);
-        const { parsed, watch } = await activeWatch(
+        const { parsed, watch, edition } = await activeWatch(
           input.userDid,
           input.space,
           `${namespace}.getSpaceBlob`,
@@ -1909,7 +1916,7 @@ export function createSpacesWorker<
         } catch (error) {
           throw runtimeFailure(error);
         }
-        await recheckAnonymous(input.userDid, watch);
+        await recheckAnonymous(edition, watch);
         if (!bytes) throw missing();
         return { bytes, mimeType: cited.mimeType, size: bytes.byteLength };
       },
@@ -2111,7 +2118,7 @@ export function createSpacesWorker<
           short,
           LIST_SPACE_RECORDS_METHOD,
         );
-        const { parsed, watch } = await activeWatch(
+        const { parsed, watch, edition } = await activeWatch(
           input.userDid,
           input.space,
           method,
@@ -2134,7 +2141,7 @@ export function createSpacesWorker<
           filters: input.filters ?? {},
           rangeFilters: input.rangeFilters ?? {},
         });
-        await recheckAnonymous(input.userDid, watch);
+        await recheckAnonymous(edition, watch);
         return {
           records: result.records.map((row) =>
             parsedRecord(row as unknown as Record<string, unknown>),
@@ -2163,7 +2170,7 @@ export function createSpacesWorker<
           short,
           GET_SPACE_RECORD_METHOD,
         );
-        const { parsed, watch } = await activeWatch(
+        const { parsed, watch, edition } = await activeWatch(
           input.userDid,
           input.space,
           method,
@@ -2178,7 +2185,7 @@ export function createSpacesWorker<
           uri: input.uri,
           limit: 1,
         });
-        await recheckAnonymous(input.userDid, watch);
+        await recheckAnonymous(edition, watch);
         const record = result.records[0];
         if (!record) throw new SpacesRuntimeError("RecordNotFound", 404);
         return {
