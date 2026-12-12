@@ -27,7 +27,7 @@ import {
   rebuildIsolatedCountsStatements,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
-import { anonymousFence, approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, writerClock, type AnonymousFence } from "./anonymous";
+import { anonymousFence, approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, writerClock, type DirectAttempt } from "./anonymous";
 import { claimPublic, connectPublic, duePublic, failPublic, finishPublic, type DuePublicWatch } from "./public-watch";
 import {
   authorizeSpaceSync,
@@ -321,6 +321,13 @@ function watchBackoff(failures: number): number {
     WATCH_FAILURE_MAX_BACKOFF_MS,
     60_000 * 2 ** Math.min(failures - 1, 10),
   );
+}
+
+interface DirectPass {
+  fence: DirectAttempt;
+  transport: SpaceCredentialTransport;
+  cid: string;
+  expiresAt: number;
 }
 
 interface PublicPass {
@@ -1133,7 +1140,7 @@ export class SpacesSyncEngine {
    * refusal of this additional check. */
   private async approveDirectSet(
     watch: SpaceWatch,
-    direct: { fence: AnonymousFence; transport: SpaceCredentialTransport; cid: string },
+    direct: DirectPass,
     token: string,
     authority: SpaceRepoState,
   ) {
@@ -1152,7 +1159,7 @@ export class SpacesSyncEngine {
       await denyPublic(this.db, watch.spaceUri, watch.generation);
       return;
     }
-    await approveDirect(this.db, watch.spaceUri, direct.fence, token, direct.cid);
+    await approveDirect(this.db, watch.spaceUri, direct.fence, token, direct.cid, direct.expiresAt);
   }
 
   async reconcileSpace(
@@ -1162,7 +1169,7 @@ export class SpacesSyncEngine {
       preferredRepo?: string;
       full?: boolean;
       publicPass?: PublicPass;
-      direct?: { fence: AnonymousFence; transport: SpaceCredentialTransport; cid: string };
+      direct?: DirectPass;
       /** Set on the one retry after the authority's host changed. */
       movedRetry?: boolean;
     } = {},
@@ -1272,7 +1279,7 @@ export class SpacesSyncEngine {
             watch.spaceUri,
             repoDid,
             undefined,
-            { deadline, publicPass },
+            { deadline, publicPass, requirePolicy: Boolean(direct || publicPass) },
           );
           if (outcome === "deleted" || outcome === "skipped") {
             pass.halted = pass.stopped = true;
@@ -1330,7 +1337,7 @@ export class SpacesSyncEngine {
         : watch.lastReconciledAt;
       const gcStale = lastComplete !== null && Date.now() - lastComplete >= WRITER_GC_WINDOW_MS;
       const authorityState = local.get(watch.authorityDid);
-      const needsPolicyProof = Boolean((publicPass || watch.publicUntil !== null) &&
+      const needsPolicyProof = Boolean((publicPass || direct) &&
         (!authorityState || !(await checkpointPolicy(this.db, authorityState))?.policy_cid));
       const full =
         Boolean(direct) || needsPolicyProof || options.full === true ||
@@ -1727,6 +1734,7 @@ export class SpacesSyncEngine {
        * rather than answer "busy" at once. */
       waitForLease?: boolean;
       publicPass?: PublicPass;
+      requirePolicy?: boolean;
     } = {},
   ): Promise<SyncRepoResult> {
     const watch = await getSpaceWatch(this.db, spaceUri);
@@ -1830,7 +1838,7 @@ export class SpacesSyncEngine {
           assertLease,
           fence,
           options.deadline,
-          Boolean(options.publicPass),
+          options.requirePolicy,
         );
         const updated = await getRepoState(this.db, watch, repoDid);
         if (
@@ -1943,11 +1951,11 @@ export class SpacesSyncEngine {
     assertLease: () => Promise<void>,
     fence: () => Statement[],
     deadline?: number,
-    publicPass = false,
+    requirePolicy = false,
   ): Promise<void> {
     const state = await getRepoState(this.db, watch, repoDid);
     // Upgrade old checkpoints with no whole-repo policy evidence via STAR.
-    if (!state || ((publicPass || watch.publicUntil !== null) && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
+    if (!state || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
       try {
         await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
       } catch (error) {

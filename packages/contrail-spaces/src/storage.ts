@@ -11,7 +11,7 @@ import {
   type EncryptedValue,
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
-import { anonymousGuard, denialStatements, policyGrant, type AnonymousFence } from "./anonymous";
+import { anonymousGuard, denialStatements, type AnonymousFence } from "./anonymous";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
@@ -42,8 +42,7 @@ export interface SpaceWatch {
   policy: SpacePolicyKind | null;
   /** The verified published policy lets anyone read. */
   publicRead: boolean;
-  /** Until when the Space may be read with no person: the authority issued a
-   * credential without a delegation token and the policy says `publicRead`. */
+  /** Legacy field. Never authorizes a read; directEdition checks the approved grant. */
   publicUntil: number | null;
 }
 
@@ -125,6 +124,13 @@ export async function initSpacesStorage(
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
+    // A pending direct authorization is not a grant. Older databases have
+    // no approved edition here, regardless of any legacy public_until value.
+    `CREATE TABLE IF NOT EXISTS spaces_direct_grants (
+      space_uri TEXT NOT NULL, generation INTEGER NOT NULL, attempt TEXT NOT NULL,
+      edition TEXT, expires_at ${bigint}, writer_token TEXT, epoch INTEGER, policy_cid TEXT,
+      PRIMARY KEY (space_uri, generation)
+    )`,
     `CREATE TABLE IF NOT EXISTS spaces_writer_clock (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
       token TEXT NOT NULL, approved_epoch INTEGER, observed_at ${bigint} NOT NULL,
@@ -487,7 +493,7 @@ export async function updateWatch(
     fullReconciledAt?: number | null;
     publicRead?: boolean;
     publicUntil?: number | null;
-    anonymous?: AnonymousFence & { cid: string };
+    anonymous?: AnonymousFence;
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
@@ -555,7 +561,6 @@ export async function updateWatch(
   if (input.anonymous) {
     await db.batch([
       ...anonymousGuard(db, spaceUri, input.anonymous),
-      policyGrant(db, spaceUri, input.anonymous.generation, "direct_cid", input.anonymous.cid),
       update,
     ]);
   } else if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
@@ -1483,6 +1488,8 @@ export async function hideDeletedSpace(
 ): Promise<void> {
   const nextGeneration = watch.generation + 1;
   await db.batch([
+    db.prepare(`DELETE FROM spaces_direct_grants WHERE space_uri = ? AND generation = ?`)
+      .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_writer_clock WHERE space_uri = ? AND generation = ?`)
       .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`)

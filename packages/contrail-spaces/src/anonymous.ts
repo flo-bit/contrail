@@ -6,6 +6,29 @@ export const POLICY_COLLECTION = "com.atproto.space.policy";
 export interface AnonymousFence {
   generation: number;
   epoch: number;
+  attempt?: string;
+}
+
+export interface DirectAttempt extends AnonymousFence {
+  attempt: string;
+}
+
+/** Reserve before contacting the authority. Only the attempt changes here:
+ * a previous approval keeps its original expiry, even if renewal fails. */
+export async function beginDirect(
+  db: Database,
+  space: string,
+  generation: number,
+): Promise<DirectAttempt> {
+  const attempt = crypto.randomUUID();
+  await db
+    .prepare(
+      `INSERT INTO spaces_direct_grants (space_uri, generation, attempt)
+    VALUES (?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET attempt = excluded.attempt`,
+    )
+    .bind(space, generation, attempt)
+    .run();
+  return { ...(await anonymousFence(db, space, generation)), attempt };
 }
 
 export async function anonymousFence(
@@ -97,9 +120,17 @@ export function anonymousGuard(
         `INSERT INTO spaces_transaction_guard (ok) SELECT CASE WHEN
       COALESCE((SELECT epoch FROM spaces_anonymous WHERE space_uri = ? AND generation = ?), 0) = ?
       AND NOT EXISTS (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND (generation <> ? OR status = 'hidden'))
+      ${fence.attempt ? `AND EXISTS (SELECT 1 FROM spaces_direct_grants WHERE space_uri = ? AND generation = ? AND attempt = ?)` : ""}
       THEN 1 ELSE 0 END`,
       )
-      .bind(space, fence.generation, fence.epoch, space, fence.generation),
+      .bind(
+        space,
+        fence.generation,
+        fence.epoch,
+        space,
+        fence.generation,
+        ...(fence.attempt ? [space, fence.generation, fence.attempt] : []),
+      ),
     db.prepare("DELETE FROM spaces_transaction_guard"),
   ];
 }
@@ -186,27 +217,35 @@ export async function writerClock(
 export async function approveDirect(
   db: Database,
   space: string,
-  fence: AnonymousFence,
+  fence: DirectAttempt,
   token: string,
   cid: string,
+  expiresAt: number,
 ) {
-  // CAS across the final listing comparison and authenticated policy read.
+  // The only operation that publishes an expiry. All evidence, including
+  // the exact issuing attempt, is compared and recorded in one statement.
+  if (expiresAt <= Date.now()) return;
   await db
     .prepare(
-      `UPDATE spaces_writer_clock SET approved_epoch = ?
-    WHERE space_uri = ? AND generation = ? AND token = ? AND EXISTS (
-      SELECT 1 FROM spaces_anonymous WHERE space_uri = ? AND generation = ?
-        AND epoch = ? AND direct_cid = ? AND policy_cid = ?)`,
+      `UPDATE spaces_direct_grants
+    SET edition = attempt, expires_at = ?, writer_token = ?, epoch = ?, policy_cid = ?
+    WHERE space_uri = ? AND generation = ? AND attempt = ? AND EXISTS (
+      SELECT 1 FROM spaces_anonymous a JOIN spaces_writer_clock c
+        ON c.space_uri = a.space_uri AND c.generation = a.generation
+      WHERE a.space_uri = ? AND a.generation = ? AND c.token = ? AND a.epoch = ? AND a.policy_cid = ?)`,
     )
     .bind(
+      expiresAt,
+      token,
       fence.epoch,
+      cid,
+      space,
+      fence.generation,
+      fence.attempt,
       space,
       fence.generation,
       token,
-      space,
-      fence.generation,
       fence.epoch,
-      cid,
       cid,
     )
     .run();
@@ -219,19 +258,21 @@ export async function directEdition(
 ) {
   const row = await db
     .prepare(
-      `SELECT c.token, a.epoch, w.public_until FROM spaces_anonymous a JOIN spaces_watches w
+      `SELECT g.edition, g.expires_at FROM spaces_anonymous a JOIN spaces_watches w
     ON w.space_uri = a.space_uri AND w.generation = a.generation
+    JOIN spaces_direct_grants g ON g.space_uri = a.space_uri AND g.generation = a.generation
+      AND g.epoch = a.epoch AND g.policy_cid = a.policy_cid
     JOIN spaces_writer_clock c ON c.space_uri = a.space_uri AND c.generation = a.generation
-      AND c.approved_epoch = a.epoch
+      AND c.token = g.writer_token
     JOIN spaces_repo_state r ON r.space_uri = a.space_uri AND r.space_generation = a.generation
       AND r.repo_did = w.authority_did
-    WHERE a.space_uri = ? AND a.generation = ? AND a.direct_cid IS NOT NULL
+    WHERE a.space_uri = ? AND a.generation = ? AND g.edition IS NOT NULL
       AND w.public_read = 1 AND w.status IN ('active', 'idle')
-      AND a.repo_rev = r.rev AND a.repo_hash = r.commit_hash AND a.direct_cid = a.policy_cid`,
+      AND a.repo_rev = r.rev AND a.repo_hash = r.commit_hash`,
     )
     .bind(space, generation)
-    .first<{ token: string; epoch: number; public_until: number | null }>();
-  return row && Number(row.public_until) > Date.now()
-    ? `${row.epoch}:${row.token}`
+    .first<{ edition: string; expires_at: number }>();
+  return row && Number(row.expires_at) > Date.now()
+    ? { id: row.edition, expiresAt: Number(row.expires_at) }
     : null;
 }

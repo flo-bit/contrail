@@ -67,7 +67,7 @@ import {
 import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
 import { followPublic, publicEdition, unfollowPublic, type PublicFollow } from "./public-watch";
-import { anonymousFence, denyPublic, directEdition } from "./anonymous";
+import { anonymousFence, beginDirect, denyPublic, directEdition } from "./anonymous";
 import { isSyncedSpacePolicy } from "./policy";
 
 const SYNC_SPACE_METHOD = "syncSpace";
@@ -108,7 +108,9 @@ export interface IntegratedSpacesRuntime {
   /** Start or renew a person's read grant with their own delegation. Without
    * `userDid` and `delegation`, ask for the Space as anyone: only a Space
    * whose verified published policy lets anyone read (and that is not a
-   * managed Space) is granted, for reads without a person. */
+   * managed Space) is granted, for reads without a person. For an anonymous
+   * attempt, accessExpiresAt is its upper bound, not an approval. getAccess
+   * reports the actual served grant and its independently approved expiry. */
   authorizeSpace(input: {
     userDid?: string;
     space: string;
@@ -1100,6 +1102,12 @@ export function createSpacesWorker<
     else ctx.waitUntil(fallback());
   };
 
+  const approvedDirect = (db: Database, watch: SpaceWatch) =>
+    options.spaceTypes[watch.spaceType] && watch.publicRead && watch.policy &&
+    watch.policy !== "com.atproto.managedspace.policy"
+      ? directEdition(db, watch.spaceUri, watch.generation)
+      : null;
+
   const accessAllowed = async (
     env: Env,
     db: Database,
@@ -1116,12 +1124,7 @@ export function createSpacesWorker<
     if (!input.userDid) {
       // A read without a person: the authority issued a credential without a
       // delegation and the verified policy says anyone may read.
-      return (
-        watch.publicRead &&
-        watch.publicUntil !== null &&
-        watch.publicUntil > Date.now() &&
-        Boolean(await directEdition(db, watch.spaceUri, watch.generation))
-      );
+      return Boolean(await approvedDirect(db, watch));
     }
     return hasAccessLease(db, {
       userDid: input.userDid,
@@ -1183,16 +1186,13 @@ export function createSpacesWorker<
           "reauthorize",
         );
       }
-      if (
-        !(await readAllowed(watch, userDid, parsed.uri, method))
-      )
+      const edition = userDid ? undefined : await approvedDirect(db, watch);
+      if (userDid ? !(await readAllowed(watch, userDid, parsed.uri, method)) : !edition)
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
-      const edition = userDid ? undefined : await directEdition(db, watch.spaceUri, watch.generation);
-      if (edition === null) throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
-      return { parsed, watch, edition };
+      return { parsed, watch, edition: edition?.id };
     };
     const recheckAnonymous = async (edition: string | undefined, watch: SpaceWatch) => {
-      if (edition !== undefined && (await directEdition(db, watch.spaceUri, watch.generation)) !== edition)
+      if (edition !== undefined && (await approvedDirect(db, watch))?.id !== edition)
         throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
     };
     const assertCollectionForSpace = (watch: SpaceWatch, collection: string) => {
@@ -1353,7 +1353,7 @@ export function createSpacesWorker<
         let authorityPds = "";
         const encryptionKey = stringBinding(env, encryptionBinding);
         const targetGeneration = existingWatch ? existingWatch.generation : 1;
-        const fence = anonymous ? await anonymousFence(db, parsed.uri, targetGeneration) : undefined;
+        const fence = anonymous ? await beginDirect(db, parsed.uri, targetGeneration) : undefined;
         let notify: NotifyRegistration | undefined;
         if (!anonymous && registrationModeFor(env) === "enabled") {
           const token = await spaceNotifyToken({
@@ -1534,14 +1534,14 @@ export function createSpacesWorker<
             );
           }
         }
+        // A direct renewal always needs its own completed writer-set approval.
         const alreadyCaughtUp = Boolean(
-          existingWatch &&
+          !anonymous && existingWatch &&
           existingWatch.status === "active" &&
           existingWatch.lastReconciledAt !== null &&
           existingWatch.spaceRev !== null &&
           transport.spaceRev !== undefined &&
           !revBefore(existingWatch.spaceRev, transport.spaceRev) &&
-          (!anonymous || await directEdition(db, parsed.uri, watch.generation)) &&
           (await listRepoFailures(db, watch)).length === 0,
         );
         await updateWatch(db, parsed.uri, {
@@ -1549,7 +1549,7 @@ export function createSpacesWorker<
           error: null,
           consecutiveFailures: 0,
           publicRead: decision.publicRead,
-          ...(fence ? { publicUntil: leaseExpiry, anonymous: { ...fence, cid } } : {}),
+          anonymous: fence,
           ...(decision.publicRead ? {} : { publicUntil: null }),
           ...(alreadyCaughtUp ? {} : { nextReconcileAt: Date.now() }),
           ...(notify
@@ -1565,7 +1565,7 @@ export function createSpacesWorker<
         if (!alreadyCaughtUp) {
           // An approval is tied to this exact verified anonymous transport;
           // do not send credentials or grant authority through a queue.
-          const direct = fence ? { fence, cid, transport } : undefined;
+          const direct = fence ? { fence, cid, transport, expiresAt: leaseExpiry } : undefined;
           if (input.wait) {
             try {
               await engine.reconcileSpace(parsed.uri, { direct });
@@ -1710,17 +1710,18 @@ export function createSpacesWorker<
         const watch = await getSpaceWatch(db, parsed.uri);
         if (!watch || (watch.status !== "active" && watch.status !== "idle"))
           return { read: false };
+        if (!input.userDid) {
+          const approved = await approvedDirect(db, watch);
+          return approved
+            ? { read: true, expiresAt: new Date(approved.expiresAt).toISOString() }
+            : { read: false };
+        }
         const read = await readAllowed(
           watch,
           input.userDid,
           parsed.uri,
           `${namespace}.getAccess`,
         );
-        if (!input.userDid) {
-          return read && watch.publicUntil !== null
-            ? { read, expiresAt: new Date(watch.publicUntil).toISOString() }
-            : { read };
-        }
         const lease = await loadAccessLease(db, {
           userDid: input.userDid,
           spaceUri: parsed.uri,
