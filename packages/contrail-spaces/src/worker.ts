@@ -339,10 +339,11 @@ export interface SpacesWorkerOptions<
     ticketTtlMs?: number;
   };
   onInvalidate?: (spaceUri: string, env: Env) => void | Promise<void>;
-  /** How many due Spaces one scheduled run reconciles (default 5, at most
-   * 50), within its 25-second budget. Each Space wants a pass every
-   * `reconcileIntervalMs`, so one run a minute keeps up with about
-   * `limit × interval in minutes` Spaces. */
+  /** Run ordinary and public jobs (default), or only durable public watches
+   * created by follow(). Applies to scheduled events, not requests or queues. */
+  scheduledReconcileMode?: "mixed" | "public-only";
+  /** How many due jobs one scheduled run starts (default 5, at most 50)
+   * within its 25-second budget. */
   scheduledReconcileLimit?: number;
   /** Where the package's own log lines go (default `console`). They name an
    * operation, an error code or class and counts, never a person, a Space or
@@ -833,6 +834,10 @@ export function createSpacesWorker<
       options.credentialRenewalWindowMs < 1)
   ) {
     throw new TypeError("credentialRenewalWindowMs must be a positive integer");
+  }
+  const { scheduledReconcileMode = "mixed" } = options;
+  if (scheduledReconcileMode !== "mixed" && scheduledReconcileMode !== "public-only") {
+    throw new TypeError('scheduledReconcileMode must be "mixed" or "public-only"');
   }
   if (
     options.scheduledReconcileLimit !== undefined &&
@@ -2561,6 +2566,7 @@ export function createSpacesWorker<
         engine.reconcileDue({
           deadline: Date.now() + 25_000,
           limit: options.scheduledReconcileLimit ?? 5,
+          publicOnly: scheduledReconcileMode === "public-only",
         }),
       );
     },

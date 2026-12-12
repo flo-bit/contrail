@@ -31,6 +31,7 @@ import {
   saveRepoStateStatement,
   updateWatch,
 } from "../src/storage";
+import * as storage from "../src/storage";
 import { claimPublic, duePublic } from "../src/public-watch";
 import { spaceProjectionKey } from "../src/uri";
 import { createSpacesWorker } from "../src/worker";
@@ -608,7 +609,7 @@ describe("durable public watches", () => {
     space: groupSpace,
     uris: [uri, `${groupSpace}/${group}/${collection}/missing`],
   };
-  const setup = async (extra = {}) => {
+  const setup = async (extra = {}, others: Record<string, Authority> = {}) => {
     const authority: Authority = {
       anonymous: true,
       policy: { ...GROUP_POLICY, publicRead: true },
@@ -616,7 +617,7 @@ describe("durable public watches", () => {
     };
     const f = await fixture(
       { [type]: eventsAndGroups() },
-      { [groupSpace]: authority },
+      { ...others, [groupSpace]: authority },
       extra,
     );
     const tick = async () => {
@@ -1337,6 +1338,64 @@ describe("durable public watches", () => {
     },
   );
 
+  it("rejects unknown scheduled modes rather than falling back to mixed", async () => {
+    await expect(setup({ scheduledReconcileMode: "public" })).rejects.toThrow(
+      "scheduledReconcileMode",
+    );
+  });
+
+  it("skips the entire ordinary backlog on overlapping public-only ticks, not on queue delivery", async () => {
+    const renewCredential = vi.fn(async () => null);
+    const privateSpaces = [eventSpace, `${eventSpace}2`, `${eventSpace}3`];
+    const { runtime, db, requests, worker, env, tick, snapshot, authority } = await setup(
+      { scheduledReconcileMode: "public-only", scheduledReconcileLimit: 1, renewCredential },
+      Object.fromEntries(privateSpaces.map((space) => [space, { policy: MEMBERSPACE }])),
+    );
+    for (const [i, space] of privateSpaces.entries()) {
+      await runtime.authorizeSpace({
+        ...member(), space, delegation: delegationFor(reader, space),
+      });
+      await updateWatch(db, space, {
+        status: (["active", "paused", "idle"] as const)[i], nextReconcileAt: 1,
+      });
+    }
+    // A public writer arrives after the ordinary sponsor's last pass.
+    const records = authority.records;
+    delete authority.records;
+    await runtime.authorizeSpace(member());
+    authority.records = records;
+    await updateWatch(db, groupSpace, { nextReconcileAt: 1 });
+    const backlog = () => Promise.all(privateSpaces.map((space) => getSpaceWatch(db, space)));
+    const before = await backlog();
+    await runtime.follow(follow);
+    renewCredential.mockClear();
+    requests.length = 0;
+    const list = vi.spyOn(storage, "listDueWatches");
+    const claim = vi.spyOn(storage, "acquireSyncLease");
+    try {
+      await Promise.all([tick(), tick()]);
+      await tick(); // Nothing public due: do not fill spare capacity.
+      expect(await snapshot()).not.toBeNull();
+      expect(list).not.toHaveBeenCalled();
+      expect(claim).toHaveBeenCalled();
+      expect(claim.mock.calls.every(([, job]) => job.spaceUri === groupSpace)).toBe(true);
+      expect(renewCredential).not.toHaveBeenCalled();
+      expect(requests.every(({ url }) => url.origin === GROUP_HOST)).toBe(true);
+      expect(requests.filter(({ url }) => url.pathname.endsWith("authorizeSpaceSync"))).toHaveLength(1);
+      expect(await backlog()).toEqual(before);
+      expect((await getSpaceWatch(db, groupSpace))?.nextReconcileAt).toBe(1);
+    } finally {
+      list.mockRestore();
+      claim.mockRestore();
+    }
+    const ack = vi.fn();
+    await worker.queue!({
+      messages: [{ body: { kind: "reconcile", space: eventSpace }, ack, retry: vi.fn() }],
+    } as never, env, {} as ExecutionContext);
+    expect(ack).toHaveBeenCalledOnce();
+    expect((await getSpaceWatch(db, eventSpace))!.nextReconcileAt).toBeGreaterThan(1);
+  });
+
   it("shares a limit-one run with ordinary work, claims once and recovers from a lost worker", async () => {
     const { runtime, requests, tick, snapshot, db } = await setup({
       scheduledReconcileLimit: 1,
@@ -1372,9 +1431,9 @@ describe("durable public watches", () => {
     }
   });
 
-  it("seeds before first success, survives restarts and renews only through fresh anonymous verification", async () => {
+  it.each(["mixed", "public-only"])("%s: backs off failures, renews anonymously across restarts and respects expiry", async (scheduledReconcileMode) => {
     const { runtime, snapshot, tick, authority, requests, db, due } =
-      await setup();
+      await setup({ scheduledReconcileMode });
     await runtime.follow(follow);
     await runtime.follow(follow);
     expect(await snapshot()).toBeNull();
@@ -1555,8 +1614,9 @@ describe("durable public watches", () => {
     },
   );
 
-  it("shares the cron limit and backs off refusals without blocking other watches", async () => {
+  it.each(["mixed", "public-only"])("%s: limits public jobs and backs off refusals without blocking other watches", async (scheduledReconcileMode) => {
     const { runtime, tick, requests, authority, snapshot, due } = await setup({
+      scheduledReconcileMode,
       scheduledReconcileLimit: 1,
     });
     await runtime.follow({ ...follow, space: eventSpace });
