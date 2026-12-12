@@ -42,6 +42,8 @@ await runtime.authorizeSpace({ userDid: session.did, space, delegation });
 await runtime.getSpaceRecord({ userDid: session.did, space, collection, uri });
 ```
 
+On first use of a D1 or SQLite binding, the runtime reads the schema catalog once. It skips `CREATE` statements whose definitions already match. New or differently defined objects still go through `CREATE ... IF NOT EXISTS`, and collections with relation counts still get their column checks. This trades a catalog scan for fewer round trips on Worker startup. No external migration is required.
+
 Create event Spaces with a published memberspace policy from the start:
 
 ```ts

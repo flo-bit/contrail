@@ -1,4 +1,5 @@
 import type { ContrailConfig, Database, Statement } from "@atmo-dev/contrail";
+import { getDialect } from "@atmo-dev/contrail";
 import {
   deleteIsolatedScope,
   initIsolatedProjection,
@@ -92,11 +93,29 @@ export interface SpaceRepoFailure {
   lastError: string;
 }
 
+/** One snapshot for this initialization only. SQLite stores CREATE statements
+ * without IF NOT EXISTS. Require an exact match otherwise: missing objects,
+ * older definitions and even formatting differences take the usual idempotent
+ * DDL path. Never infer anything about grants or data from this snapshot. */
+async function existingCreates(db: Database) {
+  if (getDialect(db).engine !== "sqlite") return () => false;
+  const { results } = await db
+    .prepare(
+      `SELECT sql FROM sqlite_master
+       WHERE type IN ('table', 'index') AND sql IS NOT NULL
+         AND (tbl_name GLOB 'spaces_*' OR tbl_name GLOB 'isolated_*')`,
+    )
+    .all<{ sql: string }>();
+  const definitions = new Set(results.map(({ sql }) => sql));
+  return (sql: string) => definitions.has(sql.replace(" IF NOT EXISTS", ""));
+}
+
 export async function initSpacesStorage(
   db: Database,
   projection: ContrailConfig,
 ): Promise<void> {
-  await initIsolatedProjection(db, projection);
+  const exists = await existingCreates(db);
+  await initIsolatedProjection(db, projection, exists);
   const bigint = db.dialect?.bigintType ?? "INTEGER";
   const statements = [
     `CREATE TABLE IF NOT EXISTS spaces_transaction_guard (
@@ -248,7 +267,9 @@ export async function initSpacesStorage(
       PRIMARY KEY (space_uri, space_generation, repo_did)
     )`,
   ];
-  for (const sql of statements) await db.prepare(sql).run();
+  for (const sql of statements) {
+    if (!exists(sql)) await db.prepare(sql).run();
+  }
 }
 
 function rowToWatch(row: Record<string, unknown>): SpaceWatch {

@@ -68,7 +68,14 @@ try {
   }
   assert(response, "Wrangler startup timed out");
   assert.equal(response.status, 200, await response.clone().text());
-  const { localRead, batchCost, ...checks } = await response.json();
+  const { localRead, batchCost, startup, ...checks } = await response.json();
+  console.log("local D1: fresh vs reused runtime, access + newest record");
+  console.table(startup);
+  for (const sample of startup) {
+    // Same six read statements plus one catalog read on a new runtime.
+    assert.equal(sample.statements, sample.phase === "cold" ? 7 : 6);
+    assert.equal(sample.writes, 0);
+  }
   console.log(
     "local D1: 50 exact records + 249 matches in two pages + 3 writer labels",
     batchCost,

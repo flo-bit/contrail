@@ -211,6 +211,12 @@ export default {
     let prepared = 0;
     let measurement;
     let replaceEdition = false;
+    function recordCost(result) {
+      measurement.statements++;
+      measurement.rows += result.meta.rows_read;
+      measurement.writes += result.meta.rows_written;
+      return result;
+    }
     function measure(statement) {
       return {
         bind(...values) {
@@ -220,11 +226,11 @@ export default {
         async first() {
           return (await this.all()).results[0] ?? null;
         },
+        async run() {
+          return recordCost(await statement.run());
+        },
         async all() {
-          const result = await statement.all();
-          measurement.statements++;
-          measurement.rows += result.meta.rows_read;
-          measurement.writes += result.meta.rows_written;
+          const result = recordCost(await statement.all());
           if (replaceEdition && result.results[0]?.uri) {
             replaceEdition = false;
             await env.DB.prepare(
@@ -243,7 +249,10 @@ export default {
           const statement = env.DB.prepare(sql);
           return measurement ? measure(statement) : statement;
         },
-        batch: (statements) => env.DB.batch(statements),
+        batch(statements) {
+          if (measurement) throw new Error("unexpected batch during read");
+          return env.DB.batch(statements);
+        },
       },
       SPACES_CREDENTIAL_ENCRYPTION_KEY:
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
@@ -260,10 +269,10 @@ export default {
         .replace(/\+/g, "-")
         .replace(/\//g, "_");
     let offline = false;
-    const provider = () =>
+    const provider = (options = config) =>
       createSpacesWorker({
         scheduledReconcileMode: "public-only",
-        ...config,
+        ...options,
         protocol: {
           async fetch(input, init) {
             if (offline) throw new Error("unexpected network read");
@@ -377,6 +386,48 @@ export default {
     await runtime.authorizeSpace({ space, wait: true });
     offline = true;
     const read = { space, uris: [`${space}/${did}/${collection}/one`] };
+    // A larger projection sharing this DB: nine collections, two field indexes.
+    const extra = Array.from({ length: 8 }, (_, i) => `extra${i}`);
+    const expanded = {
+      ...config,
+      projection: {
+        ...config.projection,
+        collections: {
+          ...config.projection.collections,
+          ...Object.fromEntries(
+            extra.map((short) => [
+              short,
+              { collection: `garden.example.${short}`, validate: true },
+            ]),
+          ),
+        },
+      },
+      lexicons: [
+        ...config.lexicons,
+        ...extra.map((short) => ({
+          ...config.lexicons[0],
+          id: `garden.example.${short}`,
+        })),
+      ],
+    };
+    const open = () => provider(expanded).integrated(bindings, ctx);
+    const newest = { space, collection, limit: 1 };
+    await open().listSpaceRecords(newest);
+    const startup = [];
+    for (let i = 0; i < 5; i++) {
+      let instance;
+      for (const phase of ["cold", "warm"]) {
+        measurement = { statements: 0, rows: 0, writes: 0, maxBinds: 0 };
+        const start = Date.now();
+        instance ??= open();
+        if (!(await instance.getAccess({ space })).read)
+          throw new Error("lost grant");
+        const page = await instance.listSpaceRecords(newest);
+        if (page.records.length !== 1) throw new Error("missing first record");
+        startup.push({ phase, ...measurement, ms: Date.now() - start });
+        measurement = undefined;
+      }
+    }
     const freshRuntime = provider().integrated(bindings, ctx);
     const snapshot = await freshRuntime.getPublicSnapshot(read);
     const member = await freshRuntime.getSpaceRecord({
@@ -451,6 +502,7 @@ export default {
     const stopped = await runtime.getPublicSnapshot(read);
     return Response.json({
       localRead,
+      startup,
       batchCost,
       batches:
         denied &&

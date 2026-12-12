@@ -188,6 +188,7 @@ function countColumnForType(
 export async function initIsolatedProjection(
   db: Database,
   config: ContrailConfig,
+  exists: (sql: string) => boolean = () => false,
 ): Promise<void> {
   const dialect = getDialect(db);
   const statements: string[] = [
@@ -294,6 +295,7 @@ export async function initIsolatedProjection(
 
   statements.push(...relationIndexes);
   for (const sql of statements) {
+    if (exists(sql)) continue;
     try {
       await db.prepare(sql).run();
     } catch (error) {
