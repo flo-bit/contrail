@@ -5,7 +5,7 @@ Experimental PDS-hosted Spaces synchronization, isolated Contrail projections, a
 Compatibility tuple:
 
 - Contrail: `@atmo-dev/contrail` **0.40.1 or later**, a peer dependency. 0.40.0 is the first release with `resolveProfiles(..., { indexedOnly: true })` (0.39.0 does not have it), and 0.40.1 stores a record only under its own URI. The package itself never calls it: your `people.lookup` does, through your own core. On an older core that option is ignored and a profile lookup is written into the public index, which is why the peer range warns at install.
-- Extension: `0.1.x`
+- Extension: experimental, pre-1.0
 - ATProto Spaces: released `@atproto/space` `0.1.0` (public beta), with `@atproto/crypto` `0.5.9`, `@atproto/syntax` `0.8.0`, `@atproto/lex-schema` `0.4.0`, `@atproto/lex-document` `0.2.0`, `@atproto/common-web` `0.5.21`, and `@atproto/lex-data` / `@atproto/lex-json` `0.1.11`. Pinned exactly, no workspace overrides. `@atproto/space` 0.1.0 has the same code as the November 24 alpha. Space URIs use `at:space/{spaceDid}/{spaceType}/{skey}[/{authorDid}/{collection}/{rkey}]`, MACs use RFC 9421 HTTP Message Signatures with HPKE secret export, and notifications use webhook tokens registered through `authorizeSpaceSync`.
 
 ```sh
@@ -144,7 +144,11 @@ await runtime.getSpaceRecord({ space, collection, uri });
 await runtime.getSpaceBlob({ space, uri, cid });
 ```
 
-For a public group's name and picture. It works only when the authority issues a credential without a delegation token (which a PDS or group host does only for a Space that does not gate on the account) **and** the verified published policy says `publicRead: true`. Managed Spaces are never read this way. The grant lasts `accessLeaseMs`, never past the credential, and is not renewed in the background: call `authorizeSpace({ space })` again when `getAccess({ space }).read` is false. When the Space stops being public, the next pass or anonymous authorization ends it. Every refusal on this path is the same `Forbidden`, whether the Space is missing, private, managed or not synced here, and changes nothing: no grant goes and nothing pauses. An outage is `unavailable`, not a refusal. A public grant does not let a person in; each person still needs their own. Anyone a public page serves can make this service start syncing a public Space this way, so rate-limit the route that calls it.
+For a public group's name and picture. It works only when the authority issues a credential without a delegation token (which a PDS or group host does only for a Space that does not gate on the account) **and** the verified published policy says `publicRead: true`. Managed Spaces are never read this way. The grant lasts `accessLeaseMs`, never past the credential, and is not renewed in the background: call `authorizeSpace({ space })` again when `getAccess({ space }).read` is false. When the Space stops being public, the next pass or anonymous authorization ends it. Every refusal on this path is the same `Forbidden`, whether the Space is missing, private, managed or not synced here. Confirmed loss of public access withdraws anonymous reads, not people's grants. An outage is `unavailable`, not a refusal. A public grant does not let a person in; each person still needs their own. Anyone a public page serves can make this service start syncing a public Space this way, so rate-limit the route that calls it.
+
+**Anonymous read readiness (behavior change):** direct list, get and blob reads can include other writers. They require a complete writer listing with matching verified checkpoints and a final authenticated public-policy check. The `com.atproto.space.policy/self` CID must match the one in the authority's verified repo, even if the app does not project the policy collection. Every visible writer advance, recovery or removal invalidates direct reads in the same transaction, including a member syncing their own write. The caller must reauthorize to serve the new edition. Reads check the same approved writer set before and after the query. A previously approved, unchanged edition can remain readable until expiry or a known refusal. This is separate from the authority-only snapshot below.
+
+Use `authorizeSpace({ space, wait: true })` when reauthorizing. Without `wait`, anonymous catch-up uses `ctx.waitUntil` rather than sending credentials or approval rights through a queue. Neither call alone proves readiness: `accessExpiresAt` on the attempt is an upper bound. Only `getAccess` reports the served grant and its approved expiry; handle `Forbidden` on reads. Each direct renewal checks the complete listing and publishes its own expiry only after final verification. A pending or failed attempt cannot extend the previous grant, and superseded attempts cannot publish. Existing direct grants need fresh authorization after upgrade. A confirmed public refusal (including an anonymous deletion probe that returns `SpaceNotFound`) or a verified nonpublic decision fences both direct and scheduled grants in the same generation. It does not imply deletion or revoke a person's lease. A refusal of one person's delegation alone is not a public-policy decision.
 
 **How fast a removed member loses access.** A grant lasts `accessLeaseMs` (default 15 minutes) from the moment the authority accepted the person's delegation, and never past the expiry of the credential that exchange returned. The reference PDS issues credentials for 10 minutes (the protocol allows up to an hour), so against it the effective default is **10 minutes**; set `accessLeaseMs` lower for a tighter bound. Until it lapses the projection is served to them without asking anyone, which is what makes reads fast. So:
 
@@ -163,6 +167,36 @@ For a public group's name and picture. It works only when the authority issues a
 There is no way to put a record into the projection before its writer's host serves it: see [`own-writes.md`](./own-writes.md).
 
 DID documents are kept for five minutes across `integrated()` calls of one `createSpacesWorker` (at most 1024), so creating a runtime per request costs no identity lookups. A kept document can name a host the account has since left. So before an answer from a host deletes, pauses, drops a credential or grant, or hides a writer, the DID document is fetched again; if the account moved, its new host is asked once and its answer counts. A DID that cannot be resolved then counts as an outage, never a refusal.
+
+### Durable public watches (opt in)
+
+For small public Spaces whose authority publishes the records to serve, separate **desired state** from **local reads**. Configure the allowed Space type, policy/authority hook, strict Lexicons, collections and `protocol.hostFor` as usual. Only trusted application code should choose the Space. Do not expose watch controls or arbitrary addresses over HTTP.
+
+```ts
+// A trusted seed job; safe to repeat on the same DB before each cron pass.
+await runtime.follow({ space, mode: 'public', refreshMs: 300_000, maxAgeMs: 600_000 });
+// Forward the existing worker.scheduled(controller, env, ctx) from a minute cron.
+
+// Later, including in another isolate. No outbound requests or sync on read.
+const snapshot = await runtime.getPublicSnapshot({
+  space, uris: [`${space}/${authorityDid}/${collection}/self`],
+});
+if (snapshot) {
+  const { generation, checkedAt, expiresAt, records } = snapshot;
+  // records[0]?.value; validate the application shape before serving.
+}
+
+// When retiring that seed, stop seeding it and call:
+await runtime.unfollow({ space });
+```
+
+- `follow` persists intent before the first connection, not permission. Intervals are positive safe integers in milliseconds with `refreshMs <= maxAgeMs`. Identical calls preserve backoff and work in flight. Changing either interval invalidates the edition and schedules a fresh pass. No timers run in a request: forward `scheduled`. Ordinary reconciliation and public passes share its oldest-due-first limit (default 5, max 50) and 25-second start-work budget, not a hard timeout on in-flight I/O. A Space with both sponsors can use two slots. Failures back off from one minute to an hour. An interrupted attempt can be reclaimed after 90 seconds.
+- Each pass asks for a **new delegation-free credential**, checks the authenticated published policy including `publicRead: true`, then uses existing writer sync and recovery with a full writer listing. No managed Spaces, OAuth sessions, private sponsorship, `renewCredential`, webhook registration or persisted public-watch credential. This is a separate **snapshot-only** lease: it never authorizes `getAccess`, normal queries, blobs or any person. Existing direct authorizations and their schedules remain independent. Stop serving on refusal; on an outage a previously complete, unchanged edition may remain readable only within its original expiry. External revocation is not instantaneous.
+- `getPublicSnapshot` takes 1–20 exact, allowed, authority-authored record URIs in one Space. It returns `null` without a live complete edition, including while pending, after known incomplete refresh, denial, unfollow, generation change, or expiry. Readiness requires the authority writer, its exact verified policy CID, and matching verified revision/hash checkpoints for the full listing, with no pending writer failures. Malformed pagination and interrupted listings invalidate the edition. Public passes leave ordinary sponsor status and cursors alone: an idle watch stays idle and a paused watch needs ordinary resumption. After 72 hours without a complete public edition a complete nonempty listing including the authority can repair missing writers. The clock starts even on an interrupted first pass and survives unfollow/refollow. Listings follow continuation cursors even on empty pages; a cursor cycle is incomplete, not evidence to prune. Reads check generation, edition and authority checkpoint again before returning; retry later on `null`. `records` is ordered like `uris`, each entry shaped like `getSpaceRecord().record` or `null` for no projected row (not proof that an upstream value is absent). No writer list, references, or cross-writer transaction. Large Spaces that cannot finish a full pass within budget may never become ready.
+- ISO `checkedAt` is the start of the successful pass. `expiresAt` is capped by credential expiry, `accessLeaseMs` and `maxAgeMs`. Refresh is due by `refreshMs` or sooner to leave a margin of one third of the lifetime, up to two minutes. Choose cron frequency and capacity accordingly; no freshness guarantee after overload. Enforce any app-owned host/directory validity separately and do not cache beyond the authorization check.
+- `unfollow` stops this watch and revokes its snapshot lease, including pending work. It does **not** delete shared plaintext projection data, revoke other grants, or replace app retention controls. Confirmed Space deletion retires the watch; a hidden generation still requires explicit rediscovery through the existing person-authorized flow. Missing writers, outages or ambiguous refusals are not deletion.
+
+**Upgrade:** initialization adds `spaces_public_watches`, its due index, `spaces_anonymous` (generation-scoped revocations and policy checkpoint evidence) `spaces_writer_clock` (writer-set token and GC timing) and `spaces_direct_grants` (separate pending attempt and approved edition/expiry) with `CREATE IF NOT EXISTS`. No destructive migration or automatic follows. Existing authority checkpoints without policy evidence require verified STAR recovery on their next public sync. Upgrade all readers and cron/queue workers against the same primary database before seeding, so all processes honor denial fences. Existing consumers need no call changes; typed mocks implementing `IntegratedSpacesRuntime` must add the new methods. Adding a projection collection to a previously checkpointed Space is a separate schema/reindex operation: `follow` does not replay unchanged repos. Keep this table and its backups isolated with the rest of the Spaces data.
 
 ### Spaces a person can read
 
@@ -316,7 +350,7 @@ A failed writer backs off from one minute, doubling to an hour, never blocks the
 
 ### Reconciliation, writer lifecycle, and notifications
 
-Each pass calls `com.atproto.space.listWriters` for writers updated since the last processed `spaceRev` (handling both `#repoWrite` and `#repoRemoved`), plus writers on the retry list. A full listing runs when no checkpoint exists, every `fullReconcileIntervalMs` (default one hour), and whenever `lastReconciledAt` is more than 72 hours old (pruning GC'd writers missing from that full listing, while refusing to mass-wipe if the listing unexpectedly reports zero active writers while local writers exist). The checkpoint advances page by page, so an interrupted pass resumes where it stopped and is due again immediately. `authorizeSpace` skips enqueuing a redundant reconcile when the watch is already active at or past the `spaceRev` returned by `authorizeSpaceSync` and has no pending writer failures.
+Each pass calls `com.atproto.space.listWriters` for writers updated since the last processed `spaceRev` (handling both `#repoWrite` and `#repoRemoved`), plus writers on the retry list. A full listing runs when no checkpoint exists, every `fullReconcileIntervalMs` (default one hour), and whenever `lastReconciledAt` is more than 72 hours old (pruning GC'd writers missing from that full listing, while refusing to mass-wipe if the listing unexpectedly reports zero active writers while local writers exist). The checkpoint advances page by page, so an interrupted pass resumes where it stopped and is due again immediately. For a person, `authorizeSpace` skips enqueuing a redundant reconcile when the watch is already active at or past the `spaceRev` returned by `authorizeSpaceSync` and has no pending writer failures. Direct anonymous approvals always check the complete writer set.
 
 Incoming `com.atproto.space.notifySpaceUpdate` deliveries dispatch by exact `update.$type`:
 - `com.atproto.space.defs#repoWrite`: skips already-applied revisions in one local read, advances contiguous `spaceRev`, triggers catch-up on gaps, and re-reads behind hosts after 0.3s and 1s.
@@ -415,7 +449,7 @@ The local workerd smoke exercises real signatures, HPKE KEM, published-policy re
 
 Not shipped yet: RSVP application routes/editor/RSVP wiring, and deployment. Left out on purpose, each with what it would take:
 
-- **Background renewal of a public Space read without a person**: the next `authorizeSpace({ space })` renews it.
+- **Background renewal of ordinary `authorizeSpace({ space })` grants**: the next explicit authorization renews them. The opt-in public watch above is for snapshot reads only.
 - **One record read live, outside the projection** as a product API: `getVerifiedSpaceRecord` exists as a low-level export; there is no per-person wrapper.
 - **A standalone service** that other applications call over HTTP with service auth. Removed: every application embeds the package in its own Worker.
 - **Storing blobs**, thumbnails, or range requests.

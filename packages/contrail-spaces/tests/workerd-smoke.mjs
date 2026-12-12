@@ -58,7 +58,8 @@ try {
       throw new Error(`Wrangler exited with ${child.exitCode}`);
     try {
       response = await fetch(`http://127.0.0.1:${httpPort}/probe`, {
-        signal: AbortSignal.timeout(2_000),
+        // The probe includes two signed STAR imports and a 20-record read.
+        signal: AbortSignal.timeout(30_000),
       });
       break;
     } catch {
@@ -67,15 +68,18 @@ try {
   }
   assert(response, "Wrangler startup timed out");
   assert.equal(response.status, 200, await response.clone().text());
-  assert.deepEqual(await response.json(), {
+  const { localRead, ...checks } = await response.json();
+  console.log("local D1: 20 authority records, two writers", localRead);
+  assert.deepEqual(checks, {
     star: true,
     policy: true,
     signature: true,
     privateD1: true,
+    publicWatch: true,
     blob: true,
   });
   console.log(
-    "workerd passed: P-256/KEM, tagged HTTP signatures, published-policy verification, STAR/MAC verification, blob CID verification, isolated D1 initialization",
+    "workerd passed: P-256/KEM, tagged HTTP signatures, published-policy verification, STAR/MAC verification, blob CID verification, isolated D1 initialization and scheduled public snapshots",
   );
 } catch (error) {
   console.error(error);

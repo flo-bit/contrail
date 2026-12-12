@@ -11,6 +11,7 @@ import {
   type EncryptedValue,
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
+import { anonymousGuard, denialStatements, type AnonymousFence } from "./anonymous";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
@@ -41,8 +42,7 @@ export interface SpaceWatch {
   policy: SpacePolicyKind | null;
   /** The verified published policy lets anyone read. */
   publicRead: boolean;
-  /** Until when the Space may be read with no person: the authority issued a
-   * credential without a delegation token and the policy says `publicRead`. */
+  /** Legacy field. Never authorizes a read; directEdition checks the approved grant. */
   publicUntil: number | null;
 }
 
@@ -124,6 +124,43 @@ export async function initSpacesStorage(
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
+    // A pending direct authorization is not a grant. Older databases have
+    // no approved edition here, regardless of any legacy public_until value.
+    `CREATE TABLE IF NOT EXISTS spaces_direct_grants (
+      space_uri TEXT NOT NULL, generation INTEGER NOT NULL, attempt TEXT NOT NULL,
+      edition TEXT, expires_at ${bigint}, writer_token TEXT, epoch INTEGER, policy_cid TEXT,
+      PRIMARY KEY (space_uri, generation)
+    )`,
+    `CREATE TABLE IF NOT EXISTS spaces_writer_clock (
+      space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
+      token TEXT NOT NULL, approved_epoch INTEGER, observed_at ${bigint} NOT NULL,
+      PRIMARY KEY (space_uri, generation)
+    )`,
+    `CREATE TABLE IF NOT EXISTS spaces_anonymous (
+      space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
+      epoch INTEGER NOT NULL DEFAULT 0,
+      direct_cid TEXT, snapshot_cid TEXT,
+      repo_rev TEXT, repo_hash BLOB, policy_cid TEXT,
+      PRIMARY KEY (space_uri, generation)
+    )`,
+    // Desired state exists before any authority has answered. Its lease is
+    // deliberately usable only through the complete-snapshot reader.
+    `CREATE TABLE IF NOT EXISTS spaces_public_watches (
+      space_uri TEXT PRIMARY KEY,
+      refresh_ms ${bigint} NOT NULL,
+      max_age_ms ${bigint} NOT NULL,
+      due_at ${bigint} NOT NULL,
+      failures INTEGER NOT NULL DEFAULT 0,
+      attempt TEXT NOT NULL,
+      edition TEXT,
+      generation INTEGER,
+      checked_at ${bigint},
+      expires_at ${bigint},
+      authority_rev TEXT,
+      authority_hash BLOB
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_spaces_public_due
+      ON spaces_public_watches(due_at, space_uri)`,
     `CREATE TABLE IF NOT EXISTS spaces_repo_state (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -264,6 +301,7 @@ export async function ensureSpaceWatch(
   input: {
     spaceUri: string;
     reconcileAt?: number;
+    anonymous?: AnonymousFence;
     /** The decision made for this Space. Kept once made: a different one is
      * the caller's to refuse (`PolicyChanged`). */
     policy?: SpacePolicyKind;
@@ -272,7 +310,7 @@ export async function ensureSpaceWatch(
 ): Promise<SpaceWatch> {
   const parsed = parseSpaceUri(input.spaceUri);
   const now = Date.now();
-  await db
+  const ensure = db
     .prepare(
       `INSERT INTO spaces_watches
        (space_uri, authority_did, space_type, generation, status,
@@ -301,8 +339,9 @@ export async function ensureSpaceWatch(
       now,
       now,
       input.publicRead === undefined ? 0 : 1,
-    )
-    .run();
+    );
+  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), ensure]);
+  else await ensure.run();
   const watch = await getSpaceWatch(db, input.spaceUri);
   if (!watch) throw new Error("Could not retain Space watch");
   if (watch.status === "hidden") {
@@ -454,6 +493,7 @@ export async function updateWatch(
     fullReconciledAt?: number | null;
     publicRead?: boolean;
     publicUntil?: number | null;
+    anonymous?: AnonymousFence;
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
@@ -513,12 +553,20 @@ export async function updateWatch(
     guards.push("status = ?");
     bindings.push(input.expectedStatus);
   }
-  await db
+  const update = db
     .prepare(
       `UPDATE spaces_watches SET ${sets.join(", ")} WHERE ${guards.join(" AND ")}`,
     )
-    .bind(...bindings)
-    .run();
+    .bind(...bindings);
+  if (input.anonymous) {
+    await db.batch([
+      ...anonymousGuard(db, spaceUri, input.anonymous),
+      update,
+    ]);
+  } else if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
+    const generation = input.expectedGeneration ?? (await getSpaceWatch(db, spaceUri))?.generation;
+    if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), update]);
+  } else await update.run();
 }
 
 function credentialContext(spaceUri: string, generation: number): string {
@@ -561,6 +609,7 @@ export async function saveCredential(
     viewerDid: string;
     credential: StoredSpaceCredential;
     encryptionKey: string;
+    anonymous?: AnonymousFence;
   },
 ): Promise<void> {
   const encrypted = await encryptJson(
@@ -568,7 +617,7 @@ export async function saveCredential(
     input.encryptionKey,
     credentialContext(input.spaceUri, input.generation),
   );
-  await db
+  const save = db
     .prepare(
       `INSERT INTO spaces_credentials
        (space_uri, space_generation, viewer_did, encrypted_value, expires_at, updated_at)
@@ -586,8 +635,9 @@ export async function saveCredential(
       JSON.stringify(encrypted),
       input.credential.expiresAt,
       Date.now(),
-    )
-    .run();
+    );
+  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save]);
+  else await save.run();
 }
 
 export async function loadCredential(
@@ -641,6 +691,7 @@ export async function invalidateRevokedCredential(
   )`;
   const bindings = [input.spaceUri, input.generation, input.encryptedValue];
   await db.batch([
+    ...denialStatements(db, input.spaceUri, input.generation, input.encryptedValue),
     db
       .prepare(
         `UPDATE spaces_watches SET
@@ -1140,7 +1191,7 @@ export async function recordRepoFailure(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
-  input: { error: string; retryInMs?: number; now?: number },
+  input: { error: string; retryInMs?: number; now?: number; fence?: Statement[] },
 ): Promise<SpaceRepoFailure> {
   const now = input.now ?? Date.now();
   const existing = await db
@@ -1159,7 +1210,7 @@ export async function recordRepoFailure(
         60_000 * 2 ** Math.min(failures - 1, 10),
       ));
   const lastError = input.error.slice(0, 500);
-  await db
+  const upsert = db
     .prepare(
       `INSERT INTO spaces_repo_failures
        (space_uri, space_generation, repo_did, failures, retry_after, last_error, updated_at)
@@ -1176,8 +1227,9 @@ export async function recordRepoFailure(
       retryAfter,
       lastError,
       now,
-    )
-    .run();
+    );
+  if (input.fence) await db.batch([upsert, ...input.fence]);
+  else await upsert.run();
   return { repoDid, failures, retryAfter, lastError };
 }
 
@@ -1198,8 +1250,11 @@ export async function clearRepoFailure(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
+  fence?: Statement[],
 ): Promise<void> {
-  await clearRepoFailureStatement(db, watch, repoDid).run();
+  const clear = clearRepoFailureStatement(db, watch, repoDid);
+  if (fence) await db.batch([clear, ...fence]);
+  else await clear.run();
 }
 
 /** Move the processed-space-revision checkpoint forward, never backward.
@@ -1378,6 +1433,7 @@ export async function renewSyncLease(
 export function syncLeaseFenceStatements(
   db: Database,
   input: {
+    publicAttempt?: string;
     spaceUri: string;
     generation: number;
     repoDid: string;
@@ -1390,7 +1446,9 @@ export function syncLeaseFenceStatements(
         `INSERT INTO spaces_transaction_guard (ok) SELECT CASE WHEN EXISTS (
       SELECT 1 FROM spaces_sync_leases l JOIN spaces_watches w ON w.space_uri = l.space_uri
       WHERE l.space_uri = ? AND l.space_generation = ? AND l.repo_did = ? AND l.owner = ?
-        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status = 'active'
+        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status IN (${input.publicAttempt ? "'active', 'idle'" : "'active'"})
+        ${input.publicAttempt ? `AND EXISTS (SELECT 1 FROM spaces_public_watches p
+          WHERE p.space_uri = l.space_uri AND p.attempt = ?)` : ""}
     ) THEN 1 ELSE 0 END`,
       )
       .bind(
@@ -1399,6 +1457,7 @@ export function syncLeaseFenceStatements(
         input.repoDid,
         input.owner,
         Date.now(),
+        ...(input.publicAttempt ? [input.publicAttempt] : []),
       ),
     db.prepare("DELETE FROM spaces_transaction_guard"),
   ];
@@ -1429,6 +1488,15 @@ export async function hideDeletedSpace(
 ): Promise<void> {
   const nextGeneration = watch.generation + 1;
   await db.batch([
+    db.prepare(`DELETE FROM spaces_direct_grants WHERE space_uri = ? AND generation = ?`)
+      .bind(watch.spaceUri, watch.generation),
+    db.prepare(`DELETE FROM spaces_writer_clock WHERE space_uri = ? AND generation = ?`)
+      .bind(watch.spaceUri, watch.generation),
+    db.prepare(`DELETE FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`)
+      .bind(watch.spaceUri, watch.generation),
+    db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND EXISTS
+      (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)`)
+      .bind(watch.spaceUri, watch.spaceUri, watch.generation),
     db
       .prepare(
         `UPDATE spaces_watches SET status = 'hidden', generation = ?,

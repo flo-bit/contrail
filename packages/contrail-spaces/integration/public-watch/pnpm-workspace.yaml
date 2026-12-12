@@ -1,0 +1,5 @@
+# Keep Docker integration tooling out of the library workspace.
+packages: []
+minimumReleaseAgeStrict: true
+patchedDependencies:
+  '@openmeet/snowglobe@0.9.0': patches/https-port.patch
