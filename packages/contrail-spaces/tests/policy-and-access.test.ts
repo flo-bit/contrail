@@ -92,7 +92,7 @@ const delegationFor = (userDid: string, space: string) =>
   `${part({})}.${part({ iss: userDid, sub: space, exp: Date.now() / 1000 + 60 })}.signature`;
 
 /** A credential as an authority issues one, for the key in the request. */
-async function credential(request: Request, space: string, iss: string) {
+async function credential(request: Request, space: string, iss: string, spaceRev?: string) {
   const body = (await request.json()) as {
     credentialKey: string;
     delegationToken?: string;
@@ -101,6 +101,7 @@ async function credential(request: Request, space: string, iss: string) {
   return {
     body,
     response: Response.json({
+      spaceRev,
       credential: `${part({ typ: "atproto-space-credential+jwt", kid: "#atproto" })}.${part(
         {
           iss,
@@ -125,9 +126,13 @@ interface Authority {
   /** Runs while the authority is deciding, before it answers. */
   deciding?: () => Promise<void>;
   archiving?: () => Promise<void>;
+  policyRead?: () => Promise<void>;
   listing?: (entry: Awaited<ReturnType<typeof authorityRepo>>["entry"], cursor: string | null) => Response;
   repoPolicy?: Record<string, unknown> | null;
   writer?: string;
+  writerRecords?: Record<string, Record<string, unknown>>;
+  writerRev?: string;
+  spaceRev?: string;
   /** The connection to the host fails: for authorizeSpaceSync, or for the
    * published policy read. */
   outage?: "authorize" | "policy";
@@ -138,7 +143,7 @@ interface Authority {
 
 /** The authority's repo in `space` holding `records`: its listWriters
  * entry, and the archive its host serves. */
-async function authorityRepo(space: string, records: Record<string, Record<string, unknown>>, policy: Authority["policy"], writer = space.split("/")[1]) {
+async function authorityRepo(space: string, records: Record<string, Record<string, unknown>>, policy: Authority["policy"], writer = space.split("/")[1], rev = "3kaaaaaaaaaaa") {
   const serialized = await Promise.all(
     Object.entries(records).map(([rkey, value]) =>
       serializeRecord(collection as never, rkey as never, jsonToLex(value as never) as never),
@@ -150,7 +155,7 @@ async function authorityRepo(space: string, records: Record<string, Record<strin
   const commit = RepoCommit.fromRecords(serialized).toCommit({
     space: space as never,
     repo: writer as never,
-    rev: "3kaaaaaaaaaaa" as never,
+    rev: rev as never,
   });
   return {
     entry: {
@@ -227,6 +232,7 @@ async function fixture(
             request,
             body,
             body.split("/")[1],
+            authority?.spaceRev,
           );
           requests.push({ url, delegation: issued.body.delegationToken });
           if (authority?.outage === "authorize") throw new TypeError("fetch failed: reset");
@@ -242,6 +248,7 @@ async function fixture(
         const refusal = authorities[space]?.refuse;
         if (refusal) return refusal();
         if (isPolicyRead(url)) {
+          await authorities[space]?.policyRead?.();
           if (authorities[space]?.outage === "policy")
             throw new DOMException("timed out", "TimeoutError");
           const policy = authorities[space]?.policy;
@@ -253,7 +260,7 @@ async function fixture(
         const records = authority?.records;
         const repo = records && (await authorityRepo(space, records,
           authority.repoPolicy === undefined ? authority.policy : authority.repoPolicy));
-        const other = records && authority.writer && await authorityRepo(space, records, null, authority.writer);
+        const other = records && authority.writer && await authorityRepo(space, authority.writerRecords ?? records, null, authority.writer, authority.writerRev);
         if (url.pathname.endsWith("listWriters")) {
           if (repo && authority.listing) return authority.listing(repo.entry, url.searchParams.get("cursor"));
           return Response.json({ repos: repo ? [repo.entry, ...(other ? [other.entry] : [])] : [] });
@@ -793,6 +800,271 @@ describe("durable public watches", () => {
       ).not.toBeNull();
     },
   );
+
+  it.each([400, 503])(
+    "a deletion probe distinguishes anonymous refusal from outage (%i)",
+    async (status) => {
+      const { runtime, authority, tick, snapshot, db } = await setup();
+      await runtime.authorizeSpace(member());
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      await runtime.follow(follow);
+      await tick();
+      expect(await snapshot()).not.toBeNull();
+      authority.refuse = () =>
+        Response.json({ error: "SpaceNotFound" }, { status });
+      expect(await runtime.confirmSpaceDeleted({ space: groupSpace })).toEqual({
+        deleted: false,
+      });
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(
+        status === 503,
+      );
+      expect(Boolean(await snapshot())).toBe(status === 503);
+      expect((await runtime.getAccess(member())).read).toBe(true);
+      expect((await getSpaceWatch(db, groupSpace))?.status).toBe("active");
+    },
+  );
+
+  it.each(["unfollow", "reconfigure"])(
+    "a late refusal outlives the scheduled attempt (%s)",
+    async (action) => {
+      const { runtime, authority, tick, snapshot, db } = await setup();
+      await runtime.authorizeSpace(member());
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      await runtime.follow(follow);
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
+      authority.deciding = async () => {
+        if (action === "unfollow")
+          await runtime.unfollow({ space: groupSpace });
+        else await runtime.follow({ ...follow, refreshMs: 120_000 });
+        authority.anonymous = false;
+      };
+      await tick();
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+      expect(await snapshot()).toBeNull();
+      expect((await runtime.getAccess(member())).read).toBe(true);
+      const desired = await db
+        .prepare("SELECT failures FROM spaces_public_watches")
+        .first();
+      expect(desired).toEqual(action === "unfollow" ? null : { failures: 0 });
+    },
+  );
+
+  it.each(["advancing", "repeated"])(
+    "does not complete or prune at an empty page with a %s cursor",
+    async (mode) => {
+      const { runtime, authority, tick, snapshot, due, db } = await setup();
+      authority.writer = reader;
+      await runtime.follow(follow);
+      await tick();
+      expect(await snapshot()).not.toBeNull();
+      await db.prepare("UPDATE spaces_public_watches SET checked_at = 1").run();
+      const extra = await authorityRepo(
+        groupSpace,
+        authority.records!,
+        null,
+        reader,
+      );
+      const visited: Array<string | null> = [];
+      authority.listing = (entry, cursor) => {
+        visited.push(cursor);
+        if (!cursor) return Response.json({ repos: [entry], cursor: "next" });
+        if (cursor === "last") return Response.json({ repos: [extra.entry] });
+        return Response.json({
+          repos: [],
+          cursor: mode === "advancing" ? "last" : "next",
+        });
+      };
+      await due();
+      await tick();
+      expect(visited).toEqual(
+        mode === "advancing" ? [null, "next", "last"] : [null, "next"],
+      );
+      expect(Boolean(await snapshot())).toBe(mode === "advancing");
+      expect(
+        (await db.prepare("SELECT 1 FROM spaces_repo_state").all()).results,
+      ).toHaveLength(2);
+    },
+  );
+
+  it.each([false, true])(
+    "repairs orphan writers after an interrupted first pass, refollow=%s",
+    async (refollow) => {
+      const { runtime, authority, tick, snapshot, due, db } = await setup();
+      authority.writer = reader;
+      const extra = await authorityRepo(
+        groupSpace,
+        authority.records!,
+        null,
+        reader,
+      );
+      authority.listing = (entry, cursor) => {
+        if (cursor) throw new TypeError("interrupted");
+        return Response.json({ repos: [entry, extra.entry], cursor: "next" });
+      };
+      await runtime.follow(follow);
+      await tick();
+      expect(await snapshot()).toBeNull();
+      const states = async () =>
+        (await db.prepare("SELECT repo_did FROM spaces_repo_state").all())
+          .results;
+      expect(await states()).toHaveLength(2);
+      expect(
+        (await getSpaceWatch(db, groupSpace))?.lastReconciledAt,
+      ).toBeNull();
+      delete authority.listing;
+      delete authority.writer;
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 73 * 3_600_000);
+      try {
+        if (refollow) {
+          await runtime.unfollow({ space: groupSpace });
+          await runtime.follow(follow);
+        }
+        await due();
+        await tick();
+        expect(await snapshot()).not.toBeNull();
+        expect(await states()).toEqual([{ repo_did: group }]);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each(["public", "private"])(
+    "unchecked member advances invalidate direct reads even with a live lease (%s)",
+    async (mode) => {
+      const { runtime, authority, requests } = await setup();
+      authority.writer = reader;
+      authority.records = {};
+      authority.writerRecords = { one: { $type: collection, name: "Before" } };
+      await runtime.authorizeSpace(member());
+      await runtime.authorizeSpace({ space: groupSpace, wait: true });
+      const record = {
+        space: groupSpace,
+        collection,
+        uri: `${groupSpace}/${reader}/${collection}/one`,
+      };
+      expect((await runtime.getSpaceRecord(record)).record.value).toMatchObject(
+        { name: "Before" },
+      );
+      if (mode === "private") {
+        authority.anonymous = false;
+        authority.policy = GROUP_POLICY;
+      }
+      authority.writerRecords = { one: { $type: collection, name: "After" } };
+      authority.writerRev = "3kbbbbbbbbbbb";
+      requests.length = 0;
+      await runtime.syncSpace({
+        space: groupSpace,
+        userDid: reader,
+        repo: reader,
+        wait: true,
+      });
+      expect(
+        requests.some(
+          (r) => isPolicyRead(r.url) || r.url.pathname.endsWith("listWriters"),
+        ),
+      ).toBe(false);
+      expect(
+        (await runtime.getSpaceRecord({ ...record, userDid: reader })).record
+          .value,
+      ).toMatchObject({ name: "After" });
+      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+      await expect(runtime.getSpaceRecord(record)).rejects.toMatchObject({
+        code: "Forbidden",
+      });
+      await expect(
+        runtime.listSpaceRecords({ space: groupSpace, collection }),
+      ).rejects.toMatchObject({ code: "Forbidden" });
+      if (mode === "public") {
+        await runtime.authorizeSpace({ space: groupSpace, wait: true });
+        expect(
+          (await runtime.getSpaceRecord(record)).record.value,
+        ).toMatchObject({ name: "After" });
+      } else {
+        await expect(
+          runtime.authorizeSpace({ space: groupSpace, wait: true }),
+        ).rejects.toMatchObject({ code: "Forbidden" });
+        expect((await runtime.getAccess(member())).read).toBe(true);
+      }
+    },
+  );
+
+  it("does not bless a commit when the public policy changes during writer sync", async () => {
+    const { runtime, authority } = await setup();
+    authority.writer = reader;
+    authority.writerRecords = { one: { $type: collection, name: "Private" } };
+    let archives = 0;
+    authority.archiving = async () => {
+      if (++archives === 2) authority.policy = GROUP_POLICY;
+    };
+    await runtime.authorizeSpace({ space: groupSpace, wait: true });
+    expect(archives).toBe(2);
+    expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+  });
+
+  it("cannot approve a writer update racing the final direct policy check", async () => {
+    const { runtime, authority } = await setup();
+    authority.writer = reader;
+    await runtime.authorizeSpace(member());
+    let checks = 0;
+    authority.policyRead = async () => {
+      if (++checks !== 3) return;
+      authority.writerRecords = { one: { $type: collection, name: "Racing" } };
+      authority.writerRev = "3kbbbbbbbbbbb";
+      await runtime.syncSpace({
+        space: groupSpace,
+        userDid: reader,
+        repo: reader,
+        wait: true,
+      });
+    };
+    await runtime.authorizeSpace({ space: groupSpace, wait: true });
+    expect(checks).toBe(3);
+    expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
+    expect((await runtime.getAccess(member())).read).toBe(true);
+  });
+
+  it("upgrades an unchanged ordinary projection with an unprojected policy-only authority and a member", async () => {
+    const { runtime, authority, requests, restart, env, db } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    authority.records = {};
+    authority.writer = reader;
+    authority.writerRecords = { one: { $type: collection, name: "Member" } };
+    await runtime.authorizeSpace(member());
+    // Keep real projected rows, active partitions, encrypted credential,
+    // ordinary checkpoints and an unexpired lease; remove new evidence tables.
+    await db.batch([
+      db
+        .prepare("UPDATE spaces_watches SET public_until = ?")
+        .bind(Date.now() + 300_000),
+      db.prepare("DROP TABLE spaces_anonymous"),
+      db.prepare("DROP TABLE spaces_writer_clock"),
+      db.prepare("DROP TABLE spaces_public_watches"),
+    ]);
+    const upgraded = restart().integrated(env, {} as ExecutionContext);
+    expect((await upgraded.getAccess({ space: groupSpace })).read).toBe(false);
+    expect((await upgraded.getAccess(member())).read).toBe(true);
+    expect(await getSpaceWatch(db, groupSpace)).toMatchObject({
+      spaceRev: authority.spaceRev,
+    });
+    requests.length = 0;
+    await upgraded.authorizeSpace({ space: groupSpace, wait: true });
+    expect(
+      requests
+        .filter((r) => r.url.pathname.endsWith("getRepo"))
+        .map((r) => r.url.searchParams.get("repo")),
+    ).toEqual([group]);
+    const uri = `${groupSpace}/${reader}/${collection}/one`;
+    expect(
+      (await upgraded.getSpaceRecord({ space: groupSpace, collection, uri }))
+        .record.value,
+    ).toMatchObject({ name: "Member" });
+    expect(
+      (await upgraded.listSpaceRecords({ space: groupSpace, collection }))
+        .records,
+    ).toMatchObject([{ uri, value: { name: "Member" } }]);
+  });
 
   it.each(["malformed", "repeated", "interrupted", "complete"])(
     "handles writer pagination and invalidates incomplete editions (%s)",

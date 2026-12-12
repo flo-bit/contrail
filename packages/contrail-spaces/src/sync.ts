@@ -27,7 +27,7 @@ import {
   rebuildIsolatedCountsStatements,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
-import { anonymousFence, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION } from "./anonymous";
+import { anonymousFence, approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, writerClock, type AnonymousFence } from "./anonymous";
 import { claimPublic, connectPublic, duePublic, failPublic, finishPublic, type DuePublicWatch } from "./public-watch";
 import {
   authorizeSpaceSync,
@@ -740,6 +740,9 @@ export class SpacesSyncEngine {
         await this.deleteSpace(watch);
         return true;
       }
+      if (error instanceof SpaceProtocolError && error.outcome === "refused") {
+        await denyPublic(this.db, spaceUri, watch.generation);
+      }
       return false;
     }
   }
@@ -1124,6 +1127,34 @@ export class SpacesSyncEngine {
     return completed;
   }
 
+  /** The direct grant covers all writers, unlike an authority-only snapshot.
+   * Bind only a complete, unchanged set, after checking public policy again
+   * with the original anonymous transport. Never pause a person's grant on a
+   * refusal of this additional check. */
+  private async approveDirectSet(
+    watch: SpaceWatch,
+    direct: { fence: AnonymousFence; transport: SpaceCredentialTransport; cid: string },
+    token: string,
+    authority: SpaceRepoState,
+  ) {
+    let verified;
+    try {
+      verified = await this.validatePolicy(watch, direct.transport);
+    } catch (error) {
+      if (error instanceof SpaceProtocolError && error.deleted) throw error;
+      if (error instanceof SpaceProtocolError && error.outcome === "refused")
+        await denyPublic(this.db, watch.spaceUri, watch.generation);
+      else this.logger.warn(`[spaces] anonymous policy recheck failed: ${describeFailure(error)}`);
+      return;
+    }
+    if (!verified.decision.publicRead || verified.cid !== direct.cid ||
+        (await checkpointPolicy(this.db, authority))?.policy_cid !== direct.cid) {
+      await denyPublic(this.db, watch.spaceUri, watch.generation);
+      return;
+    }
+    await approveDirect(this.db, watch.spaceUri, direct.fence, token, direct.cid);
+  }
+
   async reconcileSpace(
     spaceUri: string,
     options: {
@@ -1131,13 +1162,15 @@ export class SpacesSyncEngine {
       preferredRepo?: string;
       full?: boolean;
       publicPass?: PublicPass;
+      direct?: { fence: AnonymousFence; transport: SpaceCredentialTransport; cid: string };
       /** Set on the one retry after the authority's host changed. */
       movedRetry?: boolean;
     } = {},
   ): Promise<void> {
     const found = await getSpaceWatch(this.db, spaceUri);
     if (!found || found.status === "hidden") return;
-    const { publicPass } = options;
+    const { publicPass, direct } = options;
+    if (direct && direct.fence.generation !== found.generation) return;
     if (
       publicPass &&
       (found.generation !== publicPass.generation ||
@@ -1289,13 +1322,18 @@ export class SpacesSyncEngine {
       // pass starts from the beginning to repair anything the incremental
       // cursor could not see, and is forced if the last reconcile is older
       // than the 72-hour writer-set GC window.
-      const lastComplete = publicPass?.previousCheck ?? watch.lastReconciledAt;
+      // A partial first pass can already commit writers. Keep its GC anchor
+      // outside desired state so unfollow/refollow cannot reset the window.
+      const baseline = publicPass ? await writerClock(this.db, spaceUri, watch.generation) : null;
+      const lastComplete = publicPass
+        ? publicPass.previousCheck ?? (baseline ? Number(baseline.observed_at) : null)
+        : watch.lastReconciledAt;
       const gcStale = lastComplete !== null && Date.now() - lastComplete >= WRITER_GC_WINDOW_MS;
       const authorityState = local.get(watch.authorityDid);
       const needsPolicyProof = Boolean((publicPass || watch.publicUntil !== null) &&
         (!authorityState || !(await checkpointPolicy(this.db, authorityState))?.policy_cid));
       const full =
-        needsPolicyProof || options.full === true ||
+        Boolean(direct) || needsPolicyProof || options.full === true ||
         gcStale ||
         !watch.spaceRev ||
         !watch.lastFullReconcileAt ||
@@ -1354,7 +1392,7 @@ export class SpacesSyncEngine {
             removed.push(entry.repo);
             continue;
           }
-          if (publicPass)
+          if (publicPass || direct)
             targets.set(entry.repo, { rev: entry.repoRev, hash: entry.data });
           seenActiveWriters.add(entry.repo);
           const state = local.get(entry.repo);
@@ -1379,7 +1417,9 @@ export class SpacesSyncEngine {
           listedRev = pageRev;
         if (!publicPass && pageRev && !pass.unfinished)
           await advanceSpaceRev(this.db, watch, { spaceRev: pageRev });
-        const next = page.repos.length ? page.cursor : undefined;
+        // Empty is terminal only without a continuation. A cyclic cursor is
+        // incomplete and must never reach the missing-writer repair below.
+        const next = page.cursor;
         if (!next) {
           listed = true;
           break;
@@ -1403,7 +1443,10 @@ export class SpacesSyncEngine {
             `[spaces] skipping 72h GC prune: full writer listing returned no active writers while ${local.size} local writers exist`,
           );
         } else {
-          for (const repoDid of local.keys()) {
+          // A failed writer may never have reached its first checkpoint.
+          // Do not keep retrying it forever after the removal aged out.
+          const candidates = publicPass ? new Set([...local.keys(), ...failures.keys()]) : local.keys();
+          for (const repoDid of candidates) {
             if (pass.stopped) break;
             if (!seenActiveWriters.has(repoDid)) await remove(repoDid);
           }
@@ -1421,37 +1464,24 @@ export class SpacesSyncEngine {
       const now = Date.now();
       const latestWatch = await getSpaceWatch(this.db, watch.spaceUri);
       const remainingFailures = await listRepoFailures(this.db, watch);
-      if (publicPass) {
-        // A lease alone is not readiness. Require an exhaustive list and
-        // verified checkpoints matching every advertised rev AND hash.
-        if (
-          !listed ||
-          !listedRev ||
-          pass.unfinished ||
-          remainingFailures.length ||
-          !targets.has(watch.authorityDid)
-        )
-          return;
-        if (transport.spaceRev && revBefore(listedRev, transport.spaceRev))
-          return;
+      // An anonymous grant requires the full set of verified targets. Read
+      // the token before comparing; a concurrent commit invalidates approval.
+      const issuedRev = direct?.transport.spaceRev ?? transport.spaceRev;
+      if ((publicPass || direct) && listed && listedRev && !pass.unfinished &&
+          !remainingFailures.length && targets.has(watch.authorityDid) &&
+          (!issuedRev || !revBefore(listedRev, issuedRev))) {
+        const clock = direct ? await writerClock(this.db, spaceUri, watch.generation) : null;
         const states = await listRepoStates(this.db, watch);
-        if (
-          states.length !== targets.size ||
-          states.some((state) => {
-            const target = targets.get(state.repoDid);
-            return (
-              !target ||
-              target.rev !== state.rev ||
-              !bytesEqual(target.hash, state.commitHash)
-            );
-          })
-        )
-          return;
-        publicPass.authority = states.find(
-          (state) => state.repoDid === watch.authorityDid,
-        );
-        return;
+        if (states.length === targets.size && states.every(state => {
+          const target = targets.get(state.repoDid);
+          return target && target.rev === state.rev && bytesEqual(target.hash, state.commitHash);
+        })) {
+          const authority = states.find(state => state.repoDid === watch.authorityDid)!;
+          if (publicPass) publicPass.authority = authority;
+          if (direct && clock) await this.approveDirectSet(watch, direct, clock.token, authority);
+        }
       }
+      if (publicPass) return;
       const earliestRetryAt = remainingFailures.reduce(
         (min, item) => Math.min(min, item.retryAfter),
         Number.POSITIVE_INFINITY,
@@ -2158,6 +2188,8 @@ export class SpacesSyncEngine {
       commitHash: commit.data,
     });
     const trailingStatements = [checkpoint];
+    if (events.length || local.rev !== commit.rev || !bytesEqual(local.commitHash, commit.data))
+      trailingStatements.push(writerChanged(this.db, watch.spaceUri, watch.generation));
     if (local.repoDid === watch.authorityDid)
       trailingStatements.push(policyCheckpoint(this.db, watch.spaceUri, watch.generation, commit.rev, commit.data, policyCid));
     trailingStatements.push(...fence());
@@ -2375,6 +2407,7 @@ export class SpacesSyncEngine {
         this.scope(watch),
       ),
       checkpoint,
+      writerChanged(this.db, watch.spaceUri, watch.generation),
       ...(repoDid === watch.authorityDid ? [policyCheckpoint(this.db, watch.spaceUri, watch.generation,
         recovered.commit.rev, recovered.commit.data,
         recovered.records.find(r => r.collection === POLICY_COLLECTION && r.rkey === "self")?.cid.toString() ?? null)] : []),
@@ -2411,6 +2444,7 @@ export class SpacesSyncEngine {
         this.scope(watch),
       ),
       deleteRepoStateStatement(this.db, watch, state.repoDid),
+      writerChanged(this.db, watch.spaceUri, watch.generation),
       ...(options.clearFailure
         ? [clearRepoFailureStatement(this.db, watch, state.repoDid)]
         : []),

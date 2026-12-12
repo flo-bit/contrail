@@ -179,6 +179,8 @@ export async function finishPublic(
     ...attemptGuard(db, job),
     ...anonymousGuard(db, job.space_uri, fence),
     policyGrant(db, job.space_uri, fence.generation, "snapshot_cid", policyCid),
+    db.prepare(`UPDATE spaces_writer_clock SET observed_at = ? WHERE space_uri = ? AND generation = ?`)
+      .bind(checkedAt, job.space_uri, fence.generation),
     publish,
   ]);
   return true;
@@ -198,11 +200,9 @@ export async function failPublic(
     )
     .bind(Date.now() + delay, crypto.randomUUID(), job.space_uri, job.attempt);
   if (typeof reason === "string") return retry.run();
-  await db.batch([
-    ...attemptGuard(db, job),
-    retry,
-    ...denialStatements(db, job.space_uri, reason.refused),
-  ]);
+  // Only retry scheduling belongs to this attempt. Even if unfollow or a
+  // configuration change won, the authority refused this generation.
+  await db.batch([retry, ...denialStatements(db, job.space_uri, reason.refused)]);
 }
 
 /** A successful full pass pins the exact authority checkpoint. Any replacement,
