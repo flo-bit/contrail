@@ -192,7 +192,7 @@ async function fixture(
   const projection = resolveConfig({
     namespace: "community.lexicon.calendar.private",
     profiles: [],
-    collections: { event: { collection, validate: true } },
+    collections: { event: { collection, validate: true, queryable: { name: {} } } },
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
@@ -667,6 +667,165 @@ describe("durable public watches", () => {
       ).toHaveLength(1);
       if (mode === "ordinary")
         expect((await runtime.getAccess(member())).read).toBe(true);
+    },
+  );
+
+  it("matches only visible rows in the selected Space, generation, collection and writer", async () => {
+    const { db, runtime, authority, projection } = await setup();
+    authority.writer = reader;
+    await runtime.authorizeSpace(member());
+    const base = { space: groupSpace, collection, userDid: reader };
+    const other = `${groupSpace}/${reader}/${collection}/one`;
+    const { uri: foreign } = await seed(
+      db,
+      projection,
+      `${groupSpace}2`,
+      group,
+    );
+    const uris = [other, foreign, uri, other, `${uri}missing`];
+    const filterIn = {
+      field: "name",
+      values: ["Public group", "Garden", "Garden"],
+    };
+    const rows = await runtime.getSpaceRecords({ ...base, uris });
+    expect(rows.records.map((r) => r?.uri ?? null)).toEqual([
+      other,
+      null,
+      uri,
+      other,
+      null,
+    ]);
+    expect(rows.records[2]).toEqual(
+      (await runtime.getSpaceRecord({ ...base, uri })).record,
+    );
+    const search = { ...base, filterIn };
+    expect((await runtime.listSpaceRecords(search)).records).toHaveLength(2);
+    expect(
+      (await runtime.listSpaceRecords({ ...search, did: group })).records,
+    ).toEqual([rows.records[2]]);
+    expect(
+      (await runtime.getSpaceRecords({ ...base, uris: [] })).records,
+    ).toEqual([]);
+    expect(
+      (
+        await runtime.listSpaceRecords({
+          ...base,
+          filterIn: { field: "name", values: [] },
+        })
+      ).records,
+    ).toEqual([]);
+    const denied = { ...base, space: `${groupSpace}2` };
+    await expect(
+      runtime.getSpaceRecords({ ...denied, uris: [] }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    await expect(
+      runtime.listSpaceRecords({ ...denied, filterIn }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    await db
+      .prepare(
+        "DELETE FROM isolated_projection_partitions WHERE partition_key = ?",
+      )
+      .bind(reader)
+      .run();
+    expect(
+      (await runtime.getSpaceRecords({ ...base, uris: [other] })).records,
+    ).toEqual([null]);
+    expect((await runtime.listSpaceRecords(search)).records).toEqual([
+      rows.records[2],
+    ]);
+    await db.prepare("UPDATE spaces_watches SET generation = 2").run();
+    await expect(
+      runtime.getSpaceRecords({ ...base, uris }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect(
+      (await runtime.getSpaceRecords({ ...base, userDid: group, uris: [uri] }))
+        .records,
+    ).toEqual([null]);
+    expect(
+      (await runtime.listSpaceRecords({ ...search, userDid: group })).records,
+    ).toEqual([]);
+  });
+
+  it("rejects oversized batches, malformed values, invalid writers and unindexed fields", async () => {
+    const { runtime } = await setup();
+    await runtime.authorizeSpace(member());
+    const base = { space: groupSpace, collection, userDid: reader };
+    for (const values of [
+      Array(81).fill(uri),
+      [null],
+      Array(2),
+      ["x".repeat(8193)],
+    ]) {
+      await expect(
+        runtime.getSpaceRecords({ ...base, uris: values }),
+      ).rejects.toMatchObject({ code: "InvalidRequest" });
+      await expect(
+        runtime.listSpaceRecords({
+          ...base,
+          filterIn: { field: "name", values },
+        }),
+      ).rejects.toMatchObject({ code: "InvalidRequest" });
+    }
+    for (const field of ["", "constructor", "picture", "name') OR 1=1 --"]) {
+      await expect(
+        runtime.listSpaceRecords({
+          ...base,
+          filterIn: { field, values: [uri] },
+        }),
+      ).rejects.toMatchObject({ code: "InvalidRequest" });
+    }
+    const filterIn = { field: "name", values: ["Garden"] };
+    for (const extra of [
+      { did: "" },
+      { limit: 201 },
+      { search: "text" },
+      { filters: { name: "Garden" } },
+    ]) {
+      await expect(
+        runtime.listSpaceRecords({ ...base, filterIn, ...extra }),
+      ).rejects.toMatchObject({ code: "InvalidRequest" });
+    }
+  });
+
+  it.each(["edition", "expiry", "generation", "revocation"] as const)(
+    "withholds both batches on an in-flight %s change",
+    async (race) => {
+      for (const exact of [true, false]) {
+        const { db, runtime } = await setup();
+        const personal = race === "revocation" || race === "generation";
+        await runtime.authorizeSpace(
+          personal ? member() : { space: groupSpace, wait: true },
+        );
+        const base = {
+          space: groupSpace,
+          collection,
+          userDid: personal ? reader : undefined,
+        };
+        const changes = {
+          edition: "UPDATE spaces_direct_grants SET edition = 'replacement'",
+          expiry: "UPDATE spaces_direct_grants SET expires_at = 0",
+          generation: "UPDATE spaces_watches SET generation = 2",
+          revocation: "DELETE FROM spaces_access_leases",
+        };
+        // node:sqlite executes run synchronously, between approval and row selection.
+        const prepare = db.prepare.bind(db);
+        let changed = false;
+        vi.spyOn(db, "prepare").mockImplementation((sql) => {
+          if (sql.includes("FROM isolated_records_event r")) {
+            changed = true;
+            void prepare(changes[race]).run();
+          }
+          return prepare(sql);
+        });
+        const result = exact
+          ? runtime.getSpaceRecords({ ...base, uris: [uri] })
+          : runtime.listSpaceRecords({
+              ...base,
+              filterIn: { field: "name", values: ["Garden"] },
+            });
+        await expect(result).rejects.toMatchObject({ code: "Forbidden" });
+        expect(changed).toBe(true);
+      }
     },
   );
 

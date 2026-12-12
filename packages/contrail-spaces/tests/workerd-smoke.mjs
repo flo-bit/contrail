@@ -68,9 +68,17 @@ try {
   }
   assert(response, "Wrangler startup timed out");
   assert.equal(response.status, 200, await response.clone().text());
-  const { localRead, ...checks } = await response.json();
+  const { localRead, batchCost, ...checks } = await response.json();
+  console.log(
+    "local D1: 50 exact records + 249 matches in two pages + 3 writer labels",
+    batchCost,
+  );
+  assert.equal(batchCost.statements, 16); // watch, approval, data, same approval per call
+  assert.equal(batchCost.writes, 0);
+  assert.ok(batchCost.maxBinds <= 100);
   console.log("local D1: 20 authority records, two writers", localRead);
   assert.deepEqual(checks, {
+    batches: true,
     star: true,
     policy: true,
     signature: true,

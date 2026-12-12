@@ -229,6 +229,16 @@ describe("Spaces Worker private query boundary", () => {
         collection: otherCollection,
       }),
     ).rejects.toThrow(/not allowed for Space type/);
+    const denied = { userDid: issuer, space, collection: otherCollection };
+    await expect(
+      runtime.getSpaceRecords({ ...denied, uris: [] }),
+    ).rejects.toThrow(/not allowed for Space type/);
+    await expect(
+      runtime.listSpaceRecords({
+        ...denied,
+        filterIn: { field: "text", values: [] },
+      }),
+    ).rejects.toThrow(/not allowed for Space type/);
     await expect(
       runtime.getSpaceRecord({
         userDid: issuer,
