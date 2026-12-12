@@ -1,0 +1,27 @@
+diff --git a/lib/commands/up.mjs b/lib/commands/up.mjs
+--- a/lib/commands/up.mjs
++++ b/lib/commands/up.mjs
+@@ -346,3 +346,3 @@
+   const leaf = readFileSync(join(p.https, 'leaf.crt'), 'utf8');
+-  const res = await tryName(() => nameReaches(domain, { leaf, ca: readFileSync(p.ca, 'utf8') }));
++  const res = await tryName(() => nameReaches(domain, { leaf, ca: readFileSync(p.ca, 'utf8'), port: Number(setting('SG_HTTPS_PORT', { root, env }) || 443) }));
+   const finding = nameFinding({ bind, routed, res });
+diff --git a/lib/env.mjs b/lib/env.mjs
+--- a/lib/env.mjs
++++ b/lib/env.mjs
+@@ -286,1 +286,1 @@
+-const PUBLISHED = [['', 443], ['SG_PROXY_PORT', 1080], ['SG_MAILDEV_WEB_PORT', 1081], ['SG_MAILDEV_SMTP_PORT', 1026], ['SG_PLC_PORT', 2582], ['SG_JETSTREAM_PORT', 6008], ['SG_JETSTREAM_METRICS_PORT', 6009], ['SG_TAP_PORT', 2480]];
++const PUBLISHED = [['SG_HTTPS_PORT', 443], ['SG_PROXY_PORT', 1080], ['SG_MAILDEV_WEB_PORT', 1081], ['SG_MAILDEV_SMTP_PORT', 1026], ['SG_PLC_PORT', 2582], ['SG_JETSTREAM_PORT', 6008], ['SG_JETSTREAM_METRICS_PORT', 6009], ['SG_TAP_PORT', 2480]];
+@@ -539,3 +539,5 @@
+     options.lookup = (_host, opts, cb) =>
+       opts?.all ? cb(null, [{ address: bind, family: 4 }]) : cb(null, bind, 4);
++    const published = Number(setting('SG_HTTPS_PORT', { root, env }) || 443);
++    if (published !== 443 && !new URL(url).port) options.port = published;
+     // A connection of its own, never the global agent's: under NODE_USE_ENV_PROXY that one sends
+diff --git a/lib/render.mjs b/lib/render.mjs
+--- a/lib/render.mjs
++++ b/lib/render.mjs
+@@ -521,2 +521,2 @@
+-    ports: ['${SG_BIND:-127.0.0.1}:443:443'],
++    ports: ['${SG_BIND:-127.0.0.1}:${SG_HTTPS_PORT:-443}:443'],
+     extra_hosts: [
