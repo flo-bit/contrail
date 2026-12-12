@@ -234,12 +234,21 @@ export interface IntegratedSpacesRuntime {
     search?: string;
     did?: string;
     filters?: Record<string, string>;
+    /** Match any of up to 80 strings on one queryable field. May include did and pagination. */
+    filterIn?: { field: string; values: readonly string[] };
     rangeFilters?: Record<string, { min?: string; max?: string }>;
   }): Promise<{
     records: T[];
     cursor?: string;
     references: Record<string, Record<string, unknown>>;
   }>;
+  /** Up to 80 exact addresses in input order; null for each missing row. */
+  getSpaceRecords<T = Record<string, unknown>>(input: {
+    userDid?: string;
+    space: string;
+    collection: string;
+    uris: readonly string[];
+  }): Promise<{ records: (T | null)[] }>;
   getSpaceRecord<T = Record<string, unknown>>(input: {
     /** Absent for a read of a public Space without a person. */
     userDid?: string;
@@ -713,6 +722,16 @@ function validDid(value: unknown): value is string {
   return (
     typeof value === "string" && /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/.test(value)
   );
+}
+
+// Leave room under D1's 100 binds for scope, writer and keyset pagination.
+function batchValues(values: readonly string[]): string[] {
+  if (!Array.isArray(values) || values.length > 80)
+    throw invalidRequest("expected up to 80 strings");
+  const copy = [...values];
+  if (copy.some((value) => typeof value !== "string" || value.length > 8192))
+    throw invalidRequest("invalid batch value");
+  return copy;
 }
 
 function decodeBytes(value: unknown): Uint8Array | undefined {
@@ -1214,6 +1233,52 @@ export function createSpacesWorker<
           parsedRecord(row as Record<string, unknown>),
         ]),
       );
+
+    const recordRead = async (
+      {
+        userDid,
+        space,
+        collection,
+      }: { userDid?: string; space: string; collection: string },
+      operation: string,
+    ) => {
+      await ready();
+      const entry = Object.entries(projection.collections).find(
+        ([, candidate]) => candidate.collection === collection,
+      );
+      if (!entry) throw invalidRequest("unknown collection");
+      const [short, config] = entry;
+      const method = collectionMethod(namespace, short, operation);
+      const { parsed, watch, edition } = await activeWatch(
+        userDid,
+        space,
+        method,
+      );
+      assertCollectionForSpace(watch, collection);
+      return {
+        config,
+        query: {
+          scope: {
+            kind: "isolated" as const,
+            key: spaceProjectionKey(parsed.uri, watch.generation),
+          },
+          collection: short,
+        },
+        async finish(batch: boolean) {
+          if (batch && userDid) {
+            const current = await activeWatch(userDid, space, method);
+            if (current.watch.generation !== watch.generation)
+              throw new SpacesRuntimeError(
+                "Forbidden",
+                403,
+                "Space access denied",
+              );
+          } else {
+            await recheckAnonymous(edition, watch);
+          }
+        },
+      };
+    };
 
     const methods: IntegratedSpacesRuntime = {
       async follow(input) {
@@ -2102,52 +2167,46 @@ export function createSpacesWorker<
         };
       },
 
-      async listSpaceRecords<T = Record<string, unknown>>(input: {
-        userDid: string;
-        space: string;
-        collection: string;
-        limit?: number;
-        cursor?: string;
-        search?: string;
-        did?: string;
-        filters?: Record<string, string>;
-        rangeFilters?: Record<string, { min?: string; max?: string }>;
-      }) {
-        await ready();
-        const entry = Object.entries(projection.collections).find(
-          ([, candidate]) => candidate.collection === input.collection,
-        );
-        if (!entry) throw invalidRequest("unknown collection");
-        const [short] = entry;
-        const method = collectionMethod(
-          namespace,
-          short,
+      async listSpaceRecords<T = Record<string, unknown>>(
+        input: Parameters<IntegratedSpacesRuntime["listSpaceRecords"]>[0],
+      ) {
+        const { query, config, finish } = await recordRead(
+          input,
           LIST_SPACE_RECORDS_METHOD,
         );
-        const { parsed, watch, edition } = await activeWatch(
-          input.userDid,
-          input.space,
-          method,
-        );
-        assertCollectionForSpace(watch, input.collection);
+        const { filterIn, did } = input;
+        let match;
+        if (filterIn !== undefined) {
+          if (
+            !filterIn ||
+            typeof filterIn.field !== "string" ||
+            !Object.hasOwn(config.queryable ?? {}, filterIn.field) ||
+            (did !== undefined && !validDid(did)) ||
+            input.search ||
+            Object.keys(input.filters ?? {}).length ||
+            Object.keys(input.rangeFilters ?? {}).length
+          )
+            throw invalidRequest("invalid indexed batch filter");
+          match = {
+            field: filterIn.field,
+            values: batchValues(filterIn.values),
+          };
+        }
         const limit = input.limit ?? 50;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
           throw invalidRequest("invalid limit");
         }
         const result = await queryIsolatedRecords(db, projection, {
-          scope: {
-            kind: "isolated",
-            key: spaceProjectionKey(parsed.uri, watch.generation),
-          },
-          collection: short,
-          ...(input.did ? { did: input.did } : {}),
+          ...query,
+          filterIn: match,
+          ...(did ? { did } : {}),
           limit,
           cursor: input.cursor,
           search: input.search,
           filters: input.filters ?? {},
           rangeFilters: input.rangeFilters ?? {},
         });
-        await recheckAnonymous(edition, watch);
+        await finish(!!match);
         return {
           records: result.records.map((row) =>
             parsedRecord(row as unknown as Record<string, unknown>),
@@ -2159,39 +2218,42 @@ export function createSpacesWorker<
         };
       },
 
-      async getSpaceRecord<T = Record<string, unknown>>(input: {
-        userDid: string;
-        space: string;
-        collection: string;
-        uri: string;
-      }) {
-        await ready();
-        const entry = Object.entries(projection.collections).find(
-          ([, candidate]) => candidate.collection === input.collection,
-        );
-        if (!entry) throw invalidRequest("unknown collection");
-        const [short] = entry;
-        const method = collectionMethod(
-          namespace,
-          short,
+      async getSpaceRecords<T = Record<string, unknown>>(
+        input: Parameters<IntegratedSpacesRuntime["getSpaceRecords"]>[0],
+      ) {
+        const { query, finish } = await recordRead(
+          input,
           GET_SPACE_RECORD_METHOD,
         );
-        const { parsed, watch, edition } = await activeWatch(
-          input.userDid,
-          input.space,
-          method,
-        );
-        assertCollectionForSpace(watch, input.collection);
+        const uris = batchValues(input.uris);
         const result = await queryIsolatedRecords(db, projection, {
-          scope: {
-            kind: "isolated",
-            key: spaceProjectionKey(parsed.uri, watch.generation),
-          },
-          collection: short,
+          ...query,
+          uris,
+          limit: uris.length,
+        });
+        await finish(true);
+        const found = new Map(
+          result.records.map((row) => [
+            row.uri,
+            parsedRecord(row as unknown as Record<string, unknown>) as T,
+          ]),
+        );
+        return { records: uris.map((uri) => found.get(uri) ?? null) };
+      },
+
+      async getSpaceRecord<T = Record<string, unknown>>(
+        input: Parameters<IntegratedSpacesRuntime["getSpaceRecord"]>[0],
+      ) {
+        const { query, finish } = await recordRead(
+          input,
+          GET_SPACE_RECORD_METHOD,
+        );
+        const result = await queryIsolatedRecords(db, projection, {
+          ...query,
           uri: input.uri,
           limit: 1,
         });
-        await recheckAnonymous(edition, watch);
+        await finish(false);
         const record = result.records[0];
         if (!record) throw new SpacesRuntimeError("RecordNotFound", 404);
         return {

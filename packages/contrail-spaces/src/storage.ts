@@ -818,7 +818,8 @@ export async function loadAccessLease(
       input.now ?? Date.now(),
     )
     .first<{ evidence: string; expires_at: number; created_at: number }>();
-  return row
+  // The lease may have expired while the database was answering.
+  return row && Number(row.expires_at) > (input.now ?? Date.now())
     ? {
         evidence: row.evidence,
         expiresAt: Number(row.expires_at),

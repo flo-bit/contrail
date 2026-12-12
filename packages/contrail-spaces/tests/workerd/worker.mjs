@@ -26,7 +26,9 @@ const config = {
   projection: {
     namespace: "garden.example.circle",
     profiles: [],
-    collections: { note: { collection, validate: true } },
+    collections: {
+      note: { collection, validate: true, queryable: { subject: {}, uri: {} } },
+    },
   },
   lexicons: [
     {
@@ -39,7 +41,11 @@ const config = {
           record: {
             type: "object",
             required: ["text"],
-            properties: { text: { type: "string" } },
+            properties: {
+              text: { type: "string" },
+              subject: { type: "string" },
+              uri: { type: "string" },
+            },
           },
         },
       },
@@ -76,9 +82,11 @@ export default {
     const kem = await P256Keypair.create({ exportable: true });
     const { keyShare, sharedSecret } = await encapsulate(kem.did());
     const hostSecret = decapsulate(kem, keyShare);
+    const address = (key) => `${space}/did:plc:alice/${collection}/${key}`;
     const record = await serializeRecord(collection, "one", {
       $type: collection,
       text: "private",
+      uri: address("row000"),
     });
     const value = {
       $type: "com.atproto.space.policy",
@@ -96,19 +104,22 @@ export default {
     const keys = [
       "one",
       ...Array.from(
-        { length: 19 },
-        (_, i) => `row${String(i).padStart(2, "0")}`,
+        { length: 249 },
+        (_, i) => `row${String(i).padStart(3, "0")}`,
       ),
     ];
     const records = [
       policyRecord,
       record,
       ...(await Promise.all(
-        keys
-          .slice(1)
-          .map((key) =>
-            serializeRecord(collection, key, { $type: collection, text: key }),
-          ),
+        keys.slice(1).map((key, index) =>
+          serializeRecord(collection, key, {
+            $type: collection,
+            text: key,
+            subject: address(keys[1 + (index % 50)]),
+            ...(index < 2 ? { uri: address(keys[index + 2]) } : {}),
+          }),
+        ),
       )),
     ];
     const commit = RepoCommit.fromRecords(records).toCommit({
@@ -198,12 +209,39 @@ export default {
       { kemDidKey: kem.did() },
     );
     let prepared = 0;
+    let measurement;
+    let replaceEdition = false;
+    function measure(statement) {
+      return {
+        bind(...values) {
+          measurement.maxBinds = Math.max(measurement.maxBinds, values.length);
+          return measure(statement.bind(...values));
+        },
+        async first() {
+          return (await this.all()).results[0] ?? null;
+        },
+        async all() {
+          const result = await statement.all();
+          measurement.statements++;
+          measurement.rows += result.meta.rows_read;
+          measurement.writes += result.meta.rows_written;
+          if (replaceEdition && result.results[0]?.uri) {
+            replaceEdition = false;
+            await env.DB.prepare(
+              "UPDATE spaces_direct_grants SET edition = 'changed'",
+            ).run();
+          }
+          return result;
+        },
+      };
+    }
     const bindings = {
       ...env,
       DB: {
         prepare(sql) {
           prepared++;
-          return env.DB.prepare(sql);
+          const statement = env.DB.prepare(sql);
+          return measurement ? measure(statement) : statement;
         },
         batch: (statements) => env.DB.batch(statements),
       },
@@ -350,13 +388,85 @@ export default {
     prepared = 0;
     const full = await freshRuntime.getPublicSnapshot({
       space,
-      uris: keys.map((key) => `${space}/${did}/${collection}/${key}`),
+      uris: keys
+        .slice(0, 20)
+        .map((key) => `${space}/${did}/${collection}/${key}`),
     });
     const localRead = { prepared, ms: Date.now() - start };
+    measurement = { statements: 0, rows: 0, writes: 0, maxBinds: 0 };
+    const base = { space, collection };
+    const parents = keys.slice(1, 51).map(address);
+    const { records: exact } = await freshRuntime.getSpaceRecords({
+      ...base,
+      uris: parents,
+    });
+    const matches = [];
+    let cursor;
+    do {
+      const page = await freshRuntime.listSpaceRecords({
+        ...base,
+        cursor,
+        limit: 200,
+        filterIn: { field: "subject", values: parents },
+      });
+      matches.push(...page.records);
+      cursor = page.cursor;
+    } while (cursor && matches.length <= keys.length);
+    // Both writers label row000. Only the authority's label should match.
+    const labels = await freshRuntime.listSpaceRecords({
+      ...base,
+      did,
+      filterIn: { field: "uri", values: parents },
+    });
+    const batchCost = { ...measurement };
+    const mixed = await freshRuntime.getSpaceRecords({
+      ...base,
+      uris: [member.record.uri, ...parents, ...parents.slice(0, 29)],
+    });
+    const maxPage = await freshRuntime.listSpaceRecords({
+      ...base,
+      did,
+      limit: 200,
+      filterIn: { field: "subject", values: keys.slice(0, 80).map(address) },
+    });
+    const denied = await freshRuntime
+      .getSpaceRecords({
+        ...base,
+        userDid: other.repo,
+        uris: parents,
+      })
+      .then(
+        () => false,
+        (error) => error.code === "Forbidden",
+      );
+    replaceEdition = true;
+    const fenced = await freshRuntime
+      .getSpaceRecords({ ...base, uris: parents })
+      .then(
+        () => false,
+        (error) => error.code === "Forbidden",
+      );
+    measurement = undefined;
     await runtime.unfollow({ space });
     const stopped = await runtime.getPublicSnapshot(read);
     return Response.json({
       localRead,
+      batchCost,
+      batches:
+        denied &&
+        fenced &&
+        !replaceEdition &&
+        exact.length === 50 &&
+        exact.every((row, i) => row?.uri === parents[i]) &&
+        mixed.records.length === 80 &&
+        mixed.records[0]?.uri === member.record.uri &&
+        mixed.records[79]?.uri === parents[28] &&
+        maxPage.records.length === 200 &&
+        matches.length === 249 &&
+        new Set(matches.map((row) => row.uri)).size === 249 &&
+        matches.every((row) => parents.includes(row.value.subject)) &&
+        labels.records.length === 3 &&
+        labels.records.every((row) => row.did === did),
       star: verified.records.length === records.length,
       policy: policy.publishPolicy === true,
       signature: (await signed.json()).signed,
