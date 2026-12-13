@@ -1564,9 +1564,10 @@ export function createSpacesWorker<
         if (fence && (await anonymousFence(db, parsed.uri, targetGeneration)).epoch !== fence.epoch) throw notPublic();
         const watch =
           input.rediscover === true
-            ? await rediscoverSpace(db, parsed.uri, decision)
+            ? await rediscoverSpace(db, parsed.uri, { ...decision, expectedGeneration: targetGeneration })
             : await ensureSpaceWatch(db, {
                 spaceUri: parsed.uri,
+                expectedGeneration: targetGeneration,
                 policy: decision.policy,
                 publicRead: decision.publicRead,
                 anonymous: fence,
@@ -1613,7 +1614,7 @@ export function createSpacesWorker<
         }
         // A verified read cannot reuse an earlier pass, even at the same revision.
         const verification = input.verifyWriters && input.wait && !anonymous
-          ? { generation: watch.generation, spaceRev: transport.spaceRev, complete: false }
+          ? { generation: targetGeneration, spaceRev: transport.spaceRev, complete: false }
           : undefined;
         const alreadyCaughtUp = Boolean(
           !verification && !anonymous && existingWatch &&

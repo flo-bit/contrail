@@ -664,6 +664,63 @@ describe("durable public watches", () => {
       .not.toHaveProperty("writersVerified");
   });
 
+  it.each([undefined, "2222222222221"])("requires a valid issued revision (%s) only for verification", async spaceRev => {
+    const { runtime, authority } = await setup();
+    authority.spaceRev = spaceRev;
+    expect(await runtime.authorizeSpace(member())).not.toHaveProperty("writersVerified");
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+  });
+
+  it.each([
+    { spaceRev: "zaaaaaaaaaaaa" },
+    { spaceRev: 123 },
+    { repoRev: "not-a-tid" },
+  ])("rejects malformed listing revisions even before a valid entry (%j)", async invalid => {
+    const { runtime, authority, db } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    authority.listing = entry => Response.json({ repos: [{ ...entry, ...invalid }, entry] });
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    expect((await getSpaceWatch(db, groupSpace))?.spaceRev).toBeNull();
+  });
+
+  it("cannot bind an in-flight authorization to a rediscovered generation", async () => {
+    const { db, runtime, authority } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    authority.policyRead = async () => {
+      delete authority.policyRead;
+      await hideDeletedSpace(db, (await getSpaceWatch(db, groupSpace))!);
+      await runtime.authorizeSpace({
+        ...member(), rediscover: true, userDid: host, delegation: delegationFor(host, groupSpace),
+      });
+    };
+    await expect(runtime.authorizeSpace({ ...member(), verifyWriters: true })).rejects.toMatchObject({
+      outcome: "unavailable",
+    });
+    const current = { spaceUri: groupSpace, generation: 2 };
+    expect((await storage.loadCredential(db, { ...current, encryptionKey }))?.viewerDid).toBe(host);
+    expect(await storage.loadAccessLease(db, { ...current, userDid: reader })).toBeNull();
+  });
+
+  it.each(["write", "remove"])("ignores a delayed writer %s after rediscovery", async mode => {
+    const { db, runtime, authority, requests } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    authority.listing = async entry => {
+      delete authority.listing;
+      await hideDeletedSpace(db, (await getSpaceWatch(db, groupSpace))!);
+      await runtime.authorizeSpace({ ...member(), rediscover: true });
+      requests.length = 0;
+      const delayed = mode === "remove"
+        ? { $type: "com.atproto.space.defs#repoRemoved", repo: group, spaceRev: entry.spaceRev }
+        : { ...entry, repo: host };
+      return Response.json({ repos: [delayed] });
+    };
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    expect(requests.some(({ url }) => url.pathname.endsWith("getRepo"))).toBe(false);
+    expect(await runtime.getSpaceState(member())).toMatchObject({ writers: [group], failedWriters: [] });
+  });
+
   it("does not certify an empty listing or one behind the issued revision", async () => {
     const { runtime, authority } = await setup();
     const verify = () => runtime.authorizeSpace({ ...member(), verifyWriters: true });

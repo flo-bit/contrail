@@ -372,9 +372,24 @@ describe("Spaces storage boundaries", () => {
     );
 
     await hideDeletedSpace(db, oldWatch);
+    await expect(rediscoverSpace(db, space, { expectedGeneration: oldWatch.generation }))
+      .rejects.toThrow(/generation changed/);
     const watch = await rediscoverSpace(db, space);
     expect(watch.generation).toBe(oldWatch.generation + 1);
     const key = await generateCredentialEncryptionKey();
+    // Deletion can also land after ensureSpaceWatch, just before a write.
+    const stale = { spaceUri: space, generation: oldWatch.generation, encryptionKey: key };
+    await saveCredential(db, {
+      ...stale,
+      viewerDid: "did:plc:alice",
+      credential: {
+        format: "http-signature-v1", token: "old", privateKey: "private", expiresAt: Date.now() + 60_000,
+      },
+    });
+    expect(await loadCredential(db, stale)).toBeNull();
+    expect(await saveAccessLease(db, {
+      ...stale, userDid: "did:plc:alice", expiresAt: Date.now() + 60_000,
+    })).toBe(false);
     await saveCredential(db, {
       spaceUri: space,
       generation: watch.generation,
