@@ -1,5 +1,11 @@
 # @atmo-dev/contrail-spaces
 
+## 0.6.0
+
+### Minor Changes
+
+- 5414bcb: Add `verifyWriters` to `authorizeSpace`. Authenticated callers using `wait: true` can require `writersVerified === true` before reading. An incomplete reconciliation returns `false` even if an earlier pass succeeded. Other calls keep their existing response shape.
+
 ## 0.5.1
 
 ### Patch Changes
