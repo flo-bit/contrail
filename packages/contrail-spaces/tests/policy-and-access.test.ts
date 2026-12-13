@@ -646,6 +646,119 @@ describe("durable public watches", () => {
     wait: true,
   });
 
+  it("only reports writer verification for authenticated, waiting opt-ins", async () => {
+    const { runtime, authority, requests } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    const listings = () => requests.filter(({ url }) => url.pathname.endsWith("listWriters"));
+    const ordinary = await runtime.authorizeSpace(member());
+    expect(ordinary).not.toHaveProperty("writersVerified");
+    expect(listings()).toHaveLength(1);
+    expect(await runtime.authorizeSpace(member())).not.toHaveProperty("writersVerified");
+    expect(await runtime.authorizeSpace({ ...member(), wait: false, verifyWriters: true }))
+      .not.toHaveProperty("writersVerified");
+    expect(listings()).toHaveLength(1);
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(true);
+    expect(listings()).toHaveLength(2);
+    expect(listings()[1].url.searchParams.has("cursor")).toBe(false);
+    expect(await runtime.authorizeSpace({ space: groupSpace, wait: true, verifyWriters: true }))
+      .not.toHaveProperty("writersVerified");
+  });
+
+  it.each([undefined, "2222222222221"])("requires a valid issued revision (%s) only for verification", async spaceRev => {
+    const { runtime, authority } = await setup();
+    authority.spaceRev = spaceRev;
+    expect(await runtime.authorizeSpace(member())).not.toHaveProperty("writersVerified");
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+  });
+
+  it.each([
+    { spaceRev: "zaaaaaaaaaaaa" },
+    { spaceRev: 123 },
+    { repoRev: "not-a-tid" },
+  ])("rejects malformed listing revisions even before a valid entry (%j)", async invalid => {
+    const { runtime, authority, db } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    authority.listing = entry => Response.json({ repos: [{ ...entry, ...invalid }, entry] });
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    expect((await getSpaceWatch(db, groupSpace))?.spaceRev).toBeNull();
+  });
+
+  it("cannot bind an in-flight authorization to a rediscovered generation", async () => {
+    const { db, runtime, authority } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    authority.policyRead = async () => {
+      delete authority.policyRead;
+      await hideDeletedSpace(db, (await getSpaceWatch(db, groupSpace))!);
+      await runtime.authorizeSpace({
+        ...member(), rediscover: true, userDid: host, delegation: delegationFor(host, groupSpace),
+      });
+    };
+    await expect(runtime.authorizeSpace({ ...member(), verifyWriters: true })).rejects.toMatchObject({
+      outcome: "unavailable",
+    });
+    const current = { spaceUri: groupSpace, generation: 2 };
+    expect((await storage.loadCredential(db, { ...current, encryptionKey }))?.viewerDid).toBe(host);
+    expect(await storage.loadAccessLease(db, { ...current, userDid: reader })).toBeNull();
+  });
+
+  it.each(["write", "remove"])("ignores a delayed writer %s after rediscovery", async mode => {
+    const { db, runtime, authority, requests } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    authority.listing = async entry => {
+      delete authority.listing;
+      await hideDeletedSpace(db, (await getSpaceWatch(db, groupSpace))!);
+      await runtime.authorizeSpace({ ...member(), rediscover: true });
+      requests.length = 0;
+      const delayed = mode === "remove"
+        ? { $type: "com.atproto.space.defs#repoRemoved", repo: group, spaceRev: entry.spaceRev }
+        : { ...entry, repo: host };
+      return Response.json({ repos: [delayed] });
+    };
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    expect(requests.some(({ url }) => url.pathname.endsWith("getRepo"))).toBe(false);
+    expect(await runtime.getSpaceState(member())).toMatchObject({ writers: [group], failedWriters: [] });
+  });
+
+  it("does not certify an empty listing or one behind the issued revision", async () => {
+    const { runtime, authority } = await setup();
+    const verify = () => runtime.authorizeSpace({ ...member(), verifyWriters: true });
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    expect((await verify()).writersVerified).toBe(true);
+    authority.listing = () => Response.json({ repos: [] });
+    expect((await verify()).writersVerified).toBe(false);
+    delete authority.listing;
+    authority.spaceRev = "3kbbbbbbbbbbb";
+    expect((await verify()).writersVerified).toBe(false);
+  });
+
+  it.each(["busy", "deadline"])("does not certify previously synced writers on an incomplete %s pass", async mode => {
+    const { db, runtime, authority } = await setup();
+    authority.policy = GROUP_POLICY;
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    const verify = () => runtime.authorizeSpace({ ...member(), verifyWriters: true });
+    const first = await verify();
+    expect(first.writersVerified).toBe(true);
+    // The local checkpoint alone looks current, but the listing now names a
+    // different commit. Neither a busy lease nor the budget is a writer error.
+    authority.records = { one: { $type: collection, name: "Changed" } };
+    const lease = { spaceUri: groupSpace, generation: first.generation, repoDid: group, owner: "other" };
+    const clock = vi.spyOn(Date, "now");
+    try {
+      if (mode === "busy") expect(await storage.acquireSyncLease(db, lease)).toBe(true);
+      else authority.listing = entry => {
+        clock.mockReturnValue(Date.now() + 26_000);
+        return Response.json({ repos: [entry] });
+      };
+      expect((await verify()).writersVerified).toBe(false);
+      expect(await runtime.getSpaceState(member())).toMatchObject({ writers: [group], failedWriters: [] });
+    } finally {
+      clock.mockRestore();
+      if (mode === "busy") await storage.releaseSyncLease(db, lease);
+    }
+  });
+
   it.each(["private", "missing", "ordinary"])(
     "requires the exact published policy in the authority commit (%s)",
     async (mode) => {

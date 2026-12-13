@@ -74,13 +74,11 @@ async function fixture(response: () => Response | Promise<Response>) {
       });
     }
   }
-  await saveAccessLease(db, {
-    userDid: viewer,
-    spaceUri: space,
-    generation: 2,
-    expiresAt: Date.now() + 60_000,
-    evidence: "another-generation",
-  });
+  // Seed the unrelated generation directly: grant writes now reject generation drift.
+  await db.prepare(`INSERT INTO spaces_access_leases
+    (user_did, space_uri, space_generation, expires_at, evidence, created_at)
+    VALUES (?, ?, 2, ?, 'another-generation', ?)`)
+    .bind(viewer, space, Date.now() + 60_000, Date.now()).run();
   await saveCredential(db, {
     spaceUri: space,
     generation: 1,

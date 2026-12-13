@@ -322,6 +322,7 @@ export async function ensureSpaceWatch(
   input: {
     spaceUri: string;
     reconcileAt?: number;
+    expectedGeneration?: number;
     anonymous?: AnonymousFence;
     /** The decision made for this Space. Kept once made: a different one is
      * the caller's to refuse (`PolicyChanged`). */
@@ -348,7 +349,8 @@ export async function ensureSpaceWatch(
          THEN spaces_watches.policy ELSE COALESCE(spaces_watches.policy, excluded.policy) END,
        public_read = CASE WHEN spaces_watches.status = 'hidden' OR ? = 0
          THEN spaces_watches.public_read ELSE excluded.public_read END,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     WHERE spaces_watches.generation = COALESCE(?, spaces_watches.generation)`,
     )
     .bind(
       input.spaceUri,
@@ -360,11 +362,14 @@ export async function ensureSpaceWatch(
       now,
       now,
       input.publicRead === undefined ? 0 : 1,
+      input.expectedGeneration ?? null,
     );
   if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), ensure]);
   else await ensure.run();
   const watch = await getSpaceWatch(db, input.spaceUri);
   if (!watch) throw new Error("Could not retain Space watch");
+  if (input.expectedGeneration !== undefined && watch.generation !== input.expectedGeneration)
+    throw new Error("Space generation changed during authorization");
   if (watch.status === "hidden") {
     throw new Error("Deleted Space requires explicit rediscovery");
   }
@@ -374,7 +379,7 @@ export async function ensureSpaceWatch(
 export async function rediscoverSpace(
   db: Database,
   spaceUri: string,
-  decision: { policy?: SpacePolicyKind; publicRead?: boolean } = {},
+  decision: { policy?: SpacePolicyKind; publicRead?: boolean; expectedGeneration?: number } = {},
 ): Promise<SpaceWatch> {
   const parsed = parseSpaceUri(spaceUri);
   const hidden = await getSpaceWatch(db, spaceUri);
@@ -384,7 +389,9 @@ export async function rediscoverSpace(
   const now = Date.now();
   // hideDeletedSpace already advanced the generation before making the watch
   // hidden. Rediscovery activates that fresh, empty generation exactly once.
-  const nextGeneration = hidden.generation;
+  const nextGeneration = decision.expectedGeneration ?? hidden.generation;
+  if (nextGeneration !== hidden.generation)
+    throw new Error("Space generation changed during rediscovery");
   await db
     .prepare(
       `UPDATE spaces_watches SET
@@ -642,7 +649,9 @@ export async function saveCredential(
     .prepare(
       `INSERT INTO spaces_credentials
        (space_uri, space_generation, viewer_did, encrypted_value, expires_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+     SELECT ?, ?, ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM spaces_watches WHERE space_uri = ?
+       AND (generation <> ? OR status = 'hidden'))
      ON CONFLICT(space_uri, space_generation) DO UPDATE SET
        viewer_did = excluded.viewer_did,
        encrypted_value = excluded.encrypted_value,
@@ -656,6 +665,8 @@ export async function saveCredential(
       JSON.stringify(encrypted),
       input.credential.expiresAt,
       Date.now(),
+      input.spaceUri,
+      input.generation,
     );
   if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save]);
   else await save.run();
@@ -769,7 +780,9 @@ export async function saveAccessLease(
       `INSERT INTO spaces_access_leases
        (user_did, space_uri, space_generation, expires_at, evidence, created_at)
      SELECT ?, ?, ?, ?, ?, ?
-     WHERE NOT EXISTS (
+     WHERE NOT EXISTS (SELECT 1 FROM spaces_watches WHERE space_uri = ?
+       AND (generation <> ? OR status = 'hidden'))
+     AND NOT EXISTS (
        SELECT 1 FROM spaces_access_revocations revocation
        WHERE revocation.user_did = ? AND revocation.space_uri = ?
          AND revocation.counter > ?
@@ -785,6 +798,8 @@ export async function saveAccessLease(
       input.expiresAt,
       evidence,
       now,
+      input.spaceUri,
+      input.generation,
       input.userDid,
       input.spaceUri,
       input.revocationsSeen ?? Number.MAX_SAFE_INTEGER,

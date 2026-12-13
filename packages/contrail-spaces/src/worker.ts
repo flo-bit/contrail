@@ -116,10 +116,17 @@ export interface IntegratedSpacesRuntime {
     space: string;
     delegation?: string;
     rediscover?: boolean;
-    /** Finish the reconciliation this call starts before returning, so the
-     * first read after connecting a Space is not empty. */
+    /** Wait for this reconciliation attempt. Busy writers can remain stale. */
     wait?: boolean;
-  }): Promise<{ space: string; generation: number; accessExpiresAt: string }>;
+    /** With userDid and wait, force a full listing and report whether this
+     * attempt verified every listed writer at the issued Space revision. */
+    verifyWriters?: boolean;
+  }): Promise<{
+    space: string;
+    generation: number;
+    accessExpiresAt: string;
+    writersVerified?: boolean;
+  }>;
   /** The user's current read grant for one Space, from local state only.
    * `grantedAt` is when the authority last confirmed it; an application that
    * wants a shorter window than the lease for some page compares it itself
@@ -1557,9 +1564,10 @@ export function createSpacesWorker<
         if (fence && (await anonymousFence(db, parsed.uri, targetGeneration)).epoch !== fence.epoch) throw notPublic();
         const watch =
           input.rediscover === true
-            ? await rediscoverSpace(db, parsed.uri, decision)
+            ? await rediscoverSpace(db, parsed.uri, { ...decision, expectedGeneration: targetGeneration })
             : await ensureSpaceWatch(db, {
                 spaceUri: parsed.uri,
+                expectedGeneration: targetGeneration,
                 policy: decision.policy,
                 publicRead: decision.publicRead,
                 anonymous: fence,
@@ -1604,9 +1612,12 @@ export function createSpacesWorker<
             );
           }
         }
-        // A direct renewal always needs its own completed writer-set approval.
+        // A verified read cannot reuse an earlier pass, even at the same revision.
+        const verification = input.verifyWriters && input.wait && !anonymous
+          ? { generation: targetGeneration, spaceRev: transport.spaceRev, complete: false }
+          : undefined;
         const alreadyCaughtUp = Boolean(
-          !anonymous && existingWatch &&
+          !verification && !anonymous && existingWatch &&
           existingWatch.status === "active" &&
           existingWatch.lastReconciledAt !== null &&
           existingWatch.spaceRev !== null &&
@@ -1638,7 +1649,7 @@ export function createSpacesWorker<
           const direct = fence ? { fence, cid, transport, expiresAt: leaseExpiry } : undefined;
           if (input.wait) {
             try {
-              await engine.reconcileSpace(parsed.uri, { direct });
+              await engine.reconcileSpace(parsed.uri, { direct, verification });
             } catch (error) {
               throw runtimeFailure(error);
             }
@@ -1656,6 +1667,7 @@ export function createSpacesWorker<
           space: parsed.uri,
           generation: watch.generation,
           accessExpiresAt: new Date(leaseExpiry).toISOString(),
+          ...(verification ? { writersVerified: verification.complete } : {}),
         };
       },
 
