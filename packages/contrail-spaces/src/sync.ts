@@ -1173,13 +1173,16 @@ export class SpacesSyncEngine {
       full?: boolean;
       publicPass?: PublicPass;
       direct?: DirectPass;
+      /** Per-attempt evidence for a waiting authenticated caller. Never infer
+       * completion from a previously stored checkpoint or reconciliation time. */
+      verification?: { generation: number; spaceRev?: string; complete: boolean };
       /** Set on the one retry after the authority's host changed. */
       movedRetry?: boolean;
     } = {},
   ): Promise<void> {
     const found = await getSpaceWatch(this.db, spaceUri);
     if (!found || found.status === "hidden") return;
-    const { publicPass, direct } = options;
+    const { publicPass, direct, verification } = options;
     if (direct && direct.fence.generation !== found.generation) return;
     if (
       publicPass &&
@@ -1343,7 +1346,7 @@ export class SpacesSyncEngine {
       const needsPolicyProof = Boolean((publicPass || direct) &&
         (!authorityState || !(await checkpointPolicy(this.db, authorityState))?.policy_cid));
       const full =
-        Boolean(direct) || needsPolicyProof || options.full === true ||
+        Boolean(direct || verification) || needsPolicyProof || options.full === true ||
         gcStale ||
         !watch.spaceRev ||
         !watch.lastFullReconcileAt ||
@@ -1402,7 +1405,7 @@ export class SpacesSyncEngine {
             removed.push(entry.repo);
             continue;
           }
-          if (publicPass || direct)
+          if (publicPass || direct || verification)
             targets.set(entry.repo, { rev: entry.repoRev, hash: entry.data });
           seenActiveWriters.add(entry.repo);
           const state = local.get(entry.repo);
@@ -1476,8 +1479,8 @@ export class SpacesSyncEngine {
       const remainingFailures = await listRepoFailures(this.db, watch);
       // An anonymous grant requires the full set of verified targets. Read
       // the token before comparing; a concurrent commit invalidates approval.
-      const issuedRev = direct?.transport.spaceRev ?? transport.spaceRev;
-      if ((publicPass || direct) && listed && listedRev && !pass.unfinished &&
+      const issuedRev = verification?.spaceRev ?? direct?.transport.spaceRev ?? transport.spaceRev;
+      if ((publicPass || direct || verification) && listed && listedRev && !pass.unfinished &&
           !remainingFailures.length && targets.has(watch.authorityDid) &&
           (!issuedRev || !revBefore(listedRev, issuedRev))) {
         const clock = direct ? await writerClock(this.db, spaceUri, watch.generation) : null;
@@ -1487,6 +1490,9 @@ export class SpacesSyncEngine {
           return target && target.rev === state.rev && bytesEqual(target.hash, state.commitHash);
         })) {
           const authority = states.find(state => state.repoDid === watch.authorityDid)!;
+          if (verification && latestWatch?.status === "active" &&
+              latestWatch.generation === watch.generation && verification.generation === watch.generation)
+            verification.complete = true;
           if (publicPass) publicPass.authority = authority;
           if (direct && clock) await this.approveDirectSet(watch, direct, clock.token, authority);
         }
