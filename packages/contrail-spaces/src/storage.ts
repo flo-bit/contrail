@@ -852,26 +852,35 @@ export async function loadAccessLease(
     now?: number;
   },
 ): Promise<{ evidence: string; expiresAt: number; grantedAt: number } | null> {
+  return (await loadReadGrant(db, input)).lease;
+}
+
+/** Read both fences in one statement. Even a reader allowed by localAccess
+ * without a lease must discard an in-flight result on explicit revocation. */
+export async function loadReadGrant(db: Database, input: Parameters<typeof loadAccessLease>[1]) {
   const row = await db
     .prepare(
-      `SELECT evidence, expires_at, created_at FROM spaces_access_leases
-     WHERE user_did = ? AND space_uri = ? AND space_generation = ? AND expires_at > ?`,
+      `WITH live AS (
+         SELECT evidence, expires_at, created_at FROM spaces_access_leases
+         WHERE user_did = ? AND space_uri = ? AND space_generation = ? AND expires_at > ?
+       )
+       SELECT live.*, revocations FROM (
+         SELECT COALESCE((SELECT counter FROM spaces_access_revocations
+           WHERE user_did = ? AND space_uri = ?), 0) AS revocations
+       ) LEFT JOIN live ON 1`,
     )
-    .bind(
-      input.userDid,
-      input.spaceUri,
-      input.generation,
-      input.now ?? Date.now(),
-    )
-    .first<{ evidence: string; expires_at: number; created_at: number }>();
+    .bind(input.userDid, input.spaceUri, input.generation, input.now ?? Date.now(), input.userDid, input.spaceUri)
+    .first<{ evidence: string | null; expires_at: number | null; created_at: number | null; revocations: number }>();
+  if (!row) throw new Error("Missing access state");
   // The lease may have expired while the database was answering.
-  return row && Number(row.expires_at) > (input.now ?? Date.now())
+  const lease = row.evidence !== null && Number(row.expires_at) > (input.now ?? Date.now())
     ? {
         evidence: row.evidence,
         expiresAt: Number(row.expires_at),
         grantedAt: Number(row.created_at),
       }
     : null;
+  return { lease, revocations: Number(row.revocations) };
 }
 
 export async function hasAccessLease(

@@ -116,6 +116,22 @@ describe("a session over a group Space", () => {
     });
   }
 
+  it("discards an in-flight read on direct revocation even when the roster still grants access", async () => {
+    const w = await warm();
+    const principal = { userDid: ALICE, space: FORUM };
+    // First with a lease, then on local evidence alone. A new decision may
+    // still be positive, but the result from before the revoke must not escape.
+    for (const leased of [true, false]) {
+      await expect(w.spaces.readSpace(principal, async (reader) => {
+        expect(Boolean(reader.grantedAt)).toBe(leased);
+        const page = await reader.listRecords({ collection: POST });
+        await w.spaces.revokeAccess(principal);
+        return page;
+      })).rejects.toMatchObject(forbidden);
+      expect((await w.spaces.getAccess(principal)).read).toBe(true);
+    }
+  });
+
   it("releases nothing when the host accepted them again on other evidence while reading", async () => {
     const w = await warm();
     const session = (change: () => Promise<unknown>) =>

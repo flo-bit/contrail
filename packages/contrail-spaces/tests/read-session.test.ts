@@ -322,9 +322,11 @@ describe("readSpace", () => {
 
   it("hands localAccess the authority's own Spaces, bound to the watch being decided", async () => {
     let stored: StoredSpaces | undefined;
+    let examine: (reader: StoredSpaces) => Promise<void>;
     const { db, runtime } = await fixture({
       localAccess: async (_input, context) => {
         stored = context.stored;
+        await examine(stored!);
         return true;
       },
     });
@@ -332,29 +334,50 @@ describe("readSpace", () => {
       rev: "3kaaaaaaaaaaa",
       commitHash: new Uint8Array(4),
     });
+    examine = async (reader) => {
+      const sqls: string[] = [];
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql: string) => (sqls.push(sql), prepare(sql));
+      // The Space being decided: no second watch read.
+      expect(await reader.generation(groupSpace)).toBe(1);
+      expect(sqls).toEqual([]);
+      expect(await reader.authoritySyncedAt(groupSpace)).toBeNull();
+      // Another Space of the same authority: its watch once, however often asked.
+      expect(await reader.generation(rosterSpace)).toBe(1);
+      expect(await reader.authoritySyncedAt(rosterSpace)).toBe(1234);
+      const found = await reader.records(rosterSpace, collection, [noteUri(rosterSpace, "two"), noteUri(rosterSpace, "none")]);
+      expect(found?.map((row) => (row as { uri: string } | null)?.uri ?? null)).toEqual([noteUri(rosterSpace, "two"), null]);
+      expect(sqls.filter((sql) => sql.includes("FROM spaces_watches"))).toHaveLength(1);
+      // Nothing outside the type's collections, of another authority, unsynced or paused.
+      expect(await reader.records(rosterSpace, other, [])).toBeNull();
+      expect(await reader.generation(`at:space/${guest}/${type}/one`)).toBeNull();
+      expect(await reader.generation(`at:space/${owner}/${type}/unsynced`)).toBeNull();
+      expect(await reader.generation("not a space")).toBeNull();
+    };
     expect((await runtime.getAccess({ userDid: outsider, space: groupSpace })).read).toBe(true);
-    const sqls: string[] = [];
-    const prepare = db.prepare.bind(db);
-    db.prepare = (sql: string) => (sqls.push(sql), prepare(sql));
-    // The Space being decided: no second watch read.
-    expect(await stored!.generation(groupSpace)).toBe(1);
-    expect(sqls).toEqual([]);
-    expect(await stored!.authoritySyncedAt(groupSpace)).toBeNull();
-    // Another Space of the same authority: its watch once, however often asked.
-    expect(await stored!.generation(rosterSpace)).toBe(1);
-    expect(await stored!.authoritySyncedAt(rosterSpace)).toBe(1234);
-    const found = await stored!.records(rosterSpace, collection, [noteUri(rosterSpace, "two"), noteUri(rosterSpace, "none")]);
-    expect(found?.map((row) => (row as { uri: string } | null)?.uri ?? null)).toEqual([noteUri(rosterSpace, "two"), null]);
-    expect(sqls.filter((sql) => sql.includes("FROM spaces_watches"))).toHaveLength(1);
-    // Nothing outside the type's collections, of another authority, unsynced or paused.
-    expect(await stored!.records(rosterSpace, other, [])).toBeNull();
-    expect(await stored!.generation(`at:space/${guest}/${type}/one`)).toBeNull();
-    expect(await stored!.generation(`at:space/${owner}/${type}/unsynced`)).toBeNull();
-    expect(await stored!.generation("not a space")).toBeNull();
+    await expect(stored!.generation(groupSpace)).rejects.toMatchObject({ code: "InvalidRequest" });
+    await expect(stored!.records(rosterSpace, collection, [noteUri(rosterSpace, "two")])).rejects.toMatchObject({ code: "InvalidRequest" });
     await updateWatch(db, rosterSpace, { status: "paused" });
-    await runtime.getAccess({ userDid: outsider, space: groupSpace });
-    expect(await stored!.generation(rosterSpace)).toBeNull();
-    expect(await stored!.records(rosterSpace, collection, [noteUri(rosterSpace, "two")])).toBeNull();
+    examine = async (reader) => {
+      expect(await reader.generation(rosterSpace)).toBeNull();
+      expect(await reader.records(rosterSpace, collection, [noteUri(rosterSpace, "two")])).toBeNull();
+    };
+    expect((await runtime.getAccess({ userDid: outsider, space: groupSpace })).read).toBe(true);
+  });
+
+  it("discards results after a caught query failure or an unfinished read", async () => {
+    const { runtime } = await fixture();
+    await expect(runtime.readSpace({ userDid: guest, space }, async (reader) => {
+      const page = await reader.listRecords({ collection });
+      await reader.listRecords({ collection: other }).catch(() => undefined);
+      return page;
+    })).rejects.toMatchObject({ code: "InvalidRequest" });
+    let outstanding: Promise<unknown> | undefined;
+    await expect(runtime.readSpace({ userDid: guest, space }, async (reader) => {
+      outstanding = reader.listRecords({ collection }).catch((error: unknown) => error);
+      return "unfinished";
+    })).rejects.toMatchObject({ code: "InvalidRequest" });
+    await expect(outstanding).resolves.toMatchObject({ code: "InvalidRequest" });
   });
 
   it("does not let a reader outlive its callback", async () => {
@@ -441,7 +464,8 @@ describe("readSpace", () => {
 
   it("asks a managing app about the session and about every read in it", async () => {
     let allow = true;
-    const authorize = vi.fn((input: { method: string }) => allow && !input.method.endsWith(".denied"));
+    let denied = ".denied";
+    const authorize = vi.fn((input: { method: string }) => allow && !input.method.endsWith(denied));
     const { runtime } = await fixture({ authorization: { authorize } } as never);
     await expect(
       runtime.readSpace({ userDid: guest, space: managedSpace }, (reader) =>
@@ -451,8 +475,17 @@ describe("readSpace", () => {
     expect(authorize.mock.calls.map(([input]) => input.method)).toEqual([
       `${type}.readSpace`,
       `${type}.note.listSpaceRecords`,
+      `${type}.note.listSpaceRecords`,
       `${type}.readSpace`,
     ]);
+    await expect(
+      runtime.readSpace({ userDid: guest, space: managedSpace }, async (reader) => {
+        const page = await reader.listRecords({ collection });
+        denied = ".note.listSpaceRecords";
+        return page;
+      }),
+    ).rejects.toMatchObject(forbidden);
+    denied = ".denied";
     await expect(
       runtime.readSpace({ userDid: guest, space: managedSpace }, async (reader) => {
         const page = await reader.listRecords({ collection });

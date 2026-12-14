@@ -45,6 +45,7 @@ import {
   markAuthoritySynced,
   certifiedAuthority,
   loadAccessLease,
+  loadReadGrant,
   purgeSpaceGeneration,
   rediscoverSpace,
   saveAccessLease,
@@ -757,7 +758,7 @@ function spaceRecordRef(value: unknown): ReturnType<typeof parseSpaceRecordUri> 
 
 /** The runtime's answer for a failure that came from a host or from this
  * service's own credential state. */
-function runtimeFailure(error: unknown): unknown {
+function runtimeFailure(error: unknown): SpacesRuntimeError {
   if (error instanceof SpaceCredentialMissingError) {
     return new SpacesRuntimeError(
       "CredentialMissing",
@@ -1300,11 +1301,12 @@ export function createSpacesWorker<
    * runtime answers the authority itself (a served watch, `allowStored`,
    * the type's collections), without loading or checking twice the watch
    * this decision is already about. */
-  const storedSpaces = (db: Database, decided: SpaceWatch): StoredSpaces => {
+  const storedSpaces = (db: Database, decided: SpaceWatch, active: () => boolean): StoredSpaces => {
     const watches = new Map<string, Promise<SpaceWatch | null>>([
       [decided.spaceUri, Promise.resolve(decided)],
     ]);
     const served = (space: string) => {
+      if (!active()) throw invalidRequest("this access decision has ended");
       let found = watches.get(space);
       if (!found) {
         found = (async () => {
@@ -1369,6 +1371,7 @@ export function createSpacesWorker<
   type AccessDecision = {
     allowed: boolean;
     lease?: Awaited<ReturnType<typeof loadAccessLease>>;
+    revocations?: number;
     evidence?: string;
   };
   const accessDecision = async (
@@ -1391,33 +1394,38 @@ export function createSpacesWorker<
       // delegation and the verified policy says anyone may read.
       return { allowed: Boolean(await approvedDirect(db, watch)) };
     }
-    const lease = await loadAccessLease(db, {
+    const grant = await loadReadGrant(db, {
       userDid: input.userDid,
       spaceUri: input.spaceUri,
       generation: watch.generation,
     });
-    const hasLease = lease !== null;
+    const hasLease = grant.lease !== null;
     const check = watch.policy === "authority" && options.spaceTypes[watch.spaceType]?.checkLeases;
-    if (hasLease && !check) return { allowed: true, lease };
-    if (!options.localAccess || watch.policy !== "authority") return { allowed: false, lease };
-    const answer = await options.localAccess(
-      {
-        userDid: input.userDid,
-        spaceUri: input.spaceUri,
-        ...(check ? { hasLease, generation: watch.generation } : {}),
-        authorityDid: watch.authorityDid,
-        spaceType: watch.spaceType,
-      },
-      { env, db, stored: storedSpaces(db, watch) },
-    );
-    if (answer === true) return { allowed: true, lease };
-    return answer && typeof answer === "object" && answer.read === true
-      ? {
-          allowed: true,
-          lease,
-          ...(typeof answer.evidence === "string" ? { evidence: answer.evidence } : {}),
-        }
-      : { allowed: false, lease };
+    if (hasLease && !check) return { allowed: true, ...grant };
+    if (!options.localAccess || watch.policy !== "authority") return { allowed: false, ...grant };
+    let deciding = true;
+    try {
+      const answer = await options.localAccess(
+        {
+          userDid: input.userDid,
+          spaceUri: input.spaceUri,
+          ...(check ? { hasLease, generation: watch.generation } : {}),
+          authorityDid: watch.authorityDid,
+          spaceType: watch.spaceType,
+        },
+        { env, db, stored: storedSpaces(db, watch, () => deciding) },
+      );
+      if (answer === true) return { allowed: true, ...grant };
+      return answer && typeof answer === "object" && answer.read === true
+        ? {
+            allowed: true,
+            ...grant,
+            ...(typeof answer.evidence === "string" ? { evidence: answer.evidence } : {}),
+          }
+        : { allowed: false, ...grant };
+    } finally {
+      deciding = false;
+    }
   };
   const accessAllowed = async (
     env: Env,
@@ -1492,6 +1500,7 @@ export function createSpacesWorker<
         edition: edition?.id,
         evidence: decision?.evidence,
         lease: decision?.lease,
+        revocations: decision?.revocations,
       };
     };
     type Access = Awaited<ReturnType<typeof activeWatch>>;
@@ -1512,6 +1521,8 @@ export function createSpacesWorker<
       if (
         current.watch.generation !== access.watch.generation ||
         current.edition !== access.edition ||
+        current.revocations !== access.revocations ||
+        current.lease?.evidence !== access.lease?.evidence ||
         current.evidence !== access.evidence
       )
         throw forbidden();
@@ -2272,6 +2283,9 @@ export function createSpacesWorker<
           );
         let open = true;
         let reads = 0;
+        let pending = 0;
+        let failure: SpacesRuntimeError | undefined;
+        const managedMethods = new Set<string>();
         /** One local read of the session. A managing app's authorizer hears
          * of each read by its own method, as outside a session. */
         const step = async <R>(
@@ -2279,6 +2293,7 @@ export function createSpacesWorker<
           operation: string,
           work: () => Promise<R>,
         ): Promise<R> => {
+          pending++;
           try {
             if (!open) throw invalidRequest("this read session has ended");
             if (++reads > READ_SESSION_READS)
@@ -2290,10 +2305,16 @@ export function createSpacesWorker<
                 : `${namespace}.${operation}`;
               if (!(await readDecision(watch, userDid, access.parsed.uri, managed)).allowed)
                 throw forbidden();
+              managedMethods.add(managed);
             }
-            return await work();
+            const result = await work();
+            if (!open) throw invalidRequest("this read session has ended");
+            return result;
           } catch (error) {
-            throw runtimeFailure(error);
+            failure ??= runtimeFailure(error);
+            throw failure;
+          } finally {
+            pending--;
           }
         };
         const reader: SpaceReader = {
@@ -2321,8 +2342,17 @@ export function createSpacesWorker<
         } finally {
           open = false;
         }
+        if (failure) throw failure;
+        if (pending) throw invalidRequest("unfinished reads in session");
         if (Date.now() > deadline) throw late();
+        // A managing app can revoke just one collection while still allowing
+        // the general readSpace method. Check each distinct permission used.
+        for (const managed of managedMethods) {
+          if (!(await readDecision(watch, userDid, access.parsed.uri, managed)).allowed)
+            throw forbidden();
+        }
         await recheck(access, userDid, space, method);
+        if (Date.now() > deadline) throw late();
         return result;
       },
 

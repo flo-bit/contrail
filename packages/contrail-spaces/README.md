@@ -190,9 +190,9 @@ const page = await runtime.readSpace({ userDid, space }, async (reader) => {
 ```
 
 - The reader has `listRecords`, `getRecords` and `freshness`, with the inputs of `listSpaceRecords`, `getSpaceRecords` and `getSpaceFreshness` minus the person and the Space. It reads the local projection only and stops working when the callback returns.
-- Nothing is released on a change in between: a revoked or lapsed grant, a different generation, a paused Space, an `allowStored` veto, a `localAccess` answer that is `false` or names other `evidence`, a replaced public edition. All of these are `Forbidden`, as for a person who may not read; whatever the callback read is discarded. The callback's own error passes through unchanged.
+- Nothing is released on a change in between: a revoked, replaced or lapsed grant, a different generation, a paused Space, an `allowStored` veto, a `localAccess` answer that is `false` or names other `evidence`, a replaced public edition. All of these are `Forbidden`, as for a person who may not read; whatever the callback read is discarded. An explicit revocation during a read also discards its result when local access still permits a new read. Await all queries. A failed or unfinished query invalidates the session even if the callback catches the error. The callback's own error passes through unchanged.
 - Return data only through the callback's result. Do nothing in it but read: no writes, no `authorizeSpace` or `syncSpace`, no host or network calls, no streaming. A session is one unit of work for one person and one Space, at most 100 reads and 30 seconds; open a new one for each page, request or poll.
-- A managing app's authorizer is asked about the session (`{namespace}.readSpace`) and about each read in it by that read's usual method.
+- A managing app's authorizer is asked about the session (`{namespace}.readSpace`) and about each read in it by that read's usual method. Each distinct method is checked again on close.
 - Records written by a sync that lands during a session can appear in later reads of it and not in earlier ones, as between two separate calls. The check is about access, not a snapshot of content.
 
 `getSpaceFreshness({ userDid, space })` returns `{ generation, authoritySyncedAt? }` under the same check as `getSpaceState`, without reading writers, failures or the credential.
