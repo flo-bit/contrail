@@ -28,6 +28,7 @@ import {
   getRepoState,
   getSpaceWatch,
   hasAccessLease,
+  saveAccessLease,
   initSpacesStorage,
   listRepoFailures,
   loadCredential,
@@ -1142,6 +1143,82 @@ describe("credential renewal", () => {
       status: "active",
       consecutiveFailures: 1,
     });
+  });
+
+  it("tries the next sponsor after a refusal when more attempts are allowed", async () => {
+    const asked: Array<readonly string[] | undefined> = [];
+    const renewCredential = vi.fn(
+      async (input: { refused?: readonly string[] }) => {
+        asked.push(input.refused);
+        const userDid = input.refused?.includes(CAROL) ? BOB : CAROL;
+        return { userDid, delegation: delegation(userDid) };
+      },
+    );
+    const { db, engine, serve, notes } = await setup({
+      renewCredential,
+      renewCredentialAttempts: 3,
+    });
+    await saveAccessLease(db, {
+      ...WATCH,
+      userDid: CAROL,
+      expiresAt: Date.now() + 60_000,
+    });
+    const bob = { rev: T1, notes: ["from bob"] };
+    const issued: Array<{ delegationToken: string; notify?: unknown }> = [];
+    const inner = issuing(
+      authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]),
+      issued,
+    );
+    serve({
+      [ALICE]: async (url, request) => {
+        if (url.pathname.endsWith("authorizeSpaceSync")) {
+          const body = (await request.clone().json()) as {
+            delegationToken: string;
+          };
+          if (body.delegationToken === delegation(CAROL))
+            return Response.json({ error: "NotAuthorized" }, { status: 403 });
+        }
+        return inner(url, request);
+      },
+      [BOB]: writerHost(BOB, bob),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(asked).toEqual([undefined, [CAROL]]);
+    expect(await notes()).toEqual(["from bob"]);
+    expect(
+      (await loadCredential(db, { ...WATCH, encryptionKey: KEY }))?.viewerDid,
+    ).toBe(BOB);
+    // The refused sponsor lost their grant.
+    expect(await hasAccessLease(db, { ...WATCH, userDid: CAROL })).toBe(false);
+  });
+
+  it.each([
+    { name: "at the attempt limit", attempts: 2, repeat: false },
+    { name: "when the hook names a refused sponsor again", attempts: 5, repeat: true },
+  ])("stops $name", async ({ attempts, repeat }) => {
+    let minted = 0;
+    const renewCredential = vi.fn(async () => {
+      const userDid = (
+        repeat ? CAROL : `did:plc:sponsor${++minted}`
+      ) as DidString;
+      return { userDid, delegation: delegation(userDid) };
+    });
+    const { db, engine, serve } = await setup({
+      renewCredential,
+      renewCredentialAttempts: attempts,
+    });
+    const inner = authority(() => []);
+    serve({
+      [ALICE]: (url, request) =>
+        url.pathname.endsWith("authorizeSpaceSync")
+          ? Response.json({ error: "NotAuthorized" }, { status: 403 })
+          : inner(url, request),
+    });
+    await expect(engine.reconcileSpace(SPACE)).rejects.toMatchObject({
+      code: "CredentialMissing",
+    });
+    expect(renewCredential).toHaveBeenCalledTimes(2);
+    expect((await getSpaceWatch(db, SPACE))?.status).toBe("idle");
   });
 
   it("keeps a still-valid credential when renewal is refused", async () => {

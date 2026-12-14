@@ -850,6 +850,73 @@ describe("review fixes", () => {
     },
   );
 
+  it("asks localAccess only for an authority-decided Space, a person and no live grant", async () => {
+    const localAccess = vi.fn(async () => true);
+    const { db, runtime } = await fixture(undefined, {
+      localAccess,
+      spaceTypes: {
+        [type]: { collections: [collection], authority: () => true },
+      },
+    });
+    await ensureSpaceWatch(db, { spaceUri: groupSpace, policy: "authority" });
+    // A baseline policy never reaches the hook.
+    await expect(
+      runtime.listSpaceRecords({ userDid: outsider, space, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    // Nor does a read without a person.
+    await expect(
+      runtime.listSpaceRecords({ space: groupSpace, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect(localAccess).not.toHaveBeenCalled();
+
+    expect(
+      (
+        await runtime.listSpaceRecords({
+          userDid: outsider,
+          space: groupSpace,
+          collection,
+        })
+      ).records,
+    ).toEqual([]);
+    expect(localAccess).toHaveBeenCalledWith(
+      {
+        userDid: outsider,
+        spaceUri: groupSpace,
+        authorityDid: owner,
+        spaceType: type,
+      },
+      expect.objectContaining({ db }),
+    );
+    expect(
+      await runtime.getAccess({ userDid: outsider, space: groupSpace }),
+    ).toEqual({ read: true });
+
+    localAccess.mockResolvedValue(false);
+    await expect(
+      runtime.listSpaceRecords({
+        userDid: outsider,
+        space: groupSpace,
+        collection,
+      }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+  });
+
+  it("does not serve an authority-decided Space without a grant when localAccess is not set", async () => {
+    const { db, runtime } = await fixture(undefined, {
+      spaceTypes: {
+        [type]: { collections: [collection], authority: () => true },
+      },
+    });
+    await ensureSpaceWatch(db, { spaceUri: groupSpace, policy: "authority" });
+    await expect(
+      runtime.listSpaceRecords({
+        userDid: outsider,
+        space: groupSpace,
+        collection,
+      }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+  });
+
   it("keeps only a well-formed avatar reference", async () => {
     const { runtime } = await fixture(
       (url) =>

@@ -331,9 +331,38 @@ export interface SpacesWorkerOptions<
    * credential expires, until a user calls authorizeSpace again. This does
    * not grant or extend anyone's read access. */
   renewCredential?: (
-    input: { space: string; authorityDid: string; viewerDid?: string },
+    input: {
+      space: string;
+      authorityDid: string;
+      viewerDid?: string;
+      /** See `renewCredentialAttempts`. */
+      refused?: readonly string[];
+    },
     context: { env: Env },
   ) => Promise<CredentialRenewal | null>;
+  /** How many sponsors one renewal may try (default 1: a refusal ends it).
+   * Above 1, a sponsor whose delegation the authority refuses loses their
+   * read grant for the Space, and `renewCredential` is called again with
+   * `refused` listing everyone refused so far in this renewal. It ends when
+   * the hook returns null or someone already refused. */
+  renewCredentialAttempts?: number;
+  /** Serve an authority-decided Space to a person who holds no read grant
+   * for it, from what the application already knows. Off unless set. Asked
+   * only for a Space whose published policy the type's `authority` hook
+   * accepted, only for reads, and only when the person has no live grant;
+   * return true to serve the stored copy without asking the authority. The
+   * application then owns that decision and how stale it may be: nothing
+   * here bounds it. Never asked for baseline policies or reads without a
+   * person. */
+  localAccess?: (
+    input: {
+      userDid: string;
+      spaceUri: string;
+      authorityDid: string;
+      spaceType: string;
+    },
+    context: { env: Env; db: Database },
+  ) => boolean | Promise<boolean>;
   /** Opt in to PDS webhook registration inside `authorizeSpaceSync`. Because
    * the space host confirms new registrations synchronously via
    * `com.atproto.space.confirmRegistration`, enable this only when
@@ -847,6 +876,13 @@ export function createSpacesWorker<
   ) {
     throw new TypeError("accessLeaseMs must be a positive integer");
   }
+  const attempts = options.renewCredentialAttempts;
+  if (
+    attempts !== undefined &&
+    (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 20)
+  ) {
+    throw new TypeError("renewCredentialAttempts must be an integer from 1 to 20");
+  }
   if (
     options.reconcileIntervalMs !== undefined &&
     (!Number.isSafeInteger(options.reconcileIntervalMs) ||
@@ -1094,12 +1130,18 @@ export function createSpacesWorker<
       accessLeaseMs: options.accessLeaseMs,
       fullReconcileIntervalMs: options.fullReconcileIntervalMs,
       renewCredential: options.renewCredential
-        ? ({ spaceUri, authorityDid, viewerDid }) =>
+        ? ({ spaceUri, authorityDid, viewerDid, refused }) =>
             options.renewCredential!(
-              { space: spaceUri, authorityDid, viewerDid },
+              {
+                space: spaceUri,
+                authorityDid,
+                viewerDid,
+                ...(refused ? { refused } : {}),
+              },
               { env },
             )
         : undefined,
+      renewCredentialAttempts: options.renewCredentialAttempts,
       notificationRegistration: registrationModeFor(env),
       credentialRenewalWindowMs: options.credentialRenewalWindowMs,
       syncBudget,
@@ -1157,11 +1199,26 @@ export function createSpacesWorker<
       // delegation and the verified policy says anyone may read.
       return Boolean(await approvedDirect(db, watch));
     }
-    return hasAccessLease(db, {
-      userDid: input.userDid,
-      spaceUri: input.spaceUri,
-      generation: watch.generation,
-    });
+    if (
+      await hasAccessLease(db, {
+        userDid: input.userDid,
+        spaceUri: input.spaceUri,
+        generation: watch.generation,
+      })
+    )
+      return true;
+    if (!options.localAccess || watch.policy !== "authority") return false;
+    return (
+      (await options.localAccess(
+        {
+          userDid: input.userDid,
+          spaceUri: input.spaceUri,
+          authorityDid: watch.authorityDid,
+          spaceType: watch.spaceType,
+        },
+        { env, db },
+      )) === true
+    );
   };
 
   const integrated = (

@@ -65,6 +65,7 @@ import {
   purgeSpaceGeneration,
   recordRepoFailure,
   releaseSyncLease,
+  revokeAccessLeases,
   renewSyncLease,
   REPO_FAILURE_MAX_BACKOFF_MS,
   revBefore,
@@ -206,7 +207,14 @@ export interface SpacesSyncConfig {
     authorityDid: string;
     /** The user whose delegation produced the previous credential. */
     viewerDid?: string;
+    /** Sponsors the authority refused earlier in this renewal. Present only
+     * with `renewCredentialAttempts` above 1 and after a refusal. */
+    refused?: readonly string[];
   }) => Promise<CredentialRenewal | null>;
+  /** How many sponsors one renewal may try (default 1). Above 1, a sponsor
+   * the authority refuses loses their read grant for the Space and the hook
+   * is asked again with `refused` naming everyone refused so far. */
+  renewCredentialAttempts?: number;
   /** Opt in to PDS webhook registration inside `authorizeSpaceSync`. Requires
    * `serviceEndpoint` to serve `confirmRegistration` and `notifySpaceUpdate`. */
   notificationRegistration?: NotificationRegistrationMode;
@@ -599,19 +607,50 @@ export class SpacesSyncEngine {
    * an unreachable webhook endpoint.
    * A usable stored credential outlives a failed renewal. Without one, a
    * failing hook is transient and must not pause the Space; only "no session
-   * can mint" (null) or an authority refusal does. */
+   * can mint" (null) or an authority refusal does.
+   * With `renewCredentialAttempts` above 1, a refused sponsor loses their
+   * read grant for the Space and the hook is asked for another. */
   private async renewCredential(
     watch: SpaceWatch,
     viewerDid: string | undefined,
     required: boolean,
   ): Promise<boolean> {
+    const attempts = this.config.renewCredentialAttempts ?? 1;
+    const refused: string[] = [];
+    for (;;) {
+      const result = await this.renewCredentialOnce(
+        watch,
+        viewerDid,
+        required,
+        attempts > 1 ? refused : undefined,
+      );
+      if (typeof result === "boolean") return result;
+      refused.push(result.refused);
+      await revokeAccessLeases(this.db, {
+        userDid: result.refused,
+        spaceUri: watch.spaceUri,
+      });
+      if (refused.length >= attempts) return false;
+    }
+  }
+
+  /** One sponsor. With `refused` (more than one attempt allowed), a refusal
+   * of the sponsor's delegation is returned instead of ending the renewal. */
+  private async renewCredentialOnce(
+    watch: SpaceWatch,
+    viewerDid: string | undefined,
+    required: boolean,
+    refused: readonly string[] | undefined,
+  ): Promise<boolean | { refused: string }> {
+    let renewal: CredentialRenewal | null = null;
     const mintDelegation = async (): Promise<CredentialRenewal | null> => {
       const renewal = await this.config.renewCredential!({
         spaceUri: watch.spaceUri,
         authorityDid: watch.authorityDid,
         viewerDid: viewerDid || undefined,
+        ...(refused?.length ? { refused: [...refused] } : {}),
       });
-      if (!renewal) return null;
+      if (!renewal || refused?.includes(renewal.userDid)) return null;
       const failure = delegationFailure(renewal.delegation, {
         userDid: renewal.userDid,
         spaceUri: watch.spaceUri,
@@ -620,7 +659,6 @@ export class SpacesSyncEngine {
       return renewal;
     };
     try {
-      let renewal: CredentialRenewal | null = null;
       let notify: NotifyRegistration | undefined;
       if (this.notificationsEnabled()) {
         const token = await spaceNotifyToken({
@@ -700,12 +738,20 @@ export class SpacesSyncEngine {
       if (error instanceof SpaceProtocolError && error.deleted) throw error;
       // This person may not, or must sign in again: nobody can renew, which
       // makes the Space idle, not paused.
-      const refused =
+      const declined =
         error instanceof SpaceProtocolError && error.outcome !== "unavailable";
-      if (required && !refused) throw error;
+      if (required && !declined) throw error;
       this.logger.warn(
         `[spaces] credential renewal failed: ${describeFailure(error)}`,
       );
+      const sponsor = (renewal as CredentialRenewal | null)?.userDid;
+      if (
+        refused &&
+        sponsor &&
+        error instanceof SpaceProtocolError &&
+        error.outcome === "refused"
+      )
+        return { refused: sponsor };
       return false;
     }
   }

@@ -1,0 +1,181 @@
+// The two things the groups index keeps of its own, beside what Spaces
+// stores: who proved to a group's host that they may read its members Space,
+// and when each group Space was last visited and last checked with its host.
+
+/** The part of Contrail's `Database` used here (D1, SQLite, Postgres). */
+export interface GroupsDatabase {
+  prepare(sql: string): GroupsStatement;
+  batch(statements: GroupsStatement[]): Promise<unknown[]>;
+}
+interface GroupsStatement {
+  bind(...values: unknown[]): GroupsStatement;
+  run(): Promise<unknown>;
+  all<T>(): Promise<{ results: T[] }>;
+  first<T>(): Promise<T | null>;
+}
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS groups_proofs (
+     user_did TEXT NOT NULL,
+     group_did TEXT NOT NULL,
+     proven_at BIGINT NOT NULL,
+     PRIMARY KEY (user_did, group_did)
+   )`,
+  `CREATE INDEX IF NOT EXISTS groups_proofs_by_group
+     ON groups_proofs (group_did, proven_at)`,
+  `CREATE TABLE IF NOT EXISTS groups_spaces (
+     space_uri TEXT PRIMARY KEY,
+     group_did TEXT NOT NULL,
+     visited_at BIGINT NOT NULL,
+     checked_at BIGINT NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS groups_spaces_by_group
+     ON groups_spaces (group_did)`,
+];
+
+const ready = new WeakMap<object, Promise<void>>();
+
+export interface SpaceRow {
+  /** When someone last opened it here. */
+  visitedAt: number;
+  /** When its host last answered a waited authorization for it. */
+  checkedAt: number;
+}
+
+export interface GroupsStore {
+  /** When this person last proved they may read the group's members Space. */
+  proof(userDid: string, group: string): Promise<number | null>;
+  prove(userDid: string, group: string, now: number): Promise<void>;
+  unprove(userDid: string, group: string): Promise<void>;
+  /** Groups a person proved themselves in since `since`, newest first. */
+  provenGroups(userDid: string, since: number): Promise<string[]>;
+  /** People who proved themselves in a group since `since`, newest first. */
+  provenPeople(group: string, since: number, limit: number): Promise<string[]>;
+  space(spaceUri: string): Promise<SpaceRow | null>;
+  visit(spaces: readonly string[], group: string, now: number): Promise<void>;
+  checked(spaceUri: string, group: string, now: number): Promise<void>;
+  spacesOf(group: string): Promise<string[]>;
+  forgetSpace(spaceUri: string): Promise<void>;
+}
+
+export function groupsStore(db: GroupsDatabase): GroupsStore {
+  let init = ready.get(db);
+  if (!init) {
+    init = (async () => {
+      for (const sql of SCHEMA) await db.prepare(sql).run();
+    })();
+    ready.set(db, init);
+    init.catch(() => ready.delete(db));
+  }
+  const run = async <T>(work: () => Promise<T>) => {
+    await init;
+    return work();
+  };
+  return {
+    proof: (userDid, group) =>
+      run(async () => {
+        const row = await db
+          .prepare(
+            `SELECT proven_at FROM groups_proofs WHERE user_did = ? AND group_did = ?`,
+          )
+          .bind(userDid, group)
+          .first<{ proven_at: number | string }>();
+        return row ? Number(row.proven_at) : null;
+      }),
+    prove: (userDid, group, now) =>
+      run(async () => {
+        await db
+          .prepare(
+            `INSERT INTO groups_proofs (user_did, group_did, proven_at) VALUES (?, ?, ?)
+             ON CONFLICT (user_did, group_did) DO UPDATE SET proven_at = excluded.proven_at`,
+          )
+          .bind(userDid, group, now)
+          .run();
+      }),
+    unprove: (userDid, group) =>
+      run(async () => {
+        await db
+          .prepare(
+            `DELETE FROM groups_proofs WHERE user_did = ? AND group_did = ?`,
+          )
+          .bind(userDid, group)
+          .run();
+      }),
+    provenGroups: (userDid, since) =>
+      run(async () => {
+        const { results } = await db
+          .prepare(
+            `SELECT group_did FROM groups_proofs
+             WHERE user_did = ? AND proven_at > ? ORDER BY proven_at DESC`,
+          )
+          .bind(userDid, since)
+          .all<{ group_did: string }>();
+        return results.map((row) => row.group_did);
+      }),
+    provenPeople: (group, since, limit) =>
+      run(async () => {
+        const { results } = await db
+          .prepare(
+            `SELECT user_did FROM groups_proofs
+             WHERE group_did = ? AND proven_at > ? ORDER BY proven_at DESC LIMIT ?`,
+          )
+          .bind(group, since, limit)
+          .all<{ user_did: string }>();
+        return results.map((row) => row.user_did);
+      }),
+    space: (spaceUri) =>
+      run(async () => {
+        const row = await db
+          .prepare(
+            `SELECT visited_at, checked_at FROM groups_spaces WHERE space_uri = ?`,
+          )
+          .bind(spaceUri)
+          .first<{ visited_at: number | string; checked_at: number | string }>();
+        return row
+          ? {
+              visitedAt: Number(row.visited_at),
+              checkedAt: Number(row.checked_at),
+            }
+          : null;
+      }),
+    visit: (spaces, group, now) =>
+      run(async () => {
+        await db.batch(
+          spaces.map((spaceUri) =>
+            db
+              .prepare(
+                `INSERT INTO groups_spaces (space_uri, group_did, visited_at) VALUES (?, ?, ?)
+                 ON CONFLICT (space_uri) DO UPDATE SET visited_at = excluded.visited_at`,
+              )
+              .bind(spaceUri, group, now),
+          ),
+        );
+      }),
+    checked: (spaceUri, group, now) =>
+      run(async () => {
+        await db
+          .prepare(
+            `INSERT INTO groups_spaces (space_uri, group_did, visited_at, checked_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (space_uri) DO UPDATE SET checked_at = excluded.checked_at`,
+          )
+          .bind(spaceUri, group, now, now)
+          .run();
+      }),
+    spacesOf: (group) =>
+      run(async () => {
+        const { results } = await db
+          .prepare(`SELECT space_uri FROM groups_spaces WHERE group_did = ?`)
+          .bind(group)
+          .all<{ space_uri: string }>();
+        return results.map((row) => row.space_uri);
+      }),
+    forgetSpace: (spaceUri) =>
+      run(async () => {
+        await db
+          .prepare(`DELETE FROM groups_spaces WHERE space_uri = ?`)
+          .bind(spaceUri)
+          .run();
+      }),
+  };
+}
