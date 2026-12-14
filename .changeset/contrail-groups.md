@@ -1,0 +1,9 @@
+---
+"@atmo-dev/contrail-groups": minor
+---
+
+New package: Atmosphere Groups (`org.atgrp`) on Contrail Spaces. A group is read from the local index; its host is asked only to sync and to write.
+
+`@atmo-dev/contrail-groups/client` is the write side of `@atmo-dev/groups` 0.6.0 (actions, sign-in scopes, Space addresses, record parsers, host lookup) with no index and no database.
+
+`@atmo-dev/contrail-groups` adds, on top of `@atmo-dev/contrail-spaces`: local views of a group (info, roster, a person's standing and actions, takedowns) by the group host's own rules; read access computed from the synced roster and each Space's policy after one exchange at the host proves a person; a roster freshness window (default 5 minutes); a `renewCredential` helper that picks a sponsor per Space; and warm limits for background sync.

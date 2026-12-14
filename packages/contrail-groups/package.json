@@ -39,15 +39,15 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:workerd": "node tests/workerd-smoke.mjs",
-    "test:built": "node tests/built-entries.mjs"
+    "test:built": "node tests/built-entries.mjs",
+    "test:integration": "cd integration && node run.mjs"
   },
   "dependencies": {
     "@atcute/cbor": "^2.3.8",
     "@atcute/cid": "^2.5.0"
   },
   "peerDependencies": {
-    "@atmo-dev/contrail-spaces": ">=0.6.0"
+    "@atmo-dev/contrail-spaces": ">=0.7.0"
   },
   "peerDependenciesMeta": {
     "@atmo-dev/contrail-spaces": {

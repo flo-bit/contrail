@@ -1,0 +1,13 @@
+{
+	"name": "contrail-groups-integration",
+	"main": "index.mjs",
+	"compatibility_date": "2026-08-18",
+	"compatibility_flags": ["nodejs_compat"],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "groups-integration",
+			"database_id": "00000000-0000-0000-0000-000000000000",
+		},
+	],
+}

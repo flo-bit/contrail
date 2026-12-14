@@ -11,7 +11,12 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GroupClient } from "../src/client/group.js";
 import type { PersonClient } from "../src/client/person.js";
-import { createGroupsIndex, withoutTakenDown } from "../src/index.js";
+import {
+  createGroupsIndex,
+  groupCollections,
+  groupLexicons,
+  withoutTakenDown,
+} from "../src/index.js";
 import { canRead, rolesOf, rulesOf } from "../src/rules.js";
 
 const GROUP = "did:plc:group";
@@ -627,6 +632,27 @@ describe("what is added to the application's Spaces options", () => {
       "com.atproto.space.policy",
       "com.atproto.label.record",
     ]);
+  });
+
+  it("ships every schema its records refer to", () => {
+    const ids = new Set(groupLexicons.map((lexicon) => (lexicon as { id: string }).id));
+    const missing = new Set<string>();
+    const walk = (value: unknown) => {
+      if (Array.isArray(value)) return value.forEach(walk);
+      if (!value || typeof value !== "object") return;
+      for (const [key, inner] of Object.entries(value)) {
+        const refs = key === "ref" ? [inner] : key === "refs" ? (inner as unknown[]) : [];
+        for (const ref of refs) {
+          const id = String(ref).split("#")[0];
+          if (id && !ids.has(id)) missing.add(id);
+        }
+        walk(inner);
+      }
+    };
+    walk(groupLexicons);
+    expect([...missing]).toEqual([]);
+    // Every projected collection has its schema.
+    for (const { collection } of Object.values(groupCollections)) expect(ids).toContain(collection);
   });
 
   it("lets only approved hosts decide, and only for a group policy", async () => {

@@ -3,8 +3,6 @@
 import about from "../lexicons/org/atgrp/about.json";
 import config from "../lexicons/org/atgrp/config.json";
 import confirmation from "../lexicons/org/atgrp/confirmation.json";
-import defs from "../lexicons/org/atgrp/defs.json";
-import labeler from "../lexicons/org/atgrp/labeler.json";
 import membership from "../lexicons/org/atgrp/membership.json";
 import groupPolicy from "../lexicons/org/atgrp/policy.json";
 import role from "../lexicons/org/atgrp/role.json";
@@ -19,7 +17,6 @@ import {
   ABOUT_COLLECTION,
   CONFIG_COLLECTION,
   CONFIRMATION_COLLECTION,
-  LABELER_COLLECTION,
   LABEL_COLLECTION,
   MEMBERSHIP_COLLECTION,
   MEMBERS_SPACE_TYPE,
@@ -30,13 +27,13 @@ import {
   SPACE_POLICY_COLLECTION,
 } from "./client/ids.js";
 
-/** The record schemas of a group's own records, with what they refer to. */
+/** The record schemas of a group's own records, with what they refer to. The
+ * labeler declaration is left out: nothing here reads it, and it refers to
+ * the whole moderation vocabulary. */
 export const groupLexicons: readonly object[] = [
   about,
   config,
   confirmation,
-  defs,
-  labeler,
   membership,
   groupPolicy,
   role,
@@ -62,7 +59,6 @@ export const groupCollections = {
   groupMembership: plain(MEMBERSHIP_COLLECTION),
   groupConfirmation: plain(CONFIRMATION_COLLECTION),
   groupRule: plain(RULE_COLLECTION),
-  groupLabeler: plain(LABELER_COLLECTION),
   groupSpace: plain(SPACE_INDEX_COLLECTION),
   groupPolicy: plain(SPACE_POLICY_COLLECTION),
   groupLabel: { ...plain(LABEL_COLLECTION), queryable: { uri: {} } },
@@ -83,7 +79,6 @@ export const MEMBERS_COLLECTIONS = [
   MEMBERSHIP_COLLECTION,
   CONFIRMATION_COLLECTION,
   RULE_COLLECTION,
-  LABELER_COLLECTION,
   SPACE_INDEX_COLLECTION,
   ...EVERY_SPACE,
 ] as const;

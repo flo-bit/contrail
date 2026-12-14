@@ -36,6 +36,7 @@ import {
 import { metaOf, type GroupMeta } from "./client/meta.js";
 import type { PersonClient } from "./client/person.js";
 import { rosterOf, type GroupRoster } from "./client/roster.js";
+import type { SpaceRepo } from "./client/space/repo.js";
 import {
   GROUP_POLICY,
   actionsFor,
@@ -170,6 +171,9 @@ export interface GroupsRuntime {
   person(client: PersonClient): PersonClient;
   /** A group's client whose writes do that by themselves. */
   group(client: GroupClient): GroupClient;
+  /** An account's own records in Spaces (a member's posts, the group's
+   * labels), synced here straight after each write. */
+  repo(client: SpaceRepo): SpaceRepo;
 }
 
 type Spaces<Env extends SpacesWorkerEnv> = {
@@ -713,6 +717,15 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             await changed({ group, space: membersSpaceUri(group) });
           },
         });
+      },
+
+      repo(client) {
+        const own = async (args: unknown[]) => {
+          const space = String(args[0]);
+          const group = parseSpaceUri(space)?.authority;
+          if (group) await changed({ group, space, repo: client.did });
+        };
+        return after(client, { create: own, put: own, delete: own });
       },
 
       group(client) {
