@@ -79,7 +79,7 @@ describe("the bounded reader", () => {
     for (const size of [10, 10_000]) {
       // The roster grows; nobody's standing depends on its size.
       await w.raw.prepare("DELETE FROM isolated_records_groupMembership WHERE rkey LIKE 'did:example:%'").run();
-      await w.raw.prepare(grow).bind(size - 3, ALICE, `${MEMBERS}\x001`).run();
+      await w.raw.prepare(grow).bind(size - 3, ALICE, `${MEMBERS}#1`).run();
       const costs = [];
       for (const userDid of [ALICE, BOB]) {
         const found = await w.groups.read(posts(userDid));
@@ -296,7 +296,7 @@ describe("the bounded reader", () => {
          INSERT INTO isolated_records_groupLabel(scope_key,uri,did,rkey,cid,record,time_us,indexed_at)
          SELECT ?, ? || i, ?, 'l' || i, 'cid', '{"uri":"at://x/y/z","val":"!warn"}', 5, 5 FROM n`,
       )
-      .bind(`${FORUM}\x001`, `${FORUM}/${GROUP}/${LABEL}/l`, GROUP)
+      .bind(`${FORUM}#1`, `${FORUM}/${GROUP}/${LABEL}/l`, GROUP)
       .run();
     const flooded = await w.groups.read(posts(ALICE));
     expect(flooded).toMatchObject({ read: false, reason: "unavailable" });
@@ -313,11 +313,11 @@ describe("the bounded reader", () => {
          SELECT scope_key, uri || printf('%04d', i), did, rkey || printf('%04d', i), cid, record, 7, 7
          FROM isolated_records_post CROSS JOIN n WHERE scope_key = ? AND rkey = 'p1'`,
       )
-      .bind(1000, `${FORUM}\x001`)
+      .bind(1000, `${FORUM}#1`)
       .run();
     const all = await w.raw
       .prepare("SELECT uri FROM isolated_records_post WHERE scope_key = ? ORDER BY time_us DESC, uri ASC")
-      .bind(`${FORUM}\x001`)
+      .bind(`${FORUM}#1`)
       .all<{ uri: string }>();
     expect(all.results).toHaveLength(1003);
     // Every page in one read.

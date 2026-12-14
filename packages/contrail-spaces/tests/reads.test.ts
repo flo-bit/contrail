@@ -5,7 +5,7 @@ import {
   ingestRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { beforeRead, createTestDb, TEST_POSTGRES } from "./helpers";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -87,7 +87,7 @@ async function fixture(
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
-  const db = createSqliteDatabase(":memory:");
+  const db = createTestDb();
   await initSpacesStorage(db, projection);
   for (const spaceUri of [space, otherSpace])
     await ensureSpaceWatch(db, { spaceUri, policy: "com.atproto.memberspace.policy" as const });
@@ -563,11 +563,12 @@ describe("blobs cited by private records", () => {
       let armed = true;
       db.prepare = (sql: string) => {
         // Right before the record is looked up: after the watch and the grant.
-        if (armed && /isolated_records_note/.test(sql)) {
+        if (armed && /FROM isolated_records_note/.test(sql)) {
           armed = false;
-          // The adapter runs these synchronously.
-          void begin(db);
-          if (done) void finish(db);
+          return beforeRead(prepare(sql), async () => {
+            await begin(db);
+            if (done) await finish(db);
+          });
         }
         return prepare(sql);
       };
@@ -684,7 +685,11 @@ describe("naming people", () => {
     expect(lookup).toHaveBeenCalledWith([outsider], expect.anything());
     expect(requests.some((url) => url.href.includes(guest))).toBe(false);
     const tables = await db
-      .prepare(`SELECT name FROM sqlite_master WHERE name LIKE '%identit%'`)
+      .prepare(
+        TEST_POSTGRES
+          ? `SELECT table_name AS name FROM information_schema.tables WHERE table_name LIKE '%identit%'`
+          : `SELECT name FROM sqlite_master WHERE name LIKE '%identit%'`,
+      )
       .all<{ name: string }>();
     expect(tables.results).toEqual([]);
   });

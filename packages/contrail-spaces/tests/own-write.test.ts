@@ -4,7 +4,7 @@
 // calls never let a host an account has left refuse for it.
 import { P256Keypair } from "@atproto/crypto";
 import { resolveConfig } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import {
   COMMIT_MAC_PROFILE,
   createCommitMacHeaders,
@@ -141,7 +141,7 @@ async function setup(
     profiles: [],
     collections: { note: { collection: COLLECTION, validate: true } },
   });
-  const db = createSqliteDatabase(":memory:");
+  const db = createTestDb();
   await initSpacesStorage(db, projection);
   await ensureSpaceWatch(db, {
     spaceUri: SPACE,

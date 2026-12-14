@@ -65,7 +65,7 @@ interface Row {
   time_us: number;
 }
 const value = (row: Row) => JSON.parse(row.record);
-const scope = `(w.space_uri || char(0) || CAST(w.generation AS TEXT))`;
+const scope = `(w.space_uri || '#' || CAST(w.generation AS TEXT))`;
 // Every row in a scope is the one current copy of its record. What is not
 // yet whole is not a row property but a Space one: the header leaves out a
 // Space with a writer part-way through a rewrite, and that is unavailable.
@@ -280,7 +280,7 @@ export async function release(batch: Batch, gate: Gate, mode: "view" | "mod" | "
     const open = await snapshot(read, gate, mod);
     access ??= open.access;
     requireRead(open.access === access);
-    const key = (space: string, i: number) => `${space}\0${open.rows[i].generation}`;
+    const key = (space: string, i: number) => `${space}#${open.rows[i].generation}`;
     const target = mod ? INBOX : POSTS;
     const labels = mod
       ? null

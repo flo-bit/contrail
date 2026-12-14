@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb, TEST_POSTGRES } from "./helpers";
 import { postgresDialect, resolveConfig } from "@atmo-dev/contrail";
 import {
   acquireSyncLease,
@@ -24,7 +24,7 @@ const config = resolveConfig({
 
 describe("Spaces storage initialization and fencing", () => {
   it("repairs missing objects across configurations and concurrent initializers", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, config);
     await db.prepare("DROP INDEX idx_exact_isolated_records_note").run();
     await db.prepare("DROP TABLE spaces_direct_grants").run();
@@ -45,25 +45,26 @@ describe("Spaces storage initialization and fencing", () => {
       initSpacesStorage(db, expanded),
     ]);
     await db.prepare("SELECT edition FROM spaces_direct_grants").all();
-    for (const index of [
-      "idx_exact_isolated_records_note",
-      "idx_isolated_records_note_text",
+    await db.prepare("SELECT count_reply FROM isolated_records_note").all();
+    for (const [table, index] of [
+      ["isolated_records_note", "idx_exact_isolated_records_note"],
+      ["isolated_records_note", "idx_isolated_records_note_text"],
+      ["isolated_records_reply", "idx_isolated_records_reply_parent"],
     ]) {
-      await db
-        .prepare(
-          `SELECT count_reply FROM isolated_records_note INDEXED BY ${index}`,
-        )
-        .all();
+      if (TEST_POSTGRES) {
+        const found = await db
+          .prepare("SELECT 1 AS found FROM pg_indexes WHERE indexname = ?")
+          .bind(index)
+          .first();
+        expect(found).not.toBeNull();
+      } else {
+        await db.prepare(`SELECT uri FROM ${table} INDEXED BY ${index}`).all();
+      }
     }
-    await db
-      .prepare(
-        "SELECT uri FROM isolated_records_reply INDEXED BY idx_isolated_records_reply_parent",
-      )
-      .all();
   });
 
-  it("retries interrupted creation and only skips known definitions", async () => {
-    const db = createSqliteDatabase(":memory:");
+  it.skipIf(TEST_POSTGRES)("retries interrupted creation and only skips known definitions", async () => {
+    const db = createTestDb();
     const sqls: string[] = [];
     let interrupt = true;
     const observed = {
@@ -102,8 +103,8 @@ describe("Spaces storage initialization and fencing", () => {
     ).rejects.toThrow("invalid isolated query field");
   });
 
-  it("keeps canonical tables and retries missing optional FTS on restart", async () => {
-    const db = createSqliteDatabase(":memory:");
+  it.skipIf(TEST_POSTGRES)("keeps canonical tables and retries missing optional FTS on restart", async () => {
+    const db = createTestDb();
     const searchable = resolveConfig({
       namespace: config.namespace,
       collections: {
@@ -128,7 +129,7 @@ describe("Spaces storage initialization and fencing", () => {
   });
 
   it("does not inspect SQLite metadata on the PostgreSQL path", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     const statements: string[] = [];
     // A dialect-routing check only, not a live PostgreSQL test.
     await initSpacesStorage(
@@ -140,7 +141,7 @@ describe("Spaces storage initialization and fencing", () => {
           // The one read: is this the older staged layout? SQLite has no
           // information_schema, so answer for PostgreSQL: no such column.
           return db.prepare(
-            sql.includes("information_schema") ? "SELECT 1 WHERE 0" : sql,
+            sql.includes("information_schema") ? "SELECT 1 WHERE FALSE" : sql,
           );
         },
       },
@@ -154,7 +155,12 @@ describe("Spaces storage initialization and fencing", () => {
   });
 
   it("refuses a database in the older staged layout before changing anything", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
+    const bytes = TEST_POSTGRES ? "BYTEA" : "BLOB";
+    const zero = TEST_POSTGRES ? "decode('00', 'hex')" : "x'00'";
+    const catalog = TEST_POSTGRES
+      ? "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() ORDER BY table_name, column_name"
+      : "SELECT type, name, sql FROM sqlite_master ORDER BY name";
     // What the previous version created, with a checkpoint and a record in it.
     await db.batch(
       [
@@ -162,7 +168,7 @@ describe("Spaces storage initialization and fencing", () => {
           space_uri TEXT NOT NULL, space_generation INTEGER NOT NULL,
           repo_did TEXT NOT NULL, pds_url TEXT NOT NULL,
           visible_writer_generation INTEGER NOT NULL, rev TEXT NOT NULL,
-          lt_hash BLOB NOT NULL, commit_hash BLOB NOT NULL, updated_at INTEGER NOT NULL,
+          lt_hash ${bytes} NOT NULL, commit_hash ${bytes} NOT NULL, updated_at INTEGER NOT NULL,
           PRIMARY KEY (space_uri, space_generation, repo_did))`,
         `CREATE TABLE isolated_projection_partitions (
           scope_key TEXT NOT NULL, partition_key TEXT NOT NULL,
@@ -174,18 +180,18 @@ describe("Spaces storage initialization and fencing", () => {
           did TEXT NOT NULL, rkey TEXT NOT NULL, cid TEXT, record TEXT NOT NULL,
           time_us INTEGER NOT NULL, indexed_at INTEGER NOT NULL,
           PRIMARY KEY (scope_key, partition_key, partition_generation, uri))`,
-        `INSERT INTO spaces_repo_state VALUES ('s', 1, 'did:plc:a', 'https://a.test', 3, 'r', x'00', x'00', 1)`,
+        `INSERT INTO spaces_repo_state VALUES ('s', 1, 'did:plc:a', 'https://a.test', 3, 'r', ${zero}, ${zero}, 1)`,
         `INSERT INTO isolated_records_note VALUES ('k', 'did:plc:a', 3, 'u', 'did:plc:a', 'r', 'c', '{}', 1, 1)`,
       ].map((sql) => db.prepare(sql)),
     );
     const before = await db
-      .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name")
+      .prepare(catalog)
       .all();
     await expect(initSpacesStorage(db, config)).rejects.toThrow(
       /staged-generation Spaces layout.*new, empty database/s,
     );
     expect(
-      await db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name").all(),
+      await db.prepare(catalog).all(),
     ).toEqual(before);
     expect(
       await db.prepare("SELECT visible_writer_generation AS g FROM spaces_repo_state").first(),
@@ -194,7 +200,7 @@ describe("Spaces storage initialization and fencing", () => {
       await db.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first(),
     ).toEqual({ n: 1 });
     // Only the records table left over: still refused.
-    const partial = createSqliteDatabase(":memory:");
+    const partial = createTestDb();
     await partial
       .prepare(
         `CREATE TABLE isolated_record_versions (scope_key TEXT, partition_key TEXT,
@@ -207,7 +213,7 @@ describe("Spaces storage initialization and fencing", () => {
   });
 
   it("initializes idempotently without resetting active connections or verified checkpoints", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, config);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     expect(watch.registrationPdsUrl).toBeNull();
@@ -254,7 +260,7 @@ describe("Spaces storage initialization and fencing", () => {
   });
 
   it("rolls back stale-worker writes in the projection transaction", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, config);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const lease = {
