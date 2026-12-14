@@ -1,6 +1,6 @@
 import { P256Keypair } from "@atproto/crypto";
 import { resolveConfig } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import { queryIsolatedRecords } from "../src/isolated-projection";
 import {
   COMMIT_MAC_PROFILE,
@@ -222,7 +222,7 @@ function authority(listing: () => Listed[], cursors: (string | null)[] = []) {
 }
 
 async function setup(config: Partial<SpacesSyncConfig> = {}) {
-  const db = createSqliteDatabase(":memory:");
+  const db = createTestDb();
   await initSpacesStorage(db, projection);
   const engine = new SpacesSyncEngine(db, {
     projection,

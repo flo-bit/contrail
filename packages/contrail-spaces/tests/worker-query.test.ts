@@ -4,7 +4,7 @@ import {
   ingestRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import { describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import { createSpacesWorker } from "../src/worker";
@@ -88,7 +88,7 @@ describe("Spaces Worker private query boundary", () => {
         },
       },
     ];
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, multiProjection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const worker = createSpacesWorker({
@@ -137,7 +137,7 @@ describe("Spaces Worker private query boundary", () => {
   });
 
   it("serves a person's reads through the integrated runtime only", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     bindRecordValidationLexicons(projection, lexicons);
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
@@ -265,7 +265,7 @@ describe("Spaces Worker private query boundary", () => {
   });
 
   it("confirms webhook registrations and dispatches notifySpaceUpdate variants with token auth", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const notifyToken = await spaceNotifyToken({
