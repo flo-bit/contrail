@@ -15,3 +15,7 @@ Copied unchanged from `bluesky-social/group-host`, tag **`v0.14.0`**
 `tests/lexicons.test.ts` checks the package's constants, limits and parsers against these
 files. To move to a newer host release, replace the files, update this note, and run the tests.
 Nothing here is published by this package.
+
+`com/atproto/` holds the five upstream lexicons the index validates synced records against
+(`space/policy`, the three baseline policies it refers to, and `label/record`), copied unchanged
+from the same host release, folder `lexicons/upstream/com/atproto`.
