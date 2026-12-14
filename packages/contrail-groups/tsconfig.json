@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable", "ESNext.Intl"],
+    "types": ["@cloudflare/workers-types", "node"],
+    "verbatimModuleSyntax": true,
+    "noUnusedLocals": true
+  },
+  "include": ["src", "tests"]
+}
