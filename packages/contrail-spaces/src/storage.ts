@@ -205,7 +205,10 @@ export async function initSpacesStorage(
     `CREATE TABLE IF NOT EXISTS spaces_authority_sync (
       space_uri TEXT PRIMARY KEY,
       space_generation INTEGER NOT NULL,
-      synced_at ${bigint} NOT NULL
+      synced_at ${bigint} NOT NULL,
+      certified_rev TEXT NOT NULL,
+      repo_rev TEXT NOT NULL,
+      repo_hash BLOB NOT NULL
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_access_leases (
       user_did TEXT NOT NULL,
@@ -1232,20 +1235,37 @@ export async function markAuthoritySynced(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   at: number,
+  cursor: string,
+  authority: Pick<SpaceRepoState, "rev" | "commitHash">,
 ): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO spaces_authority_sync (space_uri, space_generation, synced_at)
-       VALUES (?, ?, ?)
+      `INSERT INTO spaces_authority_sync (space_uri, space_generation, synced_at, certified_rev, repo_rev, repo_hash)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(space_uri) DO UPDATE SET
+         certified_rev = excluded.certified_rev,
+         repo_rev = excluded.repo_rev,
+         repo_hash = excluded.repo_hash,
          space_generation = excluded.space_generation,
          synced_at = excluded.synced_at
        WHERE excluded.space_generation > spaces_authority_sync.space_generation
           OR (excluded.space_generation = spaces_authority_sync.space_generation
               AND excluded.synced_at > spaces_authority_sync.synced_at)`,
     )
-    .bind(watch.spaceUri, watch.generation, at)
+    .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash)
     .run();
+}
+
+/** A processing cursor alone may include retries, notifications or partial pages. */
+export async function certifiedAuthority(db: Database, watch: SpaceWatch) {
+  const row = await db.prepare(
+    `SELECT s.repo_rev, s.repo_hash FROM spaces_authority_sync s
+     JOIN spaces_repo_state r ON r.space_uri = s.space_uri AND r.space_generation = s.space_generation
+       AND r.repo_did = ? AND r.rev = s.repo_rev AND r.commit_hash = s.repo_hash
+     WHERE s.space_uri = ? AND s.space_generation = ? AND s.certified_rev = ?`,
+  ).bind(watch.authorityDid, watch.spaceUri, watch.generation, watch.spaceRev)
+    .first<{ repo_rev: string; repo_hash: unknown }>();
+  return row && { rev: row.repo_rev, commitHash: asBytes(row.repo_hash, "commit hash") };
 }
 
 export async function getAuthoritySyncedAt(

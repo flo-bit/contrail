@@ -733,6 +733,45 @@ describe("durable public watches", () => {
     expect((await verify()).writersVerified).toBe(false);
   });
 
+  it.each(["empty full", "old full", "empty ordinary", "behind target"])(
+    "does not refresh old authority evidence or shortcut the next visit: %s", async mode => {
+      const { runtime, authority, requests } = await setup();
+      authority.spaceRev = "3kaaaaaaaaaaa";
+      await runtime.authorizeSpace(member());
+      const state = () => runtime.getSpaceState(member());
+      const before = await state();
+      expect(before.authoritySyncedAt).toBeDefined();
+      await new Promise(resolve => setTimeout(resolve, 5));
+      authority.spaceRev = "3kbbbbbbbbbbb";
+      if (mode.startsWith("empty")) authority.listing = () => Response.json({ repos: [] });
+      if (mode === "behind target") authority.listing = entry => Response.json({
+        repos: [{ ...entry, spaceRev: authority.spaceRev, repoRev: authority.spaceRev }],
+      });
+      const checked = mode.endsWith("full");
+      const result = await runtime.authorizeSpace({ ...member(), verifyWriters: checked });
+      if (checked) expect(result.writersVerified).toBe(false);
+      expect(await state()).toMatchObject({ authoritySyncedAt: before.authoritySyncedAt, spaceRev: before.spaceRev });
+      requests.length = 0;
+      await runtime.authorizeSpace(member());
+      expect(requests.some(({ url }) => url.pathname.endsWith("listWriters"))).toBe(true);
+      expect((await state()).authoritySyncedAt).toBe(before.authoritySyncedAt);
+    },
+  );
+
+  it("can extend a certified authority at an empty incremental cursor", async () => {
+    const { runtime, authority } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    const before = await runtime.getSpaceState(member());
+    authority.listing = (_, cursor) => {
+      expect(cursor).toBe(before.spaceRev);
+      return Response.json({ repos: [] });
+    };
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await runtime.syncSpace({ userDid: reader, space: groupSpace, wait: true });
+    expect((await runtime.getSpaceState(member())).authoritySyncedAt! > before.authoritySyncedAt!).toBe(true);
+  });
+
   it.each(["busy", "deadline"])("does not certify previously synced writers on an incomplete %s pass", async mode => {
     const { db, runtime, authority } = await setup();
     authority.policy = GROUP_POLICY;
@@ -800,6 +839,34 @@ describe("durable public watches", () => {
       expect(Date.parse((await state()).authoritySyncedAt!)).toBeGreaterThan(Date.parse(before!));
     },
   );
+
+  it("keeps independent authority progress when another writer is backed off", async () => {
+    const { db, runtime, authority } = await setup();
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    const before = await runtime.getSpaceState(member());
+    authority.writer = reader;
+    await storage.recordRepoFailure(db, { spaceUri: groupSpace, generation: before.generation }, reader,
+      { error: "unavailable", retryInMs: 60_000 });
+    await new Promise(resolve => setTimeout(resolve, 5));
+    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    const after = await runtime.getSpaceState(member());
+    expect(after.failedWriters).toEqual([reader]);
+    expect(after.authoritySyncedAt! > before.authoritySyncedAt!).toBe(true);
+  });
+
+  it("counts a slow exchange against the personal lease", async () => {
+    const { runtime, authority } = await setup({ accessLeaseMs: 120_000 });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      authority.deciding = async () => { clock.mockReturnValue(start + 30_000); };
+      const result = await runtime.authorizeSpace(member());
+      expect(Date.parse(result.accessExpiresAt)).toBe(start + 120_000);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it("counts an authorization that found nothing new as the authority's repo synced", async () => {
     const { runtime, authority, requests } = await setup();

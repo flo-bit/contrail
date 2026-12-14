@@ -39,6 +39,7 @@ const counted = (input, init) => {
 };
 
 let app;
+let movedGroup;
 function build(env) {
 	const domain = env.GROUPS_DOMAIN;
 	if (!/^[a-z][a-z0-9]{0,30}\.local\.snowglobe\.at$/.test(domain)) throw new Error('not local');
@@ -73,8 +74,9 @@ function build(env) {
 		return (await response.json()).token;
 	};
 	const number = (name) => (env[name] ? Number(env[name]) : undefined);
+	const otherHost = `https://home.${domain}`;
 	const groups = createGroupsIndex({
-		hosts: [env.GROUPS_HOST_URL],
+		hosts: [env.GROUPS_HOST_URL, otherHost],
 		rosterMaxAgeMs: number('ROSTER_MAX_AGE_MS'),
 		membersWarmMs: number('MEMBERS_WARM_MS'),
 		contentWarmMs: number('CONTENT_WARM_MS'),
@@ -95,7 +97,11 @@ function build(env) {
 				audience: 'did:web:index.invalid#spaces'
 			},
 			spaceTypes: { [CALENDAR]: groups.contentType([EVENT]) },
-			protocol: { plcUrl: env.GROUPS_PLC_URL, fetch: routed },
+			protocol: {
+				plcUrl: env.GROUPS_PLC_URL,
+				fetch: routed,
+				hostFor: (did, resolved) => did === movedGroup ? otherHost : resolved
+			},
 			logger: { log() {}, warn: (line) => console.warn(line), error: (line) => console.error(line) }
 		})
 	);
@@ -104,6 +110,7 @@ function build(env) {
 }
 
 const routes = {
+	move: (_, { group }) => { movedGroup = group; },
 	open: ({ groups, mint }, { userDid, space, delegate = true }) =>
 		groups.open({
 			userDid,

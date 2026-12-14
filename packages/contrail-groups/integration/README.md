@@ -29,11 +29,13 @@ node run.mjs --keep     # leave the network up; then --reuse <run>, and --remove
 
 ## What it shows
 
-Eleven tests, all passing on a fresh network on 2026-12-14:
+The disposable suite checks:
 
-- One exchange for the members Space proves a member; other Spaces are then served by the roster.
+- A person proves read access to members and then each exact Space. Reuse requires compatible policy and role evidence.
 - Standing (member, roles, actions) and read access for four Spaces equal the host's answers for an admin, a moderator, a member, a removed member and someone who never joined. For members the computed answer alone equals the host's and costs no request.
 - A warm read after restarting the Worker (a fresh isolate on the same database) makes no request to anything.
+- An external removal synced before local lease expiry blocks the removed reader.
+- Simulating a move to a second approved origin via `hostFor` during sync quarantines the other Spaces too, across restarts. This is not a real DID migration.
 - A roster past the window is refreshed with the visitor's delegation first; without a delegation nothing private is served.
 - A role change, a policy switched to public and back, a takedown of a record and of an account and their reversal.
 - A Space past its warm limit goes idle, is still served, and wakes behind the next visit.

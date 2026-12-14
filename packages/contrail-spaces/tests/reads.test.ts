@@ -286,11 +286,19 @@ describe("read grants", () => {
   });
 
   it("reports sync progress to readers only", async () => {
-    const { runtime } = await fixture();
-    expect(await runtime.getSpaceState({ userDid: guest, space })).toEqual({
+    const { runtime, db } = await fixture();
+    const state = await runtime.getSpaceState({ userDid: guest, space });
+    expect(state).toEqual({
+      generation: 1,
+      credentialExpiresAt: expect.any(String),
       writers: [owner],
       failedWriters: [],
     });
+    expect(Date.parse(state.credentialExpiresAt!)).toBeGreaterThan(Date.now());
+    await db.prepare(`UPDATE spaces_credentials SET expires_at = 0`).run();
+    expect(await runtime.getSpaceState({ userDid: guest, space })).not.toHaveProperty("credentialExpiresAt");
+    await db.prepare(`DELETE FROM spaces_credentials`).run();
+    expect(await runtime.getSpaceState({ userDid: guest, space })).not.toHaveProperty("credentialExpiresAt");
     await expect(
       runtime.getSpaceState({ userDid: outsider, space }),
     ).rejects.toMatchObject({ code: "Forbidden" });

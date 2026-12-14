@@ -16,6 +16,8 @@ pnpm add @atmo-dev/contrail-spaces @atmo-dev/contrail
 
 This is an AppView extension, **not a PDS, Space authority, or OAuth session store**. The application owns user OAuth sessions. Public projections and anonymous routes never read private tables.
 
+**Development upgrade:** recreate the isolated private projection database. The authority checkpoint now includes a certified cursor and authority repo revision/hash. Old processing cursors and freshness timestamps cannot establish this proof. Never reset a shared vault, session store or delivery ledger as part of this change.
+
 ## Runtime
 
 ```ts
@@ -88,11 +90,13 @@ The hook gets `{ space, spaceType, authorityDid, host, published }`; `host` is t
 
 For an authority-decided Space no published policy is checked against configuration and this service is never asked `checkAccess`: the authority issuing a credential for the person's own delegation is the only access assertion, and each read still needs that person's own lease. Accept only hosts the application trusts to enforce their own rules. Member lists (`listSpaceMembers`, `includeInvited`) are for memberspaces only, decided per Space.
 
-**Serving an authority-decided Space from what the application knows (`localAccess`, off unless set).** Some authorities publish, inside their Spaces, the records their own decision is made from: a group host's roster and each Space's policy. An application that syncs those can answer "may this person read?" itself. `localAccess({ userDid, spaceUri, authorityDid, spaceType }, { env, db })` is asked only for an authority-decided Space, only for a read, and only when the person has no live grant; returning `true` serves the stored copy without asking the authority. It is never asked for a memberspace, a managed Space, a personalspace or a read without a person. Nothing here bounds what it returns: the application owns how stale its own answer may be. `@atmo-dev/contrail-groups` is the implementation for group hosts.
+**Serving an authority-decided Space from what the application knows (`localAccess`, off unless set).** Some authorities publish, inside their Spaces, the records their own decision is made from: a group host's roster and each Space's policy. An application that syncs those can answer "may this person read?" itself. `localAccess({ userDid, spaceUri, authorityDid, spaceType }, { env, db })` is asked only for an authority-decided Space, only for a read, and by default only when the person has no live grant; returning `true` serves the stored copy without asking the authority. It is never asked for a memberspace, a managed Space, a personalspace or a read without a person. Nothing here bounds what it returns: the application owns how stale its own answer may be. `@atmo-dev/contrail-groups` is the implementation for group hosts.
 
 For managed Spaces, include `{ $type: 'com.atproto.managedspace.policy', managingApp: service.audience }` (`managingApp` must include `#serviceId`) and supply `authorization.authorize` for **both** reads and writes. The owner must also enable `publishPolicy`. The callback is `com.atproto.managedspace.checkAccess` (exact service-auth `lxm`, optional `repo` and `clientId`, returning `{ read, write }`). The runtime calls `authorization.authorize` twice per `checkAccess` request (once for `action: 'read'` and once for `action: 'write'`); `SpaceAuthorizationInput.userDid` is optional and is `undefined` when the authority checks unauthenticated public-read access (writes with no `repo` always evaluate to `false`).
 
 `protocol.hostFor(did, resolved)` decides where an account's requests go. It is called for **every** DID the package resolves, without being told why: Space authorities, each writer's PDS, and the public profile read in `namePeople`. **Return `resolved` for any DID you do not pin**; return another origin to pin an account to the host it was approved at (so a DID document changed since cannot move its reads), or `null` to refuse without a request (`HostNotAllowed`). Returning `null` for ordinary accounts breaks every Space they host or write in. A refusal pauses nothing and revokes nothing.
+
+A Space type can opt into `checkLeases: true` to make `localAccess` mandatory even with a live personal lease. It then receives `hasLease` and `generation`. The `allowHost` hook can bind the authority to an origin before exchange and during sync. `allowStored` can veto access to a quarantined copy, including owner and anonymous reads. Groups uses these together; ordinary Space types are unchanged. Lease expiry is bounded from the start of authorization, not the end of the network exchange.
 
 What a chosen host is trusted with: it receives each person's delegation token for that authority's Spaces, and for authority-decided Spaces its answer alone grants the read lease. It cannot forge records or a published policy, because the keys that verify them come from the DID document, not from the host.
 
@@ -125,9 +129,13 @@ await runtime.authorizeSpace({ userDid, space, delegation, wait: true });
 
 await runtime.getAccess({ userDid, space });      // { read, grantedAt?, expiresAt? }, local only
 await runtime.listSpaceRecords({ userDid, space, collection });
-await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, authoritySyncedAt?, writers, failedWriters, ... }
+await runtime.getSpaceState({ userDid, space });  // { generation, credentialExpiresAt?, lastSyncedAt?, authoritySyncedAt?, writers, failedWriters, ... }
+// generation identifies the active copy. credentialExpiresAt is ISO, omitted for absent/expired
+// shared credentials; it proves neither a personal read nor readiness.
 // lastSyncedAt: a pass ended, finished or not. authoritySyncedAt: the authority's own repo was
-// read to the end as of then; a pass that failed, ran out of time or found it busy does not move it.
+// read to the end as of then. A complete listing must cover the issued revision and match the
+// authority checkpoint. Only a certified cursor can prove an unchanged incremental target or
+// support the same-revision shortcut. Failures on other writers can still be retried separately.
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
 ```
 

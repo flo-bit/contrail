@@ -376,7 +376,7 @@ describe("Space reauthorization failures", () => {
     ).resolves.toEqual({ spaces: [], truncated: false });
   });
 
-  it("skips redundant reconcile enqueue on authorizeSpace when transport.spaceRev is already caught up", async () => {
+  it("does not shortcut an uncertified page cursor even if transport.spaceRev matches", async () => {
     const projection = resolveConfig({
       namespace: "garden.atmo.circle",
       profiles: [],
@@ -461,13 +461,13 @@ describe("Space reauthorization failures", () => {
     const ctx = { waitUntil() {} } as unknown as ExecutionContext;
     const delegation = `${part({})}.${part({ iss: viewer, sub: space, exp: Date.now() / 1000 + 60 })}.signature`;
 
-    // Already at 3m22222222225 with no failures: no redundant reconcile queued.
+    // Already at 3m22222222225 with no failures, but no certified authority.
     await worker.integrated(env, ctx).authorizeSpace({
       userDid: viewer,
       space,
       delegation,
     });
-    expect(queued).toEqual([]);
+    expect(queued.splice(0)).toEqual([{ kind: "reconcile", space }]);
 
     // Authority reports a newer spaceRev: reconcile is queued.
     returnedSpaceRev = "3m22222222226";

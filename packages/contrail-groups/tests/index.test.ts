@@ -45,6 +45,7 @@ function network() {
   const syncedAt = new Map<string, number>();
   const grants = new Map<string, number>();
   const open = new Set<string>();
+  const exceptions = new Set<string>();
   const calls: string[] = [];
   /** Spaces where syncing the group's own repo fails: a pass still finishes. */
   const failing = new Set<string>();
@@ -74,13 +75,13 @@ function network() {
   const hostAllows = (userDid: string | undefined, space: string) => {
     const rules = rulesOf(record(space, "com.atproto.space.policy", "self"));
     if (!rules) return false;
-    if (userDid === GROUP) return true;
+    if (userDid === GROUP || exceptions.has(`${userDid} ${space}`)) return true;
     return canRead(rules, userDid ? rolesOf(record(MEMBERS, "org.atgrp.membership", userDid)) : []);
   };
   const sync = (space: string) => {
     // A pass takes time: it ends later than it began, which is the time
     // that counts, and before whoever looks at the clock next.
-    const began = Date.now();
+    const began = Date.now() + 1;
     vi.setSystemTime(began + 1);
     if (stalled.has(space) && stored.has(space)) return void syncedAt.set(space, Date.now());
     if (!failing.has(space)) completedAt.set(space, began);
@@ -99,10 +100,10 @@ function network() {
     if (!stored.has(space)) return false;
     if (!userDid) return open.has(space);
     if (userDid === GROUP) return true;
-    if ((grants.get(`${userDid} ${space}`) ?? 0) > Date.now()) return true;
+    const hasLease = (grants.get(`${userDid} ${space}`) ?? 0) > Date.now();
     return (
       (await hooks.localAccess?.(
-        { userDid, spaceUri: space, authorityDid: GROUP, spaceType: space.split("/")[2] },
+        { userDid, spaceUri: space, authorityDid: GROUP, spaceType: space.split("/")[2], hasLease },
         { env, db: env.DB as never },
       )) === true
     );
@@ -149,6 +150,7 @@ function network() {
     async getSpaceState({ userDid, space }: { userDid: string; space: string }) {
       await must(userDid, space);
       return {
+        generation: 1,
         lastSyncedAt: new Date(syncedAt.get(space)!).toISOString(),
         ...(completedAt.has(space)
           ? { authoritySyncedAt: new Date(completedAt.get(space)!).toISOString() }
@@ -191,6 +193,7 @@ function network() {
     ctx,
     calls,
     grants,
+    exceptions,
     source,
     failing,
     stalled,
@@ -230,7 +233,7 @@ function fixture(options: Partial<Parameters<typeof createGroupsIndex>[0]> = {})
   const index = createGroupsIndex({ hosts: [HOST], ...options });
   const extended = index.extend({
     projection: { namespace: "com.example", collections: {} },
-    spaceTypes: {},
+    spaceTypes: { [FORUM.split("/")[2]]: index.contentType([]), [STAFF.split("/")[2]]: index.contentType([]) },
     service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
   } as unknown as SpacesWorkerOptions);
   net.setHooks(extended);
@@ -246,7 +249,7 @@ afterEach(() => vi.useRealTimers());
 const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
 describe("opening a Space", () => {
-  it("asks the host once for the members Space, then decides every Space of the group locally", async () => {
+  it("asks the host for membership and the exact Space, then reads locally", async () => {
     const { groups, calls, settled } = fixture();
     // First visit: the roster with the visitor's own delegation, then the
     // forum, which is not here yet.
@@ -259,14 +262,14 @@ describe("opening a Space", () => {
       `authorize ${CAROL} org.atgrp.members/self`,
       `authorize ${CAROL} com.example.forum/self`,
     ]);
-    // A second person: one exchange for the roster, none for the forum.
+    // A second person cannot borrow the first one's forum acceptance.
     calls.length = 0;
     expect(await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) })).toEqual({
       read: true,
       as: BOB,
-      via: "roster",
+      via: "host",
     });
-    expect(calls).toEqual([`authorize ${BOB} org.atgrp.members/self`]);
+    expect(calls).toEqual([`authorize ${BOB} org.atgrp.members/self`, `authorize ${BOB} com.example.forum/self`]);
     await settled();
     // Warm: nothing is asked of anyone.
     calls.length = 0;
@@ -394,18 +397,80 @@ describe("opening a Space", () => {
     member(CAROL, ["member", "moderator"]);
     await groups.changed({ group: GROUP });
     calls.length = 0;
-    // The write synced the roster: no host call for her next visit.
+    // A new combination needs its own exact acceptance.
     expect(await groups.open({ userDid: CAROL, space: STAFF, delegation: token(CAROL) })).toMatchObject({
       read: true,
-      via: "roster",
+      via: "host",
     });
     await settled();
-    expect(calls).toEqual([]);
+    expect(calls).toContain(`authorize ${CAROL} com.example.forum/staff`);
     member(BOB, ["member"]);
     await groups.changed({ group: GROUP });
     later(6 * MINUTE); // past the host's own grant for the staff Space
     await groups.changed({ group: GROUP });
     expect((await groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB) })).read).toBe(false);
+  });
+
+  it.each([false, true])("never joins a new role to a policy tightened earlier (known person: %s)", async known => {
+    const { groups, put, member, sync, spaces } = fixture();
+    await groups.open({ userDid: ALICE, space: STAFF, delegation: token(ALICE) });
+    if (known) await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) });
+    put(STAFF, GROUP, "com.atproto.space.policy", "self", policy([{ role: "admin", read: true }]));
+    member(CAROL, ["moderator"]);
+    sync(MEMBERS);
+    const input = { userDid: CAROL, space: STAFF };
+    expect((await spaces.getAccess(input)).read).toBe(false);
+    expect(await groups.open({ ...input, delegation: token(CAROL) })).toEqual({ read: false, reason: "refused" });
+    expect((await spaces.getAccess(input)).read).toBe(false);
+  });
+
+  it("does not combine an old role with a newly permissive policy", async () => {
+    const { groups, put, member, sync } = fixture();
+    await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) });
+    await groups.open({ userDid: ALICE, space: STAFF, delegation: token(ALICE) });
+    member(CAROL, ["other"]);
+    put(STAFF, GROUP, "com.atproto.space.policy", "self", policy([{ role: "member", read: true }]));
+    sync(STAFF);
+    expect((await groups.open({ userDid: CAROL, space: STAFF })).read).toBe(false);
+  });
+
+  it("does not let a live grant outvote a synced removal or a dirty policy", async () => {
+    const { groups, spaces, stalled, put, remove, sync, grants } = fixture();
+    const input = { userDid: BOB, space: STAFF };
+    await groups.open({ ...input, delegation: token(BOB) });
+    expect(grants.has(`${BOB} ${STAFF}`)).toBe(true);
+    remove(MEMBERS, GROUP, "org.atgrp.membership", BOB);
+    sync(MEMBERS);
+    expect((await spaces.getAccess(input)).read).toBe(false);
+    await groups.open({ userDid: ALICE, space: STAFF, delegation: token(ALICE) });
+    stalled.add(STAFF);
+    put(STAFF, GROUP, "com.atproto.space.policy", "self", policy([]));
+    await groups.changed({ group: GROUP, space: STAFF });
+    expect((await spaces.getAccess({ userDid: ALICE, space: STAFF })).read).toBe(false);
+  });
+
+  it("retains imported exceptions only for their own exact live lease", async () => {
+    const { groups, exceptions, grants } = fixture();
+    exceptions.add(`${ERIN} ${STAFF}`);
+    const input = { userDid: ERIN, space: STAFF };
+    expect((await groups.open({ ...input, delegation: token(ERIN) })).read).toBe(true);
+    expect((await groups.open(input)).read).toBe(true);
+    grants.clear();
+    expect((await groups.open(input)).read).toBe(false);
+  });
+
+  it("retries an unfinished roster refresh despite a live members lease", async () => {
+    const { groups, stalled, grants, calls } = fixture();
+    const input = { userDid: CAROL, space: MEMBERS, delegation: token(CAROL) };
+    await groups.open(input);
+    later(6 * MINUTE);
+    stalled.add(MEMBERS);
+    expect((await groups.open(input)).read).toBe(false);
+    expect(grants.get(`${CAROL} ${MEMBERS}`)).toBeGreaterThan(Date.now());
+    stalled.clear();
+    calls.length = 0;
+    expect((await groups.open(input)).read).toBe(true);
+    expect(calls).toEqual([`authorize ${CAROL} org.atgrp.members/self`]);
   });
 
   it("follows a policy switch between private and public", async () => {
@@ -455,8 +520,8 @@ describe("opening a Space", () => {
     expect((await groups.standing({ userDid: DAVE, group: GROUP }))?.fresh).toBe(false);
     // So does a visit: the host accepts Alice, the roster does not arrive.
     expect(await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) })).toMatchObject({
-      read: true,
-      via: "host",
+      read: false,
+      reason: "unavailable",
     });
     await settled();
     expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
@@ -526,9 +591,9 @@ describe("opening a Space", () => {
     await settled();
     put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
     later(6 * MINUTE);
-    // The roster does not arrive on this visit, so the host decides the
-    // forum, and says no. The forum itself cannot be synced for now.
-    stalled.add(MEMBERS);
+    // A new role requires the host to decide the forum again. The forum
+    // itself cannot be synced for now.
+    put(MEMBERS, GROUP, "org.atgrp.membership", CAROL, { roles: ["member", "other"] });
     failing.add(FORUM);
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
       read: false,
@@ -731,6 +796,19 @@ describe("local views", () => {
     expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toHaveLength(2);
   });
 
+  it.each([false, true])("hides everything on a label failure (later page: %s)", async laterPage => {
+    const { groups, spaces } = fixture();
+    await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) });
+    const list = spaces.listSpaceRecords;
+    spaces.listSpaceRecords = async input => {
+      if (input.space !== MEMBERS) return list(input);
+      if (laterPage && !input.cursor) return { records: [], references: {}, cursor: "next" };
+      throw failure("Storage", "unavailable");
+    };
+    expect((await groups.takedowns({ space: FORUM })).hidesAccount(BOB)).toBe(true);
+    expect((await groups.takedowns({ space: FORUM, signedOut: true })).empty).toBe(true);
+  });
+
   it("reads every label, and hides everything rather than miss one", async () => {
     const { groups, put, source, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
@@ -759,6 +837,35 @@ describe("local views", () => {
 });
 
 describe("writes nudge the index", () => {
+  it("fences an authorization completing after local removal", async () => {
+    const { groups, spaces } = fixture();
+    const authorize = spaces.authorizeSpace;
+    spaces.authorizeSpace = async input => {
+      const result = await authorize(input);
+      if (input.space === MEMBERS) await groups.removed({ userDid: CAROL, group: GROUP });
+      return result;
+    };
+    expect((await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) })).read).toBe(false);
+    expect(await groups.groups({ userDid: CAROL })).toEqual([]);
+  });
+
+  it("surfaces accepted removal with failed revocation and denies even without a new roster", async () => {
+    const { groups, spaces, remove, stalled, grants } = fixture();
+    const input = { userDid: BOB, space: STAFF };
+    await groups.open({ ...input, delegation: token(BOB) });
+    stalled.add(MEMBERS);
+    spaces.revokeAccess = async () => { throw failure("Storage", "unavailable"); };
+    const wrapped = groups.group({ did: GROUP, async removeMember() {
+      remove(MEMBERS, GROUP, "org.atgrp.membership", BOB);
+    } } as unknown as GroupClient);
+    await expect(wrapped.removeMember(BOB)).rejects.toMatchObject({ writeAccepted: true });
+    await groups.changed({ group: GROUP });
+    expect(grants.has(`${BOB} ${STAFF}`)).toBe(true);
+    expect((await spaces.getAccess(input)).read).toBe(false);
+    expect((await groups.open(input)).read).toBe(false);
+    expect((await groups.standing({ userDid: BOB, group: GROUP }))?.fresh).toBe(false);
+  });
+
   it("syncs the members Space after a group write and forgets a removed member", async () => {
     const { groups, calls, member, remove, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
@@ -804,8 +911,9 @@ describe("writes nudge the index", () => {
     await settled();
     await client.setMemberRoles(BOB, ["member"]);
     expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
-    // What his role still reads needs no new visit to the host.
-    expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(true);
+    // Re-establish the exact combination, even on a Space he still reads.
+    expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(false);
+    expect((await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) })).read).toBe(true);
     // The roster could not be synced after the write: what is stored is
     // from before it, and nothing is computed from that.
     setDown(true);
@@ -833,7 +941,7 @@ describe("writes nudge the index", () => {
     for (let visit = 0; visit < 2; visit++)
       expect(await groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB) })).toEqual({
         read: false,
-        reason: "refused",
+        reason: "unavailable",
       });
     expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
   });
@@ -1017,7 +1125,7 @@ describe("what is added to the application's Spaces options", () => {
       delegation: async () => null,
     });
     expect(Object.keys(extended.projection.collections)).toContain("groupMembership");
-    expect(Object.keys(extended.spaceTypes).sort()).toEqual(["org.atgrp.members", "org.atgrp.meta"]);
+    expect(Object.keys(extended.spaceTypes).sort()).toEqual(["com.example.forum", "org.atgrp.members", "org.atgrp.meta"]);
     // The application's own Spaces keep the application's grant length.
     expect(extended.accessLeaseMs).toBeUndefined();
     for (const type of [...Object.values(extended.spaceTypes), index.contentType(["com.example.post"])])
@@ -1070,6 +1178,31 @@ describe("what is added to the application's Spaces options", () => {
     expect([...missing]).toEqual([]);
     // Every projected collection has its schema.
     for (const { collection } of Object.values(groupCollections)) expect(ids).toContain(collection);
+  });
+
+  it("quarantines the entire group after a move between approved origins", async () => {
+    const other = "https://other.example";
+    const { index, env } = fixture({ hosts: [HOST, other] });
+    const db = env.DB as never;
+    const members = index.spaceTypes["org.atgrp.members"];
+    const staff = index.contentType([]);
+    expect(await members.allowHost!(GROUP, HOST, db)).toBe(true);
+    expect(await staff.allowStored!(GROUP, STAFF, db, false)).toBe(true);
+    expect(await staff.allowHost!(GROUP, other, db)).toBe(false);
+    expect(await members.allowStored!(GROUP, MEMBERS, db, false)).toBe(false);
+    expect(await staff.allowStored!(GROUP, STAFF, db, true)).toBe(false);
+    expect(await members.allowHost!(GROUP, HOST, db)).toBe(false);
+  });
+
+  it("never delegates a group denial to an app fallback", async () => {
+    const { index, extended, env } = fixture();
+    const fallback = vi.fn(() => true);
+    const options: SpacesWorkerOptions = index.extend({ ...extended, localAccess: fallback });
+    const input = { userDid: ERIN, spaceUri: STAFF, spaceType: "com.example.forum", authorityDid: GROUP };
+    const context = { env: env as never, db: env.DB as never };
+    expect(await options.localAccess!(input, context)).toBe(false);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(await options.localAccess!({ ...input, spaceType: "com.app.other" }, context)).toBe(true);
   });
 
   it("lets only approved hosts decide, and only for a group policy", async () => {

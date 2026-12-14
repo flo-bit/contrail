@@ -44,10 +44,10 @@ import {
   listRepoFailures,
   getAuthoritySyncedAt,
   markAuthoritySynced,
+  certifiedAuthority,
   loadAccessLease,
   purgeSpaceGeneration,
   rediscoverSpace,
-  revBefore,
   saveAccessLease,
   saveCredential,
   spaceNotifyToken,
@@ -161,6 +161,9 @@ export interface IntegratedSpacesRuntime {
   }): Promise<{ queued: boolean }>;
   /** Sync progress for a Space the user can read. */
   getSpaceState(input: { userDid: string; space: string }): Promise<{
+    generation: number;
+    /** Expiry of the current shared sync credential, not a read grant. */
+    credentialExpiresAt?: string;
     /** When a pass last ended, finished or not. Not a statement that any
      * writer was read: use `authoritySyncedAt` for that. */
     lastSyncedAt?: string;
@@ -361,7 +364,8 @@ export interface SpacesWorkerOptions<
   /** Serve an authority-decided Space to a person who holds no read grant
    * for it, from what the application already knows. Off unless set. Asked
    * only for a Space whose published policy the type's `authority` hook
-   * accepted, only for reads, and only when the person has no live grant;
+   * accepted, only for reads, and only when the person has no live grant
+   * unless the type opts into checkLeases;
    * return true to serve the stored copy without asking the authority. The
    * application then owns that decision and how stale it may be: nothing
    * here bounds it. Never asked for baseline policies or reads without a
@@ -372,6 +376,8 @@ export interface SpacesWorkerOptions<
       spaceUri: string;
       authorityDid: string;
       spaceType: string;
+      hasLease?: boolean;
+      generation?: number;
     },
     context: { env: Env; db: Database },
   ) => boolean | Promise<boolean>;
@@ -1197,8 +1203,11 @@ export function createSpacesWorker<
     else ctx.waitUntil(fallback());
   };
 
-  const approvedDirect = (db: Database, watch: SpaceWatch) =>
+  const storedAllowed = (db: Database, watch: SpaceWatch, anonymous: boolean) =>
+    options.spaceTypes[watch.spaceType]?.allowStored?.(watch.authorityDid, watch.spaceUri, db, anonymous) ?? true;
+  const approvedDirect = async (db: Database, watch: SpaceWatch) =>
     options.spaceTypes[watch.spaceType] && watch.publicRead && watch.policy &&
+    (await storedAllowed(db, watch, true)) &&
     watch.policy !== "com.atproto.managedspace.policy"
       ? directEdition(db, watch.spaceUri, watch.generation)
       : null;
@@ -1209,6 +1218,7 @@ export function createSpacesWorker<
     watch: SpaceWatch,
     input: SpaceAuthorizationInput,
   ): Promise<boolean> => {
+    if (input.userDid && !(await storedAllowed(db, watch, false))) return false;
     if (input.userDid && input.userDid === watch.authorityDid) return true;
     if (!options.spaceTypes[watch.spaceType] || !watch.policy) return false;
     if (watch.policy === "com.atproto.managedspace.policy") {
@@ -1221,20 +1231,20 @@ export function createSpacesWorker<
       // delegation and the verified policy says anyone may read.
       return Boolean(await approvedDirect(db, watch));
     }
-    if (
-      await hasAccessLease(db, {
-        userDid: input.userDid,
-        spaceUri: input.spaceUri,
-        generation: watch.generation,
-      })
-    )
-      return true;
+    const hasLease = await hasAccessLease(db, {
+      userDid: input.userDid,
+      spaceUri: input.spaceUri,
+      generation: watch.generation,
+    });
+    const check = watch.policy === "authority" && options.spaceTypes[watch.spaceType]?.checkLeases;
+    if (hasLease && !check) return true;
     if (!options.localAccess || watch.policy !== "authority") return false;
     return (
       (await options.localAccess(
         {
           userDid: input.userDid,
           spaceUri: input.spaceUri,
+          ...(check ? { hasLease, generation: watch.generation } : {}),
           authorityDid: watch.authorityDid,
           spaceType: watch.spaceType,
         },
@@ -1414,6 +1424,7 @@ export function createSpacesWorker<
           return { uri: record.uri, collection: entry[0] };
         });
         await ready();
+        if (type.allowStored && !(await type.allowStored(parsed.authorityDid, parsed.uri, db, true))) return null;
         const before = await publicEdition(db, parsed.uri);
         if (!before) return null;
         const { edition, ...info } = before;
@@ -1527,7 +1538,8 @@ export function createSpacesWorker<
           // new host asked once, before any grant is dropped.
           transport = await engine.identities.withPds(
             parsed.authorityDid,
-            (pds) => {
+            async (pds) => {
+              await engine.checkHost(parsed.uri, pds);
               authorityPds = pds;
               return authorizeSpaceSync({
                 authorityPds: pds,
@@ -1671,7 +1683,7 @@ export function createSpacesWorker<
         });
         const leaseExpiry = Math.min(
           transport.expiresAt,
-          Date.now() +
+          authorizedAt +
             (options.spaceTypes[parsed.type]?.accessLeaseMs ??
               options.accessLeaseMs ??
               15 * 60_000),
@@ -1699,14 +1711,15 @@ export function createSpacesWorker<
         const verification = input.verifyWriters && input.wait && !anonymous
           ? { generation: targetGeneration, spaceRev: transport.spaceRev, complete: false }
           : undefined;
-        const alreadyCaughtUp = Boolean(
+        const alreadyCaughtUp = (
           !verification && !anonymous && existingWatch &&
           existingWatch.status === "active" &&
           existingWatch.lastReconciledAt !== null &&
           existingWatch.spaceRev !== null &&
           transport.spaceRev !== undefined &&
-          !revBefore(existingWatch.spaceRev, transport.spaceRev) &&
-          (await listRepoFailures(db, watch)).length === 0,
+          existingWatch.spaceRev === transport.spaceRev &&
+          (await listRepoFailures(db, watch)).length === 0 &&
+          await certifiedAuthority(db, watch)
         );
         await updateWatch(db, parsed.uri, {
           status: "active",
@@ -1729,14 +1742,14 @@ export function createSpacesWorker<
         // The authority just issued a credential at the revision already
         // processed here with no writer failing: nothing was written since,
         // its own repo included.
-        if (alreadyCaughtUp) await markAuthoritySynced(db, watch, authorizedAt);
+        if (alreadyCaughtUp) await markAuthoritySynced(db, watch, authorizedAt, transport.spaceRev!, alreadyCaughtUp);
         if (!alreadyCaughtUp) {
           // An approval is tied to this exact verified anonymous transport;
           // do not send credentials or grant authority through a queue.
           const direct = fence ? { fence, cid, transport, expiresAt: leaseExpiry } : undefined;
           if (input.wait) {
             try {
-              await engine.reconcileSpace(parsed.uri, { direct, verification });
+              await engine.reconcileSpace(parsed.uri, { direct, verification, issuedRev: transport.spaceRev });
             } catch (error) {
               throw runtimeFailure(error);
             }
@@ -1929,12 +1942,16 @@ export function createSpacesWorker<
           input.space,
           `${namespace}.getSpaceState`,
         );
-        const [states, failures, authoritySyncedAt] = await Promise.all([
+        const [states, failures, authoritySyncedAt, credential] = await Promise.all([
           listRepoStates(db, watch),
           listRepoFailures(db, watch),
           getAuthoritySyncedAt(db, watch),
+          db.prepare(`SELECT expires_at FROM spaces_credentials WHERE space_uri = ? AND space_generation = ? AND expires_at > ?`)
+            .bind(watch.spaceUri, watch.generation, Date.now()).first<{ expires_at: number | string }>(),
         ]);
         return {
+          generation: watch.generation,
+          ...(credential ? { credentialExpiresAt: new Date(Number(credential.expires_at)).toISOString() } : {}),
           ...(watch.lastReconciledAt !== null
             ? { lastSyncedAt: new Date(watch.lastReconciledAt).toISOString() }
             : {}),

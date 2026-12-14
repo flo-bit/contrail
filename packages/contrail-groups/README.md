@@ -23,13 +23,13 @@ Checked against group host **0.14.0**. Not published yet.
 
 ## How read access is decided
 
-1. **One exchange proves a person.** On a person's first visit to a group, `open` exchanges their own delegation for the group's members Space at the host. If the host accepts, that is recorded. The same exchange brings the roster up to date.
-2. **After that, access is computed.** For any Space of the group, a proven person may read when the synced roster names them with a role and the Space's synced policy lets one of their roles read (`publicRead` or a grant with `read`). No request is made.
+1. **Prove the exact Space.** On a person's first visit, `open` asks the approved host for the members Space, then for the requested Space if different. Supply the visitor's delegation for both. Another member's successful sync proves nothing about this visitor. Use `open`, not a bare `spaces.authorizeSpace`, to establish a Groups reader.
+2. **Reuse only compatible evidence.** A warm read needs the same person's exact acceptance, the same members and target Space generations, roles and policy CID, and a fresh roster that still permits the read. A new combination needs host acceptance even when both copies are recent. A live lease cannot override a changed roster, dirty policy, refusal or removal. Only a personal, exact, live host grant can support an imported exception not explained by the roster.
 3. **The roster must be fresh.** A computed grant counts only while the members Space was synced within `rosterMaxAgeMs` (default 5 minutes). Past that, `open` refreshes the members Space with the visitor's own delegation before serving anything private. If the host cannot be reached then, nothing private is served.
 4. **Content is served as stored.** A content Space older than the window is served from the stored copy and refreshed behind the page.
 5. **Everyone else goes to the host.** Someone the roster does not explain (never a member, removed, or holding access the host keeps privately) gets no computed grant. The host is asked with their own delegation, or without one for a public Space.
 
-Only hosts listed in `hosts` take part: a Space of any other host is never accepted by the Space types this package provides.
+Only origins in `hosts` take part. The first approved origin resolved for a group is pinned in the private database. Observing another origin during sync or authorization quarantines the entire group, including owner and anonymous reads, across restarts. Revalidate the group and provision a fresh projection to move it. This is not a migration mechanism. Keep the known group Space types on the hooks supplied by `extend` and `contentType`; the app's own `localAccess` cannot override those decisions.
 
 ## Wiring
 
@@ -76,7 +76,7 @@ if (!opened.read) return notAllowed(opened.reason); // refused, reauthorize, una
 
 const runtime = spaces.integrated(env, ctx);
 const { records } = await runtime.listSpaceRecords({ userDid: opened.as, space, collection: POST });
-const shown = withoutTakenDown(records, await index.takedowns({ space }));
+const shown = withoutTakenDown(records, await index.takedowns({ space, signedOut: !session }));
 ```
 
 `opened.as` is the person, or undefined for a public read, which names nobody. Pass it to the Spaces runtime and to `info` and `roster`.
@@ -85,7 +85,7 @@ const shown = withoutTakenDown(records, await index.takedowns({ space }));
 
 A visit is written down, which is what keeps a group's Spaces in sync for a while, only when someone was let in and the Space's stored policy is a group's. Someone the host refuses does not keep a Space warm, and a Space of the application's own that is passed to `open` stays the application's to renew.
 
-Apply `takedowns` to every list. It reads up to 10,000 of the group's labels per Space; with more than that it hides everything in the Space rather than show something a label it did not read took down.
+Apply `takedowns` to every list. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Only set `signedOut: true` for anonymous visitors when deliberately skipping members-Space account labels; Space labels still apply.
 
 Writes go through the client. Wrap it once so the index follows:
 
@@ -104,7 +104,7 @@ await asGroup.setMemberRoles(did, ['moderator']); // the roster is synced before
 | `contentWarmMs` | 24 hours | The same for a content Space, from when it was last opened. |
 | `delegation` | none | Mints a delegation from a stored session. Without it nothing syncs while nobody is present. |
 | `maxSponsors` | 4 | How many people one renewal may try. At most 19. |
-| `database` | `DB` | The binding of the database Spaces uses. Three tables are added: `groups_proofs`, `groups_spaces`, `groups_refusals`. |
+| `database` | `DB` | The shared private binding. Groups adds `groups_proofs`, `groups_acceptances`, `groups_hosts`, `groups_spaces`, `groups_refusals`. |
 
 ## Keeping Spaces in sync with nobody present
 
@@ -117,11 +117,11 @@ When a group Space's sync credential runs out, a sponsor's delegation buys the n
 - **Admin views of host-private state.** Join requests and invites are not records in a Space: `listJoinRequests`, `getJoinRequest`, `listInvites`, `listSentInvites`, `getInvites`.
 - **Groups a person has not opened here.** `getGroups` (at a host) and `listConfirmedGroups` (from their own PDS). `groups()` of the index only knows groups proven here.
 - **`getGroupView`.** The host's own answer about one person, for a first visit before anything is synced.
-- **The first visit and every refresh.** One exchange at the host per person per group, then one per roster window while they keep visiting.
+- **The first visit and every refresh.** One exact acceptance per person and Space, again on incompatible changes, plus roster and content refreshes as needed.
 
 ## How long something can be shown after access was lost
 
-- **Removed or demoted by this application** (through the wrapped client, or `removed`): at once. `removeMember`, `leaveGroup` and `removed` drop the proof and every grant. `setMemberRoles` syncs the roster and drops the grants the host issued under the old roles, so the new roles decide from the next read. Every write through the wrapped client marks the Space it changed: what was stored before the write does not count as current until a sync that started after it has read the group's own repo to the end. If that sync fails or does not finish, nothing is computed from the old roster and the host is asked instead.
+- **Removed or demoted by this application:** `removeMember`, `leaveGroup` and `removed` fence old and in-flight proofs before revoking leases. `removed` rejects on invalidation failure. A wrapped write that succeeded at the host but failed its local hook throws `GroupInvalidationError` (`writeAccepted: true`): retry invalidation, not the write. If the private database cannot persist the fence, stop serving affected reads until repaired. Roster and policy writes through the wrapper mark the Space dirty. Until a certified sync started strictly after the write, the old copy cannot grant a read, even at a millisecond tie. Content-only repo nudges remain best effort.
 - **Removed or demoted elsewhere:** until the roster syncs, at most `rosterMaxAgeMs` after its last sync. A grant the host issued itself lasts as long (the group Space types' `accessLeaseMs`, capped by the credential's own expiry, 10 minutes at the reference host). The roster's age is measured by one thing only: when Spaces last knew the group's own repo in the members Space read to the end (`getSpaceState().authoritySyncedAt`). A pass that failed, ran out of time, found the repo busy or died does not move that time, however many such passes there are.
 - **A Space's policy changed elsewhere** (made private, a role's read taken away): until that Space syncs. For someone the roster still names, that is the content Space's own sync, not the roster window: Spaces syncs it on its schedule, and a visit past the window is still answered from the stored copy while the host is asked behind it. If the host refuses there, or on a visit where it was asked directly, the Space is closed to that person from the next visit until the host accepts them again, whatever is stored, and it is synced at once so no other member is served the old policy. They stay a member of the group here.
 - **A record taken down elsewhere:** until the Space holding the label syncs, as above.
@@ -131,8 +131,24 @@ When a group Space's sync credential runs out, a sponsor's delegation buys the n
 
 The host decides reads from two things that are not records. A group that is switched off serves nothing; here its Spaces are refused at the next sync. And the host keeps read access for single accounts of a Space that was moved to it with its members; those people get no computed grant and are served by the host's own grant instead. In both cases the mirror never says yes where the host says no for longer than a sync.
 
+## Upgrading this development build
+
+Use a new private projection database for **both** packages. Old timestamps, proofs, leases and cursors are not convertible to positive evidence. Reconnect and verify cold access before serving. Keep login/session storage, keys and delivery ledgers separate and intact. Never combine this Groups build with registry Spaces 0.6.0; the local build still carries that version but adds the required hooks. Build and repack both tarballs together, refresh consumer lockfile integrity and check the resolved pair. Retention and deletion of old copies, proofs and denials remain application responsibilities. There is no new inactivity purge or 30-day scheduler cutoff here.
+
+For Mod and Garden, run from the Contrail root with an empty local output folder:
+
+```sh
+out=$(mktemp -d)
+for pkg in contrail-spaces contrail-groups; do
+  pnpm --dir "packages/$pkg" build && pnpm --dir "packages/$pkg" pack --pack-destination "$out" || exit 1
+done
+ls "$out"
+```
+
+In each consumer replace both vendored archives, regenerate the lockfile with its own pinned pnpm and existing lexicon constraints, and verify a frozen install resolves to these exact builds. Recheck both package entries, a cold denial, a warm read with the network blocked and removal before rollout. Do not select these builds by version string alone.
+
 ## Evidence
 
-- Unit tests: the mirrored rules (22), the index against a stand-in runtime (42), the client (227).
+- Unit tests: mirrored rules, index against a stand-in runtime, and client.
 - `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; idle and wake; a refused sponsor; the group's own session as sponsor; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
 - Not shown: more than one PDS, a production host, a deployed Worker, Postgres, load, rosters past a few members.

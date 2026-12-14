@@ -1,7 +1,4 @@
-// The three things the groups index keeps of its own, beside what Spaces
-// stores: who proved to a group's host that they may read its members Space,
-// when each group Space was last visited and last checked with its host, and
-// who a host refused for a Space the stored roster and policy let them read.
+// Private group evidence. Keep revocation epochs even after dropping proofs.
 
 /** The part of Contrail's `Database` used here (D1, SQLite, Postgres). */
 export interface GroupsDatabase {
@@ -19,11 +16,19 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS groups_proofs (
      user_did TEXT NOT NULL,
      group_did TEXT NOT NULL,
-     proven_at BIGINT NOT NULL,
+     proven_at BIGINT,
+     epoch BIGINT NOT NULL DEFAULT 0,
      PRIMARY KEY (user_did, group_did)
    )`,
   `CREATE INDEX IF NOT EXISTS groups_proofs_by_group
      ON groups_proofs (group_did, proven_at)`,
+  `CREATE TABLE IF NOT EXISTS groups_hosts (
+     group_did TEXT PRIMARY KEY, origin TEXT NOT NULL, moved INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE TABLE IF NOT EXISTS groups_acceptances (
+     user_did TEXT NOT NULL, space_uri TEXT NOT NULL, epoch BIGINT NOT NULL,
+     evidence TEXT NOT NULL, PRIMARY KEY (user_did, space_uri)
+   )`,
   `CREATE TABLE IF NOT EXISTS groups_spaces (
      space_uri TEXT PRIMARY KEY,
      group_did TEXT NOT NULL,
@@ -39,12 +44,6 @@ const SCHEMA = [
      refused_at BIGINT NOT NULL,
      PRIMARY KEY (space_uri, user_did)
    )`,
-];
-
-/** Columns added since the tables were first made; an error means it is
- * already there. */
-const ADDED = [
-  `ALTER TABLE groups_spaces ADD COLUMN wrote_at BIGINT NOT NULL DEFAULT 0`,
 ];
 
 const ready = new WeakMap<object, Promise<void>>();
@@ -63,7 +62,12 @@ export interface SpaceRow {
 export interface GroupsStore {
   /** When this person last proved they may read the group's members Space. */
   proof(userDid: string, group: string): Promise<number | null>;
-  prove(userDid: string, group: string, now: number): Promise<void>;
+  epoch(userDid: string, group: string): Promise<number>;
+  prove(userDid: string, group: string, now: number, epoch: number): Promise<void>;
+  pin(group: string, origin: string, approved: boolean): Promise<boolean>;
+  origin(group: string): Promise<string | null>;
+  remember(userDid: string, space: string, epoch: number, evidence: string): Promise<void>;
+  accepted(userDid: string, space: string, epoch: number, evidence: string): Promise<boolean>;
   unprove(userDid: string, group: string): Promise<void>;
   /** Groups a person proved themselves in since `since`, newest first. */
   provenGroups(userDid: string, since: number): Promise<string[]>;
@@ -73,8 +77,7 @@ export interface GroupsStore {
   visit(spaces: readonly string[], group: string, now: number): Promise<void>;
   /** Only for a Space already visited: this never adds one. */
   checked(spaceUri: string, now: number): Promise<void>;
-  /** Likewise only for a Space already visited. */
-  wrote(spaceUri: string, now: number): Promise<void>;
+  wrote(spaceUri: string, group: string, now: number): Promise<void>;
   spacesOf(group: string): Promise<string[]>;
   forgetSpace(spaceUri: string): Promise<void>;
   /** The host said no to this account for this Space. */
@@ -93,7 +96,6 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
   if (!init) {
     init = (async () => {
       for (const sql of SCHEMA) await db.prepare(sql).run();
-      for (const sql of ADDED) await db.prepare(sql).run().catch(() => {});
     })();
     ready.set(db, init);
     init.catch(() => ready.delete(db));
@@ -111,23 +113,46 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           )
           .bind(userDid, group)
           .first<{ proven_at: number | string }>();
-        return row ? Number(row.proven_at) : null;
+        return row?.proven_at != null ? Number(row.proven_at) : null;
       }),
-    prove: (userDid, group, now) =>
+    pin: (group, origin, approved) => run(async () => {
+      if (approved) await db.prepare(`INSERT INTO groups_hosts (group_did, origin) VALUES (?, ?)
+        ON CONFLICT(group_did) DO UPDATE SET moved = 1 WHERE groups_hosts.origin <> excluded.origin`)
+        .bind(group, origin).run();
+      else await db.prepare(`UPDATE groups_hosts SET moved = 1 WHERE group_did = ?`).bind(group).run();
+      return approved && (await groupsStore(db).origin(group)) === origin;
+    }),
+    origin: group => run(async () => (await db.prepare(
+      `SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0`,
+    ).bind(group).first<{origin: string}>())?.origin ?? null),
+    epoch: (userDid, group) => run(async () => Number((await db.prepare(
+      `SELECT epoch FROM groups_proofs WHERE user_did = ? AND group_did = ?`,
+    ).bind(userDid, group).first<{epoch: number}>())?.epoch ?? 0)),
+    remember: (userDid, space, epoch, evidence) => run(async () => {
+      await db.prepare(`INSERT INTO groups_acceptances (user_did, space_uri, epoch, evidence) VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_did, space_uri) DO UPDATE SET epoch = excluded.epoch, evidence = excluded.evidence
+        WHERE groups_acceptances.epoch <= excluded.epoch`).bind(userDid, space, epoch, evidence).run();
+    }),
+    accepted: (userDid, space, epoch, evidence) => run(async () => Boolean(await db.prepare(
+      `SELECT 1 FROM groups_acceptances WHERE user_did = ? AND space_uri = ? AND epoch = ? AND evidence = ?`,
+    ).bind(userDid, space, epoch, evidence).first())),
+    prove: (userDid, group, now, epoch) =>
       run(async () => {
         await db
           .prepare(
             `INSERT INTO groups_proofs (user_did, group_did, proven_at) VALUES (?, ?, ?)
-             ON CONFLICT (user_did, group_did) DO UPDATE SET proven_at = excluded.proven_at`,
+             ON CONFLICT (user_did, group_did) DO UPDATE SET proven_at = excluded.proven_at
+             WHERE groups_proofs.epoch = ?`,
           )
-          .bind(userDid, group, now)
+          .bind(userDid, group, now, epoch)
           .run();
       }),
     unprove: (userDid, group) =>
       run(async () => {
         await db
           .prepare(
-            `DELETE FROM groups_proofs WHERE user_did = ? AND group_did = ?`,
+            `INSERT INTO groups_proofs (user_did, group_did, epoch) VALUES (?, ?, 1)
+             ON CONFLICT (user_did, group_did) DO UPDATE SET proven_at = NULL, epoch = groups_proofs.epoch + 1`,
           )
           .bind(userDid, group)
           .run();
@@ -190,11 +215,12 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           .bind(now, spaceUri)
           .run();
       }),
-    wrote: (spaceUri, now) =>
+    wrote: (spaceUri, group, now) =>
       run(async () => {
         await db
-          .prepare(`UPDATE groups_spaces SET wrote_at = ? WHERE space_uri = ?`)
-          .bind(now, spaceUri)
+          .prepare(`INSERT INTO groups_spaces (space_uri, group_did, visited_at, wrote_at) VALUES (?, ?, 0, ?)
+             ON CONFLICT(space_uri) DO UPDATE SET wrote_at = excluded.wrote_at, checked_at = 0`)
+          .bind(spaceUri, group, now)
           .run();
       }),
     spacesOf: (group) =>
@@ -208,7 +234,7 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     forgetSpace: (spaceUri) =>
       run(async () => {
         await db.batch(
-          ["groups_spaces", "groups_refusals"].map((table) =>
+          ["groups_spaces", "groups_refusals", "groups_acceptances"].map((table) =>
             db.prepare(`DELETE FROM ${table} WHERE space_uri = ?`).bind(spaceUri),
           ),
         );
