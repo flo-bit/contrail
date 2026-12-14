@@ -155,8 +155,9 @@ async function stagedLayout(db: Database): Promise<boolean> {
   const rows = await db
     .prepare(
       `SELECT column_name FROM information_schema.columns
-       WHERE table_schema = current_schema() AND table_name = 'spaces_repo_state'
-         AND column_name = 'visible_writer_generation'`,
+       WHERE table_schema = current_schema()
+         AND ((table_name = 'spaces_repo_state' AND column_name = 'visible_writer_generation')
+           OR (table_name LIKE 'isolated!_%' ESCAPE '!' AND column_name = 'partition_generation'))`,
     )
     .all<{ column_name: string }>();
   return (rows.results ?? []).length > 0;
@@ -170,6 +171,9 @@ export async function initSpacesStorage(
   if (exists.staged) throw new SpacesStorageLayoutError();
   await initIsolatedProjection(db, projection, exists);
   const bigint = db.dialect?.bigintType ?? "INTEGER";
+  // PostgreSQL has no BLOB. SQLite keeps it, so its DDL still matches the
+  // catalog snapshot above.
+  const bytes = getDialect(db).engine === "postgres" ? "BYTEA" : "BLOB";
   const statements = [
     `CREATE TABLE IF NOT EXISTS spaces_transaction_guard (
       ok INTEGER NOT NULL CONSTRAINT spaces_sync_fence CHECK (ok = 1)
@@ -213,7 +217,7 @@ export async function initSpacesStorage(
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
       epoch INTEGER NOT NULL DEFAULT 0,
       direct_cid TEXT, snapshot_cid TEXT,
-      repo_rev TEXT, repo_hash BLOB, policy_cid TEXT,
+      repo_rev TEXT, repo_hash ${bytes}, policy_cid TEXT,
       PRIMARY KEY (space_uri, generation)
     )`,
     // Desired state exists before any authority has answered. Its lease is
@@ -230,7 +234,7 @@ export async function initSpacesStorage(
       checked_at ${bigint},
       expires_at ${bigint},
       authority_rev TEXT,
-      authority_hash BLOB
+      authority_hash ${bytes}
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_public_due
       ON spaces_public_watches(due_at, space_uri)`,
@@ -240,8 +244,8 @@ export async function initSpacesStorage(
       repo_did TEXT NOT NULL,
       pds_url TEXT NOT NULL,
       rev TEXT NOT NULL,
-      lt_hash BLOB NOT NULL,
-      commit_hash BLOB NOT NULL,
+      lt_hash ${bytes} NOT NULL,
+      commit_hash ${bytes} NOT NULL,
       incomplete INTEGER NOT NULL DEFAULT 0,
       updated_at ${bigint} NOT NULL,
       PRIMARY KEY (space_uri, space_generation, repo_did)
@@ -264,7 +268,7 @@ export async function initSpacesStorage(
       synced_at ${bigint} NOT NULL,
       certified_rev TEXT NOT NULL,
       repo_rev TEXT NOT NULL,
-      repo_hash BLOB NOT NULL
+      repo_hash ${bytes} NOT NULL
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_access_leases (
       user_did TEXT NOT NULL,
@@ -282,7 +286,7 @@ export async function initSpacesStorage(
     `CREATE TABLE IF NOT EXISTS spaces_access_revocations (
       user_did TEXT NOT NULL,
       space_uri TEXT NOT NULL,
-      counter INTEGER NOT NULL,
+      counter ${bigint} NOT NULL,
       revoked_at ${bigint} NOT NULL,
       PRIMARY KEY (user_did, space_uri)
     )`,
@@ -924,7 +928,7 @@ export async function loadReadGrant(db: Database, input: Parameters<typeof loadA
        SELECT live.*, revocations FROM (
          SELECT COALESCE((SELECT counter FROM spaces_access_revocations
            WHERE user_did = ? AND space_uri = ?), 0) AS revocations
-       ) LEFT JOIN live ON 1`,
+       ) AS counters LEFT JOIN live ON 1 = 1`,
     )
     .bind(input.userDid, input.spaceUri, input.generation, input.now ?? Date.now(), input.userDid, input.spaceUri)
     .first<{ evidence: string | null; expires_at: number | null; created_at: number | null; revocations: number }>();
