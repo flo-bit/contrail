@@ -8,6 +8,7 @@
 // Space of the group is computed from the synced roster and that Space's
 // synced policy, by the host's own rules (`rules.ts`).
 import type {
+  CredentialRenewal,
   IntegratedSpacesRuntime,
   SpaceTypeConfig,
   SpacesWorkerEnv,
@@ -37,6 +38,7 @@ import type { PersonClient } from "./client/person.js";
 import { rosterOf, type GroupRoster } from "./client/roster.js";
 import {
   GROUP_POLICY,
+  actionsFor,
   canRead,
   roleGrant,
   rolesOf,
@@ -72,6 +74,8 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 /** A visit is written down at most this often. */
 const VISIT_STEP = MINUTE;
+/** People asked to sponsor one renewal, beyond the group's own session. */
+const SPONSOR_POOL = 50;
 
 export interface GroupsIndexOptions<Env extends SpacesWorkerEnv = SpacesWorkerEnv> {
   /** Origins of the group hosts this application lets decide access to
@@ -83,6 +87,22 @@ export interface GroupsIndexOptions<Env extends SpacesWorkerEnv = SpacesWorkerEn
    * the visitor's own delegation before anything private is served. It is
    * also how long a removed member can still be shown what is stored. */
   rosterMaxAgeMs?: number;
+  /** How long after the last visit to a group its members and meta Spaces
+   * are kept in sync without anyone present (default 7 days). */
+  membersWarmMs?: number;
+  /** How long after it was last opened a content Space is kept in sync
+   * without anyone present (default 24 hours). */
+  contentWarmMs?: number;
+  /** A delegation token for `space`, minted from a session the application
+   * can restore for `did`: a member, or the group itself (`did === group`).
+   * Null when it holds no such session. Without this nothing is kept in
+   * sync while nobody is present. */
+  delegation?: (
+    input: { did: string; space: string; group: string },
+    context: { env: Env },
+  ) => Promise<string | null>;
+  /** How many sponsors one renewal may try before giving up (default 4). */
+  maxSponsors?: number;
   /** The binding of the database Spaces uses (default `DB`). */
   database?: string;
 }
@@ -163,7 +183,7 @@ export interface GroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv> {
    * its collections plus the policy and labels every group Space carries. */
   contentType(collections: readonly string[]): SpaceTypeConfig;
   /** The application's Spaces options with groups added: collections,
-   * schemas, Space types, computed read access, and a
+   * schemas, Space types, computed read access, credential renewal, and a
    * read grant no longer than the roster window unless the application set
    * `accessLeaseMs` itself. */
   extend<Options extends SpacesWorkerOptions<Env>>(options: Options): Options;
@@ -224,9 +244,15 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
 ): GroupsIndex<Env> {
   const hosts = new Set(options.hosts.map((host) => new URL(host).origin));
   const rosterMaxAgeMs = options.rosterMaxAgeMs ?? 5 * MINUTE;
-  /** How long a proof of membership counts without being renewed. */
-  const membersWarmMs = 7 * 24 * HOUR;
-  for (const [name, value] of Object.entries({ rosterMaxAgeMs })) {
+  const membersWarmMs = options.membersWarmMs ?? 7 * 24 * HOUR;
+  const contentWarmMs = options.contentWarmMs ?? 24 * HOUR;
+  const maxSponsors = options.maxSponsors ?? 4;
+  for (const [name, value] of Object.entries({
+    rosterMaxAgeMs,
+    membersWarmMs,
+    contentWarmMs,
+    maxSponsors,
+  })) {
     if (!Number.isSafeInteger(value) || value < 1)
       throw new TypeError(`${name} must be a positive integer`);
   }
@@ -336,6 +362,80 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       );
 
     return { spaces, store, fresh, one, all, syncedAt, rosterFresh, computed, roleGrants };
+  };
+
+  /** Pick who pays for the next sync credential of a group Space: the
+   * group's own session, then admins, then anyone whose role reads it.
+   * Null (the Space goes idle and keeps its data) once nobody has visited
+   * within the warm limit, or nobody can. */
+  const renew = async (
+    input: { space: string; refused?: readonly string[] },
+    env: Env,
+  ): Promise<CredentialRenewal | null | undefined> => {
+    const ref = parseSpaceUri(input.space);
+    if (!ref) return undefined;
+    const { spaces, store, one, roleGrants } = core(env, noContext);
+    const row = await store.space(input.space);
+    // Never opened through here: not a group Space, the application's own.
+    if (!row) return undefined;
+    const group = ref.authority;
+    const refused = new Set(input.refused ?? []);
+    // The host turned them down for a Space the roster said they read.
+    for (const did of refused) if (did !== group) await store.unprove(did, group);
+    const mint = options.delegation;
+    const warm =
+      ref.type === MEMBERS_SPACE_TYPE || ref.type === META_SPACE_TYPE
+        ? membersWarmMs
+        : contentWarmMs;
+    if (!mint || Date.now() - row.visitedAt >= warm) return null;
+    if (refused.size >= maxSponsors) return null;
+    const sponsor = async (did: string): Promise<CredentialRenewal | null> => {
+      // A session that cannot be restored is skipped, not an error.
+      const delegation = await mint({ did, space: input.space, group }, { env }).catch(
+        () => null,
+      );
+      return delegation ? { userDid: did, delegation } : null;
+    };
+    if (!refused.has(group)) {
+      const own = await sponsor(group);
+      if (own) return own;
+    }
+    const people = (
+      await store.provenPeople(group, Date.now() - membersWarmMs, SPONSOR_POOL)
+    ).filter((did) => !refused.has(did));
+    if (!people.length) return null;
+    const members = membersSpaceUri(group);
+    const memberships = await local(() =>
+      spaces.getSpaceRecords<Row>({
+        userDid: group,
+        space: members,
+        collection: MEMBERSHIP_COLLECTION,
+        uris: people.map((did) =>
+          spaceRecordUri(members, group, MEMBERSHIP_COLLECTION, membershipRkey(did)),
+        ),
+      }),
+    );
+    if (!memberships) return null;
+    const grants = (await local(() => roleGrants(group))) ?? [];
+    const rules = rulesOf(await one(input.space, group, SPACE_POLICY_COLLECTION, "self"));
+    const candidates = people
+      .map((did, index) => {
+        const roles = rolesOf(memberships.records[index]?.value);
+        return {
+          did,
+          admin: actionsFor(grants, roles).includes("group.configure"),
+          reads: rules ? canRead(rules, roles) : false,
+          member: roles.length > 0,
+        };
+      })
+      // Before the Space's policy is here, only admins are tried.
+      .filter((person) => person.member && (rules ? person.reads : person.admin))
+      .sort((a, b) => Number(b.admin) - Number(a.admin));
+    for (const person of candidates) {
+      const found = await sponsor(person.did);
+      if (found) return found;
+    }
+    return null;
   };
 
   const integrated = (env: Env, ctx: ExecutionContext): GroupsRuntime => {
@@ -672,6 +772,15 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         localAccess: async (input, context) =>
           (await core(context.env, noContext).computed(input.userDid, input.spaceUri)) ||
           (await base.localAccess?.(input, context)) === true,
+        renewCredential: async (input, context) => {
+          const found = await renew(input, context.env);
+          if (found !== undefined) return found;
+          return (await base.renewCredential?.(input, context)) ?? null;
+        },
+        renewCredentialAttempts: Math.max(
+          base.renewCredentialAttempts ?? 1,
+          maxSponsors + 1,
+        ),
       };
     },
     attach(spaces) {

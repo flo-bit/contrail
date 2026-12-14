@@ -26,6 +26,7 @@ const FORUM = `at:space/${GROUP}/com.example.forum/self`;
 const STAFF = `at:space/${GROUP}/com.example.forum/staff`;
 const HOST = "https://groups.example";
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 
 type Row = { uri: string; did: string; cid: string; value: Record<string, unknown> };
 const failure = (code: string, outcome: string) =>
@@ -511,12 +512,116 @@ describe("writes nudge the index", () => {
   });
 });
 
+describe("renewing a sync credential", () => {
+  const setup = async (sessions: string[]) => {
+    const made = fixture({
+      delegation: async ({ did, space }) => {
+        if (did === "did:plc:broken") throw new Error("session store down");
+        return sessions.includes(did) ? `token ${did} ${space}` : null;
+      },
+    });
+    for (const userDid of [CAROL, BOB, ALICE])
+      await made.groups.open({ userDid, space: FORUM, delegation: token(userDid) });
+    await made.groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB) });
+    await made.settled();
+    const renew = (space: string, refused?: string[]) =>
+      made.extended.renewCredential!(
+        { space, authorityDid: GROUP, ...(refused ? { refused } : {}) },
+        { env: made.env as never },
+      );
+    return { ...made, renew };
+  };
+
+  it("prefers the group's own session, then admins, then anyone whose role reads the Space", async () => {
+    let { renew } = await setup([GROUP, ALICE, BOB, CAROL]);
+    expect(await renew(FORUM)).toEqual({ userDid: GROUP, delegation: `token ${GROUP} ${FORUM}` });
+    ({ renew } = await setup([ALICE, BOB, CAROL]));
+    expect((await renew(FORUM))?.userDid).toBe(ALICE);
+    ({ renew } = await setup([BOB, CAROL]));
+    // Carol opened the forum first and Bob last: an admin would come first,
+    // members after that in the order they were last proven.
+    expect([BOB, CAROL]).toContain((await renew(FORUM))?.userDid);
+    // Only a role that reads the staff Space is asked to pay for it.
+    expect((await renew(STAFF))?.userDid).toBe(BOB);
+    ({ renew } = await setup([CAROL]));
+    expect(await renew(STAFF)).toBeNull();
+    expect((await renew(FORUM))?.userDid).toBe(CAROL);
+  });
+
+  it("skips sessions that cannot be restored and returns null when none can", async () => {
+    const { renew } = await setup([]);
+    expect(await renew(FORUM)).toBeNull();
+  });
+
+  it("drops a refused sponsor's standing here and tries the next", async () => {
+    const { renew, groups, grants, sync } = await setup([ALICE, BOB, CAROL]);
+    expect((await renew(FORUM))?.userDid).toBe(ALICE);
+    const next = await renew(FORUM, [ALICE]);
+    expect([BOB, CAROL]).toContain(next?.userDid);
+    expect(await groups.groups({ userDid: ALICE })).toEqual([]);
+    // With the host's grant gone too (Spaces drops it), the roster alone no
+    // longer serves her: she has to prove herself again.
+    grants.clear();
+    sync(MEMBERS);
+    expect((await groups.open({ userDid: ALICE, space: FORUM })).read).toBe(false);
+    expect(await renew(FORUM, [ALICE, BOB, CAROL, DAVE])).toBeNull();
+  });
+
+  it("lets a content Space go idle a day after it was last opened, the roster after a week", async () => {
+    const { renew } = await setup([ALICE]);
+    later(23 * HOUR);
+    expect((await renew(FORUM))?.userDid).toBe(ALICE);
+    later(2 * HOUR);
+    expect(await renew(FORUM)).toBeNull();
+    expect((await renew(MEMBERS))?.userDid).toBe(ALICE);
+    expect((await renew(META))?.userDid).toBe(ALICE);
+    later(7 * 24 * HOUR);
+    expect(await renew(MEMBERS)).toBeNull();
+  });
+
+  it("takes the warm limits from settings and wakes a Space when it is opened again", async () => {
+    const made = fixture({
+      contentWarmMs: HOUR,
+      membersWarmMs: 2 * HOUR,
+      delegation: async ({ did, space }) => `token ${did} ${space}`,
+    });
+    const renew = (space: string) =>
+      made.extended.renewCredential!({ space, authorityDid: GROUP }, { env: made.env as never });
+    await made.groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    later(90 * MINUTE);
+    expect(await renew(FORUM)).toBeNull();
+    expect(await renew(MEMBERS)).not.toBeNull();
+    await made.groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    expect(await renew(FORUM)).not.toBeNull();
+  });
+
+  it("leaves a Space it never opened to the application's own hook", async () => {
+    const net = network();
+    const own = vi.fn(async () => ({ userDid: ERIN, delegation: "own" }));
+    const index = createGroupsIndex({ hosts: [HOST] });
+    const extended = index.extend({
+      projection: { namespace: "com.example", collections: {} },
+      spaceTypes: {},
+      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
+      renewCredential: own,
+    } as unknown as SpacesWorkerOptions);
+    index.attach({ integrated: () => net.spaces });
+    expect(
+      await extended.renewCredential!(
+        { space: "at:space/did:plc:erin/com.example.circle/self", authorityDid: ERIN },
+        { env: net.env as never },
+      ),
+    ).toEqual({ userDid: ERIN, delegation: "own" });
+  });
+});
+
 describe("what is added to the application's Spaces options", () => {
   it("merges collections, schemas and Space types, and bounds the read grant by the roster window", () => {
     const { extended, index } = fixture({ rosterMaxAgeMs: 2 * MINUTE });
     expect(Object.keys(extended.projection.collections)).toContain("groupMembership");
     expect(Object.keys(extended.spaceTypes).sort()).toEqual(["org.atgrp.members", "org.atgrp.meta"]);
     expect(extended.accessLeaseMs).toBe(2 * MINUTE);
+    expect(extended.renewCredentialAttempts).toBe(5);
     expect(index.contentType(["com.example.post"]).collections).toEqual([
       "com.example.post",
       "com.atproto.space.policy",
