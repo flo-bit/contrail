@@ -223,6 +223,50 @@ describe("a session over a group Space", () => {
   });
 });
 
+describe("a session without a person", () => {
+  async function open() {
+    const w = await warm();
+    await w.publish(META, ["member"], true);
+    expect(await w.groups.open({ space: META })).toEqual({ read: true, via: "public" });
+    const anyone = (change?: () => Promise<unknown>) =>
+      w.spaces.readSpace({ space: META }, async (reader) => {
+        const page = await reader.listRecords({ collection: "org.atgrp.about" });
+        await change?.();
+        return page.records.length;
+      });
+    await expect(anyone()).resolves.toBe(1);
+    return { w, anyone };
+  }
+
+  it("is released only while nothing the application wrote is waiting for a sync", async () => {
+    const { w, anyone } = await open();
+    // The stored copy is not the Space now, for anyone, until a sync that
+    // started after the write has finished.
+    await expect(anyone(() => w.store.wrote(META, GROUP, Date.now()))).rejects.toMatchObject(forbidden);
+    await expect(anyone()).rejects.toMatchObject(forbidden);
+    await w.groups.changed({ group: GROUP, space: META });
+    await expect(anyone()).resolves.toBe(1);
+  });
+
+  it("is released only on the approved public edition it began with", async () => {
+    const { w, anyone } = await open();
+    await expect(
+      anyone(() => w.raw.prepare("UPDATE spaces_direct_grants SET edition = 'another'").run()),
+    ).rejects.toMatchObject(forbidden);
+    // The replacement is an approved edition of its own.
+    await expect(anyone()).resolves.toBe(1);
+    await expect(anyone(() => w.storage.updateWatch(w.raw, META, { status: "paused" }))).rejects.toMatchObject(forbidden);
+    await expect(anyone()).rejects.toMatchObject(forbidden);
+  });
+
+  it("is not released for a group quarantined while it was read", async () => {
+    const { w, anyone } = await open();
+    await expect(anyone(() => w.store.pin(GROUP, "https://elsewhere.example", false))).rejects.toMatchObject(forbidden);
+    await expect(anyone()).rejects.toMatchObject(forbidden);
+    expect(await w.groups.info({ group: GROUP })).toBeNull();
+  });
+});
+
 describe("the group views, each one session", () => {
   const views: [name: string, statement: RegExp, read: (w: World) => Promise<unknown>][] = [
     ["roster", reads("groupMembership"), (w) => w.groups.roster({ userDid: ALICE, group: GROUP })],

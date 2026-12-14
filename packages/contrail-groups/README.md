@@ -113,6 +113,7 @@ Counted over the real Spaces runtime in `tests/call-ceilings.test.ts`, as execut
 | `standing`, `roles` | 8, 9 | 9, 9 |
 | `roster`, `info` | 21, 23 | 21, 25 |
 | The same reads as the group itself | 3 to 6 | 3 to 6 |
+| Without a person, a public Space: `getAccess`, one list page, a session of n reads | 3, 6, 6 + n | 3, 6, 6 + n |
 
 A new isolate adds two calls (one existence check by Spaces, one batch of seven `IF NOT EXISTS` statements here). The numbers are ceilings in that test, with the checks they pay for in `tests/read-sessions.test.ts`; lower them only with a measurement, never by dropping a check.
 

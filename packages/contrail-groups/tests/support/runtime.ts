@@ -139,10 +139,11 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
   const hostAllows = (userDid: string | undefined, space: string) => {
     const key = `${userDid} ${space}`;
     if (host.refuses.has(key)) return false;
-    if (userDid === parseGroup(space) || host.exceptions.has(key)) return true;
+    if (userDid && (userDid === parseGroup(space) || host.exceptions.has(key))) return true;
     const allowed = host.readers.get(space);
     if (!allowed) return false;
     if (allowed.includes("*")) return true;
+    if (!userDid) return false;
     return (host.roles.get(`${parseGroup(space)} ${userDid}`) ?? []).some((role) => allowed.includes(role));
   };
   const parseGroup = (space: string) => space.split("/")[1];
@@ -189,6 +190,35 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
       });
       return watch;
     };
+    /** What an authorization without a person leaves once the host has said
+     * the Space is public: an approved edition for reads that name nobody. */
+    const approved = async (space: string) => {
+      const watch = await synced(space);
+      const hash = new Uint8Array(4);
+      await raw.batch([
+        raw.prepare("UPDATE spaces_watches SET public_read = 1 WHERE space_uri = ?").bind(space),
+        raw
+          .prepare(
+            `INSERT INTO spaces_anonymous (space_uri, generation, epoch, repo_rev, repo_hash, policy_cid)
+             VALUES (?, ?, 0, '3kaaaaaaaaaaa', ?, 'policy') ON CONFLICT(space_uri, generation) DO NOTHING`,
+          )
+          .bind(space, watch.generation, hash),
+        raw
+          .prepare(
+            `INSERT INTO spaces_direct_grants (space_uri, generation, attempt, edition, expires_at, writer_token, epoch, policy_cid)
+             VALUES (?, ?, 'attempt', ?, ?, 'clock', 0, 'policy')
+             ON CONFLICT(space_uri, generation) DO UPDATE SET edition = excluded.edition, expires_at = excluded.expires_at`,
+          )
+          .bind(space, watch.generation, crypto.randomUUID(), Date.now() + (options.rosterMaxAgeMs ?? 5 * MINUTE)),
+        raw
+          .prepare(
+            `INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at) VALUES (?, ?, 'clock', ?)
+             ON CONFLICT(space_uri, generation) DO NOTHING`,
+          )
+          .bind(space, watch.generation, Date.now()),
+      ]);
+      return watch;
+    };
     const integrated = (): IntegratedSpacesRuntime => {
       const real: IntegratedSpacesRuntime = worker.integrated(env, ctx);
       return {
@@ -198,9 +228,13 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
           if (host.down) throw new SpacesRuntimeError("UpstreamFailure", 503);
           if (userDid && delegation !== `token ${userDid} ${space}`)
             throw new SpacesRuntimeError("InvalidToken", 401);
-          if (!userDid || !hostAllows(userDid, space)) {
+          if (!hostAllows(userDid, space)) {
             if (userDid) await storage.revokeAccessLeases(raw, { userDid, spaceUri: space });
             throw new SpacesRuntimeError("NotAuthorized", 403);
+          }
+          if (!userDid) {
+            const watch = await approved(space);
+            return { space, generation: watch.generation, accessExpiresAt: "" };
           }
           const watch = await synced(space);
           await storage.saveAccessLease(raw, {

@@ -357,10 +357,14 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     allowHost: (group, origin, db) => groupsStore(db).pin(group, origin, hosts.has(origin)),
     async allowStored(group, space, db, anonymous) {
       const store = groupsStore(db);
-      const origin = await store.origin(group);
+      if (!anonymous) {
+        const origin = await store.origin(group);
+        return Boolean(origin && hosts.has(origin));
+      }
+      // Without a person: the pin, and nothing the application wrote since
+      // the copy was last brought up to date. One statement for both.
+      const { origin, space: row } = await store.pinned(group, space);
       if (!origin || !hosts.has(origin)) return false;
-      if (!anonymous) return true;
-      const row = await store.space(space);
       return !row?.wroteAt || row.checkedAt > row.wroteAt;
     },
   } satisfies Partial<SpaceTypeConfig>;

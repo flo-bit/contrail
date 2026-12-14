@@ -158,6 +158,41 @@ describe("a member's read of a group Space", () => {
   });
 });
 
+describe("a read of a public Space without a person", () => {
+  it("is decided in three statements, and a session in two decisions", async () => {
+    const w = await warm();
+    await w.publish(META, ["member"], true);
+    expect(await w.groups.open({ space: META })).toEqual({ read: true, via: "public" });
+    expect(w.calls).toContain("authorize anyone org.atgrp.meta/self");
+    w.calls.length = 0;
+    const about = "org.atgrp.about";
+    for (const [work, calls] of [
+      // The watch, the pin with what the application wrote since, the approved edition.
+      [(): Promise<unknown> => w.spaces.getAccess({ space: META }), 3],
+      // A read that names nobody is checked against its edition again after the query.
+      [() => w.spaces.listSpaceRecords({ space: META, collection: about }), 6],
+      [() => w.spaces.getSpaceRecords({ space: META, collection: about, uris: [`${META}/${GROUP}/${about}/self`] }), 6],
+      [() => w.groups.open({ space: META }), 4],
+      [() => w.groups.open({ space: META, policy: true }), 8],
+      [() => w.groups.info({ group: GROUP }), 9],
+      [() => w.spaces.readSpace({ space: META }, async (reader) => {
+        for (let read = 0; read < 5; read++) await reader.listRecords({ collection: about });
+      }), 11],
+    ] as const) {
+      const count = await w.measure(work);
+      unbatched(count);
+      within(count, calls);
+      expect(count.calls).toBe(calls);
+    }
+    expect(await w.groups.info({ group: GROUP })).toMatchObject({ name: "Riders", publicRead: true });
+    expect(w.calls).toEqual([]);
+    // A private Space stays closed to a read that names nobody, at the same cost.
+    const closed = await w.measure(() => w.spaces.getAccess({ space: FORUM }));
+    expect(closed.result).toEqual({ read: false });
+    within(closed, 3);
+  });
+});
+
 describe("schema checks", () => {
   it("cost a new isolate on an existing database two calls", async () => {
     const w = await warm();

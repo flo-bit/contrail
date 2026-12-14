@@ -79,6 +79,9 @@ export interface GroupsStore {
   prove(userDid: string, group: string, now: number, epoch: number): Promise<void>;
   pin(group: string, origin: string, approved: boolean): Promise<boolean>;
   origin(group: string): Promise<string | null>;
+  /** The group's pinned origin with one Space's row, in one statement: what
+   * a read of the stored copy without a person is decided on. */
+  pinned(group: string, spaceUri: string): Promise<{ origin: string | null; space: SpaceRow | null }>;
   remember(userDid: string, space: string, epoch: number, evidence: string): Promise<void>;
   unprove(userDid: string, group: string): Promise<void>;
   /** Groups a person proved themselves in since `since`, newest first. */
@@ -178,6 +181,33 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
       else await db.prepare(`UPDATE groups_hosts SET moved = 1 WHERE group_did = ?`).bind(group).run();
       return approved && (await groupsStore(db).origin(group)) === origin;
     }),
+    pinned: (group, spaceUri) =>
+      run(async () => {
+        const row = await db
+          .prepare(
+            `SELECT
+               (SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0) AS origin,
+               (SELECT visited_at FROM groups_spaces WHERE space_uri = ?) AS visited_at,
+               (SELECT checked_at FROM groups_spaces WHERE space_uri = ?) AS checked_at,
+               (SELECT wrote_at FROM groups_spaces WHERE space_uri = ?) AS wrote_at`,
+          )
+          .bind(group, spaceUri, spaceUri, spaceUri)
+          .first<
+            { origin: string | null } &
+              Record<"visited_at" | "checked_at" | "wrote_at", number | string | null>
+          >();
+        return {
+          origin: row?.origin ?? null,
+          space:
+            row?.visited_at != null
+              ? spaceRow({
+                  visited_at: row.visited_at,
+                  checked_at: row.checked_at ?? 0,
+                  wrote_at: row.wrote_at ?? 0,
+                })
+              : null,
+        };
+      }),
     origin: group => run(async () => (await db.prepare(
       `SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0`,
     ).bind(group).first<{origin: string}>())?.origin ?? null),
