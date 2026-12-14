@@ -33,6 +33,10 @@ export async function notes(env, ctx, session, space) {
 }
 ```
 
+## PostgreSQL
+
+On Node, pass `createPostgresDatabase(pool)` from `@atmo-dev/contrail/postgres` as `DB` with a dedicated private schema. Several processes may initialize the same schema concurrently. The storage and read-session tests run on PGlite; server tests cover concurrent setup and checkpoint hashes. PostgreSQL does not support `snapshot()` or Groups reads that depend on it. Use D1 or SQLite for those.
+
 ## Access and recovery
 
 - The PDS owns writes and policies. The index stores verified plaintext records, checkpoints, grants and encrypted sync credentials, not OAuth sessions. Keep private reads, caches, logs and backups out of public indexes. Use `indexedOnly: true` for core profile lookups.
