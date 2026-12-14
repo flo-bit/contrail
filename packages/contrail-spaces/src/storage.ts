@@ -1,6 +1,7 @@
 import type { ContrailConfig, Database, Statement } from "@atmo-dev/contrail";
 import { getDialect } from "@atmo-dev/contrail";
 import {
+  createTogether,
   deleteIsolatedScope,
   initIsolatedProjection,
 } from "./isolated-projection";
@@ -275,9 +276,10 @@ export async function initSpacesStorage(
       PRIMARY KEY (space_uri, space_generation, repo_did)
     )`,
   ];
-  for (const sql of statements) {
-    if (!exists(sql)) await db.prepare(sql).run();
-  }
+  await createTogether(
+    db,
+    statements.filter((sql) => !exists(sql)),
+  );
 }
 
 function rowToWatch(row: Record<string, unknown>): SpaceWatch {

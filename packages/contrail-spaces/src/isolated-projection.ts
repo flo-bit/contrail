@@ -183,6 +183,25 @@ function countColumnForType(
   );
 }
 
+/** Run schema statements that must all succeed in as few calls as the
+ * database takes: one transaction per 50. Each is `IF NOT EXISTS`. A batch
+ * that fails is run again one statement at a time, so everything before the
+ * failing statement is kept, as when they were never batched, and the
+ * statement that failed is the error. */
+export async function createTogether(
+  db: Database,
+  statements: readonly string[],
+): Promise<void> {
+  for (let from = 0; from < statements.length; from += 50) {
+    const chunk = statements.slice(from, from + 50);
+    try {
+      await db.batch(chunk.map((sql) => db.prepare(sql)));
+    } catch {
+      for (const sql of chunk) await db.prepare(sql).run();
+    }
+  }
+}
+
 /** Initialize only the extension-owned isolated namespace. Public-only Contrail
  * installs never call this and therefore receive no private tables. */
 export async function initIsolatedProjection(
@@ -294,14 +313,15 @@ export async function initIsolatedProjection(
   }
 
   statements.push(...relationIndexes);
-  for (const sql of statements) {
-    if (exists(sql)) continue;
+  const missing = statements.filter((sql) => !exists(sql));
+  const optional = (sql: string) => /VIRTUAL TABLE|fts5/i.test(sql);
+  await createTogether(db, missing.filter((sql) => !optional(sql)));
+  for (const sql of missing.filter(optional)) {
     try {
       await db.prepare(sql).run();
-    } catch (error) {
+    } catch {
       // SQLite builds without FTS5 keep canonical isolated records available,
       // matching Contrail's existing public-schema behavior.
-      if (!/VIRTUAL TABLE|fts5/i.test(sql)) throw error;
     }
   }
   for (const migration of countMigrations) {

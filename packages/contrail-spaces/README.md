@@ -96,6 +96,8 @@ For managed Spaces, include `{ $type: 'com.atproto.managedspace.policy', managin
 
 `protocol.hostFor(did, resolved)` decides where an account's requests go. It is called for **every** DID the package resolves, without being told why: Space authorities, each writer's PDS, and the public profile read in `namePeople`. **Return `resolved` for any DID you do not pin**; return another origin to pin an account to the host it was approved at (so a DID document changed since cannot move its reads), or `null` to refuse without a request (`HostNotAllowed`). Returning `null` for ordinary accounts breaks every Space they host or write in. A refusal pauses nothing and revokes nothing.
 
+`localAccess` is also handed `context.stored`, which reads the authority's own Spaces as the authority for this one decision: `generation(space)`, `authoritySyncedAt(space)` and `records(space, collection, uris)`. They answer what the runtime answers the authority itself (a served watch, `allowStored`, the type's collections) and null otherwise, and they do not load or check again the watch the decision is already about. The hook may return `{ read, evidence }` instead of a boolean; a read that authorizes twice (`readSpace`, `getSpaceRecords`, a `filterIn` page) is then released only if both answers carry the same `evidence`.
+
 A Space type can opt into `checkLeases: true` to make `localAccess` mandatory even with a live personal lease. It then receives `hasLease` and `generation`. The `allowHost` hook can bind the authority to an origin before exchange and during sync. `allowStored` can veto access to a quarantined copy, including owner and anonymous reads. Groups uses these together; ordinary Space types are unchanged. Lease expiry is bounded from the start of authorization, not the end of the network exchange.
 
 What a chosen host is trusted with: it receives each person's delegation token for that authority's Spaces, and for authority-decided Spaces its answer alone grants the read lease. It cannot forge records or a published policy, because the keys that verify them come from the DID document, not from the host.
@@ -176,6 +178,24 @@ do {
 - Both use the normal exact-Space permissions (including the existing get/list method names for managed policies) and visible writer generations. Each batch or page rechecks permission and Space generation before returning. Without `userDid` the same direct public edition must still be approved. A lost grant fails the whole call, never individual slots. Neither method accepts a scheduled snapshot grant.
 
 Initialization adds an index on `(scope_key, uri)` per isolated collection. Allow for the initial index build and extra storage on existing projections; no replay or reauthorization required. Typed mocks of `IntegratedSpacesRuntime` must implement `getSpaceRecords`.
+
+**Several reads of one Space on one authorization (`readSpace`).** Each call above authorizes on its own, which costs its statements again for every list on a page. `readSpace` authorizes one person for one Space, runs a callback with a reader, then authorizes them again from the database and returns the callback's result only if they may still read and the generation and the decision's evidence are what they were:
+
+```ts
+const page = await runtime.readSpace({ userDid, space }, async (reader) => {
+  const posts = await reader.listRecords({ collection: POST, limit: 50 });
+  const parents = await reader.getRecords({ collection: POST, uris: posts.records.map(parentOf) });
+  return { posts: posts.records, parents: parents.records };
+});
+```
+
+- The reader has `listRecords`, `getRecords` and `freshness`, with the inputs of `listSpaceRecords`, `getSpaceRecords` and `getSpaceFreshness` minus the person and the Space. It reads the local projection only and stops working when the callback returns.
+- Nothing is released on a change in between: a revoked or lapsed grant, a different generation, a paused Space, an `allowStored` veto, a `localAccess` answer that is `false` or names other `evidence`, a replaced public edition. All of these are `Forbidden`, as for a person who may not read; whatever the callback read is discarded. The callback's own error passes through unchanged.
+- Return data only through the callback's result. Do nothing in it but read: no writes, no `authorizeSpace` or `syncSpace`, no host or network calls, no streaming. A session is one unit of work for one person and one Space, at most 100 reads and 30 seconds; open a new one for each page, request or poll.
+- A managing app's authorizer is asked about the session (`{namespace}.readSpace`) and about each read in it by that read's usual method.
+- Records written by a sync that lands during a session can appear in later reads of it and not in earlier ones, as between two separate calls. The check is about access, not a snapshot of content.
+
+`getSpaceFreshness({ userDid, space })` returns `{ generation, authoritySyncedAt? }` under the same check as `getSpaceState`, without reading writers, failures or the credential.
 
 ### Reading a public Space without a person
 

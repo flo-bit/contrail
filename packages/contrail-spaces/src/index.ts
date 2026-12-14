@@ -5,14 +5,18 @@
 export { SpaceSubscriptionHub, SpacesRuntimeError, createSpacesWorker } from "./worker";
 export type {
   IntegratedSpacesRuntime,
+  LocalAccessAnswer,
   PublicFollow,
   PublicSnapshot,
   SpacesErrorOutcome,
   SpaceAuthorizationInput,
+  SpaceListInput,
+  SpaceReader,
   SpacesLogger,
   SpacesWorkerEnv,
   SpacesWorkerHandler,
   SpacesWorkerOptions,
+  StoredSpaces,
 } from "./worker";
 export type {
   CredentialRenewal,
