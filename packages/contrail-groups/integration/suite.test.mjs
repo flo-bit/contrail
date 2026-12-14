@@ -543,11 +543,18 @@ describe('a group read from the local index', { concurrency: false }, () => {
 		]);
 		const [credential] = await sql('SELECT viewer_did FROM spaces_credentials WHERE space_uri = ?', [forum]);
 		assert.equal(credential.viewer_did, people.carol.did);
-		// Bob lost what let him read here: his proof, and any grant for the forum.
-		assert.deepEqual((await index('groups', { userDid: people.bob.did })).result, []);
+		// Bob lost what let him read the forum here: any grant for it, and the roster no
+		// longer counts for him there. One Space's refusal does not put him out of the group.
 		assert.equal((await index('access', { userDid: people.bob.did, space: forum })).result.read, false);
+		assert.deepEqual((await index('groups', { userDid: people.bob.did })).result, [group]);
+		assert.deepEqual(await sql('SELECT user_did FROM groups_refusals WHERE space_uri = ?', [forum]), [
+			{ user_did: people.bob.did }
+		]);
+		// The roster does: synced, it no longer names him, and the host says the same.
 		await index('changed', { group });
 		assert.equal((await open('bob', forum, { delegate: false })).result.read, false);
+		assert.deepEqual((await open('bob', forum)).result, { read: false, reason: 'refused' });
+		assert.deepEqual((await index('groups', { userDid: people.bob.did })).result, []);
 	});
 
 	test('the group own session pays first when the application holds one', async () => {

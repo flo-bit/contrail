@@ -100,6 +100,9 @@ export interface SpaceTypeConfig {
    * Return true only for hosts and policies the application trusts to
    * enforce their own rules. */
   authority?: (input: AuthorityPolicyInput) => boolean | Promise<boolean>;
+  /** How long a read grant for a Space of this type lasts, in place of the
+   * application's `accessLeaseMs`. Never past the credential's own expiry. */
+  accessLeaseMs?: number;
 }
 
 /** How a Space's access was decided, from its verified published policy. */
@@ -1079,7 +1082,8 @@ export class SpacesSyncEngine {
       }
       const until = Math.min(
         transport.expiresAt,
-        checkedAt + (this.config.accessLeaseMs ?? 15 * 60_000),
+        checkedAt +
+          (type.accessLeaseMs ?? this.config.accessLeaseMs ?? 15 * 60_000),
       );
       if (
         Date.now() < Math.min(deadline, until) &&

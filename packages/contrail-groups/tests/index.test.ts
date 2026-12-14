@@ -46,6 +46,8 @@ function network() {
   const grants = new Map<string, number>();
   const open = new Set<string>();
   const calls: string[] = [];
+  /** Spaces where syncing the group's own repo fails: a pass still finishes. */
+  const failing = new Set<string>();
   let down = false;
   let hooks: Pick<SpacesWorkerOptions, "localAccess" | "renewCredential"> = {};
   const put = (space: string, repo: string, collection: string, rkey: string, value: object) => {
@@ -68,7 +70,13 @@ function network() {
     return canRead(rules, userDid ? rolesOf(record(MEMBERS, "org.atgrp.membership", userDid)) : []);
   };
   const sync = (space: string) => {
-    stored.set(space, structuredClone(source.get(space) ?? []));
+    const fresh = structuredClone(source.get(space) ?? []);
+    stored.set(
+      space,
+      failing.has(space)
+        ? [...(stored.get(space) ?? []).filter((row) => row.did === GROUP), ...fresh.filter((row) => row.did !== GROUP)]
+        : fresh,
+    );
     syncedAt.set(space, Date.now());
     // A sync reads the policy again: a Space turned private stops being public.
     if (!rulesOf(record(space, "com.atproto.space.policy", "self"))?.publicRead) open.delete(space);
@@ -125,7 +133,7 @@ function network() {
       return {
         lastSyncedAt: new Date(syncedAt.get(space)!).toISOString(),
         writers: [],
-        failedWriters: [],
+        failedWriters: failing.has(space) ? [GROUP] : [],
       };
     },
     async getSpaceRecords({ userDid, space, uris }: { userDid?: string; space: string; uris: string[] }) {
@@ -133,12 +141,15 @@ function network() {
       const rows = stored.get(space)!;
       return { records: uris.map((uri) => rows.find((row) => row.uri === uri) ?? null) };
     },
-    async listSpaceRecords({ userDid, space, collection, did }: { userDid?: string; space: string; collection: string; did?: string }) {
+    async listSpaceRecords({ userDid, space, collection, did, limit = 50, cursor }: { userDid?: string; space: string; collection: string; did?: string; limit?: number; cursor?: string }) {
       await must(userDid, space);
+      const rows = stored
+        .get(space)!
+        .filter((row) => row.uri.split("/")[5] === collection && (!did || row.did === did));
+      const from = Number(cursor ?? 0);
       return {
-        records: stored
-          .get(space)!
-          .filter((row) => row.uri.split("/")[5] === collection && (!did || row.did === did)),
+        records: rows.slice(from, from + limit),
+        ...(from + limit < rows.length ? { cursor: String(from + limit) } : {}),
         references: {},
       };
     },
@@ -159,6 +170,8 @@ function network() {
     ctx,
     calls,
     grants,
+    source,
+    failing,
     put,
     remove,
     sync,
@@ -403,6 +416,140 @@ describe("opening a Space", () => {
     expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
     expect(await groups.groups({ userDid: CAROL })).toEqual([]);
   });
+
+  it("does not count the roster fresh when a pass could not read the group's own repo", async () => {
+    const { groups, member, remove, sync, failing, calls, settled } = fixture();
+    member(DAVE, ["member"]);
+    await groups.open({ userDid: DAVE, space: FORUM, delegation: token(DAVE) });
+    await settled();
+    remove(MEMBERS, GROUP, "org.atgrp.membership", DAVE);
+    later(6 * MINUTE);
+    failing.add(MEMBERS);
+    // A scheduled pass finishes without the group's repo.
+    sync(MEMBERS);
+    expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+    expect((await groups.standing({ userDid: DAVE, group: GROUP }))?.fresh).toBe(false);
+    // So does a visit: the host accepts Alice, the roster does not arrive.
+    expect(await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) })).toMatchObject({
+      read: true,
+      via: "host",
+    });
+    await settled();
+    expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+    // Nor a sync after a write.
+    await groups.changed({ group: GROUP });
+    expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+    calls.length = 0;
+    expect(await groups.open({ userDid: DAVE, space: FORUM, delegation: token(DAVE) })).toEqual({
+      read: false,
+      reason: "refused",
+    });
+    expect(calls[0]).toBe(`authorize ${DAVE} org.atgrp.members/self`);
+  });
+
+  it("stops serving a Space to someone its host refused, and keeps them in the group", async () => {
+    const { groups, put, failing, calls, settled } = fixture();
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) });
+    await settled();
+    // Tightened elsewhere; the stored policy still lets members read.
+    put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
+    later(6 * MINUTE);
+    failing.add(FORUM); // and the forum cannot be synced for now
+    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).read).toBe(true);
+    await settled();
+    // The host refused her behind that page: the group tries to sync it.
+    expect(calls).toContain("sync com.example.forum/self");
+    for (let visit = 0; visit < 2; visit++)
+      expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
+        read: false,
+        reason: "refused",
+      });
+    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
+    // Still a member: no second proof needed for the rest of the group.
+    expect(await groups.groups({ userDid: CAROL })).toEqual([GROUP]);
+    calls.length = 0;
+    expect((await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) })).read).toBe(true);
+    expect(calls).toEqual([]);
+    // Loosened again: the host's yes lifts it.
+    put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "member", read: true }]));
+    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("host");
+    await settled();
+    later(6 * MINUTE);
+    failing.clear();
+    await groups.changed({ group: GROUP });
+    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(true);
+  });
+
+  it("syncs a tightened Space as soon as its host refuses someone", async () => {
+    const { groups, member, put, settled } = fixture();
+    member(DAVE, ["member"]);
+    for (const userDid of [CAROL, DAVE])
+      await groups.open({ userDid, space: FORUM, delegation: token(userDid) });
+    await settled();
+    put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
+    later(6 * MINUTE);
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    // The new policy is here: the roster says no to every other member too.
+    expect((await groups.standing({ userDid: DAVE, group: GROUP }))?.fresh).toBe(true);
+    expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+  });
+
+  it("serves a public Space and gives a reason for a private one when no delegation can be minted", async () => {
+    const { groups, settled } = fixture();
+    await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) });
+    await groups.open({ space: META });
+    await settled();
+    const broken = (error: unknown) => async () => {
+      throw error;
+    };
+    const expired = Object.assign(new Error("ScopeMissing"), { status: 403 });
+    expect(await groups.open({ userDid: CAROL, space: META, delegation: broken(expired) })).toEqual({
+      read: true,
+      via: "public",
+    });
+    expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: broken(expired) })).toEqual({
+      read: false,
+      reason: "reauthorize",
+    });
+    expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: broken(new TypeError("fetch failed")) })).toEqual({
+      read: false,
+      reason: "unavailable",
+    });
+    expect(
+      await groups.open({ userDid: CAROL, space: FORUM, delegation: broken(Object.assign(new Error("Busy"), { status: 503 })) }),
+    ).toEqual({ read: false, reason: "unavailable" });
+  });
+
+  it("writes a visit down only once access is granted, and only for a group's Space", async () => {
+    const made = fixture({ delegation: async ({ did, space }) => `token ${did} ${space}` });
+    const own = vi.fn(async () => ({ userDid: ERIN, delegation: "own" }));
+    const renew = (space: string) =>
+      made.extended.renewCredential!({ space, authorityDid: GROUP }, { env: made.env as never });
+    await made.groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await made.settled();
+    later(23 * HOUR);
+    // Someone the host refuses, and nobody at all, do not keep it warm.
+    expect((await made.groups.open({ userDid: ERIN, space: FORUM, delegation: token(ERIN) })).read).toBe(false);
+    expect((await made.groups.open({ space: FORUM })).read).toBe(false);
+    later(2 * HOUR);
+    expect(await renew(FORUM)).toBeNull();
+    // A Space that is no group's stays the application's own to renew.
+    const circle = "at:space/did:plc:erin/com.example.circle/self";
+    const index = createGroupsIndex({ hosts: [HOST], delegation: async () => "token" });
+    const extended = index.extend({
+      projection: { namespace: "com.example", collections: {} },
+      spaceTypes: {},
+      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
+      renewCredential: own,
+    } as unknown as SpacesWorkerOptions);
+    index.attach({ integrated: () => made.spaces });
+    expect((await index.integrated(made.env as never, made.ctx).open({ userDid: ERIN, space: circle })).read).toBe(false);
+    expect(
+      await extended.renewCredential!({ space: circle, authorityDid: ERIN }, { env: made.env as never }),
+    ).toEqual({ userDid: ERIN, delegation: "own" });
+  });
 });
 
 describe("local views", () => {
@@ -467,6 +614,32 @@ describe("local views", () => {
     await groups.changed({ group: GROUP, space: FORUM });
     expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toHaveLength(2);
   });
+
+  it("reads every label, and hides everything rather than miss one", async () => {
+    const { groups, put, source, settled } = fixture();
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    const post = { uri: `${FORUM}/${CAROL}/com.example.post/one`, did: CAROL, cid: "cid-1" };
+    const other = { uri: `${FORUM}/${BOB}/com.example.post/two`, did: BOB, cid: "cid-2" };
+    const label = (rkey: string, value: object): Row => ({
+      uri: `${FORUM}/${GROUP}/com.atproto.label.record/${rkey}`,
+      did: GROUP,
+      cid: rkey,
+      value: { $type: "com.atproto.label.record", cts: "2026-12-14T00:00:00Z", ...value },
+    });
+    const rows = source.get(FORUM)!;
+    for (let i = 0; i < 1200; i++) rows.push(label(`h${i}`, { uri: other.uri, val: "!hide" }));
+    put(FORUM, GROUP, "com.atproto.label.record", "last", { uri: post.uri, val: "!takedown", cts: "2026-12-14T00:00:00Z" });
+    await groups.changed({ group: GROUP, space: FORUM });
+    expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toEqual([other]);
+    // More labels than are ever read: nothing is shown.
+    for (let i = 0; i < 9000; i++) source.get(FORUM)!.push(label(`x${i}`, { uri: other.uri, val: "!hide" }));
+    await groups.changed({ group: GROUP, space: FORUM });
+    const taken = await groups.takedowns({ space: FORUM });
+    expect(taken.empty).toBe(false);
+    expect(taken.hidesAccount(BOB)).toBe(true);
+    expect(withoutTakenDown([post, other], taken)).toEqual([]);
+  });
 });
 
 describe("writes nudge the index", () => {
@@ -497,6 +670,32 @@ describe("writes nudge the index", () => {
     });
     await client.removeMember(CAROL);
     expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
+  });
+
+  it("drops the host's own grants when a role is taken away", async () => {
+    const { groups, member, setDown, settled } = fixture();
+    const client = groups.group({
+      did: GROUP,
+      async setMemberRoles(did: string, roles: string[]) {
+        member(did, roles);
+        return { did, roles, createdAt: "" };
+      },
+    } as unknown as GroupClient);
+    for (const userDid of [BOB, ALICE]) {
+      await groups.open({ userDid, space: STAFF, delegation: token(userDid) });
+      await groups.open({ userDid, space: FORUM, delegation: token(userDid) });
+    }
+    await settled();
+    await client.setMemberRoles(BOB, ["member"]);
+    expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
+    // What his role still reads needs no new visit to the host.
+    expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(true);
+    // The roster could not be synced after the write: nothing is computed
+    // for that person until they prove themselves again.
+    setDown(true);
+    await client.setMemberRoles(ALICE, ["member"]);
+    expect((await groups.open({ userDid: ALICE, space: STAFF })).read).toBe(false);
+    expect(await groups.groups({ userDid: ALICE })).toEqual([]);
   });
 
   it("does the same for a person leaving, and never fails the write", async () => {
@@ -558,18 +757,34 @@ describe("renewing a sync credential", () => {
     expect(await renew(FORUM)).toBeNull();
   });
 
-  it("drops a refused sponsor's standing here and tries the next", async () => {
+  it("stops computing a Space for a sponsor its host refused, and tries the next", async () => {
     const { renew, groups, grants, sync } = await setup([ALICE, BOB, CAROL]);
     expect((await renew(FORUM))?.userDid).toBe(ALICE);
     const next = await renew(FORUM, [ALICE]);
     expect([BOB, CAROL]).toContain(next?.userDid);
-    expect(await groups.groups({ userDid: ALICE })).toEqual([]);
     // With the host's grant gone too (Spaces drops it), the roster alone no
-    // longer serves her: she has to prove herself again.
+    // longer serves her that Space. The rest of the group it still does.
     grants.clear();
     sync(MEMBERS);
     expect((await groups.open({ userDid: ALICE, space: FORUM })).read).toBe(false);
+    expect((await groups.open({ userDid: ALICE, space: MEMBERS })).read).toBe(true);
+    expect(await groups.groups({ userDid: ALICE })).toEqual([GROUP]);
+    // Nor is she asked to pay for it again.
+    expect([BOB, CAROL]).toContain((await renew(FORUM))?.userDid);
     expect(await renew(FORUM, [ALICE, BOB, CAROL, DAVE])).toBeNull();
+    // Refused for the roster itself: no longer known here at all.
+    await renew(MEMBERS, [BOB]);
+    expect(await groups.groups({ userDid: BOB })).toEqual([]);
+  });
+
+  it("leaves a refused group session alone for a day", async () => {
+    const { renew } = await setup([GROUP, ALICE]);
+    expect((await renew(MEMBERS))?.userDid).toBe(GROUP);
+    expect((await renew(MEMBERS, [GROUP]))?.userDid).toBe(ALICE);
+    expect((await renew(MEMBERS))?.userDid).toBe(ALICE);
+    expect((await renew(META))?.userDid).toBe(GROUP);
+    later(25 * HOUR);
+    expect((await renew(MEMBERS))?.userDid).toBe(GROUP);
   });
 
   it("lets a content Space go idle a day after it was last opened, the roster after a week", async () => {
@@ -621,17 +836,44 @@ describe("renewing a sync credential", () => {
 });
 
 describe("what is added to the application's Spaces options", () => {
-  it("merges collections, schemas and Space types, and bounds the read grant by the roster window", () => {
-    const { extended, index } = fixture({ rosterMaxAgeMs: 2 * MINUTE });
+  it("merges collections, schemas and Space types, and bounds the read grant of group Spaces only", () => {
+    const { extended, index } = fixture({
+      rosterMaxAgeMs: 2 * MINUTE,
+      delegation: async () => null,
+    });
     expect(Object.keys(extended.projection.collections)).toContain("groupMembership");
     expect(Object.keys(extended.spaceTypes).sort()).toEqual(["org.atgrp.members", "org.atgrp.meta"]);
-    expect(extended.accessLeaseMs).toBe(2 * MINUTE);
+    // The application's own Spaces keep the application's grant length.
+    expect(extended.accessLeaseMs).toBeUndefined();
+    for (const type of [...Object.values(extended.spaceTypes), index.contentType(["com.example.post"])])
+      expect(type.accessLeaseMs).toBe(2 * MINUTE);
     expect(extended.renewCredentialAttempts).toBe(5);
     expect(index.contentType(["com.example.post"]).collections).toEqual([
       "com.example.post",
       "com.atproto.space.policy",
       "com.atproto.label.record",
     ]);
+    const base = {
+      projection: { namespace: "com.example", collections: {} },
+      spaceTypes: {},
+      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
+    } as unknown as SpacesWorkerOptions;
+    expect(index.extend({ ...base, accessLeaseMs: 15 * MINUTE }).accessLeaseMs).toBe(15 * MINUTE);
+  });
+
+  it("adds no renewal when the application can restore no session", () => {
+    const { extended } = fixture();
+    expect(extended.renewCredential).toBeUndefined();
+    expect(extended.renewCredentialAttempts).toBeUndefined();
+  });
+
+  it("takes no more sponsors than Spaces lets one renewal try", () => {
+    expect(() => createGroupsIndex({ hosts: [HOST], maxSponsors: 20 })).toThrow("maxSponsors");
+    expect(createGroupsIndex({ hosts: [HOST], maxSponsors: 19, delegation: async () => null }).extend({
+      projection: { namespace: "com.example", collections: {} },
+      spaceTypes: {},
+      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
+    } as unknown as SpacesWorkerOptions).renewCredentialAttempts).toBe(20);
   });
 
   it("ships every schema its records refer to", () => {

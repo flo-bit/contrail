@@ -316,7 +316,8 @@ export interface SpacesWorkerOptions<
    * authority last accepted their delegation (default 15 minutes, and never
    * past the expiry of the credential that exchange returned: 10 minutes
    * from the reference PDS). This bounds how long a member removed by
-   * another application can still read. */
+   * another application can still read. A Space type's own `accessLeaseMs`
+   * takes its place for Spaces of that type. */
   accessLeaseMs?: number;
   /** How names for DIDs in private records are found (`namePeople`). */
   people?: SpacePeopleOptions<{ env: Env }>;
@@ -875,6 +876,16 @@ export function createSpacesWorker<
     (!Number.isSafeInteger(options.accessLeaseMs) || options.accessLeaseMs < 1)
   ) {
     throw new TypeError("accessLeaseMs must be a positive integer");
+  }
+  for (const [name, type] of Object.entries(options.spaceTypes)) {
+    if (
+      type.accessLeaseMs !== undefined &&
+      (!Number.isSafeInteger(type.accessLeaseMs) || type.accessLeaseMs < 1)
+    ) {
+      throw new TypeError(
+        `spaceTypes.${name}.accessLeaseMs must be a positive integer`,
+      );
+    }
   }
   const attempts = options.renewCredentialAttempts;
   if (
@@ -1648,7 +1659,10 @@ export function createSpacesWorker<
         });
         const leaseExpiry = Math.min(
           transport.expiresAt,
-          Date.now() + (options.accessLeaseMs ?? 15 * 60_000),
+          Date.now() +
+            (options.spaceTypes[parsed.type]?.accessLeaseMs ??
+              options.accessLeaseMs ??
+              15 * 60_000),
         );
         if (userDid) {
           const saved = await saveAccessLease(db, {

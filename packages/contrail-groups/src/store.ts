@@ -1,6 +1,7 @@
-// The two things the groups index keeps of its own, beside what Spaces
+// The three things the groups index keeps of its own, beside what Spaces
 // stores: who proved to a group's host that they may read its members Space,
-// and when each group Space was last visited and last checked with its host.
+// when each group Space was last visited and last checked with its host, and
+// who a host refused for a Space the stored roster and policy let them read.
 
 /** The part of Contrail's `Database` used here (D1, SQLite, Postgres). */
 export interface GroupsDatabase {
@@ -31,6 +32,12 @@ const SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS groups_spaces_by_group
      ON groups_spaces (group_did)`,
+  `CREATE TABLE IF NOT EXISTS groups_refusals (
+     space_uri TEXT NOT NULL,
+     user_did TEXT NOT NULL,
+     refused_at BIGINT NOT NULL,
+     PRIMARY KEY (space_uri, user_did)
+   )`,
 ];
 
 const ready = new WeakMap<object, Promise<void>>();
@@ -53,9 +60,17 @@ export interface GroupsStore {
   provenPeople(group: string, since: number, limit: number): Promise<string[]>;
   space(spaceUri: string): Promise<SpaceRow | null>;
   visit(spaces: readonly string[], group: string, now: number): Promise<void>;
-  checked(spaceUri: string, group: string, now: number): Promise<void>;
+  /** Only for a Space already visited: this never adds one. */
+  checked(spaceUri: string, now: number): Promise<void>;
   spacesOf(group: string): Promise<string[]>;
   forgetSpace(spaceUri: string): Promise<void>;
+  /** The host said no to this account for this Space. */
+  refuse(userDid: string, spaceUri: string, now: number): Promise<void>;
+  /** The host said yes again. */
+  accept(userDid: string, spaceUri: string): Promise<void>;
+  refused(userDid: string, spaceUri: string): Promise<boolean>;
+  /** Everyone refused for a Space, with when. */
+  refusals(spaceUri: string): Promise<Map<string, number>>;
 }
 
 export function groupsStore(db: GroupsDatabase): GroupsStore {
@@ -151,15 +166,11 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           ),
         );
       }),
-    checked: (spaceUri, group, now) =>
+    checked: (spaceUri, now) =>
       run(async () => {
         await db
-          .prepare(
-            `INSERT INTO groups_spaces (space_uri, group_did, visited_at, checked_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT (space_uri) DO UPDATE SET checked_at = excluded.checked_at`,
-          )
-          .bind(spaceUri, group, now, now)
+          .prepare(`UPDATE groups_spaces SET checked_at = ? WHERE space_uri = ?`)
+          .bind(now, spaceUri)
           .run();
       }),
     spacesOf: (group) =>
@@ -172,10 +183,53 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
       }),
     forgetSpace: (spaceUri) =>
       run(async () => {
+        await db.batch(
+          ["groups_spaces", "groups_refusals"].map((table) =>
+            db.prepare(`DELETE FROM ${table} WHERE space_uri = ?`).bind(spaceUri),
+          ),
+        );
+      }),
+    refuse: (userDid, spaceUri, now) =>
+      run(async () => {
         await db
-          .prepare(`DELETE FROM groups_spaces WHERE space_uri = ?`)
-          .bind(spaceUri)
+          .prepare(
+            `INSERT INTO groups_refusals (space_uri, user_did, refused_at) VALUES (?, ?, ?)
+             ON CONFLICT (space_uri, user_did) DO UPDATE SET refused_at = excluded.refused_at`,
+          )
+          .bind(spaceUri, userDid, now)
           .run();
+      }),
+    accept: (userDid, spaceUri) =>
+      run(async () => {
+        await db
+          .prepare(
+            `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ?`,
+          )
+          .bind(spaceUri, userDid)
+          .run();
+      }),
+    refused: (userDid, spaceUri) =>
+      run(async () =>
+        Boolean(
+          await db
+            .prepare(
+              `SELECT 1 AS found FROM groups_refusals WHERE space_uri = ? AND user_did = ?`,
+            )
+            .bind(spaceUri, userDid)
+            .first<{ found: number }>(),
+        ),
+      ),
+    refusals: (spaceUri) =>
+      run(async () => {
+        const { results } = await db
+          .prepare(
+            `SELECT user_did, refused_at FROM groups_refusals WHERE space_uri = ?`,
+          )
+          .bind(spaceUri)
+          .all<{ user_did: string; refused_at: number | string }>();
+        return new Map(
+          results.map((row) => [row.user_did, Number(row.refused_at)]),
+        );
       }),
   };
 }

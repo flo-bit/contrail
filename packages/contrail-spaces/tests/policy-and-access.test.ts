@@ -1855,6 +1855,17 @@ describe("durable public watches", () => {
     }
   });
 
+  it("honors a Space type's own lease over the application's", async () => {
+    const { runtime, snapshot, tick } = await setup({
+      accessLeaseMs: 300_000,
+      spaceTypes: { [type]: { ...eventsAndGroups(), accessLeaseMs: 120_000 } },
+    });
+    await runtime.follow(follow);
+    await tick();
+    const result = await snapshot();
+    expect(Date.parse(result!.expiresAt) - Date.parse(result!.checkedAt)).toBe(120_000);
+  });
+
   it("does not revive a first attempt after unfollow and immediate refollow", async () => {
     const { runtime, snapshot, tick, authority, db } = await setup();
     await runtime.follow(follow);

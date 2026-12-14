@@ -37,7 +37,7 @@ Eleven tests, all passing on a fresh network on 2026-12-14:
 - A roster past the window is refreshed with the visitor's delegation first; without a delegation nothing private is served.
 - A role change, a policy switched to public and back, a takedown of a record and of an account and their reversal.
 - A Space past its warm limit goes idle, is still served, and wakes behind the next visit.
-- A sponsor the host refuses is dropped and the next one pays; the group's own session pays first when there is one.
+- A sponsor the host refuses for a Space is no longer served it or asked to pay for it, stays in the group until the roster or the host says otherwise, and the next one pays; the group's own session pays first when there is one.
 
 ## What it does not show
 

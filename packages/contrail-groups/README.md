@@ -61,7 +61,7 @@ const spaces = createSpacesWorker(
 groups.attach(spaces);
 ```
 
-`extend` adds the group collections and schemas, the `org.atgrp.meta` and `org.atgrp.members` Space types, computed read access (`localAccess`), credential renewal (`renewCredential`, `renewCredentialAttempts`) and, unless the application set one, an `accessLeaseMs` equal to the roster window. An application's own `localAccess` and `renewCredential` still run for Spaces that are not a group's.
+`extend` adds the group collections and schemas, the `org.atgrp.meta` and `org.atgrp.members` Space types, computed read access (`localAccess`), and, when `delegation` is set, credential renewal (`renewCredential`, `renewCredentialAttempts`). The group Space types, `contentType(...)` included, carry their own `accessLeaseMs` equal to the roster window; the application's `accessLeaseMs` is not touched and keeps applying to its other Spaces. An application's own `localAccess` and `renewCredential` still run for Spaces that are not a group's.
 
 On a page:
 
@@ -81,6 +81,12 @@ const shown = withoutTakenDown(records, await index.takedowns({ space }));
 
 `opened.as` is the person, or undefined for a public read, which names nobody. Pass it to the Spaces runtime and to `info` and `roster`.
 
+`open` does not throw when `delegation` does. A public Space is still served, and a private one comes back with a reason: `reauthorize` when what was thrown carries a 4xx `status` (a missing scope, an expired session), `unavailable` for anything else.
+
+A visit is written down, which is what keeps a group's Spaces in sync for a while, only when someone was let in and the Space's stored policy is a group's. Someone the host refuses does not keep a Space warm, and a Space of the application's own that is passed to `open` stays the application's to renew.
+
+Apply `takedowns` to every list. It reads up to 10,000 of the group's labels per Space; with more than that it hides everything in the Space rather than show something a label it did not read took down.
+
 Writes go through the client. Wrap it once so the index follows:
 
 ```ts
@@ -97,17 +103,17 @@ await asGroup.setMemberRoles(did, ['moderator']); // the roster is synced before
 | `membersWarmMs` | 7 days | How long after the last visit a group's members and meta Spaces are kept in sync with nobody present. Also how long a proof of membership counts without being renewed. |
 | `contentWarmMs` | 24 hours | The same for a content Space, from when it was last opened. |
 | `delegation` | none | Mints a delegation from a stored session. Without it nothing syncs while nobody is present. |
-| `maxSponsors` | 4 | How many people one renewal may try. |
-| `database` | `DB` | The binding of the database Spaces uses. Two tables are added: `groups_proofs`, `groups_spaces`. |
+| `maxSponsors` | 4 | How many people one renewal may try. At most 19. |
+| `database` | `DB` | The binding of the database Spaces uses. Three tables are added: `groups_proofs`, `groups_spaces`, `groups_refusals`. |
 
 ## Keeping Spaces in sync with nobody present
 
-When a group Space's sync credential runs out, a sponsor's delegation buys the next one. The order is: the group's own session, then admins, then any proven member whose role reads that Space; each only if the application can restore their session. A sponsor the host refuses loses their proof and their read grant for the Space, and the next is tried. Past its warm limit a Space is not renewed: it goes idle, keeps its data, is still served to people the fresh roster lets read it, and wakes on the next visit.
+When a group Space's sync credential runs out, a sponsor's delegation buys the next one. The order is: the group's own session, then admins, then any proven member whose role reads that Space; each only if the application can restore their session. A sponsor the host refuses loses their read grant for the Space and is not computed a grant for it, or asked to pay for it, until the host accepts them there on a visit; the next is tried. Refused for the members Space, they lose their proof for the group. A group session the host refuses for a Space is left alone for 24 hours. Past its warm limit a Space is not renewed: it goes idle, keeps its data, is still served to people the fresh roster lets read it, and wakes on the next visit.
 
 ## What stays live
 
 - **Writes.** All of them, through the client.
-- **Blobs.** `getSpaceBlob` of the Spaces runtime fetches a file from its writer's host on each call. Nothing is stored.
+- **Blobs.** `getSpaceBlob` of the Spaces runtime fetches a file from its writer's host on each call. Nothing is stored. It knows nothing of takedowns: check `takedowns({ space })` for the record a blob belongs to (`hides(uri, repo, cid)`) before serving it, as the host does.
 - **Admin views of host-private state.** Join requests and invites are not records in a Space: `listJoinRequests`, `getJoinRequest`, `listInvites`, `listSentInvites`, `getInvites`.
 - **Groups a person has not opened here.** `getGroups` (at a host) and `listConfirmedGroups` (from their own PDS). `groups()` of the index only knows groups proven here.
 - **`getGroupView`.** The host's own answer about one person, for a first visit before anything is synced.
@@ -115,9 +121,9 @@ When a group Space's sync credential runs out, a sponsor's delegation buys the n
 
 ## How long something can be shown after access was lost
 
-- **Removed or demoted by this application** (through the wrapped client, or `removed`): at once.
-- **Removed or demoted elsewhere:** until the roster syncs, at most `rosterMaxAgeMs` after its last sync. A grant the host issued itself lasts as long (`accessLeaseMs`, capped by the credential's own expiry, 10 minutes at the reference host).
-- **A Space's policy changed elsewhere** (made private, a role's read taken away): until that Space syncs. For someone the roster still names, that is the content Space's own sync, not the roster window: Spaces syncs it on its schedule, and a visit past the window is still answered from the stored copy while the sync runs behind it. The visit after that is refused.
+- **Removed or demoted by this application** (through the wrapped client, or `removed`): at once. `removeMember`, `leaveGroup` and `removed` drop the proof and every grant. `setMemberRoles` syncs the roster and drops the grants the host issued under the old roles, so the new roles decide from the next read; if that sync fails, the person's proof is dropped too and they have to prove themselves at the host again.
+- **Removed or demoted elsewhere:** until the roster syncs, at most `rosterMaxAgeMs` after its last sync. A grant the host issued itself lasts as long (the group Space types' `accessLeaseMs`, capped by the credential's own expiry, 10 minutes at the reference host). A sync that finished without the group's own repo (it failed, or is backed off after failing) does not count: the roster is treated as stale until that repo is read again.
+- **A Space's policy changed elsewhere** (made private, a role's read taken away): until that Space syncs. For someone the roster still names, that is the content Space's own sync, not the roster window: Spaces syncs it on its schedule, and a visit past the window is still answered from the stored copy while the host is asked behind it. If the host refuses there, the Space is closed to that person from the next visit until the host accepts them again, whatever is stored, and it is synced at once so no other member is served the old policy. They stay a member of the group here.
 - **A record taken down elsewhere:** until the Space holding the label syncs, as above.
 - **Records shown are never newer than the last sync.** A page is the stored copy.
 
@@ -127,6 +133,6 @@ The host decides reads from two things that are not records. A group that is swi
 
 ## Evidence
 
-- Unit tests: the mirrored rules (22), the index against a stand-in runtime (24), the client (227).
+- Unit tests: the mirrored rules (22), the index against a stand-in runtime (34), the client (227).
 - `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; idle and wake; a refused sponsor; the group's own session as sponsor; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
 - Not shown: more than one PDS, a production host, a deployed Worker, Postgres, load, rosters past a few members.

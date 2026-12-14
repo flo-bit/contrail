@@ -774,6 +774,14 @@ describe("review fixes", () => {
       expect(lines.join("\n")).not.toContain(secret);
   });
 
+  it("rejects a Space type's accessLeaseMs that is not a positive integer", async () => {
+    await expect(
+      fixture(undefined, {
+        spaceTypes: { [type]: { collections: [collection], accessLeaseMs: 0 } },
+      }),
+    ).rejects.toThrow(`spaceTypes.${type}.accessLeaseMs`);
+  });
+
   it("rejects an out-of-range scheduled limit", async () => {
     await expect(
       fixture(undefined, { scheduledReconcileLimit: 51 }),
@@ -786,9 +794,13 @@ describe("review fixes", () => {
     { accessLeaseMs: 3_600_000, expected: 600_000 },
     // The default, 15 minutes, is also cut to the credential's 10.
     { accessLeaseMs: undefined, expected: 600_000 },
+    // A Space type's own length takes the application's place, either way.
+    { accessLeaseMs: 300_000, typeLeaseMs: 1_000, expected: 1_000 },
+    { accessLeaseMs: 1_000, typeLeaseMs: 120_000, expected: 120_000 },
+    { accessLeaseMs: undefined, typeLeaseMs: 3_600_000, expected: 600_000 },
   ])(
-    "grants read for accessLeaseMs=$accessLeaseMs, never past the credential's expiry",
-    async ({ accessLeaseMs, expected }) => {
+    "grants read for accessLeaseMs=$accessLeaseMs (type: $typeLeaseMs), never past the credential's expiry",
+    async ({ accessLeaseMs, typeLeaseMs, expected }: { accessLeaseMs?: number; typeLeaseMs?: number; expected: number }) => {
       const { runtime } = await fixture(
         async (url, request) => {
           if (url.pathname.endsWith("listWriters"))
@@ -825,6 +837,7 @@ describe("review fixes", () => {
             [type]: {
               collections: [collection],
               authority: ({ published }) => published?.$type === "org.atgrp.policy",
+              ...(typeLeaseMs === undefined ? {} : { accessLeaseMs: typeLeaseMs }),
             },
           },
         },
