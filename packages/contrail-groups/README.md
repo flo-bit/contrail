@@ -15,8 +15,8 @@ Checked against group host **0.14.0**. Not published yet.
 **`@atmo-dev/contrail-groups`** is the index, on top of `@atmo-dev/contrail-spaces`:
 
 - `createGroupsIndex(options)`: the pieces to add to the application's Spaces worker, and the runtime below.
-- `open({ userDid, space, delegation })`: may this visitor read this Space now, and as whom.
-- `standing`, `info`, `roster`, `groups`: local views.
+- `open({ userDid, space, delegation })`: may this visitor read this Space now, and as whom. With `policy: true` also the Space's published policy record.
+- `standing`, `info`, `roster`, `roles`, `groups`: local views.
 - `takedowns({ space })` and `withoutTakenDown(records, taken)`: the group's takedowns as a filter.
 - `person(client)`, `group(client)`, `repo(client)`: the client's objects, with every write followed by a sync of what it changed. `changed` and `removed` do the same by hand.
 - The rules themselves as pure functions: `rolesOf`, `rulesOf`, `canRead`, `canWrite`, `roleGrant`, `actionsFor`, `standingOf`, `takenDown`.
@@ -85,6 +85,10 @@ const shown = withoutTakenDown(records, await index.takedowns({ space, signedOut
 
 A visit is written down, which is what keeps a group's Spaces in sync for a while, only when someone was let in and the Space's stored policy is a group's. Someone the host refuses does not keep a Space warm, and a Space of the application's own that is passed to `open` stays the application's to renew.
 
+A page that reads the Space more than once should do it in one `runtime.readSpace({ userDid: opened.as, space }, async (reader) => ...)`: the person is authorized once before the reads and once after them, instead of once per list, and nothing is returned if the answer changed in between. `roster` and `info` are each one such session.
+
+`open({ ..., policy: true })` also returns `opened.policy`, the Space's stored `com.atproto.space.policy` record, read between the two authorizations of one session. An application that checks the policy itself (which role reads, which writes) should take it from there rather than read the record again as the person. `roles({ userDid, group })` returns the group's role records alone, as one authorized list; use it instead of `roster` when the members are not needed.
+
 Apply `takedowns` to every list. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Only set `signedOut: true` for anonymous visitors when deliberately skipping members-Space account labels; Space labels still apply.
 
 Writes go through the client. Wrap it once so the index follows:
@@ -93,6 +97,24 @@ Writes go through the client. Wrap it once so the index follows:
 const asGroup = index.group(client.group(groupSession));
 await asGroup.setMemberRoles(did, ['moderator']); // the roster is synced before this returns
 ```
+
+## What a read costs the database
+
+Counted over the real Spaces runtime in `tests/call-ceilings.test.ts`, as executed calls (statements are the same number: reads are not batched). "Copy unused" is a Space whose freshness copy in `groups_spaces` is absent or stale.
+
+| Call, for a member | Copy current | Copy unused |
+| --- | ---: | ---: |
+| `spaces.getAccess`, `open` of the members Space | 8, 9 | 8, 9 |
+| `spaces.getAccess`, `open` of a content Space | 10, 11 | 11, 15 |
+| `spaces.listSpaceRecords`, one page | 11 | 12 |
+| `spaces.getSpaceRecords` (authorized twice) | 21 | 23 |
+| `spaces.readSpace` with n reads | 20 + n | 22 + n |
+| `open` with `policy: true` | 22 | 27 |
+| `standing`, `roles` | 8, 9 | 9, 9 |
+| `roster`, `info` | 21, 23 | 21, 25 |
+| The same reads as the group itself | 3 to 6 | 3 to 6 |
+
+A new isolate adds two calls (one existence check by Spaces, one batch of seven `IF NOT EXISTS` statements here). The numbers are ceilings in that test, with the checks they pay for in `tests/read-sessions.test.ts`; lower them only with a measurement, never by dropping a check.
 
 ## Settings
 
@@ -149,6 +171,6 @@ In each consumer replace both vendored archives, regenerate the lockfile with it
 
 ## Evidence
 
-- Unit tests: mirrored rules, index against a stand-in runtime, and client.
+- Unit tests: mirrored rules, index against a stand-in runtime, and client. `tests/read-sessions.test.ts` and `tests/call-ceilings.test.ts` run the index over the real Spaces runtime and a real SQLite database, with only the host stood in: changes landing in the middle of a read, and what each read executes.
 - `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; idle and wake; a refused sponsor; the group's own session as sponsor; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
 - Not shown: more than one PDS, a production host, a deployed Worker, Postgres, load, rosters past a few members.

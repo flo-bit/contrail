@@ -59,23 +59,38 @@ export interface SpaceRow {
   wroteAt: number;
 }
 
+/** What is kept here about one person and one Space of a group. */
+export interface PersonRow {
+  /** The host said no to them for this Space. */
+  refused: boolean;
+  epoch: number;
+  /** When they last proved they may read the group's members Space. */
+  provenAt: number | null;
+  /** The host's last acceptance of them for this Space. */
+  accepted: { epoch: number; evidence: string } | null;
+}
+
 export interface GroupsStore {
   /** When this person last proved they may read the group's members Space. */
   proof(userDid: string, group: string): Promise<number | null>;
   epoch(userDid: string, group: string): Promise<number>;
+  /** Refusal, epoch, proof and acceptance as of one moment: one statement. */
+  person(userDid: string, group: string, spaceUri: string): Promise<PersonRow>;
   prove(userDid: string, group: string, now: number, epoch: number): Promise<void>;
   pin(group: string, origin: string, approved: boolean): Promise<boolean>;
   origin(group: string): Promise<string | null>;
   remember(userDid: string, space: string, epoch: number, evidence: string): Promise<void>;
-  accepted(userDid: string, space: string, epoch: number, evidence: string): Promise<boolean>;
   unprove(userDid: string, group: string): Promise<void>;
   /** Groups a person proved themselves in since `since`, newest first. */
   provenGroups(userDid: string, since: number): Promise<string[]>;
   /** People who proved themselves in a group since `since`, newest first. */
   provenPeople(group: string, since: number, limit: number): Promise<string[]>;
   space(spaceUri: string): Promise<SpaceRow | null>;
+  /** The rows of several Spaces in one statement; none for one not visited. */
+  rows(spaces: readonly string[]): Promise<Map<string, SpaceRow>>;
   visit(spaces: readonly string[], group: string, now: number): Promise<void>;
-  /** Only for a Space already visited: this never adds one. */
+  /** Only for a Space already visited: this never adds one. Only forward:
+   * an older time never replaces a newer one. */
   checked(spaceUri: string, now: number): Promise<void>;
   wrote(spaceUri: string, group: string, now: number): Promise<void>;
   spacesOf(group: string): Promise<string[]>;
@@ -84,7 +99,6 @@ export interface GroupsStore {
   refuse(userDid: string, spaceUri: string, now: number): Promise<void>;
   /** The host said yes again. */
   accept(userDid: string, spaceUri: string): Promise<void>;
-  refused(userDid: string, spaceUri: string): Promise<boolean>;
   /** Forget what a person was refused in a group's Spaces. */
   forgetRefusals(userDid: string, group: string): Promise<void>;
   /** Everyone refused for a Space, with when. */
@@ -95,7 +109,13 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
   let init = ready.get(db);
   if (!init) {
     init = (async () => {
-      for (const sql of SCHEMA) await db.prepare(sql).run();
+      // One call for a new isolate. A batch that fails is run again one
+      // statement at a time, so the statement that failed is the error.
+      try {
+        await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+      } catch {
+        for (const sql of SCHEMA) await db.prepare(sql).run();
+      }
     })();
     ready.set(db, init);
     init.catch(() => ready.delete(db));
@@ -104,7 +124,43 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     await init;
     return work();
   };
+  const spaceRow = (
+    row: Record<"visited_at" | "checked_at" | "wrote_at", number | string>,
+  ): SpaceRow => ({
+    visitedAt: Number(row.visited_at),
+    checkedAt: Number(row.checked_at),
+    wroteAt: Number(row.wrote_at),
+  });
   return {
+    person: (userDid, group, spaceUri) =>
+      run(async () => {
+        const row = await db
+          .prepare(
+            `SELECT
+               (SELECT 1 FROM groups_refusals WHERE space_uri = ? AND user_did = ?) AS refused,
+               (SELECT epoch FROM groups_proofs WHERE user_did = ? AND group_did = ?) AS epoch,
+               (SELECT proven_at FROM groups_proofs WHERE user_did = ? AND group_did = ?) AS proven_at,
+               (SELECT epoch FROM groups_acceptances WHERE user_did = ? AND space_uri = ?) AS accepted_epoch,
+               (SELECT evidence FROM groups_acceptances WHERE user_did = ? AND space_uri = ?) AS accepted_evidence`,
+          )
+          .bind(spaceUri, userDid, userDid, group, userDid, group, userDid, spaceUri, userDid, spaceUri)
+          .first<{
+            refused: number | null;
+            epoch: number | string | null;
+            proven_at: number | string | null;
+            accepted_epoch: number | string | null;
+            accepted_evidence: string | null;
+          }>();
+        return {
+          refused: row?.refused != null,
+          epoch: Number(row?.epoch ?? 0),
+          provenAt: row?.proven_at != null ? Number(row.proven_at) : null,
+          accepted:
+            row?.accepted_epoch != null && typeof row.accepted_evidence === "string"
+              ? { epoch: Number(row.accepted_epoch), evidence: row.accepted_evidence }
+              : null,
+        };
+      }),
     proof: (userDid, group) =>
       run(async () => {
         const row = await db
@@ -133,9 +189,6 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
         ON CONFLICT(user_did, space_uri) DO UPDATE SET epoch = excluded.epoch, evidence = excluded.evidence
         WHERE groups_acceptances.epoch <= excluded.epoch`).bind(userDid, space, epoch, evidence).run();
     }),
-    accepted: (userDid, space, epoch, evidence) => run(async () => Boolean(await db.prepare(
-      `SELECT 1 FROM groups_acceptances WHERE user_did = ? AND space_uri = ? AND epoch = ? AND evidence = ?`,
-    ).bind(userDid, space, epoch, evidence).first())),
     prove: (userDid, group, now, epoch) =>
       run(async () => {
         await db
@@ -187,13 +240,21 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           )
           .bind(spaceUri)
           .first<Record<"visited_at" | "checked_at" | "wrote_at", number | string>>();
-        return row
-          ? {
-              visitedAt: Number(row.visited_at),
-              checkedAt: Number(row.checked_at),
-              wroteAt: Number(row.wrote_at),
-            }
-          : null;
+        return row ? spaceRow(row) : null;
+      }),
+    rows: (spaces) =>
+      run(async () => {
+        const { results } = await db
+          .prepare(
+            `SELECT space_uri, visited_at, checked_at, wrote_at FROM groups_spaces
+             WHERE space_uri IN (${spaces.map(() => "?").join(", ")})`,
+          )
+          .bind(...spaces)
+          .all<
+            { space_uri: string } &
+              Record<"visited_at" | "checked_at" | "wrote_at", number | string>
+          >();
+        return new Map(results.map((row) => [row.space_uri, spaceRow(row)]));
       }),
     visit: (spaces, group, now) =>
       run(async () => {
@@ -211,8 +272,10 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     checked: (spaceUri, now) =>
       run(async () => {
         await db
-          .prepare(`UPDATE groups_spaces SET checked_at = ? WHERE space_uri = ?`)
-          .bind(now, spaceUri)
+          .prepare(
+            `UPDATE groups_spaces SET checked_at = ? WHERE space_uri = ? AND checked_at < ?`,
+          )
+          .bind(now, spaceUri, now)
           .run();
       }),
     wrote: (spaceUri, group, now) =>
@@ -269,17 +332,6 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           .bind(userDid, prefix.length, prefix)
           .run();
       }),
-    refused: (userDid, spaceUri) =>
-      run(async () =>
-        Boolean(
-          await db
-            .prepare(
-              `SELECT 1 AS found FROM groups_refusals WHERE space_uri = ? AND user_did = ?`,
-            )
-            .bind(spaceUri, userDid)
-            .first<{ found: number }>(),
-        ),
-      ),
     refusals: (spaceUri) =>
       run(async () => {
         const { results } = await db
