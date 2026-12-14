@@ -759,6 +759,62 @@ describe("durable public watches", () => {
     }
   });
 
+  it.each(["busy", "deadline", "backed off"])(
+    "says the authority's repo was synced only for a pass that read it to the end (%s)",
+    async mode => {
+      const { db, runtime, authority } = await setup();
+      authority.policy = GROUP_POLICY;
+      authority.spaceRev = "3kaaaaaaaaaaa";
+      const first = await runtime.authorizeSpace(member());
+      const state = () => runtime.getSpaceState(member());
+      const pass = () => runtime.syncSpace({ userDid: reader, space: groupSpace, wait: true });
+      const before = (await state()).authoritySyncedAt;
+      expect(before).toBeDefined();
+      await new Promise(resolve => setTimeout(resolve, 5));
+      // The authority wrote again; no pass below gets to read it.
+      authority.records = { one: { $type: collection, name: "Changed" } };
+      const scope = { spaceUri: groupSpace, generation: first.generation };
+      const lease = { ...scope, repoDid: group, owner: "other" };
+      const clock = vi.spyOn(Date, "now");
+      try {
+        if (mode === "busy") expect(await storage.acquireSyncLease(db, lease)).toBe(true);
+        else if (mode === "deadline") authority.listing = entry => {
+          clock.mockReturnValue(Date.now() + 26_000);
+          return Response.json({ repos: [entry] });
+        };
+        else await storage.recordRepoFailure(db, scope, group, { error: "host down", retryInMs: 3_600_000 });
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await pass().catch(() => {});
+          const now = await state();
+          // The pass itself is on record; the authority's repo is not.
+          expect(now.authoritySyncedAt).toBe(before);
+          expect(Date.parse(now.lastSyncedAt!)).toBeGreaterThan(Date.parse(before!));
+        }
+      } finally {
+        clock.mockRestore();
+        delete authority.listing;
+        if (mode === "busy") await storage.releaseSyncLease(db, lease);
+        if (mode === "backed off") await storage.clearRepoFailure(db, scope, group);
+      }
+      await pass();
+      expect(Date.parse((await state()).authoritySyncedAt!)).toBeGreaterThan(Date.parse(before!));
+    },
+  );
+
+  it("counts an authorization that found nothing new as the authority's repo synced", async () => {
+    const { runtime, authority, requests } = await setup();
+    authority.policy = GROUP_POLICY;
+    authority.spaceRev = "3kaaaaaaaaaaa";
+    await runtime.authorizeSpace(member());
+    const before = (await runtime.getSpaceState(member())).authoritySyncedAt!;
+    await new Promise(resolve => setTimeout(resolve, 5));
+    requests.length = 0;
+    await runtime.authorizeSpace(member());
+    // The credential's revision is the one already processed: no pass runs.
+    expect(requests.some(({ url }) => url.pathname.endsWith("listWriters"))).toBe(false);
+    expect(Date.parse((await runtime.getSpaceState(member())).authoritySyncedAt!)).toBeGreaterThan(Date.parse(before));
+  });
+
   it.each(["private", "missing", "ordinary"])(
     "requires the exact published policy in the authority commit (%s)",
     async (mode) => {

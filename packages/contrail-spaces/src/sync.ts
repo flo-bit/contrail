@@ -60,6 +60,7 @@ import {
   invalidateRevokedCredential,
   listDueWatches,
   listRepoFailures,
+  markAuthoritySynced,
   listRepoStates,
   loadCredential,
   purgeSpaceGeneration,
@@ -1263,7 +1264,8 @@ export class SpacesSyncEngine {
       }
     }
     let watch = found;
-    const deadline = options.deadline ?? Date.now() + 25_000;
+    const startedAt = Date.now();
+    const deadline = options.deadline ?? startedAt + 25_000;
     let credential: LoadedCredentialTransport | undefined;
     let authorityPds: string | undefined;
     try {
@@ -1582,6 +1584,22 @@ export class SpacesSyncEngine {
             Math.max(now + 10_000, renewAt),
           );
         }
+      }
+      // The one place a pass says the authority's own repo is current: the
+      // listing was read to its end, no writer was left unfinished, and the
+      // authority's repo is checkpointed with no failure pending. As of when
+      // the pass began. A pass that ends any other way says nothing.
+      if (
+        listed &&
+        !pass.unfinished &&
+        !pass.stopped &&
+        latestWatch?.generation === watch.generation &&
+        !remainingFailures.some(
+          (failure) => failure.repoDid === watch.authorityDid,
+        ) &&
+        (await getRepoState(this.db, watch, watch.authorityDid))
+      ) {
+        await markAuthoritySynced(this.db, watch, startedAt);
       }
       await updateWatch(this.db, watch.spaceUri, {
         status: "active",

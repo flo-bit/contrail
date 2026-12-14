@@ -58,7 +58,12 @@ import {
   groupCollections,
   groupLexicons,
 } from "./schema.js";
-import { groupsStore, type GroupsDatabase, type GroupsStore } from "./store.js";
+import {
+  groupsStore,
+  type GroupsDatabase,
+  type GroupsStore,
+  type SpaceRow,
+} from "./store.js";
 
 export * from "./rules.js";
 export {
@@ -371,28 +376,40 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       return { rows: rows.slice(0, max), cutOff: Boolean(cursor) || rows.length > max };
     };
 
-    /** When a sync of the Space last finished with the group's own repo
-     * read. Null while that repo is failing or backed off: a pass finishes
-     * without it, and the roster and the policy are the group's records. */
+    /** The one thing freshness is measured by: when Spaces last knew the
+     * group's own repo in this Space read to the end (`authoritySyncedAt`).
+     * The roster and every policy are the group's records. A pass that
+     * failed, ran out of time, found the repo busy or died does not move
+     * it, whatever else it wrote down. */
     const groupSyncedAt = async (space: string, group: string) => {
       const state = await local(() => spaces.getSpaceState({ userDid: group, space }));
-      if (!state?.lastSyncedAt || state.failedWriters.includes(group)) return null;
-      return Date.parse(state.lastSyncedAt);
+      const at = state?.authoritySyncedAt ? Date.parse(state.authoritySyncedAt) : NaN;
+      return Number.isFinite(at) ? at : null;
     };
 
-    /** When the Space last had the group's records brought up to date: by
-     * a sync, or by a waited exchange with its host, whichever is later. */
-    const syncedAt = async (space: string, group: string, checkedAt?: number) => {
-      const checked = checkedAt ?? (await store.space(space))?.checkedAt ?? 0;
-      if (fresh(checked)) return checked;
-      return Math.max(checked, (await groupSyncedAt(space, group)) ?? 0);
+    /** Whether the copy of that time kept here settles it: still fresh,
+     * and from after the application's last write to the Space. */
+    const current = (row: SpaceRow | null | undefined) =>
+      Boolean(row && row.checkedAt >= row.wroteAt && fresh(row.checkedAt));
+
+    /** That time, or 0 when it is from before the application last wrote
+     * to the Space: what was read before a write is not the Space now. */
+    const syncedAt = async (space: string, group: string, known?: SpaceRow | null) => {
+      const row = known === undefined ? await store.space(space) : known;
+      if (row && current(row)) return row.checkedAt;
+      const at = (await groupSyncedAt(space, group)) ?? 0;
+      return at >= (row?.wroteAt ?? 0) ? at : 0;
     };
 
-    /** A waited exchange with the host just ended well. It counts as a check
-     * only if the group's own repo came with it. */
-    const mark = async (space: string, group: string): Promise<boolean> => {
-      if ((await groupSyncedAt(space, group)) === null) return false;
-      await store.checked(space, Date.now());
+    /** An exchange with the host that began at `since` just returned. True
+     * only if the group's own repo was read to the end by something that
+     * started no earlier; then the copy here is brought up to it. A time
+     * from before the exchange says nothing about it. (Compared to the
+     * millisecond: a runtime's clock may not move between the two.) */
+    const mark = async (space: string, group: string, since: number): Promise<boolean> => {
+      const at = await groupSyncedAt(space, group);
+      if (at === null || at < since) return false;
+      await store.checked(space, at);
       return true;
     };
 
@@ -410,6 +427,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       // The host said no for this Space, whatever is stored here says.
       if (await store.refused(userDid, space)) return false;
       if (!(await rosterFresh(group))) return false;
+      return stored(userDid, group, space);
+    };
+
+    /** What the stored roster and policy say, whatever their age. */
+    const stored = async (userDid: string, group: string, space: string) => {
       const roles = rolesOf(
         await one(
           membersSpaceUri(group),
@@ -436,8 +458,10 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       all,
       syncedAt,
       mark,
+      current,
       rosterFresh,
       computed,
+      stored,
       roleGrants,
     };
   };
@@ -526,7 +550,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
   };
 
   const integrated = (env: Env, ctx: ExecutionContext): GroupsRuntime => {
-    const { spaces, store, fresh, one, all, syncedAt, mark, rosterFresh, roleGrants } =
+    const { spaces, store, current, one, all, syncedAt, mark, rosterFresh, stored, roleGrants } =
       core(env, ctx);
 
     const reads = async (userDid: string | undefined, space: string) =>
@@ -537,26 +561,28 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       userDid: string,
       space: string,
       group: string,
-      checkedAt: number | undefined,
+      row: SpaceRow | null,
       delegation: ((space: string) => Promise<string>) | undefined,
     ) => {
-      if (space === membersSpaceUri(group) || fresh(checkedAt)) return;
+      if (space === membersSpaceUri(group) || current(row)) return;
       if (refreshing.has(space)) return;
       const work = (async () => {
-        if (fresh(await syncedAt(space, group, checkedAt))) return;
-        if (!delegation || userDid === group) {
+        if (Date.now() - (await syncedAt(space, group, row)) < rosterMaxAgeMs) return;
+        // Nobody's delegation to ask with: whatever sync credential the
+        // Space still has, or its next sponsor, brings it up to date.
+        const token =
+          delegation && userDid !== group
+            ? await delegation(space).catch(() => undefined)
+            : undefined;
+        if (token === undefined) {
           await spaces.syncSpace({ userDid: group, space });
           return;
         }
+        const since = Date.now();
         try {
-          await spaces.authorizeSpace({
-            userDid,
-            space,
-            delegation: await delegation(space),
-            wait: true,
-          });
+          await spaces.authorizeSpace({ userDid, space, delegation: token, wait: true });
           await store.accept(userDid, space);
-          await mark(space, group);
+          await mark(space, group, since);
         } catch (error) {
           if (failure(error) !== "refused") return;
           // What is stored said yes and the host says no, for this Space:
@@ -588,28 +614,32 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       return { read: false, ...(reason ? { reason } : {}) };
     };
 
-    /** Whether every Space came up to date, the group's own repo included. */
-    const resync = async (input: { group: string; space?: string; repo?: string }) => {
-      const { group, space, repo } = input;
+    const changed: GroupsRuntime["changed"] = async ({ group, space, repo }) => {
       const targets = space ? [space] : [membersSpaceUri(group), metaSpaceUri(group)];
-      let done = true;
       for (const target of targets) {
-        try {
-          await spaces.syncSpace({
-            userDid: group,
-            space: target,
-            ...(repo ? { repo } : {}),
-            wait: true,
-          });
-          if (!repo && !(await mark(target, group))) done = false;
-        } catch (error) {
-          if (!failure(error)) throw error;
-          done = false;
+        const since = Date.now();
+        // Until a sync that starts now reads the group's repo to the end,
+        // nothing stored for this Space counts as current.
+        if (!repo) await store.wrote(target, since);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await spaces.syncSpace({
+              userDid: group,
+              space: target,
+              ...(repo ? { repo } : {}),
+              wait: true,
+            });
+            if (!repo) await mark(target, group, since);
+            break;
+          } catch (error) {
+            if (!failure(error)) throw error;
+            // The sync credential was someone's the host just removed: the
+            // second try renews it with another sponsor, if there is one.
+            if ((error as { code?: unknown }).code !== "CredentialRevoked") break;
+          }
         }
       }
-      return done;
     };
-    const changed: GroupsRuntime["changed"] = async (input) => void (await resync(input));
 
     /** Drop the grants the host issued this person for the group's Spaces. */
     const unlease = async (userDid: string, group: string) => {
@@ -623,6 +653,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
 
     const removed: GroupsRuntime["removed"] = async ({ userDid, group }) => {
       await store.unprove(userDid, group);
+      await store.forgetRefusals(userDid, group);
       await unlease(userDid, group);
     };
 
@@ -689,7 +720,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             via: "grantedAt" in access && access.grantedAt ? "grant" : "roster",
           });
           // Last, so nothing of it runs before the answer is on its way.
-          refresh(userDid, space, group, row?.checkedAt, delegation);
+          refresh(userDid, space, group, row, delegation);
           return opened;
         }
         let reason: Opened["reason"];
@@ -697,6 +728,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           // The roster first, with the visitor's own delegation: this is the
           // one exchange that proves them, and it brings the roster up to date.
           let proven = false;
+          const since = Date.now();
           try {
             await spaces.authorizeSpace({
               userDid,
@@ -706,7 +738,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             });
             await store.prove(userDid, group, Date.now());
             await store.visit([members, metaSpaceUri(group)], group, Date.now());
-            await mark(members, group);
+            await mark(members, group, since);
             proven = true;
           } catch (error) {
             const outcome = failure(error);
@@ -719,13 +751,14 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           } else {
             if (proven && (await reads(userDid, space)).read) {
               const opened = await visited({ read: true, as: userDid, via: "roster" });
-              refresh(userDid, space, group, row?.checkedAt, delegation);
+              refresh(userDid, space, group, row, delegation);
               return opened;
             }
             // Access the roster does not explain, or a Space not here yet:
             // the host decides for this Space. Not while it is unreachable
             // or the person has to sign in again.
             if (reason !== "unavailable" && reason !== "reauthorize") {
+              const asked = Date.now();
               try {
                 await spaces.authorizeSpace({
                   userDid,
@@ -735,12 +768,19 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
                 });
                 await store.accept(userDid, space);
                 await visited({ read: true });
-                await mark(space, group);
+                await mark(space, group, asked);
                 return { read: true, as: userDid, via: "host" };
               } catch (error) {
                 const outcome = failure(error);
                 if (!outcome) throw error;
                 if (outcome !== "request") reason = outcome;
+                // The host turns away a member the stored roster and policy
+                // would let in once they count as fresh again: they must not
+                // say yes later, and the Space is due a sync.
+                if (outcome === "refused" && proven && (await stored(userDid, group, space))) {
+                  await store.refuse(userDid, space, Date.now());
+                  await spaces.syncSpace({ userDid: group, space }).catch(() => {});
+                }
               }
             }
           }
@@ -861,10 +901,9 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           async setMemberRoles(args) {
             const userDid = String(args[0]);
             // The roster decides from here: grants the host issued under the
-            // old roles go. If the roster could not be synced, nothing is
-            // computed for this person until they prove themselves again.
-            if (!(await resync({ group, space: membersSpaceUri(group) })))
-              await store.unprove(userDid, group);
+            // old roles go. Until the roster is synced past this write it
+            // counts as stale, so the old roles are not computed from either.
+            await members();
             await unlease(userDid, group);
           },
           createRole: members,
@@ -883,8 +922,9 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           setSpacePolicy: (args) => changed({ group, space: String(args[0]) }),
           async deleteSpace(args) {
             const space = String(args[0]);
-            await local(() => spaces.confirmSpaceDeleted({ space }));
-            await store.forgetSpace(space);
+            // Only once the host confirms it is gone.
+            const gone = await local(() => spaces.confirmSpaceDeleted({ space }));
+            if (gone?.deleted) await store.forgetSpace(space);
             await members();
           },
         });

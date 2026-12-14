@@ -202,6 +202,11 @@ export async function initSpacesStorage(
       updated_at ${bigint} NOT NULL,
       PRIMARY KEY (space_uri, space_generation, repo_did)
     )`,
+    `CREATE TABLE IF NOT EXISTS spaces_authority_sync (
+      space_uri TEXT PRIMARY KEY,
+      space_generation INTEGER NOT NULL,
+      synced_at ${bigint} NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS spaces_access_leases (
       user_did TEXT NOT NULL,
       space_uri TEXT NOT NULL,
@@ -1220,6 +1225,43 @@ export async function listRepoFailures(
   }));
 }
 
+/** Record that the authority's own repo in a Space was known read to the
+ * end as of `at`. Written only where that was just established; nothing
+ * else moves it, so a pass that failed, stalled or died leaves the old time. */
+export async function markAuthoritySynced(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+  at: number,
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO spaces_authority_sync (space_uri, space_generation, synced_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(space_uri) DO UPDATE SET
+         space_generation = excluded.space_generation,
+         synced_at = excluded.synced_at
+       WHERE excluded.space_generation > spaces_authority_sync.space_generation
+          OR (excluded.space_generation = spaces_authority_sync.space_generation
+              AND excluded.synced_at > spaces_authority_sync.synced_at)`,
+    )
+    .bind(watch.spaceUri, watch.generation, at)
+    .run();
+}
+
+export async function getAuthoritySyncedAt(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<number | null> {
+  const row = await db
+    .prepare(
+      `SELECT synced_at FROM spaces_authority_sync
+       WHERE space_uri = ? AND space_generation = ?`,
+    )
+    .bind(watch.spaceUri, watch.generation)
+    .first<{ synced_at: number | string }>();
+  return row ? Number(row.synced_at) : null;
+}
+
 export const REPO_FAILURE_MAX_BACKOFF_MS = 60 * 60_000;
 
 /** Record one more failure for a writer and back off exponentially (one
@@ -1572,6 +1614,12 @@ export async function hideDeletedSpace(
     db
       .prepare(
         `DELETE FROM spaces_repo_failures
+       WHERE space_uri = ? AND space_generation = ?`,
+      )
+      .bind(watch.spaceUri, watch.generation),
+    db
+      .prepare(
+        `DELETE FROM spaces_authority_sync
        WHERE space_uri = ? AND space_generation = ?`,
       )
       .bind(watch.spaceUri, watch.generation),

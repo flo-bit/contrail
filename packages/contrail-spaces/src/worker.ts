@@ -42,6 +42,8 @@ import {
   listConnectedSpaceWatches,
   listInvitedSpaceWatches,
   listRepoFailures,
+  getAuthoritySyncedAt,
+  markAuthoritySynced,
   loadAccessLease,
   purgeSpaceGeneration,
   rediscoverSpace,
@@ -159,7 +161,16 @@ export interface IntegratedSpacesRuntime {
   }): Promise<{ queued: boolean }>;
   /** Sync progress for a Space the user can read. */
   getSpaceState(input: { userDid: string; space: string }): Promise<{
+    /** When a pass last ended, finished or not. Not a statement that any
+     * writer was read: use `authoritySyncedAt` for that. */
     lastSyncedAt?: string;
+    /** When the authority's own repo in the Space (its policy, and whatever
+     * else it writes there) was last known read to the end: the start of the
+     * last pass that read the writer listing to its end with nothing left
+     * unfinished and no failure pending for that repo, or an authorization
+     * that found nothing written since. A pass that failed, ran out of
+     * time, found the repo busy or died does not move it. */
+    authoritySyncedAt?: string;
     spaceRev?: string;
     writers: string[];
     /** Writers whose host failed; their records may be stale or missing. */
@@ -1465,6 +1476,7 @@ export function createSpacesWorker<
           }
         }
         const userDid = input.userDid;
+        const authorizedAt = Date.now();
         const existingWatch = await getSpaceWatch(db, parsed.uri);
         if (!anonymous) {
           if (existingWatch?.status === "hidden" && input.rediscover !== true) {
@@ -1714,6 +1726,10 @@ export function createSpacesWorker<
             : {}),
           expectedGeneration: watch.generation,
         });
+        // The authority just issued a credential at the revision already
+        // processed here with no writer failing: nothing was written since,
+        // its own repo included.
+        if (alreadyCaughtUp) await markAuthoritySynced(db, watch, authorizedAt);
         if (!alreadyCaughtUp) {
           // An approval is tied to this exact verified anonymous transport;
           // do not send credentials or grant authority through a queue.
@@ -1913,13 +1929,17 @@ export function createSpacesWorker<
           input.space,
           `${namespace}.getSpaceState`,
         );
-        const [states, failures] = await Promise.all([
+        const [states, failures, authoritySyncedAt] = await Promise.all([
           listRepoStates(db, watch),
           listRepoFailures(db, watch),
+          getAuthoritySyncedAt(db, watch),
         ]);
         return {
           ...(watch.lastReconciledAt !== null
             ? { lastSyncedAt: new Date(watch.lastReconciledAt).toISOString() }
+            : {}),
+          ...(authoritySyncedAt !== null
+            ? { authoritySyncedAt: new Date(authoritySyncedAt).toISOString() }
             : {}),
           ...(watch.spaceRev ? { spaceRev: watch.spaceRev } : {}),
           writers: states.map((state) => state.repoDid).sort(),

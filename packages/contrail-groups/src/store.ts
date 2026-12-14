@@ -28,7 +28,8 @@ const SCHEMA = [
      space_uri TEXT PRIMARY KEY,
      group_did TEXT NOT NULL,
      visited_at BIGINT NOT NULL,
-     checked_at BIGINT NOT NULL DEFAULT 0
+     checked_at BIGINT NOT NULL DEFAULT 0,
+     wrote_at BIGINT NOT NULL DEFAULT 0
    )`,
   `CREATE INDEX IF NOT EXISTS groups_spaces_by_group
      ON groups_spaces (group_did)`,
@@ -40,13 +41,23 @@ const SCHEMA = [
    )`,
 ];
 
+/** Columns added since the tables were first made; an error means it is
+ * already there. */
+const ADDED = [
+  `ALTER TABLE groups_spaces ADD COLUMN wrote_at BIGINT NOT NULL DEFAULT 0`,
+];
+
 const ready = new WeakMap<object, Promise<void>>();
 
 export interface SpaceRow {
   /** When someone last opened it here. */
   visitedAt: number;
-  /** When its host last answered a waited authorization for it. */
+  /** A copy of when Spaces last knew the group's own repo in it read to the
+   * end, taken after an exchange with its host that brought it there. */
   checkedAt: number;
+  /** When the application last wrote to it through here: nothing read
+   * before then is current. */
+  wroteAt: number;
 }
 
 export interface GroupsStore {
@@ -62,6 +73,8 @@ export interface GroupsStore {
   visit(spaces: readonly string[], group: string, now: number): Promise<void>;
   /** Only for a Space already visited: this never adds one. */
   checked(spaceUri: string, now: number): Promise<void>;
+  /** Likewise only for a Space already visited. */
+  wrote(spaceUri: string, now: number): Promise<void>;
   spacesOf(group: string): Promise<string[]>;
   forgetSpace(spaceUri: string): Promise<void>;
   /** The host said no to this account for this Space. */
@@ -69,6 +82,8 @@ export interface GroupsStore {
   /** The host said yes again. */
   accept(userDid: string, spaceUri: string): Promise<void>;
   refused(userDid: string, spaceUri: string): Promise<boolean>;
+  /** Forget what a person was refused in a group's Spaces. */
+  forgetRefusals(userDid: string, group: string): Promise<void>;
   /** Everyone refused for a Space, with when. */
   refusals(spaceUri: string): Promise<Map<string, number>>;
 }
@@ -78,6 +93,7 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
   if (!init) {
     init = (async () => {
       for (const sql of SCHEMA) await db.prepare(sql).run();
+      for (const sql of ADDED) await db.prepare(sql).run().catch(() => {});
     })();
     ready.set(db, init);
     init.catch(() => ready.delete(db));
@@ -142,14 +158,15 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
       run(async () => {
         const row = await db
           .prepare(
-            `SELECT visited_at, checked_at FROM groups_spaces WHERE space_uri = ?`,
+            `SELECT visited_at, checked_at, wrote_at FROM groups_spaces WHERE space_uri = ?`,
           )
           .bind(spaceUri)
-          .first<{ visited_at: number | string; checked_at: number | string }>();
+          .first<Record<"visited_at" | "checked_at" | "wrote_at", number | string>>();
         return row
           ? {
               visitedAt: Number(row.visited_at),
               checkedAt: Number(row.checked_at),
+              wroteAt: Number(row.wrote_at),
             }
           : null;
       }),
@@ -170,6 +187,13 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
       run(async () => {
         await db
           .prepare(`UPDATE groups_spaces SET checked_at = ? WHERE space_uri = ?`)
+          .bind(now, spaceUri)
+          .run();
+      }),
+    wrote: (spaceUri, now) =>
+      run(async () => {
+        await db
+          .prepare(`UPDATE groups_spaces SET wrote_at = ? WHERE space_uri = ?`)
           .bind(now, spaceUri)
           .run();
       }),
@@ -206,6 +230,17 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
             `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ?`,
           )
           .bind(spaceUri, userDid)
+          .run();
+      }),
+    forgetRefusals: (userDid, group) =>
+      run(async () => {
+        const prefix = `at:space/${group}/`;
+        await db
+          .prepare(
+            `DELETE FROM groups_refusals
+             WHERE user_did = ? AND substr(space_uri, 1, ?) = ?`,
+          )
+          .bind(userDid, prefix.length, prefix)
           .run();
       }),
     refused: (userDid, spaceUri) =>

@@ -396,6 +396,7 @@ describe('a group read from the local index', { concurrency: false }, () => {
 	test('a roster past the window is refreshed with the visitor own delegation first', async () => {
 		await sql('UPDATE groups_spaces SET checked_at = 0 WHERE space_uri = ?', [members]);
 		await sql('UPDATE spaces_watches SET last_reconciled_at = 1 WHERE space_uri = ?', [members]);
+		await sql('UPDATE spaces_authority_sync SET synced_at = 1 WHERE space_uri = ?', [members]);
 		minted.length = 0;
 		const opened = await open('carol', forum);
 		assert.deepEqual(opened.result, { read: true, as: people.carol.did, via: 'roster' });
@@ -404,6 +405,7 @@ describe('a group read from the local index', { concurrency: false }, () => {
 		// And without a way to ask (no delegation), nothing private is served from a stale roster.
 		await sql('UPDATE groups_spaces SET checked_at = 0 WHERE space_uri = ?', [members]);
 		await sql('UPDATE spaces_watches SET last_reconciled_at = 1 WHERE space_uri = ?', [members]);
+		await sql('UPDATE spaces_authority_sync SET synced_at = 1 WHERE space_uri = ?', [members]);
 		await sql('DELETE FROM spaces_access_leases');
 		assert.equal((await open('carol', forum, { delegate: false })).result.read, false);
 		assert.equal((await open('carol', forum)).result.read, true);
@@ -505,6 +507,7 @@ describe('a group read from the local index', { concurrency: false }, () => {
 		});
 		await sql('UPDATE groups_spaces SET checked_at = 0 WHERE space_uri = ?', [forum]);
 		await sql('UPDATE spaces_watches SET last_reconciled_at = 1 WHERE space_uri = ?', [forum]);
+		await sql('UPDATE spaces_authority_sync SET synced_at = 1 WHERE space_uri = ?', [forum]);
 		await sql('DELETE FROM spaces_access_leases');
 		// The visit is answered from what is stored, with no request; the refresh runs behind it,
 		// with the visitor's own delegation, and wakes the Space.

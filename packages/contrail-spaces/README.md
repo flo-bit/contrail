@@ -125,7 +125,9 @@ await runtime.authorizeSpace({ userDid, space, delegation, wait: true });
 
 await runtime.getAccess({ userDid, space });      // { read, grantedAt?, expiresAt? }, local only
 await runtime.listSpaceRecords({ userDid, space, collection });
-await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, writers, failedWriters, ... }
+await runtime.getSpaceState({ userDid, space });  // { lastSyncedAt?, authoritySyncedAt?, writers, failedWriters, ... }
+// lastSyncedAt: a pass ended, finished or not. authoritySyncedAt: the authority's own repo was
+// read to the end as of then; a pass that failed, ran out of time or found it busy does not move it.
 await runtime.syncSpace({ userDid, space, repo: userDid, wait: true }); // read your own write back
 ```
 

@@ -48,7 +48,15 @@ function network() {
   const calls: string[] = [];
   /** Spaces where syncing the group's own repo fails: a pass still finishes. */
   const failing = new Set<string>();
+  /** Spaces whose passes end unfinished (out of time, or the group's repo
+   * busy): nothing new arrives, no writer is marked failed. */
+  const stalled = new Set<string>();
+  /** When a pass last ran to the end with the group's own repo read. */
+  const completedAt = new Map<string, number>();
   let down = false;
+  let gone = true;
+  /** The sync credential was a removed member's: the next sync says so. */
+  let revoked = false;
   let hooks: Pick<SpacesWorkerOptions, "localAccess" | "renewCredential"> = {};
   const put = (space: string, repo: string, collection: string, rkey: string, value: object) => {
     const uri = `${space}/${repo}/${collection}/${rkey}`;
@@ -70,6 +78,12 @@ function network() {
     return canRead(rules, userDid ? rolesOf(record(MEMBERS, "org.atgrp.membership", userDid)) : []);
   };
   const sync = (space: string) => {
+    // A pass takes time: it ends later than it began, which is the time
+    // that counts, and before whoever looks at the clock next.
+    const began = Date.now();
+    vi.setSystemTime(began + 1);
+    if (stalled.has(space) && stored.has(space)) return void syncedAt.set(space, Date.now());
+    if (!failing.has(space)) completedAt.set(space, began);
     const fresh = structuredClone(source.get(space) ?? []);
     stored.set(
       space,
@@ -125,6 +139,10 @@ function network() {
       await must(userDid, space);
       calls.push(`sync ${space.split("/").slice(2).join("/")}`);
       if (down) throw failure("UpstreamFailure", "unavailable");
+      if (revoked) {
+        revoked = false;
+        throw failure("CredentialRevoked", "refused");
+      }
       sync(space);
       return { queued: false };
     },
@@ -132,6 +150,9 @@ function network() {
       await must(userDid, space);
       return {
         lastSyncedAt: new Date(syncedAt.get(space)!).toISOString(),
+        ...(completedAt.has(space)
+          ? { authoritySyncedAt: new Date(completedAt.get(space)!).toISOString() }
+          : {}),
         writers: [],
         failedWriters: failing.has(space) ? [GROUP] : [],
       };
@@ -157,7 +178,7 @@ function network() {
       grants.delete(`${userDid} ${space}`);
     },
     async confirmSpaceDeleted() {
-      return { deleted: true };
+      return { deleted: gone };
     },
   } as unknown as IntegratedSpacesRuntime;
   const env = { DB: createSqliteDatabase(":memory:") } as Record<string, unknown>;
@@ -172,12 +193,15 @@ function network() {
     grants,
     source,
     failing,
+    stalled,
     put,
     remove,
     sync,
     spaces,
     settled: () => Promise.all(pending.splice(0)),
     setDown: (value: boolean) => void (down = value),
+    setGone: (value: boolean) => void (gone = value),
+    revokeCredential: () => void (revoked = true),
     setHooks: (value: typeof hooks) => void (hooks = value),
   };
 }
@@ -447,6 +471,98 @@ describe("opening a Space", () => {
     expect(calls[0]).toBe(`authorize ${DAVE} org.atgrp.members/self`);
   });
 
+  it.each(["out of time", "busy"])(
+    "does not count the roster fresh after passes that ended unfinished (%s), however many",
+    async () => {
+      const { groups, member, remove, sync, stalled, settled } = fixture();
+      member(DAVE, ["member"]);
+      await groups.open({ userDid: DAVE, space: FORUM, delegation: token(DAVE) });
+      await settled();
+      remove(MEMBERS, GROUP, "org.atgrp.membership", DAVE);
+      stalled.add(MEMBERS);
+      for (let pass = 0; pass < 4; pass++) {
+        later(6 * MINUTE);
+        // A scheduled pass, a visit by someone else, a sync after a write:
+        // each ends without the group's repo read to the end.
+        sync(MEMBERS);
+        expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+        await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) });
+        await settled();
+        expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+        await groups.changed({ group: GROUP });
+        expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+        expect((await groups.standing({ userDid: DAVE, group: GROUP }))?.fresh).toBe(false);
+      }
+      // The pass that does finish is what counts.
+      stalled.clear();
+      await groups.changed({ group: GROUP });
+      expect(await groups.standing({ userDid: DAVE, group: GROUP })).toMatchObject({
+        member: false,
+        fresh: true,
+      });
+    },
+  );
+
+  it("does not serve a stored policy as current after passes that ended unfinished", async () => {
+    const { groups, put, stalled, calls, settled } = fixture();
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
+    stalled.add(FORUM);
+    later(6 * MINUTE);
+    await groups.changed({ group: GROUP, space: FORUM });
+    await groups.changed({ group: GROUP });
+    calls.length = 0;
+    // The forum never counted as checked: the host is asked behind the page.
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    expect(calls).toContain(`authorize ${CAROL} com.example.forum/self`);
+    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
+  });
+
+  it("remembers a refusal on a visit where the host was asked directly", async () => {
+    const { groups, put, stalled, failing, settled } = fixture();
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
+    later(6 * MINUTE);
+    // The roster does not arrive on this visit, so the host decides the
+    // forum, and says no. The forum itself cannot be synced for now.
+    stalled.add(MEMBERS);
+    failing.add(FORUM);
+    expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
+      read: false,
+      reason: "refused",
+    });
+    // The roster is back, the stored policy still the old one.
+    stalled.clear();
+    await groups.changed({ group: GROUP });
+    expect((await groups.standing({ userDid: CAROL, group: GROUP }))?.fresh).toBe(true);
+    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
+    expect((await groups.open({ userDid: CAROL, space: MEMBERS })).read).toBe(true);
+  });
+
+  it("refreshes a stale Space as the group when the visitor's delegation cannot be minted", async () => {
+    const { groups, sync, grants, calls, settled } = fixture();
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    later(6 * MINUTE);
+    grants.clear();
+    sync(MEMBERS);
+    calls.length = 0;
+    expect(
+      await groups.open({
+        userDid: CAROL,
+        space: FORUM,
+        delegation: async () => {
+          throw Object.assign(new Error("expired"), { status: 401 });
+        },
+      }),
+    ).toMatchObject({ read: true, via: "roster" });
+    await settled();
+    expect(calls).toEqual(["sync com.example.forum/self"]);
+  });
+
   it("stops serving a Space to someone its host refused, and keeps them in the group", async () => {
     const { groups, put, failing, calls, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
@@ -690,12 +806,55 @@ describe("writes nudge the index", () => {
     expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
     // What his role still reads needs no new visit to the host.
     expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(true);
-    // The roster could not be synced after the write: nothing is computed
-    // for that person until they prove themselves again.
+    // The roster could not be synced after the write: what is stored is
+    // from before it, and nothing is computed from that.
     setDown(true);
     await client.setMemberRoles(ALICE, ["member"]);
     expect((await groups.open({ userDid: ALICE, space: STAFF })).read).toBe(false);
-    expect(await groups.groups({ userDid: ALICE })).toEqual([]);
+    expect((await groups.standing({ userDid: ALICE, group: GROUP }))?.fresh).toBe(false);
+  });
+
+  it("does not compute a demoted person back in when the sync after the write ended unfinished", async () => {
+    const { groups, member, stalled, settled } = fixture();
+    const client = groups.group({
+      did: GROUP,
+      async setMemberRoles(did: string, roles: string[]) {
+        member(did, roles);
+        return { did, roles, createdAt: "" };
+      },
+    } as unknown as GroupClient);
+    await groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB) });
+    await settled();
+    stalled.add(MEMBERS);
+    await client.setMemberRoles(BOB, ["member"]);
+    expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
+    expect((await groups.standing({ userDid: BOB, group: GROUP }))?.fresh).toBe(false);
+    // Proving himself again does not bring the old roles back either.
+    for (let visit = 0; visit < 2; visit++)
+      expect(await groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB) })).toEqual({
+        read: false,
+        reason: "refused",
+      });
+    expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
+  });
+
+  it("syncs again when the credential was the removed member's", async () => {
+    const { groups, remove, revokeCredential, calls, settled } = fixture();
+    await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) });
+    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
+    await settled();
+    const client = groups.group({
+      did: GROUP,
+      async removeMember(did: string) {
+        remove(MEMBERS, GROUP, "org.atgrp.membership", did);
+        revokeCredential();
+      },
+    } as unknown as GroupClient);
+    calls.length = 0;
+    await client.removeMember(CAROL);
+    expect(calls).toEqual(["sync org.atgrp.members/self", "sync org.atgrp.members/self"]);
+    expect(await groups.standing({ userDid: CAROL, group: GROUP })).toMatchObject({ member: false, fresh: true });
+    expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(true);
   });
 
   it("does the same for a person leaving, and never fails the write", async () => {
@@ -775,6 +934,22 @@ describe("renewing a sync credential", () => {
     // Refused for the roster itself: no longer known here at all.
     await renew(MEMBERS, [BOB]);
     expect(await groups.groups({ userDid: BOB })).toEqual([]);
+  });
+
+  it("forgets what someone was refused when they are removed, and a Space only once it is gone", async () => {
+    const { renew, groups, setGone } = await setup([CAROL]);
+    expect(await renew(FORUM, [CAROL])).toBeNull();
+    expect(await renew(FORUM)).toBeNull();
+    await groups.removed({ userDid: CAROL, group: GROUP });
+    await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) });
+    expect((await renew(FORUM))?.userDid).toBe(CAROL);
+    const client = groups.group({ did: GROUP, async deleteSpace() {} } as unknown as GroupClient);
+    setGone(false);
+    await client.deleteSpace(FORUM);
+    expect((await renew(FORUM))?.userDid).toBe(CAROL);
+    setGone(true);
+    await client.deleteSpace(FORUM);
+    expect(await renew(FORUM)).toBeNull(); // no application hook: not a Space known here
   });
 
   it("leaves a refused group session alone for a day", async () => {
