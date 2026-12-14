@@ -12,6 +12,7 @@ import type {
 import { vi } from "vitest";
 import { createGroupsIndex, type GroupsIndexOptions } from "../../src/index.js";
 import { groupsStore } from "../../src/store.js";
+import { recordCid } from "../../src/client/space/cid.js";
 
 // The sibling package's sources, not its build: its storage is internal, and
 // a test of the pair must not depend on a stale `dist`. Loaded by path so
@@ -20,6 +21,7 @@ const sibling = (file: string) =>
   import(/* @vite-ignore */ new URL(`../../../contrail-spaces/src/${file}.ts`, import.meta.url).href);
 const { createIsolatedProjection } = await sibling("isolated-projection");
 const storage = await sibling("storage");
+const { writerChanged } = await sibling("anonymous");
 const { spaceProjectionKey } = await sibling("uri");
 const { createSpacesWorker, SpacesRuntimeError } = await sibling("worker");
 
@@ -121,8 +123,15 @@ function metered(raw: Database) {
 /** The statement that reads records of one collection from the projection. */
 export const reads = (short: string) => new RegExp(`FROM isolated_records_${short}\\b`, "i");
 
-export async function world(options: Partial<GroupsIndexOptions> = {}) {
-  const raw = createSqliteDatabase(":memory:");
+export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?: {
+  path: string;
+  collections: Record<string, string>;
+  types: Record<string, string[]>;
+}) {
+  const raw = createSqliteDatabase(fixture?.path ?? ":memory:");
+  const extra = Object.fromEntries(Object.entries(fixture?.collections ?? {}).map(
+    ([short, collection]) => [short, { collection, validate: true }],
+  ));
   const meter = metered(raw);
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (work: Promise<unknown>) => void pending.push(work) } as unknown as ExecutionContext;
@@ -154,9 +163,13 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
       projection: {
         namespace: "com.example.private",
         profiles: [],
-        collections: { post: { collection: POST, validate: true } },
+        collections: { post: { collection: POST, validate: true }, ...extra },
       },
       lexicons: [
+        ...Object.values(extra).map(({ collection }) => ({
+          lexicon: 1, id: collection,
+          defs: { main: { type: "record", key: "any", record: { type: "object", properties: {} } } },
+        })),
         {
           lexicon: 1,
           id: POST,
@@ -175,7 +188,12 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
           throw new Error("the network is not part of this test");
         },
       },
-      spaceTypes: { [FORUM_TYPE]: index.contentType([POST]) },
+      spaceTypes: {
+        [FORUM_TYPE]: index.contentType([POST]),
+        ...Object.fromEntries(Object.entries(fixture?.types ?? {}).map(
+          ([type, collections]) => [type, index.contentType(collections)],
+        )),
+      },
     } as unknown as SpacesWorkerOptions);
     const worker = createSpacesWorker(extended);
     const env = { DB: database, SPACES_CREDENTIAL_ENCRYPTION_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
@@ -269,6 +287,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
       Object.entries({
         ...(await import("../../src/schema.js")).groupCollections,
         post: { collection: POST },
+        ...extra,
       }).map(([short, config]) => [short, { ...config, validate: false }]),
     ),
     validation: { verifyCid: false },
@@ -284,7 +303,10 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
     value?: object,
     generation = 1,
   ) => {
-    const cid = `cid-${++serial}`;
+    serial++;
+    const cid = fixture && operation === "create"
+      ? await recordCid({ $type: collection, ...value })
+      : `cid-${serial}`;
     await ingestRecords(
       raw,
       [
@@ -306,6 +328,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
           generation: 1,
           activate: true,
         }),
+        ...(fixture ? { trailingStatements: [writerChanged(raw, space, generation)] } : {}),
         skipDiagnostics: true,
       } as never,
     );
@@ -335,7 +358,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}) {
 
   // One group as its host and a finished first sync left it.
   await made.spaces.getAccess({ space: MEMBERS }); // creates the schema
-  for (const space of [MEMBERS, META, FORUM, STAFF]) {
+  for (const space of [MEMBERS, META, FORUM, STAFF, ...Object.keys(fixture?.types ?? {}).map(type => spaceOf(GROUP, type))]) {
     await storage.ensureSpaceWatch(raw, { spaceUri: space, policy: "authority" });
     await raw.batch([
       storage.saveRepoStateStatement(raw, {
