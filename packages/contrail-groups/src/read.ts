@@ -56,6 +56,10 @@ export type GroupRecord = SnapshotRecord;
 
 export interface GroupReadList {
   collection: string;
+  /** Read from the group's members Space instead of the Space asked for
+   * (its rules, for example): the person holds both. Takedowns are not
+   * applied to such a list. */
+  in?: "members";
   /** Only this writer's records. */
   did?: string;
   /** Records per page (default and at most 200). */
@@ -419,7 +423,7 @@ export function createGroupReader(
       while (pending.length) {
         const found = await pages(
           pending.map((index) => ({
-            space,
+            space: lists[index].in === "members" ? members : space,
             collection: lists[index].collection,
             ...(lists[index].did ? { did: lists[index].did } : {}),
             limit: Math.min(lists[index].limit ?? PAGE, PAGE),
@@ -454,9 +458,10 @@ export function createGroupReader(
         read: true,
         view,
         lists: results.map((records, index) => ({
-          records: taken
-            ? records.filter((row) => !taken!.hides(row.uri, row.did, row.cid ?? ""))
-            : records,
+          records:
+            taken && lists[index].in !== "members"
+              ? records.filter((row) => !taken!.hides(row.uri, row.did, row.cid ?? ""))
+              : records,
           ...(cursors[index] ? { after: cursors[index] } : {}),
         })),
         ...(taken ? { taken } : {}),

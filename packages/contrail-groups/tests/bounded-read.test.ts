@@ -317,6 +317,25 @@ describe("the bounded reader", () => {
     expect(some.read && some.lists[0].after).toBeDefined();
   });
 
+  it("reads a list of the members Space beside the Space asked for, in the same snapshot", async () => {
+    const w = await warm();
+    await w.put(MEMBERS, GROUP, "org.atgrp.rule", "one", { title: "Be kind" });
+    // Bob wrote a rule-shaped record of his own nowhere; the group's is the only one asked for.
+    await w.put(MEMBERS, GROUP, LABEL, "account", { uri: GROUP, val: "!takedown" });
+    const found = await w.groups.read(
+      posts(ALICE, { lists: [{ collection: POST }, { collection: "org.atgrp.rule", did: GROUP, in: "members" }] }),
+    );
+    if (!found.read) throw Error("closed");
+    expect(found.lists[1].records.map((row) => [row.uri, row.value])).toEqual([
+      [`${MEMBERS}/${GROUP}/org.atgrp.rule/one`, { $type: "org.atgrp.rule", title: "Be kind" }],
+    ]);
+    expect(found.cost).toEqual({ calls: 4, statements: 22 });
+    // A collection the members Space does not hold is refused, not read from the target.
+    await expect(
+      w.groups.read(posts(ALICE, { lists: [{ collection: POST, in: "members" }] })),
+    ).rejects.toMatchObject({ code: "InvalidRequest" });
+  });
+
   it("refuses to decide on more role definitions than it reads", async () => {
     const w = await warm();
     await w.raw
