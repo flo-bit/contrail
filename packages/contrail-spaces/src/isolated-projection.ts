@@ -34,15 +34,11 @@ export type ProjectionScope =
   | { kind: "public" }
   | { kind: "isolated"; key: string };
 
-/** A mutation target inside an isolated scope. Partition generations allow a
- * complete source partition to be staged and atomically made visible. */
-export interface IsolatedProjectionTarget {
-  scope: { kind: "isolated"; key: string };
-  partition: string;
-  generation: number;
-  /** Switch this partition's visible pointer in the projection transaction. */
-  activate?: boolean;
-}
+/** One isolated scope holds exactly one current copy of every record, keyed
+ * by `(scope_key, uri)`. A record's `did` is its writer. Nothing here hides
+ * rows: whoever writes in several transactions must keep readers out of the
+ * scope until the last one commits. */
+export type IsolatedScope = { kind: "isolated"; key: string };
 
 export interface IsolatedQueryOptions {
   scope: { kind: "isolated"; key: string };
@@ -86,16 +82,8 @@ export function isolatedFtsRowsTableName(short: string): string {
   return `${isolatedFtsTableName(short)}_rows`;
 }
 
-function assertTarget(target: IsolatedProjectionTarget): void {
-  if (!target.scope.key)
-    throw new TypeError("isolated scope key must not be empty");
-  if (!target.partition)
-    throw new TypeError("isolated partition must not be empty");
-  if (!Number.isSafeInteger(target.generation) || target.generation < 0) {
-    throw new TypeError(
-      "isolated partition generation must be a non-negative integer",
-    );
-  }
+function assertScope(scope: IsolatedScope): void {
+  if (!scope.key) throw new TypeError("isolated scope key must not be empty");
 }
 
 function countColumns(
@@ -211,17 +199,8 @@ export async function initIsolatedProjection(
 ): Promise<void> {
   const dialect = getDialect(db);
   const statements: string[] = [
-    `CREATE TABLE IF NOT EXISTS isolated_projection_partitions (
-      scope_key TEXT NOT NULL,
-      partition_key TEXT NOT NULL,
-      visible_generation INTEGER NOT NULL,
-      updated_at ${dialect.bigintType} NOT NULL,
-      PRIMARY KEY (scope_key, partition_key)
-    )`,
     `CREATE TABLE IF NOT EXISTS isolated_record_versions (
       scope_key TEXT NOT NULL,
-      partition_key TEXT NOT NULL,
-      partition_generation INTEGER NOT NULL,
       uri TEXT NOT NULL,
       did TEXT NOT NULL,
       collection TEXT NOT NULL,
@@ -234,10 +213,10 @@ export async function initIsolatedProjection(
       source_time_us ${dialect.bigintType} NOT NULL,
       source_cursor TEXT,
       indexed_at ${dialect.bigintType} NOT NULL,
-      PRIMARY KEY (scope_key, partition_key, partition_generation, uri)
+      PRIMARY KEY (scope_key, uri)
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_isolated_versions_uri
-      ON isolated_record_versions(scope_key, uri)`,
+    `CREATE INDEX IF NOT EXISTS idx_isolated_versions_writer
+      ON isolated_record_versions(scope_key, did, uri)`,
   ];
 
   const relationIndexes: string[] = [];
@@ -254,18 +233,16 @@ export async function initIsolatedProjection(
     statements.push(
       `CREATE TABLE IF NOT EXISTS ${table} (
         scope_key TEXT NOT NULL,
-        partition_key TEXT NOT NULL,
-        partition_generation INTEGER NOT NULL,
         uri TEXT NOT NULL,
         did TEXT NOT NULL,
         rkey TEXT NOT NULL,
         cid TEXT,
         record ${dialect.recordColumnType} NOT NULL,
         time_us ${dialect.bigintType} NOT NULL,
-        indexed_at ${dialect.bigintType} NOT NULL${extraColumns ? `,\n        ${extraColumns}` : ""},
-        PRIMARY KEY (scope_key, partition_key, partition_generation, uri)
+        indexed_at ${dialect.bigintType} NOT NULL${extraColumns ? `,\n        ${extraColumns}` : ""}
       )`,
-      `CREATE INDEX IF NOT EXISTS idx_exact_${table} ON ${table}(scope_key, uri)`,
+      // The one copy of a record. Named, so an exact read can ask for it.
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_exact_${table} ON ${table}(scope_key, uri)`,
       `CREATE INDEX IF NOT EXISTS idx_${table}_scope_time
         ON ${table}(scope_key, time_us DESC, uri)`,
       `CREATE INDEX IF NOT EXISTS idx_${table}_scope_did
@@ -298,12 +275,9 @@ export async function initIsolatedProjection(
           `CREATE TABLE IF NOT EXISTS ${rows} (
             id INTEGER PRIMARY KEY,
             scope_key TEXT NOT NULL,
-            partition_key TEXT NOT NULL,
-            partition_generation INTEGER NOT NULL,
             uri TEXT NOT NULL,
-            UNIQUE(scope_key, partition_key, partition_generation, uri)
+            UNIQUE(scope_key, uri)
           )`,
-          `CREATE INDEX IF NOT EXISTS idx_${rows}_scope_uri ON ${rows}(scope_key, uri)`,
           `CREATE VIRTUAL TABLE IF NOT EXISTS ${fts} USING fts5(content)`,
         );
       } else {
@@ -356,7 +330,7 @@ function versionForEvent(event: IngestEvent): RecordVersionInfo {
 
 async function isolatedVersions(
   db: Database,
-  target: IsolatedProjectionTarget,
+  scope: IsolatedScope,
   uris: Iterable<string>,
 ): Promise<Map<string, RecordVersionInfo>> {
   const values = [...new Set(uris)];
@@ -369,10 +343,9 @@ async function isolatedVersions(
         `SELECT uri, did, collection, rkey, operation, cid, source_id,
                 source_epoch, source_revision, source_time_us, source_cursor, indexed_at
          FROM isolated_record_versions
-         WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?
-           AND uri IN (${placeholders})`,
+         WHERE scope_key = ? AND uri IN (${placeholders})`,
       )
-      .bind(target.scope.key, target.partition, target.generation, ...chunk)
+      .bind(scope.key, ...chunk)
       .all<RecordVersionInfo>();
     for (const row of rows.results ?? []) result.set(row.uri, row);
   }
@@ -419,7 +392,7 @@ interface Existing {
 
 async function existingRecords(
   db: Database,
-  target: IsolatedProjectionTarget,
+  scope: IsolatedScope,
   events: IngestEvent[],
   config: ContrailConfig,
 ): Promise<Map<string, Existing>> {
@@ -440,10 +413,9 @@ async function existingRecords(
       const rows = await db
         .prepare(
           `SELECT uri, cid, record FROM ${table}
-           WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?
-             AND uri IN (${placeholders})`,
+           WHERE scope_key = ? AND uri IN (${placeholders})`,
         )
-        .bind(target.scope.key, target.partition, target.generation, ...chunk)
+        .bind(scope.key, ...chunk)
         .all<{ uri: string; cid: string | null; record: string | null }>();
       for (const row of rows.results ?? []) result.set(row.uri, row);
     }
@@ -453,7 +425,7 @@ async function existingRecords(
 
 function recordStatements(
   db: Database,
-  target: IsolatedProjectionTarget,
+  scope: IsolatedScope,
   events: IngestEvent[],
   config: ContrailConfig,
 ): Statement[] {
@@ -470,7 +442,7 @@ function recordStatements(
     (event.operation === "delete" ? group.deletes : group.upserts).push(event);
     grouped.set(table, group);
   }
-  const upsertRows = Math.floor(MAX_BINDINGS / 10);
+  const upsertRows = Math.floor(MAX_BINDINGS / 8);
   for (const [table, group] of grouped) {
     for (let offset = 0; offset < group.upserts.length; offset += upsertRows) {
       const chunk = group.upserts.slice(offset, offset + upsertRows);
@@ -478,18 +450,16 @@ function recordStatements(
         db
           .prepare(
             `INSERT INTO ${table}
-             (scope_key, partition_key, partition_generation, uri, did, rkey, cid, record, time_us, indexed_at)
-           VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(",")}
-           ON CONFLICT(scope_key, partition_key, partition_generation, uri)
+             (scope_key, uri, did, rkey, cid, record, time_us, indexed_at)
+           VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(",")}
+           ON CONFLICT(scope_key, uri)
            DO UPDATE SET did = excluded.did, rkey = excluded.rkey, cid = excluded.cid,
              record = excluded.record, time_us = excluded.time_us,
              indexed_at = excluded.indexed_at`,
           )
           .bind(
             ...chunk.flatMap((event) => [
-              target.scope.key,
-              target.partition,
-              target.generation,
+              scope.key,
               event.uri,
               event.did,
               event.rkey,
@@ -508,15 +478,9 @@ function recordStatements(
         db
           .prepare(
             `DELETE FROM ${table}
-           WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?
-             AND uri IN (${placeholders})`,
+           WHERE scope_key = ? AND uri IN (${placeholders})`,
           )
-          .bind(
-            target.scope.key,
-            target.partition,
-            target.generation,
-            ...chunk.map(({ uri }) => uri),
-          ),
+          .bind(scope.key, ...chunk.map(({ uri }) => uri)),
       );
     }
   }
@@ -525,23 +489,23 @@ function recordStatements(
 
 function versionStatements(
   db: Database,
-  target: IsolatedProjectionTarget,
+  scope: IsolatedScope,
   events: IngestEvent[],
   existing: ReadonlyMap<string, Existing>,
 ): Statement[] {
   const result: Statement[] = [];
-  const rowsPerStatement = Math.floor(MAX_BINDINGS / 15);
+  const rowsPerStatement = Math.floor(MAX_BINDINGS / 13);
   for (let offset = 0; offset < events.length; offset += rowsPerStatement) {
     const chunk = events.slice(offset, offset + rowsPerStatement);
     result.push(
       db
         .prepare(
           `INSERT INTO isolated_record_versions
-          (scope_key, partition_key, partition_generation, uri, did, collection,
+          (scope_key, uri, did, collection,
            rkey, operation, cid, source_id, source_epoch, source_revision,
            source_time_us, source_cursor, indexed_at)
-         VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(",")}
-         ON CONFLICT(scope_key, partition_key, partition_generation, uri)
+         VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(",")}
+         ON CONFLICT(scope_key, uri)
          DO UPDATE SET did = excluded.did, collection = excluded.collection,
            rkey = excluded.rkey, operation = excluded.operation, cid = excluded.cid,
            source_id = excluded.source_id, source_epoch = excluded.source_epoch,
@@ -557,9 +521,7 @@ function versionStatements(
                 ? (version.cid ?? existing.get(event.uri)?.cid ?? null)
                 : version.cid;
             return [
-              target.scope.key,
-              target.partition,
-              target.generation,
+              scope.key,
               version.uri,
               version.did,
               version.collection,
@@ -580,31 +542,9 @@ function versionStatements(
   return result;
 }
 
-export function activateIsolatedPartitionStatement(
-  db: Database,
-  target: IsolatedProjectionTarget,
-): Statement {
-  assertTarget(target);
-  return db
-    .prepare(
-      `INSERT INTO isolated_projection_partitions
-       (scope_key, partition_key, visible_generation, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(scope_key, partition_key)
-     DO UPDATE SET visible_generation = excluded.visible_generation,
-                   updated_at = excluded.updated_at`,
-    )
-    .bind(
-      target.scope.key,
-      target.partition,
-      target.generation,
-      Date.now() * 1000,
-    );
-}
-
 function ftsStatements(
   db: Database,
-  target: IsolatedProjectionTarget,
+  scope: IsolatedScope,
   event: IngestEvent,
   config: ContrailConfig,
 ): Statement[] {
@@ -615,18 +555,13 @@ function ftsStatements(
   if (!fields?.length) return [];
   const fts = isolatedFtsTableName(short);
   const rows = isolatedFtsRowsTableName(short);
-  const bindings = [
-    target.scope.key,
-    target.partition,
-    target.generation,
-    event.uri,
-  ] as const;
+  const bindings = [scope.key, event.uri] as const;
   const deleteContent = () =>
     db
       .prepare(
         `DELETE FROM ${fts} WHERE rowid = (
        SELECT id FROM ${rows}
-       WHERE scope_key = ? AND partition_key = ? AND partition_generation = ? AND uri = ?
+       WHERE scope_key = ? AND uri = ?
      )`,
       )
       .bind(...bindings);
@@ -634,7 +569,7 @@ function ftsStatements(
     db
       .prepare(
         `DELETE FROM ${rows}
-     WHERE scope_key = ? AND partition_key = ? AND partition_generation = ? AND uri = ?`,
+     WHERE scope_key = ? AND uri = ?`,
       )
       .bind(...bindings);
   if (event.operation === "delete") return [deleteContent(), deleteMapping()];
@@ -646,8 +581,8 @@ function ftsStatements(
       .prepare(
         getDialect(db).insertOrIgnore(
           `INSERT INTO ${rows}
-           (scope_key, partition_key, partition_generation, uri)
-         VALUES (?, ?, ?, ?)`,
+           (scope_key, uri)
+         VALUES (?, ?)`,
         ),
       )
       .bind(...bindings),
@@ -656,7 +591,7 @@ function ftsStatements(
       .prepare(
         `INSERT INTO ${fts} (rowid, content)
        SELECT id, ? FROM ${rows}
-       WHERE scope_key = ? AND partition_key = ? AND partition_generation = ? AND uri = ?`,
+       WHERE scope_key = ? AND uri = ?`,
       )
       .bind(content, ...bindings),
   ];
@@ -714,13 +649,6 @@ function collectCountTargets(
   }
 }
 
-function visibleJoin(alias: string, visibleAlias: string): string {
-  return `JOIN isolated_projection_partitions ${visibleAlias}
-    ON ${visibleAlias}.scope_key = ${alias}.scope_key
-   AND ${visibleAlias}.partition_key = ${alias}.partition_key
-   AND ${visibleAlias}.visible_generation = ${alias}.partition_generation`;
-}
-
 function countStatementsForTargets(
   db: Database,
   scopeKey: string,
@@ -749,7 +677,6 @@ function countStatementsForTargets(
     const sets: string[] = [
       `${countColumnName(relation.collection)} = (
         SELECT ${aggregate} FROM ${childTable} child
-        ${visibleJoin("child", "child_visible")}
         WHERE child.scope_key = ? AND ${childTarget} = ?
       )`,
     ];
@@ -766,7 +693,6 @@ function countStatementsForTargets(
         sets.push(
           `${groupedCountColumnName(relation.collection, group)} = (
             SELECT ${aggregate} FROM ${childTable} child
-            ${visibleJoin("child", "child_visible")}
             WHERE child.scope_key = ? AND ${childTarget} = ? AND ${groupExpression} = ?
           )`,
         );
@@ -777,13 +703,7 @@ function countStatementsForTargets(
       db
         .prepare(
           `UPDATE ${parentTable} AS parent SET ${sets.join(", ")}
-         WHERE parent.scope_key = ? AND parent.${parentColumn} = ?
-           AND EXISTS (
-             SELECT 1 FROM isolated_projection_partitions parent_visible
-             WHERE parent_visible.scope_key = parent.scope_key
-               AND parent_visible.partition_key = parent.partition_key
-               AND parent_visible.visible_generation = parent.partition_generation
-           )`,
+         WHERE parent.scope_key = ? AND parent.${parentColumn} = ?`,
         )
         .bind(...bindings, scopeKey, value),
     );
@@ -791,9 +711,8 @@ function countStatementsForTargets(
   return statements;
 }
 
-/** Recompute every materialized relation count in one isolated scope. Intended
- * for the final transaction of a staged full-partition recovery, immediately
- * after its visibility pointer switches. */
+/** Recompute every materialized relation count in one isolated scope, for the
+ * transaction that removes a whole writer. */
 export function rebuildIsolatedCountsStatements(
   db: Database,
   config: ContrailConfig,
@@ -828,7 +747,6 @@ export function rebuildIsolatedCountsStatements(
       const sets = [
         `${countColumnName(relation.collection)} = (
           SELECT ${aggregate} FROM ${childTable} child
-          ${visibleJoin("child", "child_visible")}
           WHERE child.scope_key = parent.scope_key AND ${childTarget} = ${parentTarget}
         )`,
       ];
@@ -845,7 +763,6 @@ export function rebuildIsolatedCountsStatements(
           sets.push(
             `${groupedCountColumnName(relation.collection, group)} = (
               SELECT ${aggregate} FROM ${childTable} child
-              ${visibleJoin("child", "child_visible")}
               WHERE child.scope_key = parent.scope_key
                 AND ${childTarget} = ${parentTarget}
                 AND ${groupExpression} = ?
@@ -856,13 +773,7 @@ export function rebuildIsolatedCountsStatements(
       }
       const statement = db.prepare(
         `UPDATE ${parentTable} AS parent SET ${sets.join(", ")}
-         WHERE parent.scope_key = ?
-           AND EXISTS (
-             SELECT 1 FROM isolated_projection_partitions parent_visible
-             WHERE parent_visible.scope_key = parent.scope_key
-               AND parent_visible.partition_key = parent.partition_key
-               AND parent_visible.visible_generation = parent.partition_generation
-           )`,
+         WHERE parent.scope_key = ?`,
       );
       statements.push(statement.bind(...bindings, scope.key));
     }
@@ -871,8 +782,8 @@ export function rebuildIsolatedCountsStatements(
 }
 
 class IsolatedProjector implements IngestProjection {
-  constructor(readonly target: IsolatedProjectionTarget) {
-    assertTarget(target);
+  constructor(readonly scope: IsolatedScope) {
+    assertScope(scope);
   }
 
   async selectCurrent(
@@ -881,7 +792,7 @@ class IsolatedProjector implements IngestProjection {
   ): Promise<MutationSelection> {
     const durable = await isolatedVersions(
       db,
-      this.target,
+      this.scope,
       events.map(({ uri }) => uri),
     );
     return mutationWinners(events, durable);
@@ -903,17 +814,14 @@ class IsolatedProjector implements IngestProjection {
         await db.batch(options.trailingStatements);
       return selection;
     }
-    const existing = await existingRecords(db, this.target, events, config);
+    const existing = await existingRecords(db, this.scope, events, config);
     const batch: Statement[] = [
-      ...recordStatements(db, this.target, events, config),
-      ...versionStatements(db, this.target, events, existing),
+      ...recordStatements(db, this.scope, events, config),
+      ...versionStatements(db, this.scope, events, existing),
     ];
-    if (this.target.activate) {
-      batch.push(activateIsolatedPartitionStatement(db, this.target));
-    }
     if (!options.skipDerivedProjections) {
       for (const event of events) {
-        batch.push(...ftsStatements(db, this.target, event, config));
+        batch.push(...ftsStatements(db, this.scope, event, config));
       }
       const targets = new Map<string, CountTarget>();
       for (const event of events) {
@@ -922,7 +830,7 @@ class IsolatedProjector implements IngestProjection {
       batch.push(
         ...countStatementsForTargets(
           db,
-          this.target.scope.key,
+          this.scope.key,
           config,
           targets.values(),
         ),
@@ -936,9 +844,9 @@ class IsolatedProjector implements IngestProjection {
 }
 
 export function createIsolatedProjection(
-  target: IsolatedProjectionTarget,
+  scope: IsolatedScope,
 ): IngestProjection {
-  return new IsolatedProjector(target);
+  return new IsolatedProjector(scope);
 }
 
 interface CursorPayload {
@@ -1030,8 +938,6 @@ function isolatedSearchClause(
   return {
     join: `JOIN ${rows} fts_rows
       ON fts_rows.scope_key = r.scope_key
-     AND fts_rows.partition_key = r.partition_key
-     AND fts_rows.partition_generation = r.partition_generation
      AND fts_rows.uri = r.uri
      JOIN ${fts} fts ON fts.rowid = fts_rows.id`,
     condition: "fts.content MATCH ?",
@@ -1040,7 +946,7 @@ function isolatedSearchClause(
   };
 }
 
-/** Query only rows reachable through one exact scope's visible partition map. */
+/** Query one exact scope. Every row in it is current. */
 export async function queryIsolatedRecords(
   db: Database,
   config: ContrailConfig,
@@ -1218,7 +1124,6 @@ export async function queryIsolatedRecords(
   const sql = `SELECT r.uri, r.did, r.rkey, r.cid, r.record, r.time_us, r.indexed_at
       ${countSelect}${fieldSelect}${rankSelect}
     FROM ${table} r${indexHint}
-    ${visibleJoin("r", "visible")}
     ${searchClause?.join ?? ""}
     WHERE ${conditions.join(" AND ")}
     ${options.uris ? "" : `ORDER BY ${orderBy}`}
@@ -1325,7 +1230,7 @@ async function loadIsolatedReferences(
       const rows = await db
         .prepare(
           `SELECT r.uri, r.did, r.rkey, r.cid, r.record, r.time_us, r.indexed_at
-         FROM ${table} r ${visibleJoin("r", "visible")}
+         FROM ${table} r
          WHERE r.scope_key = ? AND r.uri IN (${placeholders})`,
         )
         .bind(scope.key, ...chunk)
@@ -1352,67 +1257,101 @@ async function loadIsolatedReferences(
   return result;
 }
 
-/** Remove one non-serving or retired partition generation from every isolated
- * canonical/derived table. Calling code must first move or remove visibility. */
-export async function deleteIsolatedPartitionGeneration(
+export interface IsolatedHeldRecord {
+  uri: string;
+  collection: string;
+  rkey: string;
+  cid: string | null;
+  cursor: string | null;
+}
+
+/** What one writer currently holds in a scope: every record that is not a
+ * tombstone, with the CID it was projected from and the `source.cursor` its
+ * writer gave it. Read in pages of at most `pageSize` rows through the writer
+ * index, never one unbounded result. */
+export async function listIsolatedWriterRecords(
+  db: Database,
+  scope: IsolatedScope,
+  did: string,
+  pageSize = 1000,
+): Promise<IsolatedHeldRecord[]> {
+  const held: IsolatedHeldRecord[] = [];
+  let after = "";
+  for (;;) {
+    const rows = await db
+      .prepare(
+        `SELECT uri, collection, rkey, cid, source_cursor FROM isolated_record_versions
+         WHERE scope_key = ? AND did = ? AND uri > ? AND operation <> 'delete'
+         ORDER BY uri LIMIT ?`,
+      )
+      .bind(scope.key, did, after, pageSize)
+      .all<Record<string, unknown>>();
+    const page = rows.results ?? [];
+    for (const row of page)
+      held.push({
+        uri: String(row.uri),
+        collection: String(row.collection),
+        rkey: String(row.rkey),
+        cid: row.cid == null ? null : String(row.cid),
+        cursor: row.source_cursor == null ? null : String(row.source_cursor),
+      });
+    if (page.length < pageSize) return held;
+    after = String(page[page.length - 1].uri);
+  }
+}
+
+/** Statements that remove everything one writer holds in a scope. A fixed
+ * number of statements, for the caller's own transaction; follow them with
+ * `rebuildIsolatedCountsStatements` when other writers' counts must agree. */
+export function deleteIsolatedWriterStatements(
   db: Database,
   config: ContrailConfig,
-  input: {
-    scope: { kind: "isolated"; key: string };
-    partition: string;
-    generation: number;
-    /** Optional transactional guard owned by the extension. */
-    trailingStatements?: Statement[];
-  },
-): Promise<void> {
+  scope: IsolatedScope,
+  did: string,
+): Statement[] {
   const batch: Statement[] = [];
   for (const [short, collection] of Object.entries(config.collections)) {
+    const table = isolatedRecordsTableName(short);
     if (
       getDialect(db).ftsStrategy === "virtual-table" &&
       getSearchableFields(short, collection)?.length
     ) {
       const rows = isolatedFtsRowsTableName(short);
       const fts = isolatedFtsTableName(short);
+      const held = `SELECT uri FROM ${table} WHERE scope_key = ? AND did = ?`;
       batch.push(
         db
           .prepare(
             `DELETE FROM ${fts} WHERE rowid IN (
-             SELECT id FROM ${rows}
-             WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?
+             SELECT id FROM ${rows} WHERE scope_key = ? AND uri IN (${held})
            )`,
           )
-          .bind(input.scope.key, input.partition, input.generation),
+          .bind(scope.key, scope.key, did),
         db
           .prepare(
-            `DELETE FROM ${rows}
-           WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?`,
+            `DELETE FROM ${rows} WHERE scope_key = ? AND uri IN (${held})`,
           )
-          .bind(input.scope.key, input.partition, input.generation),
+          .bind(scope.key, scope.key, did),
       );
     }
     batch.push(
       db
-        .prepare(
-          `DELETE FROM ${isolatedRecordsTableName(short)}
-         WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?`,
-        )
-        .bind(input.scope.key, input.partition, input.generation),
+        .prepare(`DELETE FROM ${table} WHERE scope_key = ? AND did = ?`)
+        .bind(scope.key, did),
     );
   }
   batch.push(
     db
       .prepare(
-        `DELETE FROM isolated_record_versions
-       WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?`,
+        `DELETE FROM isolated_record_versions WHERE scope_key = ? AND did = ?`,
       )
-      .bind(input.scope.key, input.partition, input.generation),
+      .bind(scope.key, did),
   );
-  if (input.trailingStatements) batch.push(...input.trailingStatements);
-  if (batch.length) await db.batch(batch);
+  return batch;
 }
 
-/** Purge every canonical, version, FTS, and visibility row in an isolated
- * scope. Callers should hide the scope first so this may run asynchronously. */
+/** Purge every canonical, version and FTS row in an isolated scope. Callers
+ * should stop reading the scope first so this may run asynchronously. */
 export async function deleteIsolatedScope(
   db: Database,
   config: ContrailConfig,
@@ -1449,31 +1388,6 @@ export async function deleteIsolatedScope(
     db
       .prepare(`DELETE FROM isolated_record_versions WHERE scope_key = ?`)
       .bind(scope.key),
-    db
-      .prepare(`DELETE FROM isolated_projection_partitions WHERE scope_key = ?`)
-      .bind(scope.key),
   );
   if (batch.length) await db.batch(batch);
-}
-
-export function hideIsolatedPartitionStatement(
-  db: Database,
-  scope: { kind: "isolated"; key: string },
-  partition: string,
-): Statement {
-  return db
-    .prepare(
-      `DELETE FROM isolated_projection_partitions
-     WHERE scope_key = ? AND partition_key = ?`,
-    )
-    .bind(scope.key, partition);
-}
-
-/** Hide one partition immediately. Record cleanup can follow asynchronously. */
-export async function hideIsolatedPartition(
-  db: Database,
-  scope: { kind: "isolated"; key: string },
-  partition: string,
-): Promise<void> {
-  await hideIsolatedPartitionStatement(db, scope, partition).run();
 }

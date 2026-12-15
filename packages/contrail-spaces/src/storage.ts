@@ -46,11 +46,17 @@ export interface SpaceWatch {
   publicRead: boolean;
   /** Legacy field. Never authorizes a read; directEdition checks the approved grant. */
   publicUntil: number | null;
+  /** A writer's copy is being rewritten over several transactions and is not
+   * yet whole. Nothing in this Space may be served until it is. */
+  rebuilding: boolean;
+  /** How many such rewrites have started. A read that began under one number
+   * and ends under another may have seen half of one. */
+  rebuilds: number;
 }
 
 const WATCH_COLUMNS = watchColumns();
-function watchColumns(alias?: string): string {
-  const prefix = alias ? `${alias}.` : "";
+function watchColumns(alias = "spaces_watches"): string {
+  const prefix = `${alias}.`;
   return [
     "space_uri",
     "authority_did",
@@ -68,8 +74,16 @@ function watchColumns(alias?: string): string {
     "policy",
     "public_read",
     "public_until",
+    "rebuilds",
   ]
     .map((column) => prefix + column)
+    .concat(
+      // One seek of the partial index; no row unless a rewrite is under way.
+      `EXISTS (SELECT 1 FROM spaces_repo_state rebuilding
+        WHERE rebuilding.space_uri = ${prefix}space_uri
+          AND rebuilding.space_generation = ${prefix}generation
+          AND rebuilding.incomplete = 1) AS rebuilding`,
+    )
     .join(", ");
 }
 
@@ -78,10 +92,13 @@ export interface SpaceRepoState {
   spaceGeneration: number;
   repoDid: string;
   pdsUrl: string;
-  visibleWriterGeneration: number;
   rev: string;
   ltHash: Uint8Array;
   commitHash: Uint8Array;
+  /** The stored copy is part-way through a rewrite: it is not the repo at any
+   * revision. `rev` and the hashes are empty and match nothing. Only a full
+   * recovery may follow, never an incremental read. */
+  incomplete: boolean;
 }
 
 /** A writer whose repo host could not be synchronized. This also serves as the
@@ -99,7 +116,8 @@ export interface SpaceRepoFailure {
  * older definitions and even formatting differences take the usual idempotent
  * DDL path. Never infer anything about grants or data from this snapshot. */
 async function existingCreates(db: Database) {
-  if (getDialect(db).engine !== "sqlite") return () => false;
+  if (getDialect(db).engine !== "sqlite")
+    return Object.assign(() => false, { staged: await stagedLayout(db) });
   const { results } = await db
     .prepare(
       `SELECT sql FROM sqlite_master
@@ -108,7 +126,40 @@ async function existingCreates(db: Database) {
     )
     .all<{ sql: string }>();
   const definitions = new Set(results.map(({ sql }) => sql));
-  return (sql: string) => definitions.has(sql.replace(" IF NOT EXISTS", ""));
+  return Object.assign(
+    (sql: string) => definitions.has(sql.replace(" IF NOT EXISTS", "")),
+    {
+      staged: results.some(({ sql }) =>
+        /\b(visible_writer_generation|partition_generation)\b/.test(sql),
+      ),
+    },
+  );
+}
+
+/** Thrown before anything is created or changed in a database written by a
+ * version that kept staged writer copies. */
+export class SpacesStorageLayoutError extends Error {
+  constructor() {
+    super(
+      "This database holds the staged-generation Spaces layout of an older " +
+        "@atmo-dev/contrail-spaces. This version keeps one copy per writer and " +
+        "does not convert or modify it. Point this version at a new, empty " +
+        "database and authorize the Spaces again; keep the old database " +
+        "untouched to roll back to the old version.",
+    );
+    this.name = "SpacesStorageLayoutError";
+  }
+}
+
+async function stagedLayout(db: Database): Promise<boolean> {
+  const rows = await db
+    .prepare(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'spaces_repo_state'
+         AND column_name = 'visible_writer_generation'`,
+    )
+    .all<{ column_name: string }>();
+  return (rows.results ?? []).length > 0;
 }
 
 export async function initSpacesStorage(
@@ -116,6 +167,7 @@ export async function initSpacesStorage(
   projection: ContrailConfig,
 ): Promise<void> {
   const exists = await existingCreates(db);
+  if (exists.staged) throw new SpacesStorageLayoutError();
   await initIsolatedProjection(db, projection, exists);
   const bigint = db.dialect?.bigintType ?? "INTEGER";
   const statements = [
@@ -139,6 +191,7 @@ export async function initSpacesStorage(
       policy TEXT,
       public_read INTEGER NOT NULL DEFAULT 0,
       public_until ${bigint},
+      rebuilds INTEGER NOT NULL DEFAULT 0,
       created_at ${bigint} NOT NULL,
       updated_at ${bigint} NOT NULL
     )`,
@@ -186,13 +239,15 @@ export async function initSpacesStorage(
       space_generation INTEGER NOT NULL,
       repo_did TEXT NOT NULL,
       pds_url TEXT NOT NULL,
-      visible_writer_generation INTEGER NOT NULL,
       rev TEXT NOT NULL,
       lt_hash BLOB NOT NULL,
       commit_hash BLOB NOT NULL,
+      incomplete INTEGER NOT NULL DEFAULT 0,
       updated_at ${bigint} NOT NULL,
       PRIMARY KEY (space_uri, space_generation, repo_did)
     )`,
+    `CREATE INDEX IF NOT EXISTS idx_spaces_repo_incomplete
+      ON spaces_repo_state(space_uri, space_generation) WHERE incomplete = 1`,
     `CREATE TABLE IF NOT EXISTS spaces_repo_failures (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -310,6 +365,8 @@ function rowToWatch(row: Record<string, unknown>): SpaceWatch {
     policy: isSpacePolicyKind(row.policy) ? row.policy : null,
     publicRead: Number(row.public_read ?? 0) === 1,
     publicUntil: row.public_until == null ? null : Number(row.public_until),
+    rebuilding: Number(row.rebuilding ?? 0) === 1 || row.rebuilding === true,
+    rebuilds: Number(row.rebuilds ?? 0),
   };
 }
 
@@ -455,7 +512,7 @@ export async function listConnectedSpaceWatches(
   const limit = Math.max(1, Math.min(201, Math.trunc(input.limit)));
   const rows = await db
     .prepare(
-      `SELECT ${WATCH_COLUMNS},
+      `SELECT ${watchColumns("watch")},
             (SELECT MAX(access.expires_at) FROM spaces_access_leases access
              WHERE access.space_uri = watch.space_uri
                AND access.space_generation = watch.generation
@@ -1150,10 +1207,10 @@ function rowToRepo(row: Record<string, unknown>): SpaceRepoState {
     spaceGeneration: Number(row.space_generation),
     repoDid: String(row.repo_did),
     pdsUrl: String(row.pds_url),
-    visibleWriterGeneration: Number(row.visible_writer_generation),
     rev: String(row.rev),
     ltHash: asBytes(row.lt_hash, "LtHash"),
     commitHash: asBytes(row.commit_hash, "commit hash"),
+    incomplete: Number(row.incomplete) === 1,
   };
 }
 
@@ -1164,7 +1221,7 @@ export async function listRepoStates(
   const rows = await db
     .prepare(
       `SELECT space_uri, space_generation, repo_did, pds_url,
-            visible_writer_generation, rev, lt_hash, commit_hash
+            rev, lt_hash, commit_hash, incomplete
      FROM spaces_repo_state WHERE space_uri = ? AND space_generation = ?`,
     )
     .bind(watch.spaceUri, watch.generation)
@@ -1180,7 +1237,7 @@ export async function getRepoState(
   const row = await db
     .prepare(
       `SELECT space_uri, space_generation, repo_did, pds_url,
-            visible_writer_generation, rev, lt_hash, commit_hash
+            rev, lt_hash, commit_hash, incomplete
      FROM spaces_repo_state
      WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
     )
@@ -1189,22 +1246,23 @@ export async function getRepoState(
   return row ? rowToRepo(row) : null;
 }
 
-/** Commit checkpoint metadata after projection statements in the same batch. */
+/** Commit checkpoint metadata after projection statements in the same batch.
+ * A checkpoint says the stored copy is the whole repo at `rev`, so it also
+ * ends a rewrite. */
 export function saveRepoStateStatement(
   db: Database,
-  state: SpaceRepoState,
+  state: Omit<SpaceRepoState, "incomplete">,
 ): Statement {
   return db
     .prepare(
       `INSERT INTO spaces_repo_state
        (space_uri, space_generation, repo_did, pds_url,
-        visible_writer_generation, rev, lt_hash, commit_hash, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        rev, lt_hash, commit_hash, incomplete, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
      ON CONFLICT(space_uri, space_generation, repo_did) DO UPDATE SET
        pds_url = excluded.pds_url,
-       visible_writer_generation = excluded.visible_writer_generation,
        rev = excluded.rev, lt_hash = excluded.lt_hash,
-       commit_hash = excluded.commit_hash,
+       commit_hash = excluded.commit_hash, incomplete = 0,
        updated_at = excluded.updated_at`,
     )
     .bind(
@@ -1212,12 +1270,54 @@ export function saveRepoStateStatement(
       state.spaceGeneration,
       state.repoDid,
       state.pdsUrl,
-      state.visibleWriterGeneration,
       state.rev,
       state.ltHash,
       state.commitHash,
       Date.now(),
     );
+}
+
+/** Commit alone, before the first row of a rewrite that will not fit one
+ * transaction. From here until the next checkpoint the writer has no
+ * revision, the authority (if this is its repo) is not read to the end, and
+ * the Space is not served: `rebuilding` on the watch, and a new `rebuilds`
+ * number for reads already under way. */
+export function beginRepoRebuildStatements(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation" | "authorityDid">,
+  repoDid: string,
+  pdsUrl: string,
+): Statement[] {
+  const empty = new Uint8Array(0);
+  return [
+    db
+      .prepare(
+        `INSERT INTO spaces_repo_state
+         (space_uri, space_generation, repo_did, pds_url,
+          rev, lt_hash, commit_hash, incomplete, updated_at)
+       VALUES (?, ?, ?, ?, '', ?, ?, 1, ?)
+       ON CONFLICT(space_uri, space_generation, repo_did) DO UPDATE SET
+         rev = '', lt_hash = excluded.lt_hash, commit_hash = excluded.commit_hash,
+         incomplete = 1, updated_at = excluded.updated_at`,
+      )
+      .bind(watch.spaceUri, watch.generation, repoDid, pdsUrl, empty, empty, Date.now()),
+    db
+      .prepare(
+        `UPDATE spaces_watches SET rebuilds = rebuilds + 1
+       WHERE space_uri = ? AND generation = ?`,
+      )
+      .bind(watch.spaceUri, watch.generation),
+    ...(repoDid === watch.authorityDid
+      ? [
+          db
+            .prepare(
+              `DELETE FROM spaces_authority_sync
+             WHERE space_uri = ? AND space_generation = ?`,
+            )
+            .bind(watch.spaceUri, watch.generation),
+        ]
+      : []),
+  ];
 }
 
 export async function listRepoFailures(
@@ -1615,9 +1715,6 @@ export async function hideDeletedSpace(
        WHERE space_uri = ? AND generation = ?`,
       )
       .bind(nextGeneration, Date.now(), watch.spaceUri, watch.generation),
-    db
-      .prepare(`DELETE FROM isolated_projection_partitions WHERE scope_key = ?`)
-      .bind(spaceProjectionKey(watch.spaceUri, watch.generation)),
     db
       .prepare(
         `DELETE FROM spaces_access_leases

@@ -10,8 +10,9 @@ import {
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import {
   createIsolatedProjection,
-  hideIsolatedPartitionStatement,
+  deleteIsolatedWriterStatements,
   initIsolatedProjection,
+  listIsolatedWriterRecords,
   queryIsolatedRecords,
   rebuildIsolatedCountsStatements,
 } from "../src/isolated-projection";
@@ -108,22 +109,12 @@ describe("isolated projection", () => {
 
     await project(
       db,
-      {
-        scope: scope(alice),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
+      scope(alice),
       [event({ space: alice })],
     );
     await project(
       db,
-      {
-        scope: scope(carol),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
+      scope(carol),
       [event({ space: carol, value: { text: "other secret" } })],
     );
 
@@ -148,12 +139,7 @@ describe("isolated projection", () => {
     // A duplicate produces a private superseded decision, never public diagnostics.
     await project(
       db,
-      {
-        scope: scope(alice),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
+      scope(alice),
       [event({ space: alice })],
     );
     expect(
@@ -164,29 +150,19 @@ describe("isolated projection", () => {
     ).toEqual({ n: 0 });
   });
 
-  it("searches when available, resolves references, and counts visible writers", async () => {
+  it("searches when available, resolves references, and counts across writers", async () => {
     const db = createTestDb();
     await initIsolatedProjection(db, config);
     const space = "at:space/did:plc:alice/garden.atmo.circle/self";
     const note = event({ space });
     await project(
       db,
-      {
-        scope: scope(space),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
+      scope(space),
       [note],
     );
     await project(
       db,
-      {
-        scope: scope(space),
-        partition: "did:plc:bob",
-        generation: 1,
-        activate: true,
-      },
+      scope(space),
       [
         event({
           space,
@@ -214,9 +190,20 @@ describe("isolated projection", () => {
     expect(reactions.references?.[note.uri]?.uri).toBe(note.uri);
 
     await db.batch([
-      hideIsolatedPartitionStatement(db, scope(space), "did:plc:bob"),
+      ...deleteIsolatedWriterStatements(db, config, scope(space), "did:plc:bob"),
       ...rebuildIsolatedCountsStatements(db, config, scope(space)),
     ]);
+    expect(
+      await listIsolatedWriterRecords(db, scope(space), "did:plc:bob"),
+    ).toEqual([]);
+    expect(
+      (
+        await queryIsolatedRecords(db, config, {
+          scope: scope(space),
+          collection: "reaction",
+        })
+      ).records,
+    ).toEqual([]);
     const afterRemoval = await queryIsolatedRecords(db, config, {
       scope: scope(space),
       collection: "note",
@@ -241,22 +228,12 @@ describe("isolated projection", () => {
     const note = event({ space });
     await project(
       db,
-      {
-        scope: scope(space),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
+      scope(space),
       [note],
     );
     await project(
       db,
-      {
-        scope: scope(space),
-        partition: "did:plc:bob",
-        generation: 1,
-        activate: true,
-      },
+      scope(space),
       [
         event({
           space,
@@ -277,40 +254,93 @@ describe("isolated projection", () => {
     expect(result.records[0].counts).toEqual({ reaction: 1 });
   });
 
-  it("atomically switches a recovered writer generation", async () => {
+  it("keeps one copy: an update replaces it and a removal leaves nothing behind", async () => {
     const db = createTestDb();
     await initIsolatedProjection(db, config);
     const space = "at:space/did:plc:alice/garden.atmo.circle/self";
+    await project(db, scope(space), [
+      event({ space, revision: "1", value: { text: "old words" } }),
+      event({ space, rkey: "two", revision: "1", value: { text: "second" } }),
+      event({ space, did: "did:plc:bob", revision: "1", value: { text: "bob" } }),
+    ]);
     await project(
       db,
-      {
-        scope: scope(space),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
-      [event({ space, revision: "1", value: { text: "old" } })],
-    );
-    await project(
-      db,
-      {
-        scope: scope(space),
-        partition: "did:plc:alice",
-        generation: 2,
-        activate: true,
-      },
-      [event({ space, revision: "2", value: { text: "recovered" } })],
+      scope(space),
+      [
+        event({ space, revision: "2", operation: "update", value: { text: "recovered" } }),
+        event({ space, rkey: "two", revision: "2", operation: "delete" }),
+      ],
       true,
     );
 
     const result = await queryIsolatedRecords(db, config, {
       scope: scope(space),
       collection: "note",
+      did: "did:plc:alice",
     });
-    expect(result.records).toHaveLength(1);
-    expect(JSON.parse(result.records[0].record!)).toMatchObject({
-      text: "recovered",
+    expect(result.records.map((row) => JSON.parse(row.record!).text)).toEqual([
+      "recovered",
+    ]);
+    // Exactly one physical row per record, and the tombstone is not "held".
+    expect(
+      await db.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first(),
+    ).toEqual({ n: 2 });
+    expect(
+      await listIsolatedWriterRecords(db, scope(space), "did:plc:alice"),
+    ).toEqual([
+      {
+        uri: `${space}/did:plc:alice/garden.atmo.circle.note/one`,
+        collection: "garden.atmo.circle.note",
+        rkey: "one",
+        cid: "bafy-2",
+        cursor: null,
+      },
+    ]);
+    if (hasFts5) {
+      const old = await queryIsolatedRecords(db, config, {
+        scope: scope(space),
+        collection: "note",
+        search: "old",
+      });
+      expect(old.records).toEqual([]);
+    }
+
+    await db.batch(
+      deleteIsolatedWriterStatements(db, config, scope(space), "did:plc:alice"),
+    );
+    const left = await queryIsolatedRecords(db, config, {
+      scope: scope(space),
+      collection: "note",
     });
+    expect(left.records.map((row) => row.did)).toEqual(["did:plc:bob"]);
+    if (hasFts5) {
+      expect(
+        await db.prepare("SELECT COUNT(*) AS n FROM isolated_fts_note_rows").first(),
+      ).toEqual({ n: 1 });
+      expect(
+        await db.prepare("SELECT COUNT(*) AS n FROM isolated_fts_note").first(),
+      ).toEqual({ n: 1 });
+    }
+  });
+
+  it("lists what a writer holds in bounded pages, in another scope's absence", async () => {
+    const db = createTestDb();
+    await initIsolatedProjection(db, config);
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
+    const other = "at:space/did:plc:carol/garden.atmo.circle/self";
+    await project(
+      db,
+      scope(space),
+      Array.from({ length: 7 }, (_, index) =>
+        event({ space, rkey: `r${index}`, value: { text: `n${index}` } }),
+      ),
+    );
+    await project(db, scope(other), [event({ space: other })]);
+    await project(db, scope(space), [event({ space, did: "did:plc:bob" })]);
+    const held = await listIsolatedWriterRecords(db, scope(space), "did:plc:alice", 3);
+    expect(held.map((row) => row.rkey)).toEqual(
+      Array.from({ length: 7 }, (_, index) => `r${index}`),
+    );
   });
 
   it("escapes FTS5 special characters while preserving prefix matching", async () => {
@@ -320,12 +350,7 @@ describe("isolated projection", () => {
     const note = event({ space, value: { text: 'hello "world" foo-bar:baz' } });
     await project(
       db,
-      {
-        scope: scope(space),
-        partition: "did:plc:alice",
-        generation: 1,
-        activate: true,
-      },
+      scope(space),
       [note],
     );
 

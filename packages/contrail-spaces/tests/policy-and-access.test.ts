@@ -19,7 +19,10 @@ import {
   writeRepoStar,
 } from "@atproto/space";
 import { describe, expect, it, vi } from "vitest";
-import { createIsolatedProjection } from "../src/isolated-projection";
+import {
+  createIsolatedProjection,
+  deleteIsolatedWriterStatements,
+} from "../src/isolated-projection";
 import { rawCid } from "./fixtures/raw-cid";
 import { isSyncedSpacePolicy } from "../src/policy";
 import {
@@ -298,7 +301,6 @@ async function seed(
       spaceGeneration: 1,
       repoDid: writer,
       pdsUrl: "https://pds.example",
-      visibleWriterGeneration: 1,
       rev: "3kaaaaaaaaaaa",
       ltHash: new Uint8Array(4),
       commitHash: new Uint8Array(4),
@@ -330,12 +332,7 @@ async function seed(
     ],
     projection,
     {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: writer,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     },
   );
@@ -906,7 +903,7 @@ describe("durable public watches", () => {
     },
   );
 
-  it("matches only visible rows in the selected Space, generation, collection and writer", async () => {
+  it("matches only rows in the selected Space, generation, collection and writer", async () => {
     const { db, runtime, authority, projection } = await setup();
     authority.writer = reader;
     await runtime.authorizeSpace(member());
@@ -957,12 +954,14 @@ describe("durable public watches", () => {
     await expect(
       runtime.listSpaceRecords({ ...denied, filterIn }),
     ).rejects.toMatchObject({ code: "Forbidden" });
-    await db
-      .prepare(
-        "DELETE FROM isolated_projection_partitions WHERE partition_key = ?",
-      )
-      .bind(reader)
-      .run();
+    await db.batch(
+      deleteIsolatedWriterStatements(
+        db,
+        projection,
+        { kind: "isolated", key: spaceProjectionKey(groupSpace, 1) },
+        reader,
+      ),
+    );
     expect(
       (await runtime.getSpaceRecords({ ...base, uris: [other] })).records,
     ).toEqual([null]);

@@ -42,6 +42,8 @@ export {
 } from "./uri";
 export type { ParsedSpaceRecordUri, ParsedSpaceUri } from "./uri";
 export { generateCredentialEncryptionKey } from "./crypto";
+// Thrown at initialization for a database in an older, staged layout.
+export { SpacesStorageLayoutError } from "./storage";
 
 // Live reads from a PDS with a Space credential, outside the projection. The
 // PDS enforces access: a credential is issued only for a person's own

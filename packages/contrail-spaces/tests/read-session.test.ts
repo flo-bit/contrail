@@ -12,6 +12,7 @@ import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import { describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
+  beginRepoRebuildStatements,
   ensureSpaceWatch,
   initSpacesStorage,
   markAuthoritySynced,
@@ -94,12 +95,7 @@ async function fixture(extra: Partial<Parameters<typeof createSpacesWorker>[0]> 
         ],
         projection,
         {
-          projection: createIsolatedProjection({
-            scope: { kind: "isolated", key: spaceProjectionKey(target, 1) },
-            partition: owner,
-            generation: 1,
-            activate: true,
-          }),
+          projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(target, 1) }),
           skipDiagnostics: true,
         },
       );
@@ -513,7 +509,6 @@ describe("readSpace", () => {
         spaceGeneration: 1,
         repoDid: owner,
         pdsUrl: "https://pds.example",
-        visibleWriterGeneration: 1,
         rev: "3kaaaaaaaaaaa",
         ltHash: new Uint8Array(4),
         commitHash: hash,
@@ -549,4 +544,120 @@ describe("readSpace", () => {
     await expect(anyone("UPDATE spaces_anonymous SET epoch = epoch + 1")).rejects.toMatchObject(forbidden);
     await expect(anyone()).rejects.toMatchObject(forbidden);
   });
+
+  // A writer's copy too large for one transaction is rewritten in several.
+  // From the durable marker to the checkpoint the Space serves nothing.
+  describe("while a writer's copy is being rewritten", () => {
+    const unavailable = { code: "Unavailable", status: 503, outcome: "unavailable" };
+    const begin = (db: Parameters<typeof beginRepoRebuildStatements>[0], target: string) =>
+      db.batch(beginRepoRebuildStatements(db, { spaceUri: target, generation: 1, authorityDid: owner }, guest, "https://writer.test"));
+    const finish = (db: Parameters<typeof beginRepoRebuildStatements>[0], target: string) =>
+      saveRepoStateStatement(db, {
+        spaceUri: target,
+        spaceGeneration: 1,
+        repoDid: guest,
+        pdsUrl: "https://writer.test",
+        rev: "3kaaaaaaaaaaa",
+        ltHash: new Uint8Array(4),
+        commitHash: new Uint8Array(4),
+      }).run();
+
+    it("answers every read with unavailable to those entitled, and forbidden to everyone else", async () => {
+      const { db, runtime } = await fixture();
+      await begin(db, space);
+      const read = vi.fn(everything);
+      for (const userDid of [guest, owner]) {
+        await expect(runtime.readSpace({ userDid, space }, read)).rejects.toMatchObject(unavailable);
+        await expect(runtime.listSpaceRecords({ userDid, space, collection })).rejects.toMatchObject(unavailable);
+        await expect(
+          runtime.getSpaceRecords({ userDid, space, collection, uris: [noteUri(space, "one")] }),
+        ).rejects.toMatchObject(unavailable);
+        await expect(runtime.getSpaceState({ userDid, space })).rejects.toMatchObject(unavailable);
+        expect(await runtime.getAccess({ userDid, space })).toEqual({ read: false });
+      }
+      // Someone without a grant learns nothing new, not even that it is here.
+      await expect(runtime.readSpace({ userDid: outsider, space }, read)).rejects.toMatchObject(forbidden);
+      await expect(runtime.listSpaceRecords({ userDid: outsider, space, collection })).rejects.toMatchObject(forbidden);
+      await expect(runtime.readSpace({ space }, read)).rejects.toMatchObject(forbidden);
+      expect(read).not.toHaveBeenCalled();
+      // Another Space of the same authority is untouched.
+      await expect(runtime.readSpace({ userDid: owner, space: managedSpace }, everything)).resolves.toBeTruthy();
+
+      await finish(db, space);
+      const whole = await runtime.readSpace({ userDid: guest, space }, everything);
+      expect(whole.list).toHaveLength(3);
+      expect((await runtime.getAccess({ userDid: guest, space })).read).toBe(true);
+    });
+
+    it("discards a session a rewrite began in, or began and ended in", async () => {
+      const { db, runtime } = await fixture();
+      let seen: unknown;
+      await expect(
+        runtime.readSpace({ userDid: guest, space }, async (reader) => {
+          seen = await everything(reader);
+          await begin(db, space);
+          return seen;
+        }),
+      ).rejects.toMatchObject(unavailable);
+      expect(seen).toMatchObject({ list: expect.arrayContaining([noteUri(space, "one")]) });
+      await finish(db, space);
+      // Whole before and whole after, but not necessarily in between.
+      await expect(
+        runtime.readSpace({ userDid: guest, space }, async (reader) => {
+          await begin(db, space);
+          const during = await everything(reader);
+          await finish(db, space);
+          return during;
+        }),
+      ).rejects.toMatchObject(unavailable);
+      await expect(
+        runtime.getSpaceRecords({ userDid: guest, space, collection, uris: [noteUri(space, "one")] }),
+      ).resolves.toMatchObject({ records: [{ uri: noteUri(space, "one") }] });
+      // Another Space's rewrite is not this session's concern.
+      await expect(
+        runtime.readSpace({ userDid: guest, space }, async (reader) => {
+          await begin(db, rosterSpace);
+          return (await everything(reader)).list.length;
+        }),
+      ).resolves.toBe(3);
+    });
+
+    it("decides nobody from half a copy: localAccess is not asked, and is not shown one", async () => {
+      const localAccess = vi.fn(
+        async (_input: unknown, _context: { stored?: StoredSpaces }) => true as boolean | LocalAccessAnswer,
+      );
+      const { db, runtime } = await fixture({ localAccess });
+      const read = (reader: SpaceReader) => reader.listRecords({ collection }).then((page) => page.records.length);
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).resolves.toBe(3);
+      localAccess.mockClear();
+
+      await begin(db, groupSpace);
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).rejects.toMatchObject(forbidden);
+      expect(await runtime.getAccess({ userDid: outsider, space: groupSpace })).toEqual({ read: false });
+      // A person the authority once accepted may be told why.
+      await saveAccessLease(db, { userDid: guest, spaceUri: groupSpace, generation: 1, expiresAt: Date.now() + 60_000 });
+      await expect(runtime.readSpace({ userDid: guest, space: groupSpace }, read)).rejects.toMatchObject(unavailable);
+      expect(localAccess).not.toHaveBeenCalled();
+      await finish(db, groupSpace);
+
+      // The roster a decision reads is itself half written: it is not there.
+      await begin(db, rosterSpace);
+      let roster: unknown;
+      localAccess.mockImplementation(async (_input: unknown, { stored }: { stored?: StoredSpaces }) => {
+        const context = { stored: stored! };
+        roster = {
+          generation: await context.stored.generation(rosterSpace),
+          synced: await context.stored.authoritySyncedAt(rosterSpace),
+          records: await context.stored.records(rosterSpace, collection, [noteUri(rosterSpace, "one")]),
+          own: await context.stored.generation(groupSpace),
+        };
+        return roster !== null && (roster as { generation: number | null }).generation !== null;
+      });
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).rejects.toMatchObject(forbidden);
+      expect(roster).toEqual({ generation: null, synced: null, records: null, own: 1 });
+      await finish(db, rosterSpace);
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).resolves.toBe(3);
+    });
+  });
+
 });

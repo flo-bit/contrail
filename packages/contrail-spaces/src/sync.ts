@@ -20,10 +20,9 @@ import {
   type Statement,
 } from "@atmo-dev/contrail";
 import {
-  activateIsolatedPartitionStatement,
   createIsolatedProjection,
-  deleteIsolatedPartitionGeneration,
-  hideIsolatedPartitionStatement,
+  deleteIsolatedWriterStatements,
+  listIsolatedWriterRecords,
   rebuildIsolatedCountsStatements,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
@@ -50,6 +49,7 @@ import {
 import {
   acquireSyncLease,
   advanceSpaceRev,
+  beginRepoRebuildStatements,
   dropCredential,
   clearRepoFailure,
   clearRepoFailureStatement,
@@ -382,6 +382,10 @@ export class SyncDeadlineExceededError extends Error {
     this.name = "SyncDeadlineExceededError";
   }
 }
+
+/** `source.cursor` of a projected value that the app's `prepareRecord`
+ * cleaned: it is not the value its CID names. */
+const PREPARED = "prepared";
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.byteLength !== right.byteLength) return false;
@@ -2068,14 +2072,21 @@ export class SpacesSyncEngine {
     requirePolicy = false,
   ): Promise<void> {
     const state = await getRepoState(this.db, watch, repoDid);
-    // Upgrade old checkpoints with no whole-repo policy evidence via STAR.
-    if (!state || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
+    // Upgrade old checkpoints with no whole-repo policy evidence via STAR. An
+    // unfinished rewrite is no base for an incremental read: recover in full.
+    if (!state || state.incomplete || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
       try {
         await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
       } catch (error) {
         // A repo that has never been written (or was GC'd after being cleared)
         // answers RepoNotFound; treat it as an empty repo.
-        if (error instanceof SpaceProtocolError && error.repoNotFound) return;
+        if (error instanceof SpaceProtocolError && error.repoNotFound) {
+          if (state) {
+            await assertLease();
+            await this.removeWriter(watch, state, fence, { clearFailure: true });
+          }
+          return;
+        }
         throw error;
       }
       return;
@@ -2273,6 +2284,7 @@ export class SpacesSyncEngine {
           id: `space:${watch.spaceUri}:${watch.generation}`,
           revision: operation.rev,
           time_us: observedAt,
+          cursor: prepared ? PREPARED : null,
         },
       });
       if (source) {
@@ -2303,7 +2315,9 @@ export class SpacesSyncEngine {
     }
     await assertLease();
     const checkpoint = saveRepoStateStatement(this.db, {
-      ...local,
+      spaceUri: local.spaceUri,
+      spaceGeneration: local.spaceGeneration,
+      repoDid: local.repoDid,
       pdsUrl: writerPds,
       rev: commit.rev,
       ltHash: state.setHash.state(),
@@ -2322,11 +2336,7 @@ export class SpacesSyncEngine {
         ? this.config.preparedProjection!
         : this.config.projection;
       await ingestRecords(this.db, events, ingestConfig, {
-        projection: createIsolatedProjection({
-          scope: this.scope(watch),
-          partition: local.repoDid,
-          generation: local.visibleWriterGeneration,
-        }),
+        projection: createIsolatedProjection(this.scope(watch)),
         trailingStatements,
         skipDiagnostics: true,
       });
@@ -2391,8 +2401,6 @@ export class SpacesSyncEngine {
     assertLease: () => Promise<void>,
     fence: () => Statement[] = () => [],
   ): Promise<void> {
-    const prior = await getRepoState(this.db, watch, repoDid);
-    const writerGeneration = (prior?.visibleWriterGeneration ?? 0) + 1;
     let writerPds = await this.identities.resolvePds(repoDid);
     const recover = async (forceRefresh: boolean) => {
       const kemDidKey = await this.identities.resolveKemKey(
@@ -2478,75 +2486,112 @@ export class SpacesSyncEngine {
           id: `space:${watch.spaceUri}:${watch.generation}`,
           revision: recovered.commit.rev,
           time_us: observedAt,
+          cursor: prep.prepared ? PREPARED : null,
         },
       });
+      // As on the incremental path: an invalid current record is left out
+      // (and removed below if held), anything else stops the recovery before
+      // a row changes.
+      const failure = await validateCanonicalRecord(
+        prep.prepared ? this.config.preparedProjection! : this.config.projection,
+        event,
+        prep.value,
+      );
+      if (failure === "lexicon_validation") continue;
+      if (failure) throw new Error(`Recovery record validation failed: ${failure}`);
       if (prep.prepared) prepared.add(event);
       events.push(event);
     }
 
-    const target = {
-      scope: this.scope(watch),
-      partition: repoDid,
-      generation: writerGeneration,
-    };
-    await assertLease();
-    await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
-      ...target,
-      trailingStatements: fence(),
-    });
-    const chunkSize = this.budget.recoveryBatchSize;
-    for (let offset = 0; offset < events.length; offset += chunkSize) {
-      await assertLease();
-      const chunk = events.slice(offset, offset + chunkSize);
+    // One copy, rewritten where it stands. Only what differs from the repo
+    // just verified is written: records that are new or have another CID, and
+    // a removal for everything held that the repo no longer has (or that is
+    // no longer kept). An interrupted earlier attempt is simply part of what
+    // is held, so a retry converges on the same result. The same CID is the
+    // same stored value only where the app's hook cleaned neither: a cleaned
+    // value is written again, so a changed or removed hook takes effect here.
+    const scope = this.scope(watch);
+    const held = await listIsolatedWriterRecords(this.db, scope, repoDid);
+    const unchanged = new Map(
+      held.filter((row) => row.cursor !== PREPARED).map((row) => [row.uri, row.cid]),
+    );
+    const kept = new Set(events.map((event) => event.uri));
+    const mutations: IngestEvent[] = events.filter(
+      (event) => prepared.has(event) || unchanged.get(event.uri) !== event.cid,
+    );
+    for (const row of held) {
+      if (kept.has(row.uri)) continue;
+      mutations.push(
+        createIngestEvent({
+          uri: row.uri,
+          did: repoDid,
+          collection: row.collection,
+          rkey: row.rkey,
+          operation: "delete",
+          cid: null,
+          timeUs: observedAt,
+          indexedAt: observedAt,
+          source: {
+            id: `space:${watch.spaceUri}:${watch.generation}`,
+            revision: recovered.commit.rev,
+            time_us: observedAt,
+          },
+        }),
+      );
+    }
+    const ingest = async (chunk: IngestEvent[], trailingStatements: Statement[]) => {
+      if (!chunk.length) return this.db.batch(trailingStatements);
       // verifyRepoStarFull checked every CID; see incrementalRepo.
       const ingestConfig = chunk.some((event) => prepared.has(event))
         ? this.config.preparedProjection!
         : this.config.projection;
-      await ingestRecords(this.db, chunk, ingestConfig, {
-        projection: createIsolatedProjection(target),
+      const { accepted } = await ingestRecords(this.db, chunk, ingestConfig, {
+        projection: createIsolatedProjection(scope),
         authoritativeSourceObservation: true,
         skipDiagnostics: true,
-        trailingStatements: fence(),
+        trailingStatements,
       });
-    }
-
-    await assertLease();
-    const checkpoint = saveRepoStateStatement(this.db, {
-      spaceUri: watch.spaceUri,
-      spaceGeneration: watch.generation,
-      repoDid,
-      pdsUrl: writerPds,
-      visibleWriterGeneration: writerGeneration,
-      rev: recovered.commit.rev,
-      ltHash: RepoCommit.fromRecords(recovered.records).setHash.state(),
-      commitHash: recovered.commit.data,
-    });
-    await this.db.batch([
-      activateIsolatedPartitionStatement(this.db, {
-        ...target,
-        activate: true,
+      // Everything here was validated above. A record left out now would
+      // stay as it was while the checkpoint says otherwise.
+      if (accepted.length !== chunk.length)
+        throw new Error("Recovery projection left records out");
+    };
+    const complete = () => [
+      saveRepoStateStatement(this.db, {
+        spaceUri: watch.spaceUri,
+        spaceGeneration: watch.generation,
+        repoDid,
+        pdsUrl: writerPds,
+        rev: recovered.commit.rev,
+        ltHash: RepoCommit.fromRecords(recovered.records).setHash.state(),
+        commitHash: recovered.commit.data,
       }),
-      ...rebuildIsolatedCountsStatements(
-        this.db,
-        this.config.projection,
-        this.scope(watch),
-      ),
-      checkpoint,
       writerChanged(this.db, watch.spaceUri, watch.generation),
       ...(repoDid === watch.authorityDid ? [policyCheckpoint(this.db, watch.spaceUri, watch.generation,
         recovered.commit.rev, recovered.commit.data,
         recovered.records.find(r => r.collection === POLICY_COLLECTION && r.rkey === "self")?.cid.toString() ?? null)] : []),
       ...fence(),
-    ]);
-    if (prior && prior.visibleWriterGeneration !== writerGeneration) {
-      await assertLease();
-      await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
-        scope: this.scope(watch),
-        partition: repoDid,
-        generation: prior.visibleWriterGeneration,
-        trailingStatements: fence(),
-      });
+    ];
+    const chunkSize = this.budget.recoveryBatchSize;
+    await assertLease();
+    if (mutations.length <= chunkSize) {
+      // The usual case: rows, derived state and checkpoint in one transaction.
+      await ingest(mutations, complete());
+      return;
     }
+    // Too much for one transaction. Say so durably before the first row
+    // changes; the Space is not served again until the checkpoint below.
+    await this.db.batch([
+      ...beginRepoRebuildStatements(this.db, watch, repoDid, writerPds),
+      writerChanged(this.db, watch.spaceUri, watch.generation),
+      ...fence(),
+    ]);
+    for (let offset = 0; offset < mutations.length; offset += chunkSize) {
+      await assertLease();
+      await ingest(mutations.slice(offset, offset + chunkSize), fence());
+    }
+    await assertLease();
+    await this.db.batch(complete());
   }
 
   private async deleteSpace(watch: SpaceWatch): Promise<void> {
@@ -2561,8 +2606,15 @@ export class SpacesSyncEngine {
     fence: () => Statement[],
     options: { clearFailure?: boolean } = {},
   ): Promise<void> {
+    // Rows, counts and checkpoint leave together. An unfinished rewrite of
+    // this writer ends here too: its marker is the checkpoint row.
     await this.db.batch([
-      hideIsolatedPartitionStatement(this.db, this.scope(watch), state.repoDid),
+      ...deleteIsolatedWriterStatements(
+        this.db,
+        this.config.projection,
+        this.scope(watch),
+        state.repoDid,
+      ),
       ...rebuildIsolatedCountsStatements(
         this.db,
         this.config.projection,
@@ -2575,12 +2627,6 @@ export class SpacesSyncEngine {
         : []),
       ...fence(),
     ]);
-    await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
-      scope: this.scope(watch),
-      partition: state.repoDid,
-      generation: state.visibleWriterGeneration,
-      trailingStatements: fence(),
-    });
     await this.config.onInvalidate?.(watch.spaceUri);
   }
 }

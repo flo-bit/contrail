@@ -137,13 +137,73 @@ describe("Spaces storage initialization and fencing", () => {
         dialect: postgresDialect,
         prepare(sql) {
           statements.push(sql);
-          return db.prepare(sql);
+          // The one read: is this the older staged layout? SQLite has no
+          // information_schema, so answer for PostgreSQL: no such column.
+          return db.prepare(
+            sql.includes("information_schema") ? "SELECT 1 WHERE 0" : sql,
+          );
         },
       },
       config,
     );
     expect(statements.length).toBeGreaterThan(0);
-    expect(statements.every((sql) => sql.startsWith("CREATE"))).toBe(true);
+    expect(statements.filter((sql) => !sql.startsWith("CREATE"))).toEqual([
+      expect.stringContaining("information_schema.columns"),
+    ]);
+    expect(statements.some((sql) => sql.includes("sqlite_master"))).toBe(false);
+  });
+
+  it("refuses a database in the older staged layout before changing anything", async () => {
+    const db = createSqliteDatabase(":memory:");
+    // What the previous version created, with a checkpoint and a record in it.
+    await db.batch(
+      [
+        `CREATE TABLE spaces_repo_state (
+          space_uri TEXT NOT NULL, space_generation INTEGER NOT NULL,
+          repo_did TEXT NOT NULL, pds_url TEXT NOT NULL,
+          visible_writer_generation INTEGER NOT NULL, rev TEXT NOT NULL,
+          lt_hash BLOB NOT NULL, commit_hash BLOB NOT NULL, updated_at INTEGER NOT NULL,
+          PRIMARY KEY (space_uri, space_generation, repo_did))`,
+        `CREATE TABLE isolated_projection_partitions (
+          scope_key TEXT NOT NULL, partition_key TEXT NOT NULL,
+          visible_generation INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          PRIMARY KEY (scope_key, partition_key))`,
+        `CREATE TABLE isolated_records_note (
+          scope_key TEXT NOT NULL, partition_key TEXT NOT NULL,
+          partition_generation INTEGER NOT NULL, uri TEXT NOT NULL,
+          did TEXT NOT NULL, rkey TEXT NOT NULL, cid TEXT, record TEXT NOT NULL,
+          time_us INTEGER NOT NULL, indexed_at INTEGER NOT NULL,
+          PRIMARY KEY (scope_key, partition_key, partition_generation, uri))`,
+        `INSERT INTO spaces_repo_state VALUES ('s', 1, 'did:plc:a', 'https://a.test', 3, 'r', x'00', x'00', 1)`,
+        `INSERT INTO isolated_records_note VALUES ('k', 'did:plc:a', 3, 'u', 'did:plc:a', 'r', 'c', '{}', 1, 1)`,
+      ].map((sql) => db.prepare(sql)),
+    );
+    const before = await db
+      .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name")
+      .all();
+    await expect(initSpacesStorage(db, config)).rejects.toThrow(
+      /staged-generation Spaces layout.*new, empty database/s,
+    );
+    expect(
+      await db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY name").all(),
+    ).toEqual(before);
+    expect(
+      await db.prepare("SELECT visible_writer_generation AS g FROM spaces_repo_state").first(),
+    ).toEqual({ g: 3 });
+    expect(
+      await db.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first(),
+    ).toEqual({ n: 1 });
+    // Only the records table left over: still refused.
+    const partial = createSqliteDatabase(":memory:");
+    await partial
+      .prepare(
+        `CREATE TABLE isolated_record_versions (scope_key TEXT, partition_key TEXT,
+          partition_generation INTEGER, uri TEXT)`,
+      )
+      .run();
+    await expect(initSpacesStorage(partial, config)).rejects.toThrow(
+      /staged-generation/,
+    );
   });
 
   it("initializes idempotently without resetting active connections or verified checkpoints", async () => {
@@ -175,7 +235,6 @@ describe("Spaces storage initialization and fencing", () => {
       spaceGeneration: watch.generation,
       repoDid: input.userDid,
       pdsUrl: "https://writer.test",
-      visibleWriterGeneration: 1,
       rev: "1",
       ltHash: new Uint8Array(2048),
       commitHash: new Uint8Array(32),
@@ -188,7 +247,10 @@ describe("Spaces storage initialization and fencing", () => {
     expect(
       (await loadCredential(db, { ...input, encryptionKey }))?.credential,
     ).toEqual(credential);
-    expect(await getRepoState(db, watch, input.userDid)).toEqual(state);
+    expect(await getRepoState(db, watch, input.userDid)).toEqual({
+      ...state,
+      incomplete: false,
+    });
   });
 
   it("rolls back stale-worker writes in the projection transaction", async () => {

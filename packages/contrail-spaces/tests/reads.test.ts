@@ -115,7 +115,6 @@ async function fixture(
       spaceGeneration: 1,
       repoDid: owner,
       pdsUrl: "https://pds.example",
-      visibleWriterGeneration: 1,
       rev: "3kaaaaaaaaaaa",
       ltHash: new Uint8Array(4),
       commitHash: new Uint8Array(4),
@@ -146,12 +145,7 @@ async function fixture(
     ],
     projection,
     {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: owner,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     },
   );
@@ -322,12 +316,7 @@ describe("paging records", () => {
       }),
     );
     await ingestRecords(db, events, projection, {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: guest,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     });
     await expect(

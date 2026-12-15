@@ -107,12 +107,7 @@ async function fixture(response: () => Response | Promise<Response>) {
     ],
     projection,
     {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: owner,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     },
   );

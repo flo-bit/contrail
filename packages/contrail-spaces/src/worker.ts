@@ -1320,6 +1320,7 @@ export function createSpacesWorker<
           const watch = await getSpaceWatch(db, parsed.uri);
           return watch &&
             (watch.status === "active" || watch.status === "idle") &&
+            !watch.rebuilding &&
             (await storedAllowed(db, watch, false))
             ? watch
             : null;
@@ -1373,6 +1374,9 @@ export function createSpacesWorker<
     lease?: Awaited<ReturnType<typeof loadAccessLease>>;
     revocations?: number;
     evidence?: string;
+    /** Not decided: the stored copy is being rewritten, and this person
+     * already holds a grant, so they may be told so. */
+    rebuilding?: boolean;
   };
   const accessDecision = async (
     env: Env,
@@ -1403,6 +1407,9 @@ export function createSpacesWorker<
     const check = watch.policy === "authority" && options.spaceTypes[watch.spaceType]?.checkLeases;
     if (hasLease && !check) return { allowed: true, ...grant };
     if (!options.localAccess || watch.policy !== "authority") return { allowed: false, ...grant };
+    // `localAccess` decides from stored records. A copy that is half
+    // rewritten proves nothing about anyone, in either direction.
+    if (watch.rebuilding) return { allowed: false, ...grant, rebuilding: hasLease };
     let deciding = true;
     try {
       const answer = await options.localAccess(
@@ -1458,6 +1465,16 @@ export function createSpacesWorker<
           });
     const forbidden = () =>
       new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+    /** A writer's copy is part-way through a rewrite. Nothing is served
+     * from the Space until it is whole: not records, not what is derived
+     * from them. It ends by itself; ask again. */
+    const rebuilding = () =>
+      new SpacesRuntimeError(
+        "Unavailable",
+        503,
+        "Space is being synchronized",
+        "unavailable",
+      );
     const ready = async () => {
       await init;
       return { db, engine };
@@ -1493,7 +1510,11 @@ export function createSpacesWorker<
       const decision = userDid
         ? await readDecision(watch, userDid, parsed.uri, method)
         : undefined;
+      // Only someone already entitled is told the Space is being rewritten;
+      // anyone else gets the answer of a Space they may not read.
+      if (decision?.rebuilding) throw rebuilding();
       if (userDid ? !decision?.allowed : !edition) throw forbidden();
+      if (watch.rebuilding) throw rebuilding();
       return {
         parsed,
         watch,
@@ -1518,6 +1539,13 @@ export function createSpacesWorker<
       method: string,
     ) => {
       const current = await activeWatch(userDid, space, method);
+      // A rewrite began and ended in between: some of what was read may be
+      // from the middle of it. Not a refusal; the next read is whole.
+      if (
+        current.watch.generation === access.watch.generation &&
+        current.watch.rebuilds !== access.watch.rebuilds
+      )
+        throw rebuilding();
       if (
         current.watch.generation !== access.watch.generation ||
         current.edition !== access.edition ||
@@ -1892,6 +1920,8 @@ export function createSpacesWorker<
           lastFullReconcileAt: null,
           publicRead: false,
           publicUntil: null,
+          rebuilding: false,
+          rebuilds: 0,
           ...(fresh ? {} : existingWatch),
           // A new or rediscovered Space is decided afresh.
           policy: fresh ? null : existingWatch!.policy,
@@ -2172,7 +2202,11 @@ export function createSpacesWorker<
         if (input.userDid !== undefined && !validDid(input.userDid))
           throw invalidRequest("invalid user DID");
         const watch = await getSpaceWatch(db, parsed.uri);
-        if (!watch || (watch.status !== "active" && watch.status !== "idle"))
+        if (
+          !watch ||
+          (watch.status !== "active" && watch.status !== "idle") ||
+          watch.rebuilding
+        )
           return { read: false };
         if (!input.userDid) {
           const approved = await approvedDirect(db, watch);

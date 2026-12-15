@@ -270,12 +270,7 @@ describe("Spaces Worker private query boundary", () => {
       source: { id: "space-test", revision: "1", time_us: 1_000_000 },
     });
     await ingestRecords(db, [event], projection, {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: issuer,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     });
 
