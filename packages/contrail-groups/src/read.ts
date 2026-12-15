@@ -248,6 +248,10 @@ export function createGroupReader(
     if (lists.length > 6) throw new TypeError("too many lists");
     const confirming = input.confirmRevision !== undefined;
     if (confirming && (lists.length || input.takedowns)) throw new TypeError("confirmation cannot read pages");
+    // Read as the group, the target has no decision of the index's own:
+    // the application's rule is the only one, and leaving it out is not one.
+    if (own && typeof input.gate !== "function")
+      throw new TypeError("a read as the group needs a gate");
     const started = Date.now();
     const cost = { calls: 0, statements: 0 };
 
@@ -286,9 +290,22 @@ export function createGroupReader(
         rosterMaxAgeMs: options.rosterMaxAgeMs,
         membersWarmMs: options.membersWarmMs,
       };
-      const fence = fenceOf(found.spaces);
+      // The snapshot took time. A grant or credential that ran out while it
+      // was read is not live at `now`, whatever the snapshot said of it.
+      const seen = found.spaces.map(
+        (facts) =>
+          facts && {
+            ...facts,
+            lease: facts.lease && facts.lease.expiresAt > now ? facts.lease : null,
+            credentialExpiresAt:
+              facts.credentialExpiresAt !== null && facts.credentialExpiresAt > now
+                ? facts.credentialExpiresAt
+                : null,
+          },
+      );
+      const fence = fenceOf(seen);
       // Not served here, or never written to: nothing to decide on.
-      if (!fence || found.spaces.some((facts) => facts!.policy !== "authority"))
+      if (!fence || seen.some((facts) => facts!.policy !== "authority"))
         return { ok: false, reason: "closed" };
       const roleList = found.lists[0]!;
       // More roles than are read: no decision on some of them.
@@ -320,7 +337,7 @@ export function createGroupReader(
       }
       const membership = found.records[0]?.[0]?.value ?? null;
       const describe = (target: string, index: number): GroupReadSpace & { times: SpaceTimes } => {
-        const facts = found.spaces[index]!;
+        const facts = seen[index]!;
         const policy = found.records[1 + index]?.[0] ?? null;
         const times = { row: person(target).row, at: facts.authoritySyncedAt };
         return {
@@ -338,13 +355,13 @@ export function createGroupReader(
         if (own && target === space) return null;
         return decide({
           person: person(target),
-          roster: found.spaces[0]!.generation,
-          target: found.spaces[index]!.generation,
+          roster: seen[0]!.generation,
+          target: seen[index]!.generation,
           times: described[index].times,
           members: described[0].times,
           membership,
           policy: { cid: described[index].policyCid, value: described[index].published },
-          hasLease: found.spaces[index]!.lease !== null,
+          hasLease: seen[index]!.lease !== null,
           windows,
         });
       });
@@ -381,7 +398,7 @@ export function createGroupReader(
         membersVisitedAt: person(members).row?.visitedAt ?? null,
         evidence: JSON.stringify([
           decisions.map((decision) => decision?.evidence ?? null),
-          found.spaces.map((facts) => [facts!.lease?.evidence ?? null, facts!.revocations]),
+          seen.map((facts) => [facts!.lease?.evidence ?? null, facts!.revocations]),
           view.target.policyCid,
         ]),
       };

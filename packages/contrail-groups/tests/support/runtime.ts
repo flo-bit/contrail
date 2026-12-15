@@ -66,6 +66,7 @@ function metered(raw: Database) {
   let count: Count | null = null;
   let trigger: Trigger | null = null;
   const inner = new WeakMap<object, unknown>();
+  const texts = new WeakMap<object, string>();
   const hit = (statements: number, batch = false) => {
     if (!count) return;
     count.calls++;
@@ -88,6 +89,7 @@ function metered(raw: Database) {
         return result;
       };
     inner.set(wrapped, statement);
+    texts.set(wrapped, sql);
     return wrapped;
   };
   /** A database object of its own, as a new isolate has: the same counters. */
@@ -99,6 +101,17 @@ function metered(raw: Database) {
         hit(statements.length, true);
         return raw.batch(statements.map((statement) => inner.get(statement)) as never);
       },
+      // A snapshot: one read transaction, counted by its statements. What is
+      // made to land "after" one of them lands after the whole transaction,
+      // which is the earliest another writer's commit can be seen.
+      ...(raw.readBatch && {
+        readBatch: async (statements: object[]) => {
+          for (const _ of statements) hit(1);
+          const results = await raw.readBatch!(statements.map((statement) => inner.get(statement)) as never);
+          for (const statement of statements) await after(texts.get(statement) ?? "");
+          return results;
+        },
+      }),
     }) as Database;
   return {
     open,

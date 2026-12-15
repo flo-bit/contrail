@@ -3,7 +3,11 @@
 // answer, and nothing where they do not.
 import { bindRecordValidationLexicons, createIngestEvent, ingestRecords, resolveConfig } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it, vi } from "vitest";
 import { writerChanged } from "../src/anonymous";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
@@ -35,7 +39,7 @@ const lexicons = [collection, other].map((id) => ({
 }));
 const uri = (target: string, rkey: string, did = owner) => `${target}/${did}/${collection}/${rkey}`;
 
-async function fixture() {
+async function fixture(path = ":memory:") {
   const projection = resolveConfig({
     namespace: type,
     profiles: [],
@@ -43,7 +47,7 @@ async function fixture() {
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
-  const db = createSqliteDatabase(":memory:");
+  const db = createSqliteDatabase(path);
   await initSpacesStorage(db, projection);
   await db.prepare("CREATE TABLE app_allowed (authority TEXT PRIMARY KEY, ok INTEGER NOT NULL)").run();
   await db.prepare("INSERT INTO app_allowed VALUES (?, 1)").bind(owner).run();
@@ -198,6 +202,104 @@ describe("snapshot", () => {
     expect(found.spaces[0]).toMatchObject({ generation: 2, clock: null });
     expect(found.records[0]).toEqual([null]);
     expect(found.lists[0]).toEqual({ records: [] });
+  });
+
+  // The production adapter on a WAL file, and a writer that is another
+  // connection: what another process is. It commits right after the facts
+  // were read and before any record is.
+  it("is one transaction on the SQLite adapter while another connection commits", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "contrail-snapshot-"));
+    try {
+      const { db, runtime } = await fixture(join(dir, "test.sqlite"));
+      const writer = new DatabaseSync(join(dir, "test.sqlite"));
+      const key = spaceProjectionKey(space, 1);
+      /** A whole rewrite of the owner's copy, begun and checkpointed, as one commit. */
+      const rewrite = () => {
+        writer.exec("BEGIN IMMEDIATE");
+        writer.prepare("UPDATE spaces_watches SET rebuilds = rebuilds + 1 WHERE space_uri = ?").run(space);
+        writer.prepare("UPDATE spaces_writer_clock SET token = 'rewritten' WHERE space_uri = ?").run(space);
+        writer
+          .prepare(
+            `UPDATE isolated_records_note SET record = json_set(record, '$.text', 'rewritten'), cid = 'cid-rewritten'
+             WHERE scope_key = ? AND did = ?`,
+          )
+          .run(key, owner);
+        writer.exec("COMMIT");
+      };
+      const prepare = db.prepare.bind(db);
+      let commits = 0;
+      const hook = (statement: any, facts: boolean): any => ({
+        ...statement,
+        bind: (...values: unknown[]) => hook(statement.bind(...values), facts),
+        _allSync() {
+          const rows = statement._allSync();
+          if (facts && !commits++) rewrite();
+          return rows;
+        },
+        // However the runtime runs it: statement by statement would show
+        // the old facts with the rewritten records.
+        async all() {
+          return { results: this._allSync() };
+        },
+      });
+      db.prepare = (sql: string) => hook(prepare(sql), /FROM spaces_watches w WHERE w\.space_uri IN/.test(sql));
+      const request = {
+        ...basic,
+        records: [{ space, collection, rkeys: ["one"] }],
+        lists: [{ space, collection, did: owner, limit: 10 }],
+      };
+      const shape = (found: Awaited<ReturnType<typeof runtime.snapshot>>) => ({
+        rebuilds: found.spaces[0]?.rebuilds,
+        clock: found.spaces[0]?.clock === "rewritten",
+        record: (found.records[0]?.[0]?.value as { text: string }).text,
+        cids: [...new Set(found.lists[0]!.records.map((row) => row.cid === "cid-rewritten"))],
+      });
+      // The commit landed in the middle; nothing of it is in this snapshot.
+      const first = shape(await runtime.snapshot(request));
+      expect(commits).toBe(1);
+      expect(first).toEqual({ rebuilds: 0, clock: false, record: "one", cids: [false] });
+      // And all of it is in the next.
+      expect(shape(await runtime.snapshot(request))).toEqual({ rebuilds: 1, clock: true, record: "rewritten", cids: [true] });
+      // A failing statement leaves no transaction open behind it.
+      await expect(runtime.snapshot({ ...request, also: [prepare("SELECT * FROM no_such_table")] })).rejects.toThrow();
+      expect((await runtime.snapshot(request)).spaces[0]).toMatchObject({ rebuilds: 1 });
+      writer.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is unsupported on a database that cannot read several statements as one", async () => {
+    const { db, runtime } = await fixture();
+    // The SQLite adapter of an older core, or any other: statements run
+    // one after the other are not a snapshot, so none is given.
+    (db as { readBatch?: unknown }).readBatch = undefined;
+    await expect(runtime.snapshot(basic)).rejects.toMatchObject({ code: "SnapshotUnsupported", status: 501, outcome: "request" });
+  });
+
+  it("does not report a grant or credential that ran out while it was read", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { db, runtime } = await fixture();
+      await saveAccessLease(db, { userDid: guest, spaceUri: space, generation: 1, expiresAt: Date.now() + 1_000 });
+      await db
+        .prepare("INSERT INTO spaces_credentials (space_uri, space_generation, viewer_did, encrypted_value, expires_at, updated_at) VALUES (?, 1, ?, 'x', ?, 0)")
+        .bind(space, guest, Date.now() + 1_000)
+        .run();
+      expect((await runtime.snapshot({ ...basic, userDid: guest })).spaces[0]).toMatchObject({
+        lease: { expiresAt: Date.now() + 1_000 },
+        credentialExpiresAt: Date.now() + 1_000,
+      });
+      const readBatch = db.readBatch!.bind(db);
+      db.readBatch = async (statements) => {
+        const rows = await readBatch(statements);
+        vi.advanceTimersByTime(1_000);
+        return rows;
+      };
+      expect((await runtime.snapshot({ ...basic, userDid: guest })).spaces[0]).toMatchObject({ lease: null, credentialExpiresAt: null });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("refuses what it cannot take", async () => {

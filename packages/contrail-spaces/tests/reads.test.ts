@@ -15,6 +15,7 @@ import {
 } from "./fixtures/published-policy";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
+  beginRepoRebuildStatements,
   ensureSpaceWatch,
   getSpaceWatch,
   initSpacesStorage,
@@ -532,6 +533,80 @@ describe("blobs cited by private records", () => {
       }),
     ).rejects.toMatchObject({ code: "BlobTooLarge" });
     expect(small.requests).toEqual([]);
+  });
+
+  // A record first visible in an unfinished chunk of a rewrite is not a
+  // citation: the copy it is part of is not whole.
+  describe("while the writer's copy is rewritten", () => {
+    const unavailable = { code: "Unavailable", status: 503, outcome: "unavailable" };
+    type Db = Awaited<ReturnType<typeof fixture>>["db"];
+    const begin = (db: Db) =>
+      db.batch(beginRepoRebuildStatements(db, { spaceUri: space, generation: 1 }, owner, "https://pds.example"));
+    const finish = (db: Db) =>
+      saveRepoStateStatement(db, {
+        spaceUri: space,
+        spaceGeneration: 1,
+        repoDid: owner,
+        pdsUrl: "https://pds.example",
+        rev: "3kaaaaaaaaaab",
+        ltHash: new Uint8Array(4),
+        commitHash: new Uint8Array(4),
+      }).run();
+    const cases = [
+      ["left open", false],
+      ["finished", true],
+    ] as const;
+
+    it.each(cases)("asks no host when it began after admission and is %s", async (_name, done) => {
+      const { db, runtime, requests } = await fixture(blobHost(picture));
+      const prepare = db.prepare.bind(db);
+      let armed = true;
+      db.prepare = (sql: string) => {
+        // Right before the record is looked up: after the watch and the grant.
+        if (armed && /isolated_records_note/.test(sql)) {
+          armed = false;
+          // The adapter runs these synchronously.
+          void begin(db);
+          if (done) void finish(db);
+        }
+        return prepare(sql);
+      };
+      for (const userDid of [guest, owner]) {
+        armed = true;
+        await expect(
+          runtime.getSpaceBlob({ userDid, space, uri, cid: pictureCid }),
+        ).rejects.toMatchObject(unavailable);
+        expect(armed).toBe(false);
+        if (!done) await finish(db);
+      }
+      expect(requests).toEqual([]);
+      // Whole again: served.
+      const blob = await runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid });
+      expect(Buffer.from(blob.bytes).equals(Buffer.from(picture))).toBe(true);
+    });
+
+    it.each(cases)("releases no bytes when it began during the fetch and is %s", async (_name, done) => {
+      let during: (() => Promise<unknown>) | undefined;
+      const host = blobHost(picture);
+      const { db, runtime, requests } = await fixture(async (url, request) => {
+        await during?.();
+        return host(url, request);
+      });
+      during = async () => {
+        await begin(db);
+        if (done) await finish(db);
+      };
+      await expect(
+        runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
+      ).rejects.toMatchObject(unavailable);
+      expect(requests.filter((url) => url.pathname.endsWith("getBlob"))).toHaveLength(1);
+      if (!done) await finish(db);
+      // The grant lapsing during the fetch is a refusal, as for records.
+      during = () => db.prepare("UPDATE spaces_access_leases SET expires_at = 0").run();
+      await expect(
+        runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
+      ).rejects.toMatchObject({ code: "Forbidden" });
+    });
   });
 
   it("reports a blob its host no longer has as not found", async () => {

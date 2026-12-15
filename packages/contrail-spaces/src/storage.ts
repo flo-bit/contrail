@@ -1335,6 +1335,39 @@ export async function rebuildState(
     : null;
 }
 
+/** Whether each of these watches is still the copy it was when loaded: the
+ * same generation, no rewrite under way and none begun since. One statement
+ * for all of them. For a decision that read several Spaces and is about to
+ * be relied on. */
+export async function watchesWhole(
+  db: Database,
+  watches: readonly Pick<SpaceWatch, "spaceUri" | "generation" | "rebuilds">[],
+): Promise<boolean> {
+  if (!watches.length) return true;
+  const rows = await db
+    .prepare(
+      `SELECT w.space_uri, w.generation, w.rebuilds,
+         EXISTS (SELECT 1 FROM spaces_repo_state rebuilding
+          WHERE rebuilding.space_uri = w.space_uri
+            AND rebuilding.space_generation = w.generation
+            AND rebuilding.incomplete = 1) AS rebuilding
+       FROM spaces_watches w
+       WHERE w.space_uri IN (${watches.map(() => "?").join(", ")})`,
+    )
+    .bind(...watches.map((watch) => watch.spaceUri))
+    .all<Record<string, unknown>>();
+  return watches.every((watch) => {
+    const row = (rows.results ?? []).find((found) => found.space_uri === watch.spaceUri);
+    return (
+      row !== undefined &&
+      Number(row.generation) === watch.generation &&
+      Number(row.rebuilds) === watch.rebuilds &&
+      Number(row.rebuilding) !== 1 &&
+      row.rebuilding !== true
+    );
+  });
+}
+
 export async function listRepoFailures(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,

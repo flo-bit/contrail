@@ -1,8 +1,9 @@
 // The bounded reader (`groups.read`) over the real Spaces runtime and a real
 // database: what it returns is what `open` and a read session return, what it
 // refuses they refuse, and nothing read under one set of facts is released
-// under another. Counts are of executed statements here (SQLite runs a
-// snapshot statement by statement); `bounded-read-d1.test.ts` counts calls.
+// under another. Counts are of executed statements here (on SQLite a snapshot
+// is one read transaction, so a change made "after" one of its statements
+// lands after all of them); `bounded-read-d1.test.ts` counts calls.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ALICE,
@@ -23,6 +24,7 @@ import {
 } from "./support/runtime.js";
 import { grow } from "./support/warm-fixture.js";
 import type { GroupRead, GroupReadInput } from "../src/index.js";
+import { createGroupReader } from "../src/read.js";
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -396,8 +398,30 @@ describe("the bounded reader", () => {
       // Bob is a member without the role; Erin is nobody; neither passes.
       expect(await w.groups.read(inbox(BOB))).toMatchObject({ read: false, reason: "closed" });
       expect(await w.groups.read(inbox(ERIN))).toMatchObject({ read: false, reason: "closed" });
-      // Without a gate a member is let through: the gate is the application's rule.
-      expect((await w.groups.read(inbox(BOB, { gate: undefined }))).read).toBe(true);
+      expect(w.calls).toEqual([]);
+    });
+    it("is never read without the application's gate, and for every member only when the gate says so", async () => {
+      const w = await warm();
+      const none = await w.measure(() => w.groups.read(inbox(BOB, { gate: undefined })).catch((error) => error));
+      // Refused as a request, before anything is read: not an answer about Bob.
+      expect(none.result).toBeInstanceOf(TypeError);
+      expect(none.statements).toBe(0);
+      await expect(w.groups.read(inbox(ALICE, { gate: undefined }))).rejects.toThrow("needs a gate");
+      await expect(w.groups.read(inbox(ALICE, { gate: true as never }))).rejects.toThrow("needs a gate");
+      // A confirmation is the same read: no gate, no confirmation.
+      const first = await w.groups.read(inbox(ALICE));
+      if (!first.read) throw Error("closed");
+      const confirm = { lists: [], confirmRevision: first.revision };
+      await expect(w.groups.read(inbox(ALICE, { ...confirm, gate: undefined }))).rejects.toThrow("needs a gate");
+      expect(await w.groups.read(inbox(ALICE, confirm))).toMatchObject({ read: true, revision: first.revision });
+      expect(await w.groups.read(inbox(BOB, confirm))).toMatchObject({ read: false, reason: "closed" });
+      // An application that means every member says so.
+      const everyone = await w.groups.read(inbox(BOB, { gate: () => true }));
+      expect(uris(everyone)).toEqual(uris(first));
+      // Which is still a member with fresh standing, never anyone at all.
+      expect(await w.groups.read(inbox(ERIN, { gate: () => true }))).toMatchObject({ read: false, reason: "closed" });
+      // A Space people are granted is decided by the index with or without a gate.
+      expect((await w.groups.read(posts(BOB, { gate: undefined }))).read).toBe(true);
       expect(w.calls).toEqual([]);
     });
     it("is not read as the group for a type that was not registered for it", async () => {
@@ -421,6 +445,93 @@ describe("the bounded reader", () => {
       const found = await w.groups.read(inbox(ALICE));
       expect(found.read).toBe(false);
     });
+  });
+
+  // A host's own exception rests on the person's live grant alone. A
+  // snapshot is taken at one time and decided on at a later one.
+  describe("a grant that runs out while the snapshot is read", () => {
+    async function excepted() {
+      const w = await warm();
+      // Erin is in no roster; the host lets her into the roster and the
+      // forum all the same.
+      for (const space of [MEMBERS, FORUM]) w.host.exceptions.add(`${ERIN} ${space}`);
+      expect(await w.visit(ERIN, FORUM)).toMatchObject({ read: true, via: "host" });
+      const request = posts(ERIN, { takedowns: false });
+      const first = await w.groups.read(request);
+      if (!first.read) throw Error("closed");
+      expect(first.view.target.lease).not.toBeNull();
+      // A second is left of her grants: well inside the reader's own limit.
+      await w.raw.prepare("UPDATE spaces_access_leases SET expires_at = ? WHERE user_did = ?").bind(Date.now() + 1_000, ERIN).run();
+      const left = async () =>
+        Number((await w.raw.prepare("SELECT MIN(expires_at) AS at FROM spaces_access_leases WHERE user_did = ? AND space_uri = ?").bind(ERIN, FORUM).first<{ at: number }>())!.at) - Date.now();
+      /** Time passes while the nth snapshot is being read. */
+      const slow = (nth: number, ms: () => Promise<number>) =>
+        w.during(/FROM groups_refusals/, async () => vi.advanceTimersByTime(await ms()), nth - 1);
+      return { w, request, first, left, slow };
+    }
+    it("releases nothing when it is the closing snapshot", async () => {
+      const { w, request, left, slow } = await excepted();
+      // Live when the closing snapshot's statements ran, over when it answered.
+      slow(2, left);
+      expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "closed" });
+      expect(w.idle()).toBe(true);
+      // Not a moment earlier.
+      const { w: other, request: same, left: remaining, slow: later } = await excepted();
+      later(2, async () => (await remaining()) - 1);
+      expect(await other.groups.read(same)).toMatchObject({ read: true });
+    });
+    it("releases nothing when it is the opening snapshot or a confirmation", async () => {
+      const { w, request, first, left, slow } = await excepted();
+      const confirm = { ...request, lists: [], confirmRevision: first.revision };
+      expect(await w.groups.read(confirm)).toMatchObject({ read: true });
+      slow(1, left);
+      expect(await w.groups.read(confirm)).toMatchObject({ read: false, reason: "closed" });
+      expect(w.idle()).toBe(true);
+      expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "closed" });
+    });
+    it("is decided at the reader's own time, after the snapshot answered", async () => {
+      const { w, request, left } = await excepted();
+      // A runtime whose answer arrives late, still naming the grant as live.
+      const late = (after: number) => {
+        let calls = 0;
+        return createGroupReader(
+          {
+            snapshot: async (input) => {
+              const found = await w.spaces.snapshot(input);
+              if (++calls === after) vi.advanceTimersByTime(await left());
+              return found;
+            },
+          },
+          w.db as never,
+          { ownTypes: new Set(), rosterMaxAgeMs: 5 * MINUTE, membersWarmMs: 7 * 24 * 60 * MINUTE, visitStepMs: MINUTE },
+        );
+      };
+      expect(await late(0)(request)).toMatchObject({ read: true });
+      // Admission, one page, admission.
+      expect(await late(3)(request)).toMatchObject({ read: false, reason: "closed" });
+    });
+    it("costs a member with a proof of their own one read, not their access", async () => {
+      const w = await warm();
+      // Bob's grant from the host runs out mid-read; his read never rested on it.
+      await w.raw.prepare("UPDATE spaces_access_leases SET expires_at = ? WHERE user_did = ?").bind(Date.now() + 10, BOB).run();
+      w.during(/FROM groups_refusals/, async () => vi.advanceTimersByTime(10), 1);
+      const found = await w.groups.read(posts(BOB));
+      expect(w.idle()).toBe(true);
+      // The grant going is a change in what the two admissions saw, so this
+      // read is not released; the next one is, on his proof alone.
+      expect(found).toMatchObject({ read: false, reason: "closed" });
+      const next = await w.groups.read(posts(BOB));
+      expect(next).toMatchObject({ read: true, view: { target: { lease: null } } });
+    });
+  });
+
+  it("says unsupported, deciding nothing, on a database without a snapshot read", async () => {
+    const w = await warm();
+    (w.raw as { readBatch?: unknown }).readBatch = undefined;
+    w.restart();
+    expect(await w.groups.read(posts(ALICE))).toEqual({ read: false, reason: "unsupported", cost: { calls: 0, statements: 0 } });
+    // Its other readers are untouched.
+    expect((await w.groups.open({ userDid: ALICE, space: FORUM })).read).toBe(true);
   });
 
   it("says unsupported, deciding nothing, where a Space type has no snapshot rule", async () => {

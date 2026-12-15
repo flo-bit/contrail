@@ -316,6 +316,39 @@ describe("readSpace", () => {
     expect((await runtime.getSpaceRecords<{ uri: string }>(input)).records[0]?.uri).toBe(input.uris[0]);
   });
 
+  it("gives no yes that was told of a grant which ran out while localAccess decided", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      let takes = 0;
+      const told: unknown[] = [];
+      const { db, runtime } = await fixture({
+        spaceTypes: { [type]: { collections: [collection], authority: () => true, checkLeases: true } },
+        localAccess: async (input: { hasLease?: boolean }) => {
+          told.push(input.hasLease);
+          vi.advanceTimersByTime(takes);
+          // A host's exception: yes only on the person's own live grant.
+          return input.hasLease === true;
+        },
+      } as never);
+      await saveAccessLease(db, { userDid: outsider, spaceUri: groupSpace, generation: 1, expiresAt: Date.now() + 1_000 });
+      const read = (reader: SpaceReader) => reader.listRecords({ collection }).then((page) => page.records.length);
+      takes = 999;
+      expect(await runtime.getAccess({ userDid: outsider, space: groupSpace })).toMatchObject({ read: true });
+      // Live when the hook was asked, over when it answered.
+      takes = 1;
+      expect(await runtime.getAccess({ userDid: outsider, space: groupSpace })).toEqual({ read: false });
+      expect(told).toEqual([true, true]);
+      // The same at the end of a session that began with it live.
+      await saveAccessLease(db, { userDid: outsider, spaceUri: groupSpace, generation: 1, expiresAt: Date.now() + 1_000 });
+      takes = 500;
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).rejects.toMatchObject(forbidden);
+      await saveAccessLease(db, { userDid: outsider, spaceUri: groupSpace, generation: 1, expiresAt: Date.now() + 5_000 });
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).resolves.toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hands localAccess the authority's own Spaces, bound to the watch being decided", async () => {
     let stored: StoredSpaces | undefined;
     let examine: (reader: StoredSpaces) => Promise<void>;
@@ -817,6 +850,55 @@ describe("readSpace", () => {
       expect(roster).toEqual({ generation: null, synced: null, records: null, own: 1 });
       await finish(db, rosterSpace);
       await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).resolves.toBe(3);
+    });
+
+    // The roster is another Space than the one decided: its watch is looked
+    // up once, and its rows are read after. A rewrite of it that begins in
+    // between supplies rows from the middle of itself.
+    it.each([
+      ["and is left open", false],
+      ["and has finished", true],
+    ])("takes no yes from a roster whose rewrite began after its watch was looked up %s", async (_name, done) => {
+      let change: (() => Promise<unknown>) | undefined;
+      const seen: unknown[] = [];
+      const { db, runtime } = await fixture({
+        localAccess: async (_input, { stored }) => {
+          const generation = await stored!.generation(rosterSpace);
+          await change?.();
+          const rows = await stored!.records(rosterSpace, collection, [noteUri(rosterSpace, "one")]);
+          seen.push(rows?.[0] ? "row" : null);
+          return { read: generation !== null && rows?.[0] != null, evidence: "roster" };
+        },
+      });
+      const read = (reader: SpaceReader) => reader.listRecords({ collection }).then((page) => page.records.length);
+      const rewrite = async () => {
+        await begin(db, rosterSpace);
+        if (done) await finish(db, rosterSpace);
+      };
+      change = rewrite;
+      // The hook did see a row and said yes; the answer is still no.
+      expect(await runtime.getAccess({ userDid: outsider, space: groupSpace })).toEqual({ read: false });
+      expect(seen).toEqual(["row"]);
+      if (!done) await finish(db, rosterSpace);
+      change = rewrite;
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).rejects.toMatchObject(forbidden);
+      if (!done) await finish(db, rosterSpace);
+      change = rewrite;
+      await expect(
+        runtime.getSpaceRecords({ userDid: outsider, space: groupSpace, collection, uris: [noteUri(groupSpace, "one")] }),
+      ).rejects.toMatchObject(forbidden);
+      if (!done) await finish(db, rosterSpace);
+      // Whole again, and nothing in the way: the same decision is a yes.
+      change = undefined;
+      expect(await runtime.getAccess({ userDid: outsider, space: groupSpace })).toEqual({ read: true });
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).resolves.toBe(3);
+      // In the closing check of a session too: nothing read is released.
+      let decisions = 0;
+      change = async () => {
+        if (++decisions === 2) await rewrite();
+      };
+      await expect(runtime.readSpace({ userDid: outsider, space: groupSpace }, read)).rejects.toMatchObject(forbidden);
+      expect(decisions).toBe(2);
     });
   });
 

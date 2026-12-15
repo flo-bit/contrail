@@ -65,21 +65,25 @@ describe("a member's read of a group Space", () => {
 
   it("decides once per call, in a bounded number of statements", async () => {
     const w = await warm();
+    // A decision from stored records ends with one more statement: that no
+    // Space it read from was rewritten while it was read. One per decision,
+    // so two for a read that authorizes twice. (`standing` and `takedowns`
+    // read as the group and make no such decision.)
     const cases: [string, () => Promise<unknown>, calls: number, unused: number][] = [
-      ["getAccess, roster", () => w.spaces.getAccess({ userDid: ALICE, space: MEMBERS }), 8, 8],
-      ["getAccess, content", () => w.spaces.getAccess({ userDid: ALICE, space: FORUM }), 10, 11],
-      ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 12, 13],
-      ["one list page, roster", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: MEMBERS, collection: "org.atgrp.membership" }), 10, 10],
+      ["getAccess, roster", () => w.spaces.getAccess({ userDid: ALICE, space: MEMBERS }), 9, 9],
+      ["getAccess, content", () => w.spaces.getAccess({ userDid: ALICE, space: FORUM }), 11, 12],
+      ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 13, 14],
+      ["one list page, roster", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: MEMBERS, collection: "org.atgrp.membership" }), 11, 11],
       // Authorized, read, authorized again.
-      ["exact records", () => w.spaces.getSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST, uris: [postUri] }), 21, 23],
-      ["freshness", () => w.spaces.getSpaceFreshness({ userDid: ALICE, space: FORUM }), 11, 12],
-      ["open, roster", () => w.groups.open({ userDid: ALICE, space: MEMBERS }), 9, 9],
-      ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 11, 15],
-      ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 22, 27],
+      ["exact records", () => w.spaces.getSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST, uris: [postUri] }), 23, 25],
+      ["freshness", () => w.spaces.getSpaceFreshness({ userDid: ALICE, space: FORUM }), 12, 13],
+      ["open, roster", () => w.groups.open({ userDid: ALICE, space: MEMBERS }), 10, 10],
+      ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 16],
+      ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 24, 29],
       ["standing", () => w.groups.standing({ userDid: ALICE, group: GROUP }), 8, 9],
-      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 10, 10],
-      ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 21, 21],
-      ["info", () => w.groups.info({ userDid: ALICE, group: GROUP }), 23, 25],
+      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 11, 11],
+      ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 23, 23],
+      ["info", () => w.groups.info({ userDid: ALICE, group: GROUP }), 25, 27],
       ["takedowns", () => w.groups.takedowns({ space: FORUM }), 8, 8],
     ];
     const measured: Record<string, [number, number]> = {};
@@ -129,7 +133,7 @@ describe("a member's read of a group Space", () => {
           return rows;
         }),
       );
-    for (const [reads, calls] of [[1, 21], [3, 23], [10, 30]] as const) {
+    for (const [reads, calls] of [[1, 23], [3, 25], [10, 32]] as const) {
       const count = await session(reads);
       expect(count.result).toBe(3 * reads);
       unbatched(count);
@@ -140,8 +144,8 @@ describe("a member's read of a group Space", () => {
     const separate = await w.measure(async () => {
       for (let read = 0; read < 10; read++) await w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST });
     });
-    within(separate, 120);
-    expect(separate.calls).toBe(120);
+    within(separate, 130);
+    expect(separate.calls).toBe(130);
   });
 
   it("answers someone who may not read in no more statements than someone who may", async () => {

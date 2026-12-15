@@ -6,7 +6,6 @@
 // the type's veto on stored copies, the type's collections, and no rewrite
 // under way.
 import {
-  getDialect,
   shortNameForNsid,
   type ContrailConfig,
   type Database,
@@ -110,28 +109,27 @@ export class SnapshotUnsupportedError extends Error {
 
 /** Run read statements as one transaction and return each one's rows.
  *
- * D1 runs a batch as a transaction and returns rows. The SQLite adapter's
- * `batch` is a write transaction that returns none: there every statement is
- * started in the same turn, which that synchronous adapter runs back to back
- * with nothing of this process in between. No other database is supported. */
+ * D1 runs a batch as a transaction and returns rows. Any other database
+ * must say it can (`readBatch`, which the SQLite adapter of
+ * `@atmo-dev/contrail` 0.42 has): one read transaction on one connection.
+ * Statements merely started together are not that, since another connection
+ * can commit between two of them, so without it nothing is read. */
 export async function readTogether(
   db: Database,
   statements: readonly Statement[],
 ): Promise<unknown[][]> {
   if (!statements.length) return [];
-  if (db.dialect === undefined) {
-    const results = (await db.batch([...statements])) as { results?: unknown }[];
-    if (
-      results.length === statements.length &&
-      results.every((result) => Array.isArray(result?.results))
-    )
-      return results.map((result) => result.results as unknown[]);
-    throw new SnapshotUnsupportedError("batch returned no rows");
-  }
-  if (getDialect(db).engine !== "sqlite")
-    throw new SnapshotUnsupportedError("no snapshot read on this database");
-  const pending = statements.map((statement) => statement.all<unknown>());
-  return (await Promise.all(pending)).map((result) => result.results ?? []);
+  let results: { results?: unknown }[];
+  if (db.dialect === undefined) results = await db.batch([...statements]);
+  else if (typeof db.readBatch === "function") results = await db.readBatch([...statements]);
+  else throw new SnapshotUnsupportedError("no snapshot read on this database");
+  if (
+    Array.isArray(results) &&
+    results.length === statements.length &&
+    results.every((result) => Array.isArray(result?.results))
+  )
+    return results.map((result) => result.results as unknown[]);
+  throw new SnapshotUnsupportedError("batch returned no rows");
 }
 
 const FIELDS = "r.uri, r.did, r.rkey, r.cid, r.record, r.time_us";
@@ -279,7 +277,9 @@ export function planSnapshot(
 
   return {
     statements,
-    read(rows: unknown[][]): SpaceSnapshot {
+    /** `readAt`: the time once the rows were in hand. A grant or credential
+     * that ran out while they were read is not reported as live. */
+    read(rows: unknown[][], readAt = now): SpaceSnapshot {
       let at = 0;
       const header = rows[at++] as Record<string, unknown>[];
       const verdicts = new Map(rules.map((rule) => [rule, rows[at++]]));
@@ -297,7 +297,7 @@ export function planSnapshot(
         )
           return null;
         const lease =
-          typeof row.lease_evidence === "string" && Number(row.lease_expires_at) > now
+          typeof row.lease_evidence === "string" && Number(row.lease_expires_at) > readAt
             ? { evidence: row.lease_evidence, expiresAt: Number(row.lease_expires_at) }
             : null;
         return {
@@ -310,7 +310,9 @@ export function planSnapshot(
           rebuilds: Number(row.rebuilds ?? 0),
           authoritySyncedAt: row.synced_at == null ? null : Number(row.synced_at),
           credentialExpiresAt:
-            row.credential_expires_at == null ? null : Number(row.credential_expires_at),
+            row.credential_expires_at != null && Number(row.credential_expires_at) > readAt
+              ? Number(row.credential_expires_at)
+              : null,
           authorityWriter: Number(row.authority_writer) === 1 || row.authority_writer === true,
           failing:
             row.last_error != null ||

@@ -6,6 +6,12 @@ import type { SqlDialect } from "./dialect";
 export interface Database {
   prepare(sql: string): Statement;
   batch(stmts: Statement[]): Promise<any[]>;
+  /** Optional. Run read statements in one read transaction and return each
+   * one's rows, in order: all of them see one committed state of the
+   * database, whatever other connections commit meanwhile. An adapter that
+   * cannot promise that leaves it out. Takes statements this database
+   * prepared. (D1's `batch` already answers this way and needs none.) */
+  readBatch?(stmts: Statement[]): Promise<{ results: any[] }[]>;
   dialect?: SqlDialect;
 }
 

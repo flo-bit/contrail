@@ -104,18 +104,18 @@ Counted over the real Spaces runtime in `tests/call-ceilings.test.ts`, as execut
 
 | Call, for a member | Copy current | Copy unused |
 | --- | ---: | ---: |
-| `spaces.getAccess`, `open` of the members Space | 8, 9 | 8, 9 |
-| `spaces.getAccess`, `open` of a content Space | 10, 11 | 11, 15 |
-| `spaces.listSpaceRecords`, one page | 12 | 13 |
-| `spaces.getSpaceRecords` (authorized twice) | 21 | 23 |
-| `spaces.readSpace` with n reads | 20 + n | 22 + n |
-| `open` with `policy: true` | 22 | 27 |
-| `standing`, `roles` | 8, 10 | 9, 10 |
-| `roster`, `info` | 21, 23 | 21, 25 |
+| `spaces.getAccess`, `open` of the members Space | 9, 10 | 9, 10 |
+| `spaces.getAccess`, `open` of a content Space | 11, 12 | 12, 16 |
+| `spaces.listSpaceRecords`, one page | 13 | 14 |
+| `spaces.getSpaceRecords` (authorized twice) | 23 | 25 |
+| `spaces.readSpace` with n reads | 22 + n | 24 + n |
+| `open` with `policy: true` | 24 | 29 |
+| `standing`, `roles` | 8, 11 | 9, 11 |
+| `roster`, `info` | 23, 25 | 23, 27 |
 | The same reads as the group itself | 3 to 6 | 3 to 6 |
 | Without a person, a public Space: `getAccess`, one list page, a session of n reads | 3, 7, 6 + n | 3, 7, 6 + n |
 
-A new isolate adds two calls (one existence check by Spaces, one batch of seven `IF NOT EXISTS` statements here). The numbers are ceilings in that test, with the checks they pay for in `tests/read-sessions.test.ts`; lower them only with a measurement, never by dropping a check.
+A new isolate adds two calls (one existence check by Spaces, one batch of seven `IF NOT EXISTS` statements here). The numbers are ceilings in that test, with the checks they pay for in `tests/read-sessions.test.ts`; lower them only with a measurement, never by dropping a check. Each decision made from stored records includes one statement that no Space it read from was rewritten meanwhile (two for a read that authorizes twice).
 
 ## One release in a fixed number of calls (`read`)
 
@@ -132,13 +132,13 @@ const found = await groups.read({
 if (found.read) show(found.view.standing, found.lists);
 ```
 
-- **Three database calls, four with `takedowns`**, whatever the roster's size, plus one for each further wave of pages. Each call is one `spaces.snapshot`: on D1 a single batch of 3 to 8 statements. Measured on the local workerd D1 binding in `tests/bounded-read-d1.test.ts`: a Posts page (two lists, takedowns) is 4 calls, 22 statements and 93 rows read at 10 and at 10,000 members, where the calls above take 79; a review of a group-owned store (a view, then three lists) is 5 calls where they take 47.
+- **Three database calls, four with `takedowns`**, whatever the roster's size, plus one for each further wave of pages. Each call is one `spaces.snapshot`: on D1 a single batch of 3 to 8 statements, on the SQLite adapter one read transaction (`readBatch`, `@atmo-dev/contrail` 0.42.0 or later; with an older core the answer there is `unsupported`). Measured on the local workerd D1 binding in `tests/bounded-read-d1.test.ts`: a Posts page (two lists, takedowns) is 4 calls, 22 statements and 93 rows read at 10 and at 10,000 members, where the calls above take 86; a review of a group-owned store (a view, then three lists) is 5 calls where they take 49.
 - **The decision is `open`'s own.** `src/decision.ts` holds the rule as pure functions (the evidence, the acceptance, the proof and roster windows); `open` and `read` both call them, on facts loaded one by one and all at once. The person must hold the members Space and the target. The gate is the application's own rule on top, from typed facts (`view.standing`, `view.roles`, both stored policies, freshness, credential and writer health, and the rows of its own `also` statements); it is called for both admissions, the second time as the last thing before the result.
-- **Nothing read under one set of facts is released under another.** The closing admission must show the same generations, writer clocks and rewrite counts for both Spaces, the same decision evidence, the same personal grants and revocation counts, and pass the gate. Every snapshot of pages carries the fences too. A writer clock that moved (someone posted, a label, a role) is read again from scratch, once; a second time the answer is `unavailable`.
+- **Nothing read under one set of facts is released under another.** The closing admission must show the same generations, writer clocks and rewrite counts for both Spaces, the same decision evidence, the same personal grants and revocation counts, and pass the gate. Each admission is decided at the time its snapshot came back, not when it was asked for: a personal grant or credential that ran out in between is absent from the decision, the fences and the gate's `view` (`lease: null`, `credentialExpiresAt: null`). A host's own exception, which rests on that grant alone, is therefore `closed` from the moment the grant ends, in a closing admission and in a `confirmRevision` too. A member with a proof of their own does not need the grant, but a grant that ends between two admissions is a change like any other and costs them that one read. Every snapshot of pages carries the fences too. A writer clock that moved (someone posted, a label, a role) is read again from scratch, once; a second time the answer is `unavailable`.
 - Compare `revision` before combining continuation rounds. After asynchronous enrichment, pass the same person, Space, gate, `also` statements and `cleanMeta` setting with `confirmRevision: result.revision`, no lists and no takedowns. This checks the current authorization and the exact prior revision in one new snapshot. Discard the buffered response on any failure. A revision is server-only and grants nothing.
 - **It asks no host, writes nothing and repairs nothing.** `{ read: false, reason: "closed" }` means the read is not provable from what is stored: run `open` (which may ask the host) and call `read` again. `unavailable` means nothing can be released now. `unsupported` means the database or a Space type cannot be read this way and nothing was decided; only then are the other readers the ones to use. Never serve a `closed` or `unavailable` read some other way.
 - **Upkeep is `open`'s, behind the answer**: when the visit is due to be written down (once a minute) or the target is past its window, `read` hands `open` to `waitUntil` after answering. With `upkeep: false` it does not, and `due` (for the Space read and for the members Space) tells the application what is: for a read that must not count as a visit to the Space.
-- **A store only the group reads** (`ownTypes` in `createGroupsIndex`, for example a report inbox): the person is decided for the members Space alone, must be a member with fresh standing, and the application's gate answers for the rest; the pages are then read as the group. A type not registered there is never read as the group.
+- **A store only the group reads** (`ownTypes` in `createGroupsIndex`, for example a report inbox): the person is decided for the members Space alone, must be a member with fresh standing, and the application's gate answers for the rest; the pages are then read as the group. A type not registered there is never read as the group. **`gate` is required for these reads**, a `confirmRevision` included: the index decides nothing about the target itself, so a call without one throws a `TypeError` before reading anything, instead of serving the store to every member. An application that does mean every member with fresh standing passes `gate: () => true`.
 - Lists page by an exact seek, so a page costs what it returns however many records share a time. At most 200 role definitions are decided on and at most 10,000 labels per Space read; past either the answer is `unavailable`, never a decision on part of them. One read runs at most 100 statements in 30 seconds.
 
 ## Settings
@@ -180,7 +180,7 @@ The host decides reads from two things that are not records. A group that is swi
 
 ## Upgrading this development build
 
-Use a new private projection database for **both** packages. Old timestamps, proofs, leases and cursors are not convertible to positive evidence. Reconnect and verify cold access before serving. Keep login/session storage, keys and delivery ledgers separate and intact. Never combine this Groups build with registry Spaces 0.6.0; the local build still carries that version but adds the required hooks. Build and repack both tarballs together, refresh consumer lockfile integrity and check the resolved pair. Retention and deletion of old copies, proofs and denials remain application responsibilities. There is no new inactivity purge or 30-day scheduler cutoff here.
+Use a new private projection database for **both** packages. Old timestamps, proofs, leases and cursors are not convertible to positive evidence. Reconnect and verify cold access before serving. Keep login/session storage, keys and delivery ledgers separate and intact. Never combine this Groups build with registry Spaces 0.6.0; the local build still carries that version but adds the required hooks. On D1 `@atmo-dev/contrail` 0.41.0 is enough. On the SQLite adapter (Node, tests) `read` needs core 0.42.0 for `readBatch`; with an older core it answers `unsupported` and decides nothing. Build and repack both tarballs together, refresh consumer lockfile integrity and check the resolved pair. Retention and deletion of old copies, proofs and denials remain application responsibilities. There is no new inactivity purge or 30-day scheduler cutoff here.
 
 For Mod and Garden, run from the Contrail root with an empty local output folder:
 

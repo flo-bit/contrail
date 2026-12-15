@@ -54,6 +54,7 @@ import {
   spaceNotifyToken,
   updateWatch,
   verifyNotifyToken,
+  watchesWhole,
   type SpaceWatch,
 } from "./storage";
 import {
@@ -1321,12 +1322,15 @@ export function createSpacesWorker<
    * runtime answers the authority itself (a served watch, `allowStored`,
    * the type's collections), without loading or checking twice the watch
    * this decision is already about. */
-  const storedSpaces = (db: Database, decided: SpaceWatch, active: () => boolean): StoredSpaces => {
+  const storedSpaces = (db: Database, decided: SpaceWatch, active: () => boolean) => {
     const watches = new Map<string, Promise<SpaceWatch | null>>([
       [decided.spaceUri, Promise.resolve(decided)],
     ]);
-    const served = (space: string) => {
+    /** Every Space this decision read something of after loading its watch. */
+    const read = new Set<string>();
+    const served = (space: string, reads = true) => {
       if (!active()) throw invalidRequest("this access decision has ended");
+      if (reads) read.add(space);
       let found = watches.get(space);
       if (!found) {
         found = (async () => {
@@ -1349,8 +1353,9 @@ export function createSpacesWorker<
       }
       return found;
     };
-    return {
-      generation: async (space) => (await served(space))?.generation ?? null,
+    const stored: StoredSpaces = {
+      // The watch alone, loaded in one statement: nothing to check again.
+      generation: async (space) => (await served(space, false))?.generation ?? null,
       async authoritySyncedAt(space) {
         const watch = await served(space);
         return watch ? getAuthoritySyncedAt(db, watch) : null;
@@ -1383,6 +1388,20 @@ export function createSpacesWorker<
           ]),
         );
         return wanted.map((uri) => found.get(uri) ?? null);
+      },
+    };
+    return {
+      stored,
+      /** The last thing before a "yes" resting on these reads is used. Each
+       * watch was loaded once and its rows read after: a rewrite that began
+       * in between, finished or not, may have supplied some of them. Every
+       * Space the decision read from, the one decided included, must still
+       * be the copy that was loaded: one statement for all of them. */
+      async whole() {
+        const used = (await Promise.all([...read].map((space) => watches.get(space)!))).filter(
+          (watch): watch is SpaceWatch => watch !== null,
+        );
+        return watchesWhole(db, used);
       },
     };
   };
@@ -1432,6 +1451,7 @@ export function createSpacesWorker<
     if (watch.rebuilding) return { allowed: false, ...grant, rebuilding: hasLease };
     let deciding = true;
     try {
+      const { stored, whole } = storedSpaces(db, watch, () => deciding);
       const answer = await options.localAccess(
         {
           userDid: input.userDid,
@@ -1440,16 +1460,25 @@ export function createSpacesWorker<
           authorityDid: watch.authorityDid,
           spaceType: watch.spaceType,
         },
-        { env, db, stored: storedSpaces(db, watch, () => deciding) },
+        { env, db, stored },
       );
-      if (answer === true) return { allowed: true, ...grant };
-      return answer && typeof answer === "object" && answer.read === true
-        ? {
-            allowed: true,
-            ...grant,
-            ...(typeof answer.evidence === "string" ? { evidence: answer.evidence } : {}),
-          }
-        : { allowed: false, ...grant };
+      deciding = false;
+      const read =
+        answer === true || (!!answer && typeof answer === "object" && answer.read === true);
+      if (!read) return { allowed: false, ...grant };
+      // The hook was told of a live grant and took its time. A "yes" that
+      // may rest on that grant is not given once the grant has run out.
+      if (check && grant.lease && grant.lease.expiresAt <= Date.now())
+        return { allowed: false, revocations: grant.revocations, lease: null };
+      // As for the Space decided itself, above: no "yes" from half a copy.
+      if (!(await whole())) return { allowed: false, ...grant, rebuilding: hasLease };
+      return {
+        allowed: true,
+        ...grant,
+        ...(typeof answer === "object" && typeof answer.evidence === "string"
+          ? { evidence: answer.evidence }
+          : {}),
+      };
     } finally {
       deciding = false;
     }
@@ -2332,7 +2361,8 @@ export function createSpacesWorker<
         let plan;
         try {
           plan = planSnapshot(db, projection, options.spaceTypes, input, Date.now());
-          return plan.read(await readTogether(db, plan.statements));
+          const rows = await readTogether(db, plan.statements);
+          return plan.read(rows, Date.now());
         } catch (error) {
           if (error instanceof SnapshotUnsupportedError)
             throw new SpacesRuntimeError("SnapshotUnsupported", 501, error.message, "request");
@@ -2538,11 +2568,9 @@ export function createSpacesWorker<
       async getSpaceBlob(input) {
         await ready();
         const record = spaceRecordRef(input.uri);
-        const { parsed, watch, edition } = await activeWatch(
-          input.userDid,
-          input.space,
-          `${namespace}.getSpaceBlob`,
-        );
+        const method = `${namespace}.getSpaceBlob`;
+        const access = await activeWatch(input.userDid, input.space, method);
+        const { parsed, watch } = access;
         if (record.spaceUri !== parsed.uri)
           throw invalidRequest("record is not in this Space");
         assertCollectionForSpace(watch, record.collection);
@@ -2575,8 +2603,13 @@ export function createSpacesWorker<
         if (!cited) throw missing();
         if (cited.size > maxBytes)
           throw new SpacesRuntimeError("BlobTooLarge", 413);
+        // The citation is only as good as the copy it was read from: a
+        // rewrite that began since admission may have written this record
+        // and not yet the rest. No host is asked on that.
+        await whole(access);
         // The writer may have been removed since the record was read.
-        if (!(await getRepoState(db, watch, record.writerDid))) throw missing();
+        const writer = await getRepoState(db, watch, record.writerDid);
+        if (!writer || writer.incomplete) throw missing();
         let bytes: Uint8Array | null;
         try {
           bytes = await engine.readBlob(watch, {
@@ -2587,7 +2620,14 @@ export function createSpacesWorker<
         } catch (error) {
           throw runtimeFailure(error);
         }
-        await recheckAnonymous(edition, watch);
+        // The fetch took time. A person is authorized again as for a batch
+        // of records; without one the same edition must still stand. Either
+        // way no rewrite began meanwhile.
+        if (input.userDid) await recheck(access, input.userDid, input.space, method);
+        else {
+          await recheckAnonymous(access.edition, watch);
+          await whole(access);
+        }
         if (!bytes) throw missing();
         return { bytes, mimeType: cited.mimeType, size: bytes.byteLength };
       },
