@@ -105,6 +105,26 @@ describe("the bounded reader", () => {
     expect(w.calls).toEqual([]);
   });
 
+  it("keeps directory writes and revisions in the two decisions", async () => {
+    const w = await warm();
+    const request = posts(ALICE, { cleanMeta: true });
+    const first = await w.groups.read(request);
+    if (!first.read) throw Error("closed");
+    expect(await w.groups.read(request)).toMatchObject({ read: true, revision: first.revision });
+    await w.put(FORUM, BOB, POST, "more", { text: "later" });
+    const next = await w.groups.read(request);
+    if (!next.read) throw Error("closed");
+    expect(next.revision).not.toEqual(first.revision);
+    await w.store.wrote(spaceOf(GROUP, "org.atgrp.meta"), GROUP, Date.now());
+    expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "unavailable" });
+    expect((await w.groups.read(posts(ALICE))).read).toBe(true);
+    let calls = 0;
+    expect(await w.groups.read(posts(ALICE, { gate: () => {
+      if (++calls === 2) vi.advanceTimersByTime(31_000);
+      return true;
+    } }))).toMatchObject({ read: false, reason: "unavailable" });
+  });
+
   it("asks no host, writes nothing and issues nothing but its snapshots", async () => {
     const w = await warm();
     const before = await w.raw.prepare("SELECT total_changes() AS n").first<{ n: number }>();

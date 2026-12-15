@@ -35,6 +35,7 @@ import {
   SPACE_POLICY_COLLECTION,
   membersSpaceUri,
   membershipRkey,
+  metaSpaceUri,
   parseSpaceUri,
 } from "./client/ids.js";
 import { parseRole, type GroupRole } from "./client/records.js";
@@ -109,6 +110,8 @@ export interface GroupReadInput {
   /** The Space to read: one of this group's. */
   space: string;
   lists?: readonly GroupReadList[];
+  /** Veto a directory-based read while the group's metadata has unsynced writes. */
+  cleanMeta?: boolean;
   /** Leave out what the group took down: its labels in this Space and, for
    * whole accounts, in the members Space. All of them are read, or nothing
    * is returned. */
@@ -128,6 +131,8 @@ export type GroupRead =
       read: true;
       /** The facts of the closing admission. */
       view: GroupReadView;
+      /** Compare across rounds before joining pages. Not authorization or a reusable grant. */
+      revision: string;
       /** In the order asked. `after` where a list has more than was read. */
       lists: { records: GroupRecord[]; after?: SnapshotCursor }[];
       /** What the group took down, with `takedowns`. Already applied to
@@ -234,6 +239,8 @@ export function createGroupReader(
     const members = membersSpaceUri(group);
     const targets = space === members ? [members] : [members, space];
     const own = space !== members && options.ownTypes.has(ref.type);
+    const meta = metaSpaceUri(group);
+    const keys = input.cleanMeta && !targets.includes(meta) ? [...targets, meta] : targets;
     const lists = input.lists ?? [];
     if (lists.length > 6) throw new TypeError("too many lists");
     const started = Date.now();
@@ -266,7 +273,7 @@ export function createGroupReader(
           })),
         ],
         lists: [{ space: members, collection: ROLE_COLLECTION, did: group, limit: READ_ROLES }],
-        also: [kept(userDid, group, targets) as never, ...extra],
+        also: [kept(userDid, group, keys) as never, ...extra],
       });
       const now = Date.now();
       const windows: Windows = {
@@ -302,6 +309,10 @@ export function createGroupReader(
               : null,
         };
       };
+      if (input.cleanMeta) {
+        const row = person(meta).row;
+        if (row?.wroteAt && row.checkedAt <= row.wroteAt) return { ok: false, reason: "unavailable" };
+      }
       const membership = found.records[0]?.[0]?.value ?? null;
       const describe = (target: string, index: number): GroupReadSpace & { times: SpaceTimes } => {
         const facts = found.spaces[index]!;
@@ -445,6 +456,7 @@ export function createGroupReader(
 
       // From a new snapshot and the time it is now. Nothing awaits after it.
       const closed = await admit();
+      if (Date.now() - started > READ_MS) throw new Stop("unavailable");
       if (!closed.ok) return { read: false, reason: closed.reason, cost };
       if (closed.fence !== opened.fence) throw new Stop("conflict");
       if (closed.evidence !== opened.evidence) return { read: false, reason: "closed", cost };
@@ -457,6 +469,7 @@ export function createGroupReader(
       return {
         read: true,
         view,
+        revision: JSON.stringify([userDid, closed.fence, closed.evidence]),
         lists: results.map((records, index) => ({
           records:
             taken && lists[index].in !== "members"
