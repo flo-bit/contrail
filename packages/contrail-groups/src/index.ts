@@ -221,10 +221,15 @@ export interface GroupsRuntime {
    * write in between is read again once. Asks no host and writes nothing:
    * on `closed`, run `open` (which may ask the host) and call this again.
    * Never serve a read it did not return some other way. With
-   * `delegation`, a visit or refresh that is due is done behind the
-   * answer, as `open` does it. */
+   * `delegation`, a visit or refresh of the Space read that is due is done
+   * behind the answer, as `open` does it. `upkeep: false` leaves that to
+   * the application (`due` in the answer says what is): for a read that
+   * must not count as a visit to the Space. */
   read(
-    input: GroupReadInput & { delegation?: (space: string) => Promise<string> },
+    input: GroupReadInput & {
+      delegation?: (space: string) => Promise<string>;
+      upkeep?: boolean;
+    },
   ): Promise<GroupRead>;
   /** Groups this person proved membership of here, newest first. */
   groups(input: { userDid: string }): Promise<string[]>;
@@ -1205,7 +1210,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         })(input);
         // Upkeep stays what `open` does, behind the answer: the visit that
         // keeps the group's Spaces in sync, and a refresh past the window.
-        if (found.read && (found.due.visit || found.due.refresh)) {
+        if (found.read && input.upkeep !== false && (found.due.visit || found.due.refresh)) {
           const own = ownTypes.has(parseSpaceUri(input.space)?.type ?? "");
           ctx.waitUntil(
             this.open(

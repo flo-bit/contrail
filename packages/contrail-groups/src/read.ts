@@ -132,8 +132,9 @@ export type GroupRead =
       /** A writer changed something while reading and it was read again. */
       retried: boolean;
       /** Upkeep the reader does not do: the visit is due to be written
-       * down, or the target is past its window and due a refresh. */
-      due: { visit: boolean; refresh: boolean };
+       * down, or the target is past its window and due a refresh. `members`
+       * says the same of the members Space. */
+      due: { visit: boolean; refresh: boolean; members: { visit: boolean; refresh: boolean } };
       cost: { calls: number; statements: number };
     }
   | {
@@ -164,8 +165,9 @@ type Admission =
       fence: string;
       /** What a later admission must still rest on. */
       evidence: string;
-      /** When the target's last visit was written down; null when never. */
+      /** When each Space's last visit was written down; null when never. */
       visitedAt: number | null;
+      membersVisitedAt: number | null;
     }
   | { ok: false; reason: "closed" | "unavailable" };
 
@@ -356,6 +358,7 @@ export function createGroupReader(
         view,
         fence,
         visitedAt: person(space).row?.visitedAt ?? null,
+        membersVisitedAt: person(members).row?.visitedAt ?? null,
         evidence: JSON.stringify([
           decisions.map((decision) => decision?.evidence ?? null),
           found.spaces.map((facts) => [facts!.lease?.evidence ?? null, facts!.revocations]),
@@ -461,6 +464,12 @@ export function createGroupReader(
         due: {
           visit: closed.visitedAt === null || view.now - closed.visitedAt >= options.visitStepMs,
           refresh: !freshAt(view.target.syncedAt, windows),
+          members: {
+            visit:
+              closed.membersVisitedAt === null ||
+              view.now - closed.membersVisitedAt >= options.visitStepMs,
+            refresh: !freshAt(view.members.syncedAt, windows),
+          },
         },
         cost,
       };

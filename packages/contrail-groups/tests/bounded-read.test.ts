@@ -116,6 +116,29 @@ describe("the bounded reader", () => {
     expect(w.calls).toEqual([]);
   });
 
+  it("leaves upkeep to open, behind the answer, and to the application when told to", async () => {
+    const w = await warm();
+    const visited = async (space: string) =>
+      Number((await w.raw.prepare("SELECT visited_at FROM groups_spaces WHERE space_uri = ?").bind(space).first<{ visited_at: number }>())?.visited_at ?? 0);
+    const before = await visited(FORUM);
+    // Inside the minute a visit is written down for: nothing is due.
+    expect(await w.groups.read(posts(ALICE))).toMatchObject({ read: true, due: { visit: false, refresh: false, members: { visit: false, refresh: false } } });
+    await w.settled();
+    expect(await visited(FORUM)).toBe(before);
+    vi.setSystemTime(Date.now() + 2 * MINUTE);
+    // Due, and not this read's to do.
+    const hands = await w.groups.read(posts(ALICE, { upkeep: false } as never));
+    expect(hands).toMatchObject({ read: true, due: { visit: true, members: { visit: true } } });
+    await w.settled();
+    expect(await visited(FORUM)).toBe(before);
+    // Due, and done by open once the answer is out.
+    expect((await w.groups.read(posts(ALICE))).read).toBe(true);
+    await w.settled();
+    expect(await visited(FORUM)).toBeGreaterThan(before);
+    expect(await visited(MEMBERS)).toBeGreaterThan(before);
+    expect(w.calls).toEqual([]);
+  });
+
   it("is closed to everyone open would have to ask the host about", async () => {
     const w = await warm();
     const closed = { read: false, reason: "closed" };
