@@ -112,6 +112,9 @@ export interface GroupReadInput {
   lists?: readonly GroupReadList[];
   /** Veto a directory-based read while the group's metadata has unsynced writes. */
   cleanMeta?: boolean;
+  /** After asynchronous enrichment, check the exact prior revision in one
+   * new admission. Cannot select any records or bypass any gate. */
+  confirmRevision?: string;
   /** Leave out what the group took down: its labels in this Space and, for
    * whole accounts, in the members Space. All of them are read, or nothing
    * is returned. */
@@ -243,6 +246,8 @@ export function createGroupReader(
     const keys = input.cleanMeta && !targets.includes(meta) ? [...targets, meta] : targets;
     const lists = input.lists ?? [];
     if (lists.length > 6) throw new TypeError("too many lists");
+    const confirming = input.confirmRevision !== undefined;
+    if (confirming && (lists.length || input.takedowns)) throw new TypeError("confirmation cannot read pages");
     const started = Date.now();
     const cost = { calls: 0, statements: 0 };
 
@@ -454,12 +459,15 @@ export function createGroupReader(
         });
       }
 
-      // From a new snapshot and the time it is now. Nothing awaits after it.
-      const closed = await admit();
+      // A confirmation is itself the fresh closing snapshot of a previous
+      // read. It selects no pages and still checks every grant and app gate.
+      const closed = confirming ? opened : await admit();
       if (Date.now() - started > READ_MS) throw new Stop("unavailable");
       if (!closed.ok) return { read: false, reason: closed.reason, cost };
       if (closed.fence !== opened.fence) throw new Stop("conflict");
       if (closed.evidence !== opened.evidence) return { read: false, reason: "closed", cost };
+      const revision = JSON.stringify([userDid, closed.fence, closed.evidence]);
+      if (confirming && input.confirmRevision !== revision) throw new Stop("unavailable");
       const { view } = closed;
       const windows: Windows = {
         now: view.now,
@@ -469,7 +477,7 @@ export function createGroupReader(
       return {
         read: true,
         view,
-        revision: JSON.stringify([userDid, closed.fence, closed.evidence]),
+        revision,
         lists: results.map((records, index) => ({
           records:
             taken && lists[index].in !== "members"

@@ -111,10 +111,15 @@ describe("the bounded reader", () => {
     const first = await w.groups.read(request);
     if (!first.read) throw Error("closed");
     expect(await w.groups.read(request)).toMatchObject({ read: true, revision: first.revision });
+    const confirm = { ...request, lists: [], takedowns: false, confirmRevision: first.revision };
+    await expect(w.groups.read({ ...request, confirmRevision: first.revision })).rejects.toThrow();
+    expect(await w.groups.read(confirm)).toMatchObject({ read: true, cost: { calls: 1 }, lists: [] });
+    expect(await w.groups.read({ ...confirm, gate: () => false })).toMatchObject({ read: false });
     await w.put(FORUM, BOB, POST, "more", { text: "later" });
     const next = await w.groups.read(request);
     if (!next.read) throw Error("closed");
     expect(next.revision).not.toEqual(first.revision);
+    expect(await w.groups.read(confirm)).toMatchObject({ read: false, reason: "unavailable" });
     await w.store.wrote(spaceOf(GROUP, "org.atgrp.meta"), GROUP, Date.now());
     expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "unavailable" });
     expect((await w.groups.read(posts(ALICE))).read).toBe(true);
