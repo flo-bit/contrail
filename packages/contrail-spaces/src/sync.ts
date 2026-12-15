@@ -385,6 +385,9 @@ export class SyncDeadlineExceededError extends Error {
   }
 }
 
+/** How soon a writer left part-way through a rewrite is tried again. */
+const REBUILD_RETRY_MS = 60_000;
+
 /** `source.cursor` of a projected value that the app's `prepareRecord`
  * cleaned: it is not the value its CID names. */
 const PREPARED = "prepared";
@@ -1568,6 +1571,13 @@ export class SpacesSyncEngine {
         if (pass.stopped) break;
         if (!attempted.has(repoDid)) await sync(repoDid);
       }
+      // A writer left part-way through a rewrite keeps the whole Space
+      // closed, and a worker that died there recorded no failure. Finish it
+      // on every pass, whether or not the listing mentions it.
+      for (const state of local.values()) {
+        if (pass.stopped) break;
+        if (state.incomplete && !attempted.has(state.repoDid)) await sync(state.repoDid);
+      }
       if (pass.halted) return;
 
       const now = Date.now();
@@ -2045,9 +2055,12 @@ export class SpacesSyncEngine {
         }
       }
       const message = errorMessage(error);
+      // An unfinished rewrite closes the Space to everyone: do not let its
+      // retry back off to an hour.
+      const unfinished = !takedown && (await getRepoState(this.db, watch, repoDid))?.incomplete;
       const failure = await recordRepoFailure(this.db, watch, repoDid, {
         error: message,
-        retryInMs: takedown ? REPO_FAILURE_MAX_BACKOFF_MS : undefined,
+        retryInMs: takedown ? REPO_FAILURE_MAX_BACKOFF_MS : unfinished ? REBUILD_RETRY_MS : undefined,
         fence: options.publicPass ? fence() : undefined,
       });
       this.logger.warn(
@@ -2547,16 +2560,15 @@ export class SpacesSyncEngine {
       const ingestConfig = chunk.some((event) => prepared.has(event))
         ? this.config.preparedProjection!
         : this.config.projection;
-      const { accepted } = await ingestRecords(this.db, chunk, ingestConfig, {
+      // Every record here passed validation above, so none is dropped. One
+      // that a collection's `recordFilter` turns down is projected as a
+      // removal in the same transaction.
+      await ingestRecords(this.db, chunk, ingestConfig, {
         projection: createIsolatedProjection(scope),
         authoritativeSourceObservation: true,
         skipDiagnostics: true,
         trailingStatements,
       });
-      // Everything here was validated above. A record left out now would
-      // stay as it was while the checkpoint says otherwise.
-      if (accepted.length !== chunk.length)
-        throw new Error("Recovery projection left records out");
     };
     const complete = () => [
       saveRepoStateStatement(this.db, {

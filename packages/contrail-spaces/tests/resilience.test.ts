@@ -629,6 +629,90 @@ describe("writer set lifecycle and failure isolation", () => {
     expect(await getRepoState(db, WATCH, CAROL)).not.toBeNull();
   });
 
+  it("finishes a writer left part-way through a rewrite on the next pass, unlisted and without a recorded failure", async () => {
+    const { db, engine, serve, connect, notes, calls } = await setup({
+      syncBudget: { recoveryBatchSize: 1 },
+    });
+    await connect();
+    const bob = { rev: T1, notes: ["one", "two", "three"] };
+    const carol = { rev: T1, notes: ["from carol"] };
+    const entries: Listed[] = [
+      { did: BOB, state: bob, spaceRev: T1 },
+      { did: CAROL, state: carol, spaceRev: T2 },
+    ];
+    serve({
+      [ALICE]: authority(() => entries),
+      [BOB]: writerHost(BOB, bob),
+      [CAROL]: writerHost(CAROL, carol),
+    });
+    await engine.reconcileSpace(SPACE);
+    expect(await notes()).toEqual(["from carol", "one", "three", "two"]);
+    expect((await getSpaceWatch(db, SPACE))?.spaceRev).toBe(T2);
+
+    // A worker began rewriting Bob's copy and died after one chunk: the
+    // marker is durable, one record is already the new one, nothing else is
+    // recorded anywhere. The authority's listing has nothing new to say.
+    bob.rev = T3;
+    bob.notes = ["one", "two changed", "three changed", "four"];
+    let dead = false;
+    const batch = db.batch.bind(db);
+    let transactions = 0;
+    db.batch = async (statements) => {
+      if (dead || ++transactions === 3) {
+        dead = true;
+        throw new Error("isolate evicted");
+      }
+      return batch(statements);
+    };
+    await expect(
+      (
+        engine as unknown as {
+          recoverRepo(watch: unknown, repo: string, transport: unknown, lease: () => Promise<void>): Promise<void>;
+        }
+      ).recoverRepo(
+        await getSpaceWatch(db, SPACE),
+        BOB,
+        { fetch: (input: string | URL | Request, init?: RequestInit) => engine.config.protocol!.fetch!(new Request(input, init)) },
+        async () => {},
+      ),
+    ).rejects.toThrow("isolate evicted");
+    db.batch = batch;
+    expect(await notes()).toEqual(["from carol", "one", "three", "two changed"]);
+    expect(await getRepoState(db, WATCH, BOB)).toMatchObject({ incomplete: true, rev: "" });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true, spaceRev: T2 });
+    expect(await listRepoFailures(db, WATCH)).toEqual([]);
+
+    calls.length = 0;
+    await engine.reconcileSpace(SPACE);
+    // Recovered in full from the archive; the operation log is not consulted.
+    expect(calls.filter((call) => call.startsWith(new URL(HOSTS[BOB]).host))).toEqual([
+      `${new URL(HOSTS[BOB]).host}:getRepo`,
+    ]);
+    expect(await notes()).toEqual(["four", "from carol", "one", "three changed", "two changed"]);
+    expect(await getRepoState(db, WATCH, BOB)).toMatchObject({ incomplete: false, rev: T3 });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
+
+    // The host is unreachable for the retry: tried again within a minute, not an hour.
+    bob.rev = T4;
+    bob.notes = ["a", "b", "c", "d"];
+    await db.prepare("UPDATE spaces_repo_state SET incomplete = 1, rev = '' WHERE repo_did = ?").bind(BOB).run();
+    serve({
+      [ALICE]: authority(() => entries),
+      [BOB]: async () => {
+        throw new Error("connection refused");
+      },
+      [CAROL]: writerHost(CAROL, carol),
+    });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await db.prepare("UPDATE spaces_repo_failures SET retry_after = 0").run();
+      await engine.reconcileSpace(SPACE);
+    }
+    const [failure] = await listRepoFailures(db, WATCH);
+    expect(failure).toMatchObject({ repoDid: BOB, failures: 3 });
+    expect(failure.retryAfter - Date.now()).toBeLessThanOrEqual(60_000);
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true });
+  });
+
   it("treats RepoNotFound from a writer's host as an empty repo without failing", async () => {
     const { db, engine, serve, connect, notes } = await setup();
     await connect();
