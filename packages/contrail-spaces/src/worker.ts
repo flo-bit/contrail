@@ -1466,12 +1466,13 @@ export function createSpacesWorker<
       const read =
         answer === true || (!!answer && typeof answer === "object" && answer.read === true);
       if (!read) return { allowed: false, ...grant };
-      // The hook was told of a live grant and took its time. A "yes" that
-      // may rest on that grant is not given once the grant has run out.
-      if (check && grant.lease && grant.lease.expiresAt <= Date.now())
-        return { allowed: false, revocations: grant.revocations, lease: null };
       // As for the Space decided itself, above: no "yes" from half a copy.
       if (!(await whole())) return { allowed: false, ...grant, rebuilding: hasLease };
+      // The hook was told of a live grant, and it and the check above took
+      // their time. A "yes" that may rest on that grant is not given once
+      // the grant has run out. Last, with nothing awaited after it.
+      if (check && grant.lease && grant.lease.expiresAt <= Date.now())
+        return { allowed: false, revocations: grant.revocations, lease: null };
       return {
         allowed: true,
         ...grant,

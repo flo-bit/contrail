@@ -349,6 +349,50 @@ describe("readSpace", () => {
     }
   });
 
+  // The last statement of a decision is the whole-copy check. A grant that
+  // runs out while that statement is answered is not a live grant.
+  it.each([
+    ["runs out", 1_001, false],
+    ["is still live", 999, true],
+  ])("decides a checkLeases yes on a grant that %s once the whole-copy check has answered", async (_name, ms, released) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { db, runtime } = await fixture({
+        spaceTypes: { [type]: { collections: [collection], authority: () => true, checkLeases: true } },
+        localAccess: async (input: { hasLease?: boolean }, { stored }: { stored?: StoredSpaces }) => {
+          // A stored dependency, so the decision ends with a database call.
+          await stored!.authoritySyncedAt(rosterSpace);
+          return input.hasLease === true;
+        },
+      } as never);
+      await saveAccessLease(db, { userDid: outsider, spaceUri: groupSpace, generation: 1, expiresAt: Date.now() + 1_000 });
+      const expires = Date.now() + 1_000;
+      const prepare = db.prepare.bind(db);
+      let checks = 0;
+      const slow = (statement: any): any => ({
+        ...statement,
+        bind: (...values: unknown[]) => slow(statement.bind(...values)),
+        async all() {
+          const rows = await statement.all();
+          // The closing authorization's check: time passes as it returns.
+          if (++checks === 2) vi.advanceTimersByTime(ms);
+          return rows;
+        },
+      });
+      db.prepare = (sql: string) =>
+        /SELECT w\.space_uri, w\.generation, w\.rebuilds/.test(sql) ? slow(prepare(sql)) : prepare(sql);
+      const session = runtime.readSpace({ userDid: outsider, space: groupSpace }, (reader) =>
+        reader.listRecords({ collection }).then((page) => page.records.length),
+      );
+      if (released) await expect(session).resolves.toBe(3);
+      else await expect(session).rejects.toMatchObject(forbidden);
+      expect(checks).toBe(2);
+      expect(Date.now() - expires).toBe(ms - 1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hands localAccess the authority's own Spaces, bound to the watch being decided", async () => {
     let stored: StoredSpaces | undefined;
     let examine: (reader: StoredSpaces) => Promise<void>;
