@@ -38,21 +38,28 @@ async function copy(f: Fixture, db: D1Database) {
   }
 }
 
-// An adversarial backlog of staged or retired records. These must not be
-// visible, but can still dominate the cost of a correctly indexed query.
-const backlog = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
-  INSERT INTO isolated_records_gardenPost(scope_key,partition_key,partition_generation,uri,did,rkey,cid,record,time_us,indexed_at)
-  SELECT scope_key,partition_key,2,uri||i,did,rkey||i,cid,record,time_us+i+1000,indexed_at
+// Newer posts by one writer, written where the old ones stand. There is one
+// copy of a record, so every row here is a row a reader may be given: the
+// earlier layout could hold the same number in a generation nobody served.
+const newer = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+  INSERT INTO isolated_records_gardenPost(scope_key,uri,did,rkey,cid,record,time_us,indexed_at)
+  SELECT scope_key,uri||i,did,rkey||i,cid,record,time_us+i+1000,indexed_at
   FROM isolated_records_gardenPost CROSS JOIN n WHERE did=? AND scope_key=? AND rkey='one'`;
-
-// Control: cap physical candidates instead. Never mistake an exhausted
-// budget with no matches for a complete empty page.
-const capped = `WITH candidate AS MATERIALIZED (
-    SELECT scope_key,partition_key,partition_generation FROM isolated_records_gardenPost
-    WHERE scope_key=? ORDER BY time_us DESC,uri ASC LIMIT 201
-  ) SELECT count(*) examined,count(v.partition_key) visible FROM candidate r
-    LEFT JOIN isolated_projection_partitions v ON v.scope_key=r.scope_key
-    AND v.partition_key=r.partition_key AND v.visible_generation=r.partition_generation`;
+const older = "DELETE FROM isolated_records_gardenPost WHERE rkey LIKE 'one_%'";
+// What a recovery too large for one transaction commits first and last (see
+// beginRepoRebuildStatements and the checkpoint in contrail-spaces). The
+// engine itself is run against SQLite and D1 in that package's tests.
+const begin = [
+  `INSERT INTO spaces_repo_state(space_uri,space_generation,repo_did,pds_url,rev,lt_hash,commit_hash,incomplete,updated_at)
+   VALUES (?1,1,?2,'https://groups.example','',x'',x'',1,0)
+   ON CONFLICT(space_uri,space_generation,repo_did) DO UPDATE SET rev='',incomplete=1`,
+  "UPDATE spaces_watches SET rebuilds=rebuilds+1 WHERE space_uri=?1 AND ?2 IS NOT NULL",
+  "UPDATE spaces_writer_clock SET token=hex(randomblob(8)) WHERE space_uri=?1 AND ?2 IS NOT NULL",
+];
+const finish = [
+  "UPDATE spaces_repo_state SET rev='3kaaaaaaaaaab',incomplete=0 WHERE space_uri=?1 AND repo_did=?2",
+  "UPDATE spaces_writer_clock SET token=hex(randomblob(8)) WHERE space_uri=?1 AND ?2 IS NOT NULL",
+];
 
 it.skipIf(!process.env.WARM_PROFILE)(
   "profiles SQLite snapshots and the local workerd D1 binding",
@@ -92,7 +99,7 @@ it.skipIf(!process.env.WARM_PROFILE)(
       const modKey = `${INBOX}\x001`;
       const scopes = await db
         .prepare(
-          `SELECT hex(scope_key) AS scope FROM isolated_projection_partitions
+          `SELECT DISTINCT hex(scope_key) AS scope FROM isolated_records_groupPolicy
       WHERE scope_key IN (?,?,?)`,
         )
         .bind(key, postKey, modKey)
@@ -132,8 +139,12 @@ it.skipIf(!process.env.WARM_PROFILE)(
           size,
         );
         for (const local of [false, true]) {
-          for (const scenario of ["posts", "review", "retry", "busy", "staged", "paged"] as const) {
-            if ((scenario === "staged" || scenario === "paged") && size === 10) continue;
+          for (const scenario of ["posts", "review", "retry", "busy", "rewriting", "paged"] as const) {
+            if (scenario === "paged" && size === 10) continue;
+            const exec = async (sqls: string[], ...args: (string | number)[]) => {
+              if (local) await db.batch(sqls.map((sql) => db.prepare(sql).bind(...args)));
+              else for (const sql of sqls) f.db.prepare(sql).run(...args);
+            };
             const review = scenario === "review" || scenario === "paged";
             const run = async () => {
               let calls = 0,
@@ -168,16 +179,26 @@ it.skipIf(!process.env.WARM_PROFILE)(
               };
               const t = performance.now();
               if (review) await release(batch, f.gate, "view");
+              const refused = scenario === "busy" || scenario === "rewriting";
               const answer = await release(batch, f.gate, review ? "mod" : "posts").catch((error) => {
-                if (scenario !== "busy" || error.message !== "Unavailable") throw error;
+                if (!refused || error.message !== "Unavailable") throw error;
                 return null;
               });
               const ms = performance.now() - t;
-              expect(!answer).toBe(scenario === "busy");
+              expect(!answer).toBe(refused);
               if (answer)
                 expect(answer.records[0]).toHaveLength(review ? (scenario === "paged" ? 401 : 1) : 2);
+              // An unfinished rewrite is decided by the header: one call, no record read.
               expect(calls).toBe(
-                scenario === "paged" ? 7 : review ? 5 : ["retry", "busy"].includes(scenario) ? 8 : 4,
+                scenario === "rewriting"
+                  ? 1
+                  : scenario === "paged"
+                    ? 7
+                    : review
+                      ? 5
+                      : ["retry", "busy"].includes(scenario)
+                        ? 8
+                        : 4,
               );
               expect(written).toBe(0);
               return {
@@ -192,9 +213,11 @@ it.skipIf(!process.env.WARM_PROFILE)(
                 ms,
               };
             };
-            if (scenario === "staged") {
-              if (local) await db.prepare(backlog).bind(size, BOB, postKey).run();
-              else f.db.prepare(backlog).run(size, BOB, postKey);
+            if (scenario === "rewriting") {
+              // The marker, then as many new rows as the scale: the worker
+              // died before its checkpoint.
+              await exec(begin, POSTS, BOB);
+              await exec([newer], size, BOB, postKey);
             }
             if (scenario === "paged") {
               if (local) await db.prepare(history).bind(400, modKey).run();
@@ -211,17 +234,58 @@ it.skipIf(!process.env.WARM_PROFILE)(
                 ...samples[2],
               }) + "\n",
             );
-            if (local && scenario !== "staged" && scenario !== "paged")
-              expect(samples[2].read).toBeLessThan(500);
-            if (local && scenario === "staged") {
-              const control = await db.prepare(capped).bind(postKey).all();
-              expect(control.results).toEqual([{ examined: 201, visible: 0 }]);
-              process.stdout.write(
-                `Physical cap: ${JSON.stringify(control.results)} rows read ${control.meta.rows_read}\n`,
-              );
+            if (local && scenario !== "paged") expect(samples[2].read).toBeLessThan(500);
+            if (scenario === "rewriting") {
+              if (local) expect(samples[2].read).toBeLessThan(40);
+              await exec([older]);
+              await exec(finish, POSTS, BOB);
             }
           }
         }
+        // The same request against 0 to 10,000 newer posts, all committed in
+        // place. Work follows what is returned, not what is stored, and what
+        // is returned is exactly the newest rows there are: none skipped.
+        const scale = [];
+        for (const count of [0, 100, 1000, 10000]) {
+          await db.prepare(older).run();
+          if (count) await db.prepare(newer).bind(count, BOB, postKey).run();
+          let postVisits = 0;
+          let postRows = 0;
+          let calls = 0;
+          const result = await release(
+            async (qs) => {
+              calls++;
+              const results = await db.batch(qs.map((q) => db.prepare(q.sql).bind(...q.args)));
+              qs.forEach((q, i) => {
+                if (!q.sql.includes("isolated_records_gardenPost")) return;
+                postVisits += results[i].meta.rows_read;
+                postRows += results[i].results.length;
+              });
+              return results.map((r) => r.results);
+            },
+            f.gate,
+            "posts",
+          );
+          const stored = await db
+            .prepare("SELECT count(*) n FROM isolated_records_gardenPost WHERE scope_key=?")
+            .bind(postKey)
+            .first<number>("n");
+          expect(stored).toBe(count + 2);
+          const returned = result.records[0].length;
+          // The plan's own window: five pages of 100 while one author dominates.
+          expect(returned).toBe(Math.min(count + 2, 500));
+          const newest = await db
+            .prepare(
+              "SELECT uri FROM isolated_records_gardenPost WHERE scope_key=? ORDER BY time_us DESC,uri ASC LIMIT ?",
+            )
+            .bind(postKey, returned)
+            .all<{ uri: string }>();
+          expect(result.records[0].map((r) => r.uri)).toEqual(newest.results.map((r) => r.uri));
+          expect(postVisits).toBeLessThanOrEqual(2 * postRows + 10);
+          scale.push({ members: size, newer: count, stored, returned, calls, postRows, postVisits });
+        }
+        await db.prepare(older).run();
+        process.stdout.write(`In-place scan ${JSON.stringify(scale)}\n`);
       }
       for (const mode of ["posts", "mod"] as const)
         await release(
@@ -232,28 +296,6 @@ it.skipIf(!process.env.WARM_PROFILE)(
           f.gate,
           mode,
         );
-      // Recoveries publish in a separate transaction. Show how the same
-      // exact two visible posts scale against different unpublished prefixes.
-      const scale = [];
-      for (const count of [0, 100, 1000, 10000]) {
-        await db.prepare("DELETE FROM isolated_records_gardenPost WHERE partition_generation=2").run();
-        if (count) await db.prepare(backlog).bind(count, BOB, postKey).run();
-        let postVisits = 0;
-        const result = await release(
-          async (qs) => {
-            const results = await db.batch(qs.map((q) => db.prepare(q.sql).bind(...q.args)));
-            qs.forEach((q, i) => {
-              if (q.sql.includes("isolated_records_gardenPost")) postVisits += results[i].meta.rows_read;
-            });
-            return results.map((r) => r.results);
-          },
-          f.gate,
-          "posts",
-        );
-        expect(result.records[0]).toHaveLength(2);
-        scale.push({ staged: count, postVisits });
-      }
-      process.stdout.write(`Staged scan ${JSON.stringify(scale)}\n`);
     } finally {
       await mf.dispose();
       f.close();

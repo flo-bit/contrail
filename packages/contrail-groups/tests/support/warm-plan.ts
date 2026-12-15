@@ -66,19 +66,19 @@ interface Row {
 }
 const value = (row: Row) => JSON.parse(row.record);
 const scope = `(w.space_uri || char(0) || CAST(w.generation AS TEXT))`;
-const visible = `JOIN isolated_projection_partitions v ON v.scope_key=r.scope_key
-  AND v.partition_key=r.partition_key AND v.visible_generation=r.partition_generation`;
+// Every row in a scope is the one current copy of its record. What is not
+// yet whole is not a row property but a Space one: the header leaves out a
+// Space with a writer part-way through a rewrite, and that is unavailable.
+const whole = `NOT EXISTS (SELECT 1 FROM spaces_repo_state i WHERE i.space_uri=w.space_uri
+  AND i.space_generation=w.generation AND i.incomplete=1)`;
 const fields = "r.uri,r.did,r.rkey,r.cid,r.record,r.time_us";
 function context(human: string, mod: boolean): Query[] {
   const target = mod ? INBOX : POSTS;
-  // Explicitly keyed joins. The authority's one partition and exact full
-  // record URI let SQLite use all four columns of the primary key.
+  // Explicitly keyed joins. The exact full record URI is the whole unique key.
   const exact = (short: "groupPolicy" | "groupMembership") => `SELECT ${fields}
-    FROM spaces_watches w JOIN isolated_projection_partitions v
-    ON v.scope_key=${scope} AND v.partition_key=w.authority_did
-    JOIN isolated_records_${short} r ON r.scope_key=v.scope_key AND r.partition_key=v.partition_key
-    AND r.partition_generation=v.visible_generation AND r.did=w.authority_did
-    WHERE w.space_uri=? AND r.uri=?`;
+    FROM spaces_watches w JOIN isolated_records_${short} r
+    ON r.scope_key=${scope} AND r.uri=? AND r.did=w.authority_did
+    WHERE w.space_uri=?`;
   return [
     {
       sql: `WITH wanted(pos,uri,kind) AS (VALUES (0,?,?), (1,?,?))
@@ -110,21 +110,21 @@ function context(human: string, mod: boolean): Query[] {
       LEFT JOIN mod_inbox_verified m ON m.space=x.uri AND m.generation=w.generation`
           : `LEFT JOIN groups_spaces meta ON meta.space_uri=?`
       }
-      WHERE w.status IN ('active','idle') AND w.policy='authority' AND w.authority_did=?
+      WHERE w.status IN ('active','idle') AND w.policy='authority' AND w.authority_did=? AND ${whole}
       ${mod ? "" : "AND (coalesce(meta.wrote_at,0)=0 OR meta.checked_at>meta.wrote_at)"} ORDER BY x.pos`,
       args: [MEMBERS, "org.atgrp.members", target, types[+mod], HOST, human, ...(mod ? [] : [META]), GROUP],
     },
     {
       sql: exact("groupMembership"),
-      args: [MEMBERS, spaceRecordUri(MEMBERS, GROUP, MEMBERSHIP, membershipRkey(human))],
+      args: [spaceRecordUri(MEMBERS, GROUP, MEMBERSHIP, membershipRkey(human)), MEMBERS],
     },
     {
       sql: `${exact("groupPolicy")} UNION ALL ${exact("groupPolicy")}`,
-      args: [MEMBERS, target].flatMap((space) => [space, spaceRecordUri(space, GROUP, POLICY, "self")]),
+      args: [MEMBERS, target].flatMap((space) => [spaceRecordUri(space, GROUP, POLICY, "self"), space]),
     },
     {
       sql: `SELECT ${fields} FROM spaces_watches w JOIN isolated_records_groupRole r
-      ON r.scope_key=${scope} AND r.did=w.authority_did ${visible}
+      ON r.scope_key=${scope} AND r.did=w.authority_did
       WHERE w.space_uri=? ORDER BY r.time_us DESC,r.uri LIMIT 201`,
       args: [MEMBERS],
     },
@@ -224,13 +224,13 @@ async function snapshot(read: Batch, gate: Gate, mod: boolean) {
   };
 }
 
-// Same partition join, order and lookahead as listRecords. Closed selections
+// Same order and lookahead as listRecords. Closed selections
 // only. Overflow is unavailable, never a successful partial history or label set.
 type Short = keyof typeof collections | "groupLabel";
 function page(short: Short, key: string, limit: number, cursor?: Row): Query {
   const labels = short === "groupLabel";
   return {
-    sql: `SELECT ${fields} FROM isolated_records_${short} r ${visible}
+    sql: `SELECT ${fields} FROM isolated_records_${short} r
       WHERE r.scope_key=? ${labels ? "AND r.did=?" : ""}
       ${cursor ? "AND r.time_us<=? AND (r.time_us<? OR r.uri>?)" : ""}
       ORDER BY r.time_us DESC,r.uri ASC LIMIT ?`,

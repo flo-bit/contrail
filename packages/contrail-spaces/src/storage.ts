@@ -1279,12 +1279,12 @@ export function saveRepoStateStatement(
 
 /** Commit alone, before the first row of a rewrite that will not fit one
  * transaction. From here until the next checkpoint the writer has no
- * revision, the authority (if this is its repo) is not read to the end, and
- * the Space is not served: `rebuilding` on the watch, and a new `rebuilds`
- * number for reads already under way. */
+ * revision (so nothing certified against one holds) and the Space is not
+ * served: `rebuilding` on the watch, and a new `rebuilds` number for reads
+ * already under way. */
 export function beginRepoRebuildStatements(
   db: Database,
-  watch: Pick<SpaceWatch, "spaceUri" | "generation" | "authorityDid">,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
   repoDid: string,
   pdsUrl: string,
 ): Statement[] {
@@ -1307,16 +1307,6 @@ export function beginRepoRebuildStatements(
        WHERE space_uri = ? AND generation = ?`,
       )
       .bind(watch.spaceUri, watch.generation),
-    ...(repoDid === watch.authorityDid
-      ? [
-          db
-            .prepare(
-              `DELETE FROM spaces_authority_sync
-             WHERE space_uri = ? AND space_generation = ?`,
-            )
-            .bind(watch.spaceUri, watch.generation),
-        ]
-      : []),
   ];
 }
 

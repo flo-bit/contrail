@@ -550,7 +550,7 @@ describe("readSpace", () => {
   describe("while a writer's copy is being rewritten", () => {
     const unavailable = { code: "Unavailable", status: 503, outcome: "unavailable" };
     const begin = (db: Parameters<typeof beginRepoRebuildStatements>[0], target: string) =>
-      db.batch(beginRepoRebuildStatements(db, { spaceUri: target, generation: 1, authorityDid: owner }, guest, "https://writer.test"));
+      db.batch(beginRepoRebuildStatements(db, { spaceUri: target, generation: 1 }, guest, "https://writer.test"));
     const finish = (db: Parameters<typeof beginRepoRebuildStatements>[0], target: string) =>
       saveRepoStateStatement(db, {
         spaceUri: target,

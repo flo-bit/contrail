@@ -179,8 +179,8 @@ export async function checkpointPolicy(db: Database, state: SpaceRepoState) {
     .first<{ policy_cid: string | null }>();
 }
 
-/** Commit alongside every visible checkpoint change, never with an invisible
- * STAR staging batch. A private/notification sync cannot bless its new rows
+/** Commit alongside every checkpoint change, including the marker that
+ * begins a recovery too large for one transaction, never with its chunks. A private/notification sync cannot bless its new rows
  * with a previous public lease. Keep the GC baseline across changes. */
 export function writerChanged(db: Database, space: string, generation: number) {
   return db

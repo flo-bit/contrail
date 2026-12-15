@@ -322,12 +322,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
       ],
       loose,
       {
-        projection: createIsolatedProjection({
-          scope: { kind: "isolated", key: spaceProjectionKey(space, generation) },
-          partition: repo,
-          generation: 1,
-          activate: true,
-        }),
+        projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, generation) }),
         ...(fixture ? { trailingStatements: [writerChanged(raw, space, generation)] } : {}),
         skipDiagnostics: true,
       } as never,
@@ -366,7 +361,6 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
         spaceGeneration: 1,
         repoDid: GROUP,
         pdsUrl: HOST,
-        visibleWriterGeneration: 1,
         rev: "3kaaaaaaaaaaa",
         ltHash: new Uint8Array(4),
         commitHash: new Uint8Array(4),
@@ -411,6 +405,28 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
     member,
     publish,
     synced: (space: string) => made.synced(space),
+    /** The two transactions a recovery too large for one commits around its
+     * chunks: the durable incomplete marker, and the checkpoint that ends it. */
+    rewrite: {
+      begin: (space: string, repo: string) =>
+        raw.batch([
+          ...storage.beginRepoRebuildStatements(raw, { spaceUri: space, generation: 1, }, repo, HOST),
+          writerChanged(raw, space, 1),
+        ]),
+      finish: (space: string, repo: string) =>
+        raw.batch([
+          storage.saveRepoStateStatement(raw, {
+            spaceUri: space,
+            spaceGeneration: 1,
+            repoDid: repo,
+            pdsUrl: HOST,
+            rev: "3kaaaaaaaaaab",
+            ltHash: new Uint8Array(4),
+            commitHash: new Uint8Array(4),
+          }),
+          writerChanged(raw, space, 1),
+        ]),
+    },
     settled: () => Promise.all(pending.splice(0)),
     /** What `work` executes, with what it left running behind the answer. */
     measure: <T>(work: () => Promise<T>) =>

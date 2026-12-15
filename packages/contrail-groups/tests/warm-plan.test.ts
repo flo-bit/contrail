@@ -340,34 +340,64 @@ it("does not release a partial later round or a stale panel after a successful v
   ).rejects.toThrow("later page failed");
 });
 
-it("sees only the visible writer generation, including activation and hiding between pages", async () => {
-  const { db, read, gate } = f;
+it("withholds a Space being rewritten in place, and restarts once around a rewrite between pages", async () => {
+  const { db, read, gate, w } = f;
   const scope = `${POSTS}\x001`;
-  db.prepare(
-    `INSERT INTO isolated_records_gardenPost(scope_key,partition_key,partition_generation,uri,did,rkey,cid,record,time_us,indexed_at)
-    SELECT scope_key,partition_key,2,uri,did,rkey,'next',record,time_us,indexed_at FROM isolated_records_gardenPost WHERE did=?`,
-  ).run(BOB);
-  const before = await release(read, gate, "posts");
-  expect(before.records[0].map((r) => r.cid)).not.toContain("next");
-  for (const hide of [false, true]) {
-    const after = await release(
-      during(3, () => {
-        db.exec("BEGIN");
-        db.prepare(
-          `${hide ? "DELETE FROM isolated_projection_partitions" : "UPDATE isolated_projection_partitions SET visible_generation=2"} WHERE scope_key=? AND partition_key=?`,
-        ).run(scope, BOB);
-        db.prepare("UPDATE spaces_writer_clock SET token=? WHERE space_uri=?").run(
-          crypto.randomUUID(),
-          POSTS,
-        );
-        db.exec("COMMIT");
-      }),
+  const rows = () => db.prepare("SELECT count(*) n FROM isolated_records_gardenPost WHERE scope_key=?").get(scope)?.n;
+  expect(rows()).toBe(2);
+  // A chunk of Bob's new copy has landed and the worker is gone. Nothing of
+  // the Space is released: not the old post, not the new one, not Alice's.
+  await w.rewrite.begin(POSTS, BOB);
+  const chunk = (cid: string) =>
+    db.prepare("UPDATE isolated_records_gardenPost SET cid=? WHERE did=? AND scope_key=?").run(cid, BOB, scope);
+  chunk("next");
+  let calls = 0;
+  const counted: Batch = (queries) => (calls++, read(queries));
+  await expect(release(counted, gate, "posts")).rejects.toThrow("Unavailable");
+  expect(calls).toBe(1); // decided by the header alone, before any record is read
+  await expect(
+    w.spaces.readSpace({ userDid: ALICE, space: POSTS }, (reader) => reader.listRecords({ collection: collections.gardenPost })),
+  ).rejects.toMatchObject({ outcome: expect.stringMatching(/^(unavailable|refused)$/) });
+  // Still one physical row per record: the rewrite did not add a second copy.
+  expect(rows()).toBe(2);
+  await w.rewrite.finish(POSTS, BOB);
+  const after = await release(read, gate, "posts");
+  expect(after.retries).toBe(0);
+  expect(after.records[0].filter((r) => r.did === BOB).map((r) => r.cid)).toEqual(["next"]);
+
+  // Began and ended between two pages: both ends look whole, the clock moved.
+  const around = await release(
+    during(3, async () => {
+      await w.rewrite.begin(POSTS, BOB);
+      chunk("later");
+      await w.rewrite.finish(POSTS, BOB);
+    }),
+    gate,
+    "posts",
+  );
+  expect(around.retries).toBe(1);
+  expect(around.records[0].filter((r) => r.did === BOB).map((r) => r.cid)).toEqual(["later"]);
+  // Began between two pages and not finished: nothing read before is released.
+  await expect(
+    release(
+      during(3, () => w.rewrite.begin(POSTS, BOB)),
       gate,
       "posts",
-    );
-    expect(after.retries).toBe(1);
-    expect(after.records[0].filter((r) => r.did === BOB).map((r) => r.cid)).toEqual(hide ? [] : ["next"]);
-  }
+    ),
+  ).rejects.toThrow("Unavailable");
+  await w.rewrite.finish(POSTS, BOB);
+  expect((await release(read, gate, "posts")).records[0]).toHaveLength(2);
+
+  // The roster's own repo: no standing, grant or label is taken from half of it.
+  await w.rewrite.begin(MEMBERS, GROUP);
+  await expect(release(read, gate, "posts")).rejects.toThrow("Unavailable");
+  await expect(release(read, gate, "mod")).rejects.toThrow("Unavailable");
+  await expect(
+    w.spaces.readSpace({ userDid: ALICE, space: POSTS }, (reader) => reader.listRecords({ collection: collections.gardenPost })),
+  ).rejects.toMatchObject({ outcome: expect.stringMatching(/^(unavailable|refused)$/) });
+  await w.rewrite.finish(MEMBERS, GROUP);
+  expect((await release(read, gate, "posts")).records[0]).toHaveLength(2);
+  expect((await release(read, gate, "mod")).records[0]).toHaveLength(1);
 });
 
 it("rejects repeated writer conflicts instead of starving the caller or returning mixed data", async () => {

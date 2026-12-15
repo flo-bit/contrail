@@ -133,7 +133,9 @@ export interface SpacesSyncBudget {
   /** Maximum whole-repo operations verified from one incremental checkpoint.
    * Operations from excluded collections still consume this bound. */
   maxIncrementalOperations: number;
-  /** Maximum in-scope records projected by one staged recovery batch. */
+  /** Maximum record writes and removals in one recovery transaction. A
+   * recovery that changes no more than this commits once, with its
+   * checkpoint. A larger one is not served until its last chunk is in. */
   recoveryBatchSize: number;
 }
 
@@ -1153,7 +1155,7 @@ export class SpacesSyncEngine {
       await failPublic(this.db, job, delay, "partial");
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) {
-        // A first pass may already have connected and staged rows.
+        // A first pass may already have connected and written rows.
         await denyPublic(this.db, parsed.uri, generation, true);
         const watch = await getSpaceWatch(this.db, parsed.uri);
         if (watch?.generation === generation && watch.status !== "hidden")

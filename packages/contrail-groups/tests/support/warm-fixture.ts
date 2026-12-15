@@ -116,13 +116,13 @@ export type Fixture = Awaited<ReturnType<typeof setup>>;
 // One timestamp is intentional. A recovery can give many records identical
 // times, so a page test needs the URI tiebreaker, not just descending time.
 export const history = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
-  INSERT INTO isolated_records_report(scope_key,partition_key,partition_generation,uri,did,rkey,cid,record,time_us,indexed_at)
-  SELECT scope_key,partition_key,partition_generation,uri||i,did,rkey||i,cid,record,time_us,indexed_at
+  INSERT INTO isolated_records_report(scope_key,uri,did,rkey,cid,record,time_us,indexed_at)
+  SELECT scope_key,uri||i,did,rkey||i,cid,record,time_us,indexed_at
   FROM isolated_records_report CROSS JOIN n WHERE scope_key=? AND rkey='r1'`;
 
 export const grow = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
   INSERT INTO isolated_records_groupMembership
-  (scope_key,partition_key,partition_generation,uri,did,rkey,cid,record,time_us,indexed_at)
-  SELECT scope_key,partition_key,partition_generation,substr(uri,1,length(uri)-length(rkey))||'did:example:'||i,
+  (scope_key,uri,did,rkey,cid,record,time_us,indexed_at)
+  SELECT scope_key,substr(uri,1,length(uri)-length(rkey))||'did:example:'||i,
      did,'did:example:'||i,'cid-'||i,record,time_us+i,indexed_at
   FROM isolated_records_groupMembership CROSS JOIN n WHERE rkey=? AND scope_key=?`;

@@ -477,7 +477,7 @@ export interface SpacesWorkerOptions<
   /** How far before expiry background sync renews the stored credential and
    * its co-expiring webhook registration (default five minutes). */
   credentialRenewalWindowMs?: number;
-  /** Independent whole-repo incremental and staged-recovery work bounds. */
+  /** Independent whole-repo incremental and recovery work bounds. */
   syncBudget?: SpacesSyncBudgetOptions;
   maxRepoStarBytes?: number;
   protocol?: ProtocolOptions;
