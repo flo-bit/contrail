@@ -47,6 +47,7 @@ import {
   loadAccessLease,
   loadReadGrant,
   purgeSpaceGeneration,
+  rebuildState,
   rediscoverSpace,
   saveAccessLease,
   saveCredential,
@@ -1529,6 +1530,17 @@ export function createSpacesWorker<
       if (edition !== undefined && (await approvedDirect(db, watch))?.id !== edition)
         throw forbidden();
     };
+    /** The last thing before rows read under `access` are released without
+     * a full second authorization: one statement. No rewrite is under way
+     * and none began since admission, so none can have begun and ended
+     * either. A read is several statements (the page, then what it refers
+     * to); this is what makes their result one whole copy. */
+    const whole = async (access: Access) => {
+      const now = await rebuildState(db, access.watch);
+      if (!now) throw forbidden();
+      if (now.rebuilding || now.rebuilds !== access.watch.rebuilds)
+        throw rebuilding();
+    };
     /** Authorize again from the database, as if for the first time, and
      * require the same generation, public edition and evidence. Nothing
      * read under `access` may be released before this returns. */
@@ -1607,8 +1619,10 @@ export function createSpacesWorker<
       return {
         access,
         async finish(batch: boolean) {
-          if (batch && userDid) await recheck(access, userDid, space, method);
-          else await recheckAnonymous(access.edition, access.watch);
+          // `recheck` reads the watch again and compares `rebuilds` itself.
+          if (batch && userDid) return recheck(access, userDid, space, method);
+          await recheckAnonymous(access.edition, access.watch);
+          await whole(access);
         },
       };
     };

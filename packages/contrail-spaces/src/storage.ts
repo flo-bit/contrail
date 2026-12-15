@@ -1310,6 +1310,31 @@ export function beginRepoRebuildStatements(
   ];
 }
 
+/** Whether a rewrite is under way in this Space generation and how many
+ * have started, in one statement. Null when the generation is no longer
+ * the watch's. For a read that has its rows and is about to release them. */
+export async function rebuildState(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<{ rebuilding: boolean; rebuilds: number } | null> {
+  const row = await db
+    .prepare(
+      `SELECT w.rebuilds, EXISTS (SELECT 1 FROM spaces_repo_state rebuilding
+          WHERE rebuilding.space_uri = w.space_uri
+            AND rebuilding.space_generation = w.generation
+            AND rebuilding.incomplete = 1) AS rebuilding
+       FROM spaces_watches w WHERE w.space_uri = ? AND w.generation = ?`,
+    )
+    .bind(watch.spaceUri, watch.generation)
+    .first<{ rebuilds: number | string; rebuilding: number | boolean }>();
+  return row
+    ? {
+        rebuilds: Number(row.rebuilds),
+        rebuilding: Number(row.rebuilding) === 1 || row.rebuilding === true,
+      }
+    : null;
+}
+
 export async function listRepoFailures(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,

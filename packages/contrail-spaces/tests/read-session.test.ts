@@ -622,6 +622,166 @@ describe("readSpace", () => {
       ).resolves.toBe(3);
     });
 
+    // One record, or one standalone page, is authorized once and then read
+    // in one or more statements. The rewrite here starts after that
+    // authorization, immediately before the rows are read.
+    describe.each(["a person", "anyone"])("a read by %s outside a session", (who) => {
+      const userDid = who === "a person" ? guest : undefined;
+      const open = async () => {
+        const made = await fixture();
+        const { db } = made;
+        if (!userDid) {
+          const hash = new Uint8Array([1, 2, 3, 4]);
+          await db.batch([
+            db.prepare("UPDATE spaces_watches SET public_read = 1 WHERE space_uri = ?").bind(space),
+            saveRepoStateStatement(db, {
+              spaceUri: space,
+              spaceGeneration: 1,
+              repoDid: owner,
+              pdsUrl: "https://pds.example",
+              rev: "3kaaaaaaaaaaa",
+              ltHash: new Uint8Array(4),
+              commitHash: hash,
+            }),
+            db
+              .prepare(
+                `INSERT INTO spaces_anonymous (space_uri, generation, epoch, repo_rev, repo_hash, policy_cid)
+                 VALUES (?, 1, 0, '3kaaaaaaaaaaa', ?, 'policy')`,
+              )
+              .bind(space, hash),
+            db
+              .prepare(
+                `INSERT INTO spaces_direct_grants (space_uri, generation, attempt, edition, expires_at, writer_token, epoch, policy_cid)
+                 VALUES (?, 1, 'attempt', 'first', ?, 'clock', 0, 'policy')`,
+              )
+              .bind(space, Date.now() + 60_000),
+            db
+              .prepare(`INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at) VALUES (?, 1, 'clock', ?)`)
+              .bind(space, Date.now()),
+          ]);
+        }
+        await made.runtime.getAccess({ space }); // the runtime's own schema check
+        const prepare = db.prepare.bind(db);
+        const executed: string[] = [];
+        let before: (() => Promise<unknown>) | undefined;
+        type Statement = ReturnType<typeof prepare>;
+        const wrap = (statement: Statement, sql: string): Statement =>
+          ({
+            bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
+            run: () => (executed.push(sql), statement.run()),
+            first: () => (executed.push(sql), statement.first()),
+            all: async () => {
+              // After admission, before the first row is read.
+              if (before && /FROM isolated_records_note/.test(sql)) {
+                const action = before;
+                before = undefined;
+                db.prepare = prepare;
+                await action();
+                db.prepare = counted;
+              }
+              executed.push(sql);
+              return statement.all();
+            },
+          }) as Statement;
+        const counted = (sql: string) => wrap(prepare(sql), sql);
+        db.prepare = counted;
+        return {
+          ...made,
+          executed,
+          /** Run `action` once, right before the next read of note rows. */
+          arm(action: () => Promise<unknown>) {
+            before = action;
+            executed.length = 0;
+          },
+          /** One chunk of the writer's new copy. */
+          chunk: (text: string) =>
+            db
+              .prepare("UPDATE isolated_records_note SET record = json_set(record, '$.text', ?) WHERE scope_key = ?")
+              .bind(text, spaceProjectionKey(space, 1))
+              .run(),
+        };
+      };
+      const one = (runtime: Awaited<ReturnType<typeof fixture>>["runtime"]) =>
+        runtime
+          .getSpaceRecord<{ value: { text: string } }>({ userDid, space, collection, uri: noteUri(space, "one") })
+          .then((found) => [found.record.value.text]);
+      const page = (runtime: Awaited<ReturnType<typeof fixture>>["runtime"]) =>
+        runtime
+          .listSpaceRecords<{ value: { text: string } }>({ userDid, space, collection })
+          .then((found) => found.records.map((row) => row.value.text).sort());
+
+      it.each([
+        ["one record", one, ["one of one"]],
+        ["a standalone page", page, ["one of one", "three of one", "two of one"]],
+      ] as const)("releases %s only from a copy that stayed whole", async (_name, read, expected) => {
+        const { db, runtime, executed, arm, chunk } = await open();
+        // Undisturbed: the rows, and what the closing check costs.
+        arm(async () => {});
+        expect(await read(runtime)).toEqual(expected);
+        const undisturbed = executed.length;
+        expect(executed.at(-1)).toMatch(/FROM spaces_watches w WHERE w\.space_uri = \? AND w\.generation = \?/);
+        expect(executed.filter((sql) => /incomplete = 1\) AS rebuilding\s+FROM spaces_watches w/.test(sql))).toHaveLength(1);
+
+        // Begun after admission and still under way: the rows just read are
+        // half of the new copy.
+        arm(async () => {
+          await begin(db, space);
+          await chunk("half written");
+        });
+        await expect(read(runtime)).rejects.toMatchObject(unavailable);
+        expect(executed).toHaveLength(undisturbed); // it did read; only the closing check held it
+        await finish(db, space);
+
+        // Begun after admission and finished before the rows were read back:
+        // both ends look whole.
+        arm(async () => {
+          await begin(db, space);
+          await chunk("second copy");
+          await finish(db, space);
+        });
+        // Held by the count of rewrites alone: nothing else here changed,
+        // not even the writer clock an approved public edition is tied to.
+        await expect(read(runtime)).rejects.toMatchObject(unavailable);
+        // The next read is of the finished copy.
+        arm(async () => {});
+        expect(await read(runtime)).toEqual(expected.map(() => "second copy"));
+
+        // The Space generation is replaced under the read: nothing is released.
+        arm(() => db.prepare("UPDATE spaces_watches SET generation = 2 WHERE space_uri = ?").bind(space).run());
+        await expect(read(runtime)).rejects.toMatchObject(forbidden);
+      });
+
+      it("costs one statement more than the read itself", async () => {
+        const { runtime, executed, arm } = await open();
+        const cost = async (read: () => Promise<unknown>) => {
+          arm(async () => {});
+          await read();
+          return executed.map((sql) =>
+            /AS rebuilding\s+FROM spaces_watches w WHERE/.test(sql)
+              ? "whole"
+              : (/FROM (spaces_watches|spaces_access_leases|spaces_access_revocations|spaces_anonymous|isolated_records_note)/.exec(sql)?.[1] ?? "other"),
+          );
+        };
+        const record = await cost(() => one(runtime));
+        const list = await cost(() => page(runtime));
+        expect(record.filter((kind) => kind === "whole")).toHaveLength(1);
+        expect(list.filter((kind) => kind === "whole")).toHaveLength(1);
+        expect(record.at(-1)).toBe("whole");
+        expect(list.at(-1)).toBe("whole");
+        expect({ record, list }).toEqual(
+          userDid
+            ? {
+                record: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "whole"],
+                list: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "whole"],
+              }
+            : {
+                record: ["spaces_watches", "spaces_anonymous", "isolated_records_note", "spaces_anonymous", "whole"],
+                list: ["spaces_watches", "spaces_anonymous", "isolated_records_note", "spaces_anonymous", "whole"],
+              },
+        );
+      });
+    });
+
     it("decides nobody from half a copy: localAccess is not asked, and is not shown one", async () => {
       const localAccess = vi.fn(
         async (_input: unknown, _context: { stored?: StoredSpaces }) => true as boolean | LocalAccessAnswer,

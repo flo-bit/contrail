@@ -68,8 +68,8 @@ describe("a member's read of a group Space", () => {
     const cases: [string, () => Promise<unknown>, calls: number, unused: number][] = [
       ["getAccess, roster", () => w.spaces.getAccess({ userDid: ALICE, space: MEMBERS }), 8, 8],
       ["getAccess, content", () => w.spaces.getAccess({ userDid: ALICE, space: FORUM }), 10, 11],
-      ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 11, 12],
-      ["one list page, roster", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: MEMBERS, collection: "org.atgrp.membership" }), 9, 9],
+      ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 12, 13],
+      ["one list page, roster", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: MEMBERS, collection: "org.atgrp.membership" }), 10, 10],
       // Authorized, read, authorized again.
       ["exact records", () => w.spaces.getSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST, uris: [postUri] }), 21, 23],
       ["freshness", () => w.spaces.getSpaceFreshness({ userDid: ALICE, space: FORUM }), 11, 12],
@@ -77,10 +77,10 @@ describe("a member's read of a group Space", () => {
       ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 11, 15],
       ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 22, 27],
       ["standing", () => w.groups.standing({ userDid: ALICE, group: GROUP }), 8, 9],
-      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 9, 9],
+      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 10, 10],
       ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 21, 21],
       ["info", () => w.groups.info({ userDid: ALICE, group: GROUP }), 23, 25],
-      ["takedowns", () => w.groups.takedowns({ space: FORUM }), 6, 6],
+      ["takedowns", () => w.groups.takedowns({ space: FORUM }), 8, 8],
     ];
     const measured: Record<string, [number, number]> = {};
     for (const [name, work, calls] of cases) {
@@ -109,7 +109,8 @@ describe("a member's read of a group Space", () => {
       [(): Promise<unknown> => w.spaces.getAccess({ userDid: GROUP, space: FORUM }), 3],
       [() => w.spaces.getSpaceFreshness({ userDid: GROUP, space: FORUM }), 3],
       [() => w.spaces.getSpaceState({ userDid: GROUP, space: FORUM }), 6],
-      [() => w.spaces.listSpaceRecords({ userDid: GROUP, space: FORUM, collection: POST }), 3],
+      // The watch, the rows, and that no rewrite began in between.
+      [() => w.spaces.listSpaceRecords({ userDid: GROUP, space: FORUM, collection: POST }), 4],
       [() => w.spaces.getSpaceRecords({ userDid: GROUP, space: FORUM, collection: POLICY, uris: [policyUri] }), 5],
     ] as const) {
       const count = await w.measure(work);
@@ -139,8 +140,8 @@ describe("a member's read of a group Space", () => {
     const separate = await w.measure(async () => {
       for (let read = 0; read < 10; read++) await w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST });
     });
-    within(separate, 110);
-    expect(separate.calls).toBe(110);
+    within(separate, 120);
+    expect(separate.calls).toBe(120);
   });
 
   it("answers someone who may not read in no more statements than someone who may", async () => {
@@ -169,9 +170,10 @@ describe("a read of a public Space without a person", () => {
     for (const [work, calls] of [
       // The watch, the pin with what the application wrote since, the approved edition.
       [(): Promise<unknown> => w.spaces.getAccess({ space: META }), 3],
-      // A read that names nobody is checked against its edition again after the query.
-      [() => w.spaces.listSpaceRecords({ space: META, collection: about }), 6],
-      [() => w.spaces.getSpaceRecords({ space: META, collection: about, uris: [`${META}/${GROUP}/${about}/self`] }), 6],
+      // A read that names nobody is checked against its edition again after
+      // the query, and that no rewrite began since it was admitted.
+      [() => w.spaces.listSpaceRecords({ space: META, collection: about }), 7],
+      [() => w.spaces.getSpaceRecords({ space: META, collection: about, uris: [`${META}/${GROUP}/${about}/self`] }), 7],
       [() => w.groups.open({ space: META }), 4],
       [() => w.groups.open({ space: META, policy: true }), 8],
       [() => w.groups.info({ group: GROUP }), 9],
