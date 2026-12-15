@@ -71,6 +71,8 @@ export interface PersonRow {
 }
 
 export interface GroupsStore {
+  /** The tables exist: resolves once this isolate has made sure of it. */
+  ready(): Promise<void>;
   /** When this person last proved they may read the group's members Space. */
   proof(userDid: string, group: string): Promise<number | null>;
   epoch(userDid: string, group: string): Promise<number>;
@@ -135,6 +137,7 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     wroteAt: Number(row.wrote_at),
   });
   return {
+    ready: () => run(async () => {}),
     person: (userDid, group, spaceUri) =>
       run(async () => {
         const row = await db

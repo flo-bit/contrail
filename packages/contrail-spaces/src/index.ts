@@ -66,3 +66,10 @@ export type {
   ProtocolOptions,
   StoredSpaceCredential,
 } from "./protocol";
+export type {
+  SnapshotCursor,
+  SnapshotRecord,
+  SpaceFacts,
+  SpaceSnapshot,
+  SpaceSnapshotInput,
+} from "./snapshot";

@@ -27,11 +27,11 @@ export function sqlite(db: DatabaseSync, afterFirst?: () => void): Batch {
   };
 }
 
-export async function setup() {
+export async function setup(options: Parameters<typeof world>[0] = {}) {
   const dir = mkdtempSync(join(tmpdir(), "contrail-plan-"));
   const path = join(dir, "test.sqlite");
   const w = await world(
-    {},
+    options,
     {
       path,
       collections,
@@ -126,3 +126,35 @@ export const grow = `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM
   SELECT scope_key,substr(uri,1,length(uri)-length(rkey))||'did:example:'||i,
      did,'did:example:'||i,'cid-'||i,record,time_us+i,indexed_at
   FROM isolated_records_groupMembership CROSS JOIN n WHERE rkey=? AND scope_key=?`;
+
+// Only copy the disposable fixture, never a developer database. Keep binary
+// scope keys intact: node:sqlite string output truncates at embedded NUL.
+export async function copy(f: { db: DatabaseSync }, db: D1Database) {
+  const schema = f.db
+    .prepare(
+      `SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL
+    AND type IN ('table','index') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%fts%'
+    ORDER BY type DESC`,
+    )
+    .all();
+  for (const { sql } of schema) await db.prepare(String(sql)).run();
+  for (const { name, type } of schema) {
+    if (type !== "table" || name === "isolated_record_versions") continue;
+    const table = String(name);
+    const columns = f.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all()
+      .map((row) => String(row.name));
+    const fields = columns.map((c) => (c === "scope_key" ? "CAST(scope_key AS BLOB) AS scope_key" : c));
+    const rows = f.db.prepare(`SELECT ${fields} FROM ${table}`).all();
+    for (const row of rows) {
+      const args = columns.map((c) =>
+        c === "scope_key" ? Buffer.from(row[c] as Uint8Array).toString() : row[c],
+      );
+      await db
+        .prepare(`INSERT INTO ${table} VALUES (${columns.map(() => "?")})`)
+        .bind(...args)
+        .run();
+    }
+  }
+}

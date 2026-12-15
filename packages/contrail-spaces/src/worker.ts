@@ -69,6 +69,13 @@ import {
 } from "./sync";
 import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
+import {
+  planSnapshot,
+  readTogether,
+  SnapshotUnsupportedError,
+  type SpaceSnapshot,
+  type SpaceSnapshotInput,
+} from "./snapshot";
 import { followPublic, publicEdition, unfollowPublic, type PublicFollow } from "./public-watch";
 import { anonymousFence, beginDirect, denyPublic, directEdition } from "./anonymous";
 import { isSyncedSpacePolicy } from "./policy";
@@ -273,6 +280,18 @@ export interface IntegratedSpacesRuntime {
     input: { userDid?: string; space: string },
     read: (reader: SpaceReader) => Promise<T>,
   ): Promise<T>;
+  /** One consistent, bounded read of up to four of an authority's own
+   * stored Spaces, as the authority: what is known of each (generation,
+   * writer clock, freshness, one named person's grant) with exact records
+   * and pages, in one transaction and one database call. Local only, no
+   * writes. It decides nothing about any person: the caller is the
+   * authority's own trusted code, and what it releases to someone else is
+   * its decision, made from these facts and made again from a second
+   * snapshot before anything read is shown. A Space the authority is not
+   * served here comes back null with none of its records. Fails with
+   * `SnapshotUnsupported` where a Space type has no `storedInSnapshot` rule
+   * or the database cannot read several statements as one. */
+  snapshot(input: SpaceSnapshotInput): Promise<SpaceSnapshot>;
   listSpaces(input: {
     userDid: string;
     cursor?: string;
@@ -2298,6 +2317,28 @@ export function createSpacesWorker<
           failedWriters: failures.map((failure) => failure.repoDid).sort(),
           ...(watch.lastError ? { error: watch.lastError } : {}),
         };
+      },
+
+      async snapshot(input) {
+        await ready();
+        if (
+          !input ||
+          typeof input !== "object" ||
+          !validDid(input.authorityDid) ||
+          (input.userDid !== undefined && !validDid(input.userDid)) ||
+          !Array.isArray(input.spaces)
+        )
+          throw invalidRequest("invalid snapshot");
+        let plan;
+        try {
+          plan = planSnapshot(db, projection, options.spaceTypes, input, Date.now());
+          return plan.read(await readTogether(db, plan.statements));
+        } catch (error) {
+          if (error instanceof SnapshotUnsupportedError)
+            throw new SpacesRuntimeError("SnapshotUnsupported", 501, error.message, "request");
+          if (error instanceof TypeError) throw invalidRequest(error.message);
+          throw error;
+        }
       },
 
       async getSpaceFreshness(input) {

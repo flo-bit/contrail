@@ -229,17 +229,19 @@ async function snapshot(read: Batch, gate: Gate, mod: boolean) {
 type Short = keyof typeof collections | "groupLabel";
 function page(short: Short, key: string, limit: number, cursor?: Row): Query {
   const labels = short === "groupLabel";
+  const from = `SELECT ${fields} FROM isolated_records_${short} r WHERE r.scope_key=? ${labels ? "AND r.did=?" : ""}`;
+  const scope = [key, ...(labels ? [GROUP] : [])];
+  if (!cursor)
+    return { sql: `${from} ORDER BY r.time_us DESC,r.uri ASC LIMIT ?`, args: [...scope, limit + 1] };
+  // An exact seek: the rest of the cursor's own timestamp by URI, then
+  // everything older. Each half is one index range, so a page costs what it
+  // returns however many records share a time. "Older or same time and a
+  // later URI" in one predicate walks every record of that time instead.
   return {
-    sql: `SELECT ${fields} FROM isolated_records_${short} r
-      WHERE r.scope_key=? ${labels ? "AND r.did=?" : ""}
-      ${cursor ? "AND r.time_us<=? AND (r.time_us<? OR r.uri>?)" : ""}
-      ORDER BY r.time_us DESC,r.uri ASC LIMIT ?`,
-    args: [
-      key,
-      ...(labels ? [GROUP] : []),
-      ...(cursor ? [cursor.time_us, cursor.time_us, cursor.uri] : []),
-      limit + 1,
-    ],
+    sql: `SELECT * FROM (${from} AND r.time_us=? AND r.uri>? ORDER BY r.uri ASC LIMIT ?)
+      UNION ALL SELECT * FROM (${from} AND r.time_us<? ORDER BY r.time_us DESC,r.uri ASC LIMIT ?)
+      ORDER BY time_us DESC,uri ASC LIMIT ?`,
+    args: [...scope, cursor.time_us, cursor.uri, limit + 1, ...scope, cursor.time_us, limit + 1, limit + 1],
   };
 }
 async function lists(read: Batch, wanted: { short: Short; key: string }[], mode: "labels" | "mod" | "posts") {

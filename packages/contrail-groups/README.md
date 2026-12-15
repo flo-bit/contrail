@@ -106,16 +106,39 @@ Counted over the real Spaces runtime in `tests/call-ceilings.test.ts`, as execut
 | --- | ---: | ---: |
 | `spaces.getAccess`, `open` of the members Space | 8, 9 | 8, 9 |
 | `spaces.getAccess`, `open` of a content Space | 10, 11 | 11, 15 |
-| `spaces.listSpaceRecords`, one page | 11 | 12 |
+| `spaces.listSpaceRecords`, one page | 12 | 13 |
 | `spaces.getSpaceRecords` (authorized twice) | 21 | 23 |
 | `spaces.readSpace` with n reads | 20 + n | 22 + n |
 | `open` with `policy: true` | 22 | 27 |
-| `standing`, `roles` | 8, 9 | 9, 9 |
+| `standing`, `roles` | 8, 10 | 9, 10 |
 | `roster`, `info` | 21, 23 | 21, 25 |
 | The same reads as the group itself | 3 to 6 | 3 to 6 |
-| Without a person, a public Space: `getAccess`, one list page, a session of n reads | 3, 6, 6 + n | 3, 6, 6 + n |
+| Without a person, a public Space: `getAccess`, one list page, a session of n reads | 3, 7, 6 + n | 3, 7, 6 + n |
 
 A new isolate adds two calls (one existence check by Spaces, one batch of seven `IF NOT EXISTS` statements here). The numbers are ceilings in that test, with the checks they pay for in `tests/read-sessions.test.ts`; lower them only with a measurement, never by dropping a check.
+
+## One release in a fixed number of calls (`read`)
+
+The calls above decide one thing each, so a page that needs standing, a policy, takedowns and two lists pays for each of them again. `read` loads what one release to one person needs together and decides once before reading and once, from a new snapshot, before returning:
+
+```ts
+const found = await groups.read({
+  userDid, group, space,
+  lists: [{ collection: POST, limit: 100 }, { collection: LIKE, limit: 100 }],
+  takedowns: true,
+  gate: (view) => view.standing.fresh && view.standing.member,
+  delegation, // optional: for upkeep behind the answer, as `open` takes it
+});
+if (found.read) show(found.view.standing, found.lists);
+```
+
+- **Three database calls, four with `takedowns`**, whatever the roster's size, plus one for each further wave of pages. Each call is one `spaces.snapshot`: on D1 a single batch of 3 to 8 statements. Measured on the local workerd D1 binding in `tests/bounded-read-d1.test.ts`: a Posts page (two lists, takedowns) is 4 calls, 22 statements and 93 rows read at 10 and at 10,000 members, where the calls above take 79; a review of a group-owned store (a view, then three lists) is 5 calls where they take 47.
+- **The decision is `open`'s own.** `src/decision.ts` holds the rule as pure functions (the evidence, the acceptance, the proof and roster windows); `open` and `read` both call them, on facts loaded one by one and all at once. The person must hold the members Space and the target. The gate is the application's own rule on top, from typed facts (`view.standing`, `view.roles`, both stored policies, freshness, credential and writer health, and the rows of its own `also` statements); it is called for both admissions, the second time as the last thing before the result.
+- **Nothing read under one set of facts is released under another.** The closing admission must show the same generations, writer clocks and rewrite counts for both Spaces, the same decision evidence, the same personal grants and revocation counts, and pass the gate. Every snapshot of pages carries the fences too. A writer clock that moved (someone posted, a label, a role) is read again from scratch, once; a second time the answer is `unavailable`.
+- **It asks no host, writes nothing and repairs nothing.** `{ read: false, reason: "closed" }` means the read is not provable from what is stored: run `open` (which may ask the host) and call `read` again. `unavailable` means nothing can be released now. `unsupported` means the database or a Space type cannot be read this way and nothing was decided; only then are the other readers the ones to use. Never serve a `closed` or `unavailable` read some other way.
+- **Upkeep is `open`'s, behind the answer**: when the visit is due to be written down (once a minute) or the target is past its window, `read` hands `open` to `waitUntil` after answering.
+- **A store only the group reads** (`ownTypes` in `createGroupsIndex`, for example a report inbox): the person is decided for the members Space alone, must be a member with fresh standing, and the application's gate answers for the rest; the pages are then read as the group. A type not registered there is never read as the group.
+- Lists page by an exact seek, so a page costs what it returns however many records share a time. At most 200 role definitions are decided on and at most 10,000 labels per Space read; past either the answer is `unavailable`, never a decision on part of them. One read runs at most 100 statements in 30 seconds.
 
 ## Settings
 

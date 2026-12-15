@@ -397,6 +397,8 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
     },
     store: groupsStore(raw),
     storage,
+    /** The same application on another database (a D1 binding). */
+    on: (database: unknown) => make(database as Database),
     ctx,
     calls,
     host,

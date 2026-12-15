@@ -106,6 +106,16 @@ export interface SpaceTypeConfig {
   allowHost?: (authority: string, origin: string, db: Database) => Promise<boolean>;
   /** Veto stored reads, including owner and anonymous reads. */
   allowStored?: (authority: string, space: string, db: Database, anonymous: boolean) => Promise<boolean>;
+  /** `allowStored` for a snapshot (`IntegratedSpacesRuntime.snapshot`), which
+   * may not read on its own: the one statement that answers it for an
+   * authority, run inside the snapshot's transaction, and the verdict on its
+   * rows. It must refuse whatever `allowStored` refuses for the authority's
+   * own read. A type without it has no Space in a snapshot. Types that share
+   * one rule object share one statement. */
+  storedInSnapshot?: {
+    statement(authority: string, db: Database): Statement;
+    allow(authority: string, space: string, rows: readonly unknown[]): boolean;
+  };
   /** Require localAccess even with a live personal lease (authority policies only). */
   checkLeases?: boolean;
   /** How long a read grant for a Space of this type lasts, in place of the

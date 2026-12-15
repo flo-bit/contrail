@@ -62,6 +62,17 @@ import {
   groupLexicons,
 } from "./schema.js";
 import {
+  accepted,
+  currentRow,
+  decisionEvidence,
+  evidenceOf,
+  freshAt,
+  reads as readsOn,
+  syncedAtOf,
+  type Windows,
+} from "./decision.js";
+import { createGroupReader, type GroupRead, type GroupReadInput } from "./read.js";
+import {
   groupsStore,
   type GroupsDatabase,
   type GroupsStore,
@@ -69,6 +80,14 @@ import {
 } from "./store.js";
 
 export * from "./rules.js";
+export type {
+  GroupRead,
+  GroupReadInput,
+  GroupReadList,
+  GroupReadSpace,
+  GroupReadView,
+  GroupRecord,
+} from "./read.js";
 export {
   EVERY_SPACE,
   MEMBERS_COLLECTIONS,
@@ -123,6 +142,12 @@ export interface GroupsIndexOptions<Env extends SpacesWorkerEnv = SpacesWorkerEn
   maxSponsors?: number;
   /** The binding of the database Spaces uses (default `DB`). */
   database?: string;
+  /** Space types of a group that the application itself reads as the group
+   * (`read`), once the person it reads for holds the members Space, their
+   * standing is fresh and the application's own gate passes: a store only
+   * the group reads, such as a report inbox. Never a type people are
+   * granted read access to. */
+  ownTypes?: readonly string[];
 }
 
 /** How a Space was opened for a visitor. */
@@ -188,6 +213,19 @@ export interface GroupsRuntime {
   /** What the group's takedowns hide in one of its Spaces. Apply it to
    * every list of that Space's records before showing them. */
   takedowns(input: { space: string; now?: number; signedOut?: boolean }): Promise<TakenDown>;
+  /** Everything one release to one person needs from a group's stored
+   * Spaces, in a fixed number of database calls: who they are in the group,
+   * both policies, and bounded pages of one Space with the group's
+   * takedowns applied. Decided as `open` decides from what is stored, once
+   * before reading and again, from a new snapshot, before returning; a
+   * write in between is read again once. Asks no host and writes nothing:
+   * on `closed`, run `open` (which may ask the host) and call this again.
+   * Never serve a read it did not return some other way. With
+   * `delegation`, a visit or refresh that is due is done behind the
+   * answer, as `open` does it. */
+  read(
+    input: GroupReadInput & { delegation?: (space: string) => Promise<string> },
+  ): Promise<GroupRead>;
   /** Groups this person proved membership of here, newest first. */
   groups(input: { userDid: string }): Promise<string[]>;
   /** The application just removed this person, or they left: drop
@@ -344,6 +382,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
   if (maxSponsors > MAX_SPONSORS)
     throw new TypeError(`maxSponsors must be at most ${MAX_SPONSORS}`);
   const binding = options.database ?? "DB";
+  const ownTypes = new Set(options.ownTypes ?? []);
   /** Content Spaces being refreshed behind a page, one pass each. */
   const refreshing = new Map<string, Promise<void>>();
   let attached: Spaces<Env> | undefined;
@@ -355,6 +394,15 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     authority,
     checkLeases: true,
     allowHost: (group, origin, db) => groupsStore(db).pin(group, origin, hosts.has(origin)),
+    // `allowStored` for the group's own read, as one statement of a snapshot.
+    storedInSnapshot: {
+      statement: (group, db) =>
+        db.prepare(`SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0`).bind(group),
+      allow: (_group, _space, rows) => {
+        const origin = (rows[0] as { origin?: unknown } | undefined)?.origin;
+        return typeof origin === "string" && hosts.has(origin);
+      },
+    },
     async allowStored(group, space, db, anonymous) {
       const store = groupsStore(db);
       if (!anonymous) {
@@ -395,8 +443,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     // A decision handed `stored` by Spaces never needs a runtime of its own.
     const made = () => (runtime ??= from.integrated(env, ctx));
     const store: GroupsStore = groupsStore(env[binding] as GroupsDatabase);
-    const fresh = (at: number | null | undefined) =>
-      typeof at === "number" && Date.now() - at < rosterMaxAgeMs;
+    const windows = (): Windows => ({ now: Date.now(), rosterMaxAgeMs, membersWarmMs });
+    const fresh = (at: number | null | undefined) => freshAt(at, windows());
 
     const record = async (
       space: string,
@@ -518,8 +566,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
 
     /** Whether the copy of that time kept here settles it: still fresh,
      * and from after the application's last write to the Space. */
-    const current = (row: SpaceRow | null | undefined) =>
-      Boolean(row && row.checkedAt > row.wroteAt && fresh(row.checkedAt));
+    const current = (row: SpaceRow | null | undefined) => currentRow(row, windows());
 
     /** What one decision about `space` knows of freshness, each fact loaded
      * once: the rows kept here for the Space and the roster, and when the
@@ -549,12 +596,16 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
        * to the Space: what was read before a write is not the Space now. */
       const syncedAt = async (target: string) => {
         const kept = await row(target);
-        if (kept && current(kept)) return kept.checkedAt;
-        const found = (await at(target)) ?? 0;
-        return found > (kept?.wroteAt ?? 0) ? found : 0;
+        // The time Spaces has is read only when the copy kept here does not
+        // settle it; the rule is `syncedAtOf` either way.
+        return syncedAtOf(
+          { row: kept, at: kept && current(kept) ? null : await at(target) },
+          windows(),
+        );
       };
       return {
         reader,
+        row,
         at,
         syncedAt,
         rosterFresh: async () => fresh(await syncedAt(members)),
@@ -589,19 +640,18 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       const { reader } = known;
       const roster = await reader.generation(members);
       const target = space === members ? roster : await reader.generation(space);
-      if (target === null || (await known.at(space)) === null || !(await known.syncedAt(space)))
-        return null;
-      const roles = rolesOf(
-        (await reader.record(members, MEMBERSHIP_COLLECTION, membershipRkey(userDid)))?.value,
-      );
-      const policy = await reader.record(space, SPACE_POLICY_COLLECTION, "self");
-      const rules = rulesOf(policy?.value);
-      if (!policy?.cid || !rules) return null;
-      return {
-        key: JSON.stringify([roster ?? undefined, target, roles, policy.cid]),
-        member: roles.length > 0,
-        allowed: roles.length > 0 && canRead(rules, roles),
-      };
+      const at = await known.at(space);
+      // Nothing to decide on: the two records are not read.
+      if (target === null || at === null || !(await known.syncedAt(space))) return null;
+      return evidenceOf({
+        roster,
+        target,
+        times: { row: await known.row(space), at },
+        membership: (await reader.record(members, MEMBERSHIP_COLLECTION, membershipRkey(userDid)))
+          ?.value,
+        policy: await reader.record(space, SPACE_POLICY_COLLECTION, "self"),
+        windows: windows(),
+      });
     };
 
     /** May this person read the stored Space now? What Groups keeps about
@@ -621,24 +671,20 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       if (person.refused) return false;
       const known = facts(group, space, groupReader(group, stored));
       const snapshot = await evidence(userDid, group, space, known);
-      if (
-        !snapshot ||
-        person.accepted?.epoch !== person.epoch ||
-        person.accepted.evidence !== snapshot.key
-      )
-        return false;
-      // An imported exception needs the live personal lease. It cannot be
-      // inferred from a missing membership after a previously normal grant.
-      const read = snapshot.allowed
-        ? person.provenAt !== null &&
-          Date.now() - person.provenAt < membersWarmMs &&
-          (await known.rosterFresh())
-        : hasLease && (!snapshot.member || (await known.rosterFresh()));
+      if (!accepted(person, snapshot)) return false;
+      // The roster's age is read only where the rule (`reads`) asks for it.
+      const needsRoster = snapshot.allowed
+        ? person.provenAt !== null && Date.now() - person.provenAt < membersWarmMs
+        : hasLease && snapshot.member;
+      const read = readsOn({
+        person,
+        evidence: snapshot,
+        hasLease,
+        rosterFresh: needsRoster ? await known.rosterFresh() : false,
+        windows: windows(),
+      });
       if (!read || !stored) return read;
-      return {
-        read,
-        evidence: JSON.stringify([person.epoch, snapshot.key, snapshot.allowed]),
-      };
+      return { read, evidence: decisionEvidence(person, snapshot) };
     };
 
     const roleGrants = async (group: string) =>
@@ -1145,6 +1191,31 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         ]);
         if (here.cutOff || everywhere.cutOff) return EVERYTHING;
         return takenDown(group, here.rows, everywhere.rows, now);
+      },
+
+      async read(input) {
+        if (!spaces.snapshot)
+          return { read: false, reason: "unsupported", cost: { calls: 0, statements: 0 } };
+        await store.ready();
+        const found = await createGroupReader(spaces, env[binding] as GroupsDatabase, {
+          ownTypes,
+          rosterMaxAgeMs,
+          membersWarmMs,
+          visitStepMs: VISIT_STEP,
+        })(input);
+        // Upkeep stays what `open` does, behind the answer: the visit that
+        // keeps the group's Spaces in sync, and a refresh past the window.
+        if (found.read && (found.due.visit || found.due.refresh)) {
+          const own = ownTypes.has(parseSpaceUri(input.space)?.type ?? "");
+          ctx.waitUntil(
+            this.open(
+              own
+                ? { userDid: input.group, space: input.space }
+                : { userDid: input.userDid, space: input.space, delegation: input.delegation },
+            ).catch(() => {}),
+          );
+        }
+        return found;
       },
 
       groups: ({ userDid }) => store.provenGroups(userDid, Date.now() - membersWarmMs),

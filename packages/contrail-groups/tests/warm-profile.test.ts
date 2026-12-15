@@ -3,40 +3,8 @@ import { createRequire } from "node:module";
 import { performance } from "node:perf_hooks";
 import { expect, it, vi } from "vitest";
 import { ALICE, MEMBERS, BOB } from "./support/runtime.js";
-import { grow, history, setup, type Fixture } from "./support/warm-fixture.js";
+import { copy, grow, history, setup } from "./support/warm-fixture.js";
 import { POSTS, INBOX, release, type Batch, type Query } from "./support/warm-plan.js";
-
-// Only copy the disposable fixture, never a developer database. Keep binary
-// scope keys intact: node:sqlite string output truncates at embedded NUL.
-async function copy(f: Fixture, db: D1Database) {
-  const schema = f.db
-    .prepare(
-      `SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL
-    AND type IN ('table','index') AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%fts%'
-    ORDER BY type DESC`,
-    )
-    .all();
-  for (const { sql } of schema) await db.prepare(String(sql)).run();
-  for (const { name, type } of schema) {
-    if (type !== "table" || name === "isolated_record_versions") continue;
-    const table = String(name);
-    const columns = f.db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((row) => String(row.name));
-    const fields = columns.map((c) => (c === "scope_key" ? "CAST(scope_key AS BLOB) AS scope_key" : c));
-    const rows = f.db.prepare(`SELECT ${fields} FROM ${table}`).all();
-    for (const row of rows) {
-      const args = columns.map((c) =>
-        c === "scope_key" ? Buffer.from(row[c] as Uint8Array).toString() : row[c],
-      );
-      await db
-        .prepare(`INSERT INTO ${table} VALUES (${columns.map(() => "?")})`)
-        .bind(...args)
-        .run();
-    }
-  }
-}
 
 // Newer posts by one writer, written where the old ones stand. There is one
 // copy of a record, so every row here is a row a reader may be given: the
