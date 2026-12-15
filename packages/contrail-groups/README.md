@@ -6,7 +6,7 @@
 
 A group's roster, roles, rules, Space index, each Space's policy and the group's labels are all records in the group's own Spaces. Contrail Spaces already syncs them. This package reads them where they are stored and decides access from them with the host's own rules, so a normal page makes no request to the group host.
 
-Checked against group host **0.14.0**. Not published yet.
+Checked against group host **0.14.0**. Needs `@atmo-dev/contrail-spaces` 0.7.0 or later (an optional peer: the `/client` entry works without it).
 
 ## Two entry points
 
@@ -178,21 +178,23 @@ When a group Space's sync credential runs out, a sponsor's delegation buys the n
 
 The host decides reads from two things that are not records. A group that is switched off serves nothing; here its Spaces are refused at the next sync. And the host keeps read access for single accounts of a Space that was moved to it with its members; those people get no computed grant and are served by the host's own grant instead. In both cases the mirror never says yes where the host says no for longer than a sync.
 
-## Upgrading this development build
+## Versions and upgrading
 
-Use a new private projection database for **both** packages. Old timestamps, proofs, leases and cursors are not convertible to positive evidence. Reconnect and verify cold access before serving. Keep login/session storage, keys and delivery ledgers separate and intact. Never combine this Groups build with registry Spaces 0.6.0; the local build still carries that version but adds the required hooks. On D1 `@atmo-dev/contrail` 0.41.0 is enough. On the SQLite adapter (Node, tests) `read` needs core 0.42.0 for `readBatch`; with an older core it answers `unsupported` and decides nothing. Build and repack both tarballs together, refresh consumer lockfile integrity and check the resolved pair. Retention and deletion of old copies, proofs and denials remain application responsibilities. There is no new inactivity purge or 30-day scheduler cutoff here.
+The index needs `@atmo-dev/contrail-spaces` 0.7.0 or later. Spaces 0.6.0 and earlier lack the hooks this package uses and keep a different storage layout; never combine them with it. On D1, `@atmo-dev/contrail` 0.40.1 or later is enough. On the SQLite adapter (Node, tests) `read` needs core 0.42.0 for `readBatch`; with an older core it answers `unsupported` and decides nothing.
 
-For Mod and Garden, run from the Contrail root with an empty local output folder:
+Use a new private projection database for Spaces and Groups together. Old timestamps, proofs, leases and cursors are not convertible to positive evidence. Reconnect and verify cold access before serving. Keep login/session storage, keys and delivery ledgers separate and intact. Retention and deletion of old copies, proofs and denials remain application responsibilities. There is no new inactivity purge or 30-day scheduler cutoff here.
+
+To try a build before it is released, pack the three packages together from the Contrail root, core first, into an empty folder:
 
 ```sh
 out=$(mktemp -d)
-for pkg in contrail-spaces contrail-groups; do
+for pkg in contrail contrail-spaces contrail-groups; do
   pnpm --dir "packages/$pkg" build && pnpm --dir "packages/$pkg" pack --pack-destination "$out" || exit 1
 done
 ls "$out"
 ```
 
-In each consumer replace both vendored archives, regenerate the lockfile with its own pinned pnpm and existing lexicon constraints, and verify a frozen install resolves to these exact builds. Recheck both package entries, a cold denial, a warm read with the network blocked and removal before rollout. Do not select these builds by version string alone.
+In the consumer replace all three archives together, regenerate the lockfile with its own pinned pnpm and existing lexicon constraints, and verify a frozen install resolves to these exact builds. Recheck both package entries, a cold denial, a warm read with the network blocked and removal before rollout. Select such builds by hash, never by version string: a local pack can carry a version number that is also on the registry with different code.
 
 ## Evidence
 

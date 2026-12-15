@@ -12,6 +12,20 @@ import { join } from "node:path";
 
 const dryRun = process.argv.includes("--dry-run");
 
+// A package is published after what it takes as a peer: core, then Spaces
+// (peer: core), then Groups (peer: Spaces). If a publish fails, nothing that
+// needs it is already out. A package not named here goes after these, by
+// name; give it a place here if something must follow it.
+const ORDER = [
+  "@atmo-dev/contrail",
+  "@atmo-dev/contrail-spaces",
+  "@atmo-dev/contrail-groups",
+];
+const rank = (name) => {
+  const at = ORDER.indexOf(name);
+  return at < 0 ? ORDER.length : at;
+};
+
 const packages = readdirSync("packages", { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
   .map((entry) => join("packages", entry.name))
@@ -21,8 +35,10 @@ const packages = readdirSync("packages", { withFileTypes: true })
     ...JSON.parse(readFileSync(join(dir, "package.json"), "utf8")),
   }))
   .filter((pkg) => !pkg.private)
-  // Core first: the others take it as a peer.
-  .sort((a, b) => a.name.length - b.name.length);
+  .sort(
+    (a, b) =>
+      rank(a.name) - rank(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  );
 
 async function publishedVersions(name) {
   const answer = await fetch(
