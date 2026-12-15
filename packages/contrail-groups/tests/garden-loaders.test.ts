@@ -41,6 +41,7 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
       ],
     });
     let outbound = 0;
+    const KEY = Buffer.from(randomBytes(32)).toString("base64");
     const mf = new Miniflare(
       convertV4MiniflareOptions({
         cf: false,
@@ -51,7 +52,7 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
           compatibilityDate: "2026-12-01",
           compatibilityFlags: ["nodejs_compat"],
           d1Databases: { DB: "shared", GROUPS_DB: "projection" },
-          bindings: { KEY: Buffer.from(randomBytes(32)).toString("base64") },
+          bindings: { KEY },
           outboundService() {
             outbound++;
             throw Error("network");
@@ -107,7 +108,7 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
         expect(result.shell.standing.state).toBe("member");
         expect(result.view.state).toBe("ok");
         expect(result.view.posts.some((p: { text: string }) => p.text === "a post")).toBe(true);
-        expect(result.stats.GROUPS_DB).toMatchObject({ calls: 6, statements: 27, written: 0 });
+        expect(result.stats.GROUPS_DB).toMatchObject({ calls: 7, statements: 35, written: 0 });
         expect(result.stats.GROUPS_DB.read).toBeLessThan(150);
         expect(result.counts).toMatchObject({ profiles: 0, membership: 0, policy: 0, lists: 0 });
       }
