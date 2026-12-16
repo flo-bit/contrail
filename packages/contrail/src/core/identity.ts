@@ -47,8 +47,9 @@ async function fetchAndSave(
   identifier: string,
   cached?: Identity | null,
   config?: ContrailConfig,
+  signal?: AbortSignal,
 ): Promise<Identity> {
-  const resolved = await resolveIdentityOnce(identifier, config);
+  const resolved = await resolveIdentityOnce(identifier, config, signal);
   const identity: Identity = {
     did: resolved?.did ?? identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
@@ -108,6 +109,40 @@ export async function resolveIdentities(
   }
 
   return map;
+}
+
+/** Most stale identities one profile hydration re-resolves before it answers.
+ * The rest keep their stored handle until a later read. */
+export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
+const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 3_000;
+
+/** Whether a stored identity is older than the refresh interval (24 hours). */
+export function identityStale(resolvedAt: number): boolean {
+  return isStale(resolvedAt);
+}
+
+/**
+ * Re-resolve stored identities whose handle may be out of date, in parallel,
+ * each bounded by a short timeout. A lookup that times out leaves the row as
+ * it was, so a later read tries again. Profile hydration uses this so a handle
+ * change reaches readers even when the account writes nothing that is indexed.
+ */
+export async function refreshIdentities(
+  db: Database,
+  dids: string[],
+  config?: ContrailConfig,
+): Promise<void> {
+  await Promise.allSettled(
+    [...new Set(dids)].filter(isDid).map((did) =>
+      fetchAndSave(
+        db,
+        did,
+        undefined,
+        config,
+        AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS),
+      ),
+    ),
+  );
 }
 
 export async function resolveActor(

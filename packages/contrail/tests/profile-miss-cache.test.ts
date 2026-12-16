@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSqliteDatabase } from "../src/adapters/sqlite";
 import { initSchema, resolveConfig, resolveProfiles } from "../src/index";
+import type { DidDocumentResolver } from "@atcute/identity-resolver";
 
 const DID = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const HOUR = 3_600_000;
@@ -16,6 +17,15 @@ async function setup() {
     namespace: "rsvp.atmo",
     collections: {},
     profiles: [{ collection: "app.bsky.actor.profile", shortName: "profile" }],
+    // A day-old identity is re-resolved; keep its PDS fallback offline (the
+    // default DID resolver keeps the real fetch it was built with).
+    networkOverrides: {
+      resolver: {
+        resolve: async () => {
+          throw new Error("no DID documents in this test");
+        },
+      } as unknown as DidDocumentResolver,
+    },
   });
   await initSchema(db, config);
   await db
@@ -47,7 +57,14 @@ describe("profile miss cache survives the Contrail upgrade", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     vi.setSystemTime(Date.now() + 2 * HOUR);
     await read();
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    // The miss is retried, and the now day-old identity is re-resolved.
+    expect(
+      fetcher.mock.calls.map((call) => new URL(String((call as unknown[])[0])).pathname),
+    ).toEqual([
+      "/xrpc/com.atproto.repo.getRecord",
+      "/xrpc/com.bad-example.identity.resolveMiniDoc",
+      "/xrpc/com.atproto.repo.getRecord",
+    ]);
   });
   it("retries transient failures within an hour instead of caching them for a day", async () => {
     const { read, fetcher } = await setup();

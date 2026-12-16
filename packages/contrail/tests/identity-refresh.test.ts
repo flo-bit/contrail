@@ -1,0 +1,249 @@
+/** A stored handle must not outlive a handle change. Jetstream `#identity`
+ *  events normally carry no handle, so contrail cannot learn the new one from
+ *  the stream; profile hydration re-resolves identities older than a day
+ *  instead (flo-bit/atmo-events#152: an edit link built from a handle that no
+ *  longer resolved). */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestDb } from "./helpers";
+import { Contrail } from "../src/contrail";
+import {
+  ingestRecords,
+  initSchema,
+  resolveConfig,
+  resolveProfiles,
+  type Database,
+  type IngestEvent,
+} from "../src/index";
+import { __resetPdsCachesForTests } from "../src/core/client";
+import { MAX_HYDRATION_IDENTITY_REFRESHES } from "../src/core/identity";
+import type { DidDocumentResolver } from "@atcute/identity-resolver";
+
+const PROFILE = "com.example.profile";
+// The default DID resolver keeps the fetch it was built with, so a stubbed
+// global fetch would not stop the PDS fallback from reaching plc.directory.
+const networkOverrides = {
+  resolver: {
+    resolve: async () => {
+      throw new Error("no DID documents in this test");
+    },
+  } as unknown as DidDocumentResolver,
+};
+const config = resolveConfig({
+  namespace: "com.example",
+  collections: {},
+  profiles: [{ collection: PROFILE, shortName: "profile" }],
+  networkOverrides,
+});
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PDS = "https://pds.example";
+
+function didFor(index: number): string {
+  return `did:plc:${String(index).padStart(24, "a")}`;
+}
+
+async function seedIdentity(
+  db: Database,
+  did: string,
+  handle: string,
+  resolvedAt: number,
+): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(did, handle, PDS, resolvedAt)
+    .run();
+}
+
+async function seedProfile(db: Database, did: string): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO records_profile (uri, did, rkey, cid, record, time_us, indexed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(
+      `at://${did}/${PROFILE}/self`,
+      did,
+      "self",
+      `cid-${did}`,
+      JSON.stringify({ displayName: "Someone" }),
+      1,
+      1,
+    )
+    .run();
+}
+
+async function storedHandle(db: Database, did: string): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT handle FROM identities WHERE did = ?")
+    .bind(did)
+    .first<{ handle: string | null }>();
+  return row?.handle ?? null;
+}
+
+/** Slingshot answers with `handles[did]`; every other request fails. */
+function stubSlingshot(handles: Record<string, string>) {
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    const identifier = url.searchParams.get("identifier");
+    if (url.pathname.endsWith("resolveMiniDoc") && identifier && handles[identifier]) {
+      return new Response(
+        JSON.stringify({ did: identifier, handle: handles[identifier], pds: PDS }),
+        { status: 200 },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  return fetcher;
+}
+
+function slingshotLookups(fetcher: ReturnType<typeof stubSlingshot>): string[] {
+  return fetcher.mock.calls
+    .map(([input]) => new URL(String(input)))
+    .filter((url) => url.pathname.endsWith("resolveMiniDoc"))
+    .map((url) => url.searchParams.get("identifier") ?? "");
+}
+
+let db: Database;
+
+beforeEach(async () => {
+  __resetPdsCachesForTests();
+  db = createTestDb();
+  await initSchema(db, config);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  __resetPdsCachesForTests();
+});
+
+describe("profile hydration refreshes stale handles", () => {
+  it("re-resolves a handle stored more than a day ago and returns the new one", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({ [did]: "new.example.com" });
+
+    const profiles = await resolveProfiles(db, config, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("new.example.com");
+    expect(await storedHandle(db, did)).toBe("new.example.com");
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+  });
+
+  it("keeps a fresh stored handle without a network request", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "fresh.test", Date.now() - DAY_MS / 2);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({ [did]: "other.test" });
+
+    const profiles = await resolveProfiles(db, config, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("fresh.test");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("answers indexedOnly reads from the stored handle, with no network request", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({ [did]: "new.example.com" });
+
+    const profiles = await resolveProfiles(db, config, [did], { indexedOnly: true });
+
+    expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("keeps the stored handle when the lookup fails", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    stubSlingshot({});
+
+    const profiles = await resolveProfiles(db, config, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
+    expect(await storedHandle(db, did)).toBe("old.bsky.social");
+  });
+
+  it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in request order`, async () => {
+    const count = MAX_HYDRATION_IDENTITY_REFRESHES + 5;
+    const dids = Array.from({ length: count }, (_, index) => didFor(index));
+    const handles: Record<string, string> = {};
+    for (const [index, did] of dids.entries()) {
+      await seedIdentity(db, did, `old-${index}.test`, Date.now() - 2 * DAY_MS);
+      await seedProfile(db, did);
+      handles[did] = `new-${index}.test`;
+    }
+    const fetcher = stubSlingshot(handles);
+
+    const first = await resolveProfiles(db, config, dids);
+
+    const refreshed = dids.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
+    expect(new Set(slingshotLookups(fetcher))).toEqual(new Set(refreshed));
+    expect(dids.map((did) => first[did]?.[0]?.handle)).toEqual(
+      dids.map((_, index) =>
+        index < MAX_HYDRATION_IDENTITY_REFRESHES ? `new-${index}.test` : `old-${index}.test`,
+      ),
+    );
+
+    fetcher.mockClear();
+    const second = await resolveProfiles(db, config, dids);
+
+    expect(new Set(slingshotLookups(fetcher))).toEqual(
+      new Set(dids.slice(MAX_HYDRATION_IDENTITY_REFRESHES)),
+    );
+    expect(dids.map((did) => second[did]?.[0]?.handle)).toEqual(
+      dids.map((_, index) => `new-${index}.test`),
+    );
+  });
+});
+
+describe("getRecord with profiles=true (atmo-events#152)", () => {
+  it("names the host by its current handle once the stored one is stale", async () => {
+    const collection = "com.example.event";
+    const host = didFor(1);
+    const contrail = new Contrail({
+      namespace: "ex",
+      collections: { event: { collection } },
+      profiles: [{ collection: PROFILE, shortName: "profile" }],
+      networkOverrides,
+      db,
+    });
+    await contrail.init();
+    const now = Date.now() * 1000;
+    const event: IngestEvent = {
+      uri: `at://${host}/${collection}/rec1`,
+      did: host,
+      collection,
+      rkey: "rec1",
+      operation: "create",
+      cid: "bafy-1",
+      record: JSON.stringify({ name: "Ride" }),
+      time_us: now,
+      indexed_at: now,
+    };
+    await ingestRecords(db, [event], contrail.config);
+    await seedIdentity(db, host, "old.bsky.social", Date.now() - 13 * DAY_MS);
+    await seedProfile(db, host);
+    stubSlingshot({ [host]: "new.example.com" });
+
+    const response = await contrail
+      .app()
+      .fetch(
+        new Request(
+          `http://localhost/xrpc/ex.event.getRecord?uri=${encodeURIComponent(event.uri)}&profiles=true`,
+        ),
+      );
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      profiles?: Array<{ did: string; handle: string | null }>;
+    };
+    expect(body.profiles?.find((profile) => profile.did === host)?.handle).toBe(
+      "new.example.com",
+    );
+  });
+});
