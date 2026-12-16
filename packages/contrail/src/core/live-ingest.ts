@@ -96,7 +96,7 @@ export function jetstreamCheckpointStatements(
  * when it named none and the stored identity is to be re-resolved. */
 export type IdentityUpdate = readonly [did: string, handle: string | null];
 
-/** Accounts per stale-marking statement: one binding each, plus two, within
+/** Accounts per stale-marking statement: one binding each, plus one, within
  * D1's 100. */
 const STALE_MARK_CHUNK = 50;
 

@@ -22,6 +22,7 @@ import {
   IDENTITY_RETRY_MS,
   MAX_HYDRATION_IDENTITY_REFRESHES,
   __resetIdentityRefreshForTests,
+  refreshStaleIdentities,
 } from "../src/core/identity";
 import { flushIdentityUpdates } from "../src/core/live-ingest";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
@@ -196,7 +197,7 @@ describe("profile hydration refreshes stale handles", () => {
     expect(slingshotLookups(fetcher)).toEqual([did]);
   });
 
-  it("stores handle.invalid but retries it within the hour", async () => {
+  it("settles handle.invalid for a day, like any handle the resolver returns", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
@@ -205,11 +206,45 @@ describe("profile hydration refreshes stale handles", () => {
 
     const profiles = await resolveProfiles(db, config, [did]);
 
+    // Apps link by DID for handle.invalid; the old handle no longer resolves.
     expect(profiles[did]?.[0]?.handle).toBe("handle.invalid");
     expect(await storedIdentity(db, did)).toEqual({
       handle: "handle.invalid",
+      resolved_at: Date.now(),
+    });
+  });
+
+  it("retries a failed ingest refresh within the hour too", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    stubSlingshot({});
+
+    await refreshStaleIdentities(db, [did], config);
+
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "old.bsky.social",
       resolved_at: Date.now() - DAY_MS + IDENTITY_RETRY_MS,
     });
+  });
+
+  it("keeps lookups for two databases apart", async () => {
+    const did = didFor(0);
+    const other = createTestDb();
+    await initSchema(other, config);
+    for (const each of [db, other]) {
+      await seedIdentity(each, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+      await seedProfile(each, did);
+    }
+    stubSlingshot({ [did]: "new.example.com" });
+
+    await Promise.all([
+      resolveProfiles(db, config, [did]),
+      resolveProfiles(other, config, [did]),
+    ]);
+
+    expect(await storedHandle(db, did)).toBe("new.example.com");
+    expect(await storedHandle(other, did)).toBe("new.example.com");
   });
 
   it("shares one lookup between concurrent reads of the same identity", async () => {
@@ -250,6 +285,9 @@ describe("profile hydration refreshes stale handles", () => {
     const first = await resolveProfiles(db, config, [slow]);
     expect(first[slow]?.[0]?.handle).toBe("old-0.test");
     expect(lookups).toEqual([slow]);
+    expect((await storedIdentity(db, slow))?.resolved_at).toBe(
+      Date.now() - DAY_MS + IDENTITY_RETRY_MS,
+    );
 
     const second = await resolveProfiles(db, config, [other]);
     expect(second[other]?.[0]?.handle).toBe("old-1.test");
@@ -258,6 +296,36 @@ describe("profile hydration refreshes stale handles", () => {
     vi.setSystemTime(Date.now() + HYDRATION_REFRESH_PAUSE_MS + 1);
     await resolveProfiles(db, config, [other]);
     expect(lookups).toEqual([slow, other]);
+  });
+
+  it("does not pause for a did:web host that times out", async () => {
+    const [web, plc] = ["did:web:slow.example", didFor(1)];
+    for (const did of [web, plc]) {
+      await seedIdentity(db, did, "old.test", Date.now() - 2 * DAY_MS);
+      await seedProfile(db, did);
+    }
+    const lookups: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const identifier = new URL(String(input)).searchParams.get("identifier") ?? "";
+        lookups.push(identifier);
+        if (identifier === plc) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ did: plc, handle: "new.test", pds: PDS }), { status: 200 }),
+          );
+        }
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      }),
+    );
+
+    await resolveProfiles(db, config, [web]);
+    const profiles = await resolveProfiles(db, config, [plc]);
+
+    expect(lookups).toEqual([web, plc]);
+    expect(profiles[plc]?.[0]?.handle).toBe("new.test");
   });
 
   it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in request order`, async () => {
@@ -319,13 +387,16 @@ describe("identity events without a handle", () => {
     expect(slingshotLookups(fetcher)).toEqual([did]);
   });
 
-  it("leave an identity that is already due as it is", async () => {
+  it("give an identity that is already due the same settle time", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
     await seedIdentity(db, did, "old.test", 5);
 
     await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
 
-    expect((await storedIdentity(db, did))?.resolved_at).toBe(5);
+    expect((await storedIdentity(db, did))?.resolved_at).toBe(
+      Date.now() - DAY_MS + IDENTITY_EVENT_SETTLE_MS,
+    );
   });
 
   it("create no identity for an account that has none stored", async () => {

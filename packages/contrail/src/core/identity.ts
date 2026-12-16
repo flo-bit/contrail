@@ -1,7 +1,7 @@
 import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
-import { resolveIdentityOnce, type ResolvedIdentity } from "./client";
+import { resolveIdentityOnce } from "./client";
 import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
 
@@ -50,11 +50,15 @@ async function fetchAndSave(
   signal?: AbortSignal,
 ): Promise<Identity> {
   const resolved = await resolveIdentityOnce(identifier, config, signal);
+  const now = Date.now();
   const identity: Identity = {
     did: resolved?.did ?? identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
     pds: resolved?.pds ?? cached?.pds ?? null,
-    resolved_at: Date.now(),
+    // A lookup that brought back no handle (it failed, or the resolver
+    // answered without one under load) is retried within the hour instead of
+    // settling the stored identity for a day.
+    resolved_at: resolved?.handle ? now : unsettledAt(now),
   };
   await saveIdentity(db, identity, config);
   return identity;
@@ -115,21 +119,24 @@ export async function resolveIdentities(
  * The rest keep their stored handle until a later read. */
 export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
 const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
-/** A re-resolution that settles nothing is retried after an hour, not a day,
- * like a transient profile-fetch failure. */
+/** A re-resolution that brings back no handle is retried after an hour, not
+ * a day, like a transient profile-fetch failure. */
 export const IDENTITY_RETRY_MS = 60 * 60 * 1000;
+
+function unsettledAt(now: number): number {
+  return now - STALE_MS + IDENTITY_RETRY_MS;
+}
 /** After a lookup times out, hydration in this process answers from stored
  * handles for this long, so a slow resolver cannot hold every read. */
 export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
 
-// Keyed by DID only, like the PDS caches in client.ts: one database per process.
 let hydrationRefreshPausedUntil = 0;
-const hydrationRefreshes = new Map<string, Promise<void>>();
+let hydrationRefreshes = new WeakMap<Database, Map<string, Promise<void>>>();
 
 /** @internal */
 export function __resetIdentityRefreshForTests(): void {
   hydrationRefreshPausedUntil = 0;
-  hydrationRefreshes.clear();
+  hydrationRefreshes = new WeakMap();
 }
 
 /** Whether a stored identity is older than the refresh interval (24 hours). */
@@ -148,29 +155,21 @@ async function refreshIdentity(
   config?: ContrailConfig,
 ): Promise<void> {
   const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
-  let resolved: ResolvedIdentity | undefined;
   try {
-    resolved = await resolveIdentityOnce(did, config, signal);
-  } catch {
-    // Only an abort is thrown; other failures resolve to undefined.
-    hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
+    await fetchAndSave(db, did, undefined, config, signal);
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    // A did:plc lookup that times out means the resolver or PLC is slow, so
+    // stop waiting on it for a while. A did:web host is one account's problem.
+    if (did.startsWith("did:plc:")) {
+      hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
+    }
+    await saveIdentity(
+      db,
+      { did, handle: null, pds: null, resolved_at: unsettledAt(Date.now()) },
+      config,
+    );
   }
-  const now = Date.now();
-  // Only a verified handle settles the identity for a day. A failed lookup,
-  // an answer without a handle, or `handle.invalid` (often a new domain whose
-  // DNS has not propagated) is retried within the hour. A value that did come
-  // back is saved; a missing one keeps the stored value.
-  const settled = Boolean(resolved?.handle) && resolved?.handle !== "handle.invalid";
-  await saveIdentity(
-    db,
-    {
-      did,
-      handle: resolved?.handle ?? null,
-      pds: resolved?.pds ?? null,
-      resolved_at: settled ? now : now - STALE_MS + IDENTITY_RETRY_MS,
-    },
-    config,
-  );
 }
 
 /**
@@ -185,14 +184,17 @@ export async function refreshIdentities(
   config?: ContrailConfig,
 ): Promise<void> {
   if (hydrationRefreshPaused()) return;
+  let inFlight = hydrationRefreshes.get(db);
+  if (!inFlight) hydrationRefreshes.set(db, (inFlight = new Map()));
+  const running = inFlight;
   await Promise.allSettled(
     [...new Set(dids)].filter(isDid).map((did) => {
-      let pending = hydrationRefreshes.get(did);
+      let pending = running.get(did);
       if (!pending) {
         pending = refreshIdentity(db, did, config).finally(() =>
-          hydrationRefreshes.delete(did),
+          running.delete(did),
         );
-        hydrationRefreshes.set(did, pending);
+        running.set(did, pending);
       }
       return pending;
     }),
@@ -249,7 +251,9 @@ export function applyIdentityEventStatement(
 
 /** A stale mark takes effect this long after it is written, so the resolver
  * has seen the change before the identity is re-resolved: a lookup that still
- * returned the old handle would settle it for another day. */
+ * returned the old handle would settle it for another day. Each mark sets
+ * the due time, also for a row that was already due, so an account is
+ * re-resolved this long after its latest identity event. */
 export const IDENTITY_EVENT_SETTLE_MS = 10 * 60 * 1000;
 
 /**
@@ -259,9 +263,8 @@ export const IDENTITY_EVENT_SETTLE_MS = 10 * 60 * 1000;
  * `#identity` event that names no handle, which is the usual case: it says
  * the account's handle or PDS may have changed, not what to. Re-resolving
  * updates the stored handle and PDS; `getPDS` may keep a PDS cached in memory
- * for up to an hour. UPDATE-only, so DIDs with no stored identity are no-ops,
- * and a row already due is left alone. Callers keep `dids` within 98, since
- * D1 allows 100 bindings.
+ * for up to an hour. UPDATE-only, so DIDs with no stored identity are no-ops.
+ * Callers keep `dids` within 99, since D1 allows 100 bindings.
  */
 export function markIdentitiesStaleStatement(
   db: Database,
@@ -271,9 +274,9 @@ export function markIdentitiesStaleStatement(
   const dueAt = now - STALE_MS + IDENTITY_EVENT_SETTLE_MS;
   return db
     .prepare(
-      `UPDATE identities SET resolved_at = ? WHERE resolved_at > ? AND did IN (${dids.map(() => "?").join(",")})`,
+      `UPDATE identities SET resolved_at = ? WHERE did IN (${dids.map(() => "?").join(",")})`,
     )
-    .bind(dueAt, dueAt, ...dids);
+    .bind(dueAt, ...dids);
 }
 
 export async function applyIdentityEvent(
