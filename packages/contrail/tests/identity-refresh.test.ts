@@ -19,6 +19,7 @@ import {
   HYDRATION_REFRESH_PAUSE_MS,
   MAX_HYDRATION_IDENTITY_REFRESHES,
   __resetIdentityRefreshForTests,
+  hydrationRefreshPaused,
 } from "../src/core/identity";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
 
@@ -147,32 +148,6 @@ function hangingFetch(lookups: string[], answers: Record<string, string> = {}) {
   );
 }
 
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Count hydration's indexed reads on `db` as they complete. Patches `db` in
- * place, since refreshes are shared per `Database` object. */
-function countIndexedReads(db: Database): { count: number } {
-  const counter = { count: 0 };
-  const prepare = db.prepare.bind(db);
-  db.prepare = (sql: string) => {
-    const statement = prepare(sql);
-    if (!sql.includes("identity_resolved_at")) return statement;
-    const bind = statement.bind.bind(statement);
-    statement.bind = (...values: unknown[]) => {
-      const bound = bind(...values);
-      const all = bound.all.bind(bound);
-      bound.all = (async () => {
-        const result = await all();
-        counter.count++;
-        return result;
-      }) as typeof bound.all;
-      return bound;
-    };
-    return statement;
-  };
-  return counter;
-}
-
 async function storedResolvedAt(db: Database, did: string): Promise<number | undefined> {
   return (
     await db
@@ -245,6 +220,7 @@ describe("profile hydration refreshes stale handles", () => {
   });
 
   it("keeps the stored handle when the lookup fails, and tries again a day later", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
     await seedProfile(db, did);
@@ -255,49 +231,26 @@ describe("profile hydration refreshes stale handles", () => {
     expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
     expect(await storedHandle(db, did)).toBe("old.bsky.social");
     fetcher.mockClear();
+    vi.setSystemTime(Date.now() + DAY_MS - 60_000);
     await resolveProfiles(db, config, [did]);
     expect(slingshotLookups(fetcher)).toEqual([]);
+
+    vi.setSystemTime(Date.now() + 2 * 60_000);
+    await resolveProfiles(db, config, [did]);
+    expect(slingshotLookups(fetcher)).toEqual([did]);
   });
 
-  it("keeps lookups for two databases apart", async () => {
-    const did = didFor(0);
-    const other = createTestDb();
-    await initSchema(other, config);
-    for (const each of [db, other]) {
-      await seedIdentity(each, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
-      await seedProfile(each, did);
-    }
-    stubSlingshot({ [did]: "new.example.com" });
-
-    await Promise.all([
-      resolveProfiles(db, config, [did]),
-      resolveProfiles(other, config, [did]),
-    ]);
-
-    expect(await storedHandle(db, did)).toBe("new.example.com");
-    expect(await storedHandle(other, did)).toBe("new.example.com");
-  });
-
-  it("shares one lookup between concurrent reads of the same identity", async () => {
+  it("does not look up an excluded repository", async () => {
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
     await seedProfile(db, did);
-    const slingshot = gatedSlingshot({ [did]: "new.example.com" });
-    const reads = countIndexedReads(db);
+    const fetcher = stubSlingshot({ [did]: "new.example.com" });
+    const excluding = resolveConfig({ ...BASE, excludeRepos: { dids: [did] } });
 
-    const first = resolveProfiles(db, config, [did]);
-    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
-    // The second read finds the same stale row while the first one's lookup
-    // is in flight.
-    const second = resolveProfiles(db, config, [did]);
-    await vi.waitFor(() => expect(reads.count).toBe(2));
-    await pause(50);
-    expect(slingshot.lookups).toEqual([did]);
-    slingshot.open();
+    await resolveProfiles(db, excluding, [did]);
 
-    expect((await first)[did]?.[0]?.handle).toBe("new.example.com");
-    expect((await second)[did]?.[0]?.handle).toBe("new.example.com");
-    expect(slingshot.lookups).toEqual([did]);
+    expect(slingshotLookups(fetcher)).toEqual([]);
+    expect(await storedHandle(db, did)).toBe("old.bsky.social");
   });
 
   it("answers from stored handles for a minute after a lookup times out", async () => {
@@ -359,6 +312,9 @@ describe("profile hydration refreshes stale handles", () => {
 
     expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
     expect(Date.now() - started).toBeLessThan(4_000);
+    // Counted as a timeout: saved like a failed lookup, and reads pause.
+    expect(await storedResolvedAt(db, did)).toBeGreaterThanOrEqual(started);
+    expect(hydrationRefreshPaused()).toBe(true);
   });
 
   it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in parallel and in request order`, async () => {

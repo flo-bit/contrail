@@ -1,7 +1,7 @@
 import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
-import { resolveIdentityOnce } from "./client";
+import { resolveIdentityOnce, type ResolvedIdentity } from "./client";
 import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
 
@@ -47,9 +47,19 @@ async function fetchAndSave(
   identifier: string,
   cached?: Identity | null,
   config?: ContrailConfig,
-  signal?: AbortSignal,
 ): Promise<Identity> {
-  const resolved = await resolveIdentityOnce(identifier, config, signal);
+  const resolved = await resolveIdentityOnce(identifier, config);
+  return saveLookup(db, identifier, resolved, cached, config);
+}
+
+/** Save what a lookup brought back; a failed one keeps the stored values. */
+async function saveLookup(
+  db: Database,
+  identifier: string,
+  resolved: ResolvedIdentity | undefined,
+  cached?: Identity | null,
+  config?: ContrailConfig,
+): Promise<Identity> {
   const identity: Identity = {
     did: resolved?.did ?? identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
@@ -120,12 +130,10 @@ const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
 export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
 
 let hydrationRefreshPausedUntil = 0;
-let hydrationRefreshes = new WeakMap<Database, Map<string, Promise<void>>>();
 
 /** @internal */
 export function __resetIdentityRefreshForTests(): void {
   hydrationRefreshPausedUntil = 0;
-  hydrationRefreshes = new WeakMap();
 }
 
 /** Whether hydration is answering from stored handles after a timeout. */
@@ -164,8 +172,9 @@ async function refreshIdentity(
   config?: ContrailConfig,
 ): Promise<void> {
   const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
+  let resolved: ResolvedIdentity | undefined;
   try {
-    await untilAborted(fetchAndSave(db, did, undefined, config, signal), signal);
+    resolved = await untilAborted(resolveIdentityOnce(did, config, signal), signal);
   } catch (error) {
     if (!signal.aborted) throw error;
     // A did:plc lookup that times out means the resolver or PLC is slow, so
@@ -173,17 +182,16 @@ async function refreshIdentity(
     if (did.startsWith("did:plc:")) {
       hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
     }
-    // Saved like any failed lookup: the stored handle stays and is not tried
-    // again for a day, so an unreachable host costs one wait a day.
-    await saveIdentity(db, { did, handle: null, pds: null, resolved_at: Date.now() }, config);
   }
+  // A timed-out lookup is saved like any failed one: the stored handle stays
+  // and is not tried again for a day, so an unreachable host costs one wait a day.
+  await saveLookup(db, did, resolved, undefined, config);
 }
 
 /**
  * Re-resolve stored identities whose handle may be out of date, in parallel,
- * each bounded by a short timeout. Concurrent calls on one `Database` object
- * share one lookup per DID. Profile hydration uses this so a handle change
- * reaches readers even when the account writes nothing that is indexed.
+ * each bounded by a short timeout. Profile hydration uses this so a handle
+ * change reaches readers even when the account writes nothing that is indexed.
  */
 export async function refreshIdentities(
   db: Database,
@@ -191,18 +199,8 @@ export async function refreshIdentities(
   config?: ContrailConfig,
 ): Promise<void> {
   if (hydrationRefreshPaused()) return;
-  let inFlight = hydrationRefreshes.get(db);
-  if (!inFlight) hydrationRefreshes.set(db, (inFlight = new Map()));
-  const running = inFlight;
   await Promise.allSettled(
-    [...new Set(dids)].filter(isDid).map((did) => {
-      let pending = running.get(did);
-      if (!pending) {
-        pending = refreshIdentity(db, did, config).finally(() => running.delete(did));
-        running.set(did, pending);
-      }
-      return pending;
-    }),
+    [...new Set(dids)].filter(isDid).map((did) => refreshIdentity(db, did, config)),
   );
 }
 
