@@ -15,7 +15,11 @@ import {
   type IngestEvent,
 } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
-import { MAX_HYDRATION_IDENTITY_REFRESHES } from "../src/core/identity";
+import {
+  HYDRATION_REFRESH_PAUSE_MS,
+  MAX_HYDRATION_IDENTITY_REFRESHES,
+  __resetIdentityRefreshForTests,
+} from "../src/core/identity";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
 
 const PROFILE = "com.example.profile";
@@ -28,12 +32,13 @@ const networkOverrides = {
     },
   } as unknown as DidDocumentResolver,
 };
-const config = resolveConfig({
+const BASE = {
   namespace: "com.example",
   collections: {},
   profiles: [{ collection: PROFILE, shortName: "profile" }],
   networkOverrides,
-});
+};
+const config = resolveConfig(BASE);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PDS = "https://pds.example";
 
@@ -97,6 +102,86 @@ function stubSlingshot(handles: Record<string, string>) {
   return fetcher;
 }
 
+/** Like `stubSlingshot`, but every answer waits until `open()`, so a test can
+ * act while lookups are in flight. */
+function gatedSlingshot(handles: Record<string, string>) {
+  const lookups: string[] = [];
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const identifier = url.searchParams.get("identifier") ?? "";
+      if (!url.pathname.endsWith("resolveMiniDoc")) return new Response("not found", { status: 404 });
+      lookups.push(identifier);
+      await gate;
+      return handles[identifier]
+        ? new Response(JSON.stringify({ did: identifier, handle: handles[identifier], pds: PDS }), {
+            status: 200,
+          })
+        : new Response("not found", { status: 404 });
+    }),
+  );
+  return { lookups, open: () => open() };
+}
+
+/** A fetch that never answers; the refresh timeout aborts it. */
+function hangingFetch(lookups: string[], answers: Record<string, string> = {}) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const identifier = new URL(String(input)).searchParams.get("identifier") ?? "";
+      lookups.push(identifier);
+      if (answers[identifier]) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ did: identifier, handle: answers[identifier], pds: PDS }), {
+            status: 200,
+          }),
+        );
+      }
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    }),
+  );
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Count hydration's indexed reads on `db` as they complete. Patches `db` in
+ * place, since refreshes are shared per `Database` object. */
+function countIndexedReads(db: Database): { count: number } {
+  const counter = { count: 0 };
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (!sql.includes("identity_resolved_at")) return statement;
+    const bind = statement.bind.bind(statement);
+    statement.bind = (...values: unknown[]) => {
+      const bound = bind(...values);
+      const all = bound.all.bind(bound);
+      bound.all = (async () => {
+        const result = await all();
+        counter.count++;
+        return result;
+      }) as typeof bound.all;
+      return bound;
+    };
+    return statement;
+  };
+  return counter;
+}
+
+async function storedResolvedAt(db: Database, did: string): Promise<number | undefined> {
+  return (
+    await db
+      .prepare("SELECT resolved_at FROM identities WHERE did = ?")
+      .bind(did)
+      .first<{ resolved_at: number }>()
+  )?.resolved_at;
+}
+
 function slingshotLookups(fetcher: ReturnType<typeof stubSlingshot>): string[] {
   return fetcher.mock.calls
     .map(([input]) => new URL(String(input)))
@@ -108,14 +193,17 @@ let db: Database;
 
 beforeEach(async () => {
   __resetPdsCachesForTests();
+  __resetIdentityRefreshForTests();
   db = createTestDb();
   await initSchema(db, config);
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   __resetPdsCachesForTests();
+  __resetIdentityRefreshForTests();
 });
 
 describe("profile hydration refreshes stale handles", () => {
@@ -156,48 +244,161 @@ describe("profile hydration refreshes stale handles", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it("keeps the stored handle when the lookup fails", async () => {
+  it("keeps the stored handle when the lookup fails, and tries again a day later", async () => {
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
     await seedProfile(db, did);
-    stubSlingshot({});
+    const fetcher = stubSlingshot({});
 
     const profiles = await resolveProfiles(db, config, [did]);
 
     expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
     expect(await storedHandle(db, did)).toBe("old.bsky.social");
+    fetcher.mockClear();
+    await resolveProfiles(db, config, [did]);
+    expect(slingshotLookups(fetcher)).toEqual([]);
   });
 
-  it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in request order`, async () => {
+  it("keeps lookups for two databases apart", async () => {
+    const did = didFor(0);
+    const other = createTestDb();
+    await initSchema(other, config);
+    for (const each of [db, other]) {
+      await seedIdentity(each, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+      await seedProfile(each, did);
+    }
+    stubSlingshot({ [did]: "new.example.com" });
+
+    await Promise.all([
+      resolveProfiles(db, config, [did]),
+      resolveProfiles(other, config, [did]),
+    ]);
+
+    expect(await storedHandle(db, did)).toBe("new.example.com");
+    expect(await storedHandle(other, did)).toBe("new.example.com");
+  });
+
+  it("shares one lookup between concurrent reads of the same identity", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    const slingshot = gatedSlingshot({ [did]: "new.example.com" });
+    const reads = countIndexedReads(db);
+
+    const first = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
+    // The second read finds the same stale row while the first one's lookup
+    // is in flight.
+    const second = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(reads.count).toBe(2));
+    await pause(50);
+    expect(slingshot.lookups).toEqual([did]);
+    slingshot.open();
+
+    expect((await first)[did]?.[0]?.handle).toBe("new.example.com");
+    expect((await second)[did]?.[0]?.handle).toBe("new.example.com");
+    expect(slingshot.lookups).toEqual([did]);
+  });
+
+  it("answers from stored handles for a minute after a lookup times out", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const [slow, other] = [didFor(0), didFor(1)];
+    for (const did of [slow, other]) {
+      await seedIdentity(db, did, `old-${did.slice(-1)}.test`, Date.now() - 2 * DAY_MS);
+      await seedProfile(db, did);
+    }
+    const lookups: string[] = [];
+    hangingFetch(lookups);
+
+    const first = await resolveProfiles(db, config, [slow]);
+    expect(first[slow]?.[0]?.handle).toBe("old-0.test");
+    expect(lookups).toEqual([slow]);
+    // Saved like a failed lookup, so it is not tried again for a day.
+    expect(await storedResolvedAt(db, slow)).toBe(Date.now());
+
+    const second = await resolveProfiles(db, config, [other]);
+    expect(second[other]?.[0]?.handle).toBe("old-1.test");
+    expect(lookups).toEqual([slow]);
+
+    vi.setSystemTime(Date.now() + HYDRATION_REFRESH_PAUSE_MS + 1);
+    await resolveProfiles(db, config, [slow, other]);
+    expect(lookups).toEqual([slow, other]);
+  });
+
+  it("does not pause for a did:web host that times out", async () => {
+    const [web, plc] = ["did:web:slow.example", didFor(1)];
+    for (const did of [web, plc]) {
+      await seedIdentity(db, did, "old.test", Date.now() - 2 * DAY_MS);
+      await seedProfile(db, did);
+    }
+    const lookups: string[] = [];
+    hangingFetch(lookups, { [plc]: "new.test" });
+
+    await resolveProfiles(db, config, [web]);
+    const profiles = await resolveProfiles(db, config, [plc]);
+
+    expect(lookups).toEqual([web, plc]);
+    expect(profiles[plc]?.[0]?.handle).toBe("new.test");
+  });
+
+  it("answers without waiting on a DID resolver that ignores the timeout", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    // Slingshot fails, so the lookup falls back to the configured resolver.
+    stubSlingshot({});
+    const hanging = resolveConfig({
+      ...BASE,
+      networkOverrides: {
+        resolver: { resolve: () => new Promise(() => {}) } as unknown as DidDocumentResolver,
+      },
+    });
+
+    const started = Date.now();
+    const profiles = await resolveProfiles(db, hanging, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
+    expect(Date.now() - started).toBeLessThan(4_000);
+  });
+
+  it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in parallel and in request order`, async () => {
     const count = MAX_HYDRATION_IDENTITY_REFRESHES + 5;
-    const dids = Array.from({ length: count }, (_, index) => didFor(index));
+    const seeded = Array.from({ length: count }, (_, index) => didFor(index));
     const handles: Record<string, string> = {};
-    for (const [index, did] of dids.entries()) {
+    for (const [index, did] of seeded.entries()) {
       await seedIdentity(db, did, `old-${index}.test`, Date.now() - 2 * DAY_MS);
       await seedProfile(db, did);
       handles[did] = `new-${index}.test`;
     }
-    const fetcher = stubSlingshot(handles);
+    // Requested in the reverse of the order they were stored.
+    const requested = [...seeded].reverse();
+    const slingshot = gatedSlingshot(handles);
 
-    const first = await resolveProfiles(db, config, dids);
-
-    const refreshed = dids.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
-    expect(new Set(slingshotLookups(fetcher))).toEqual(new Set(refreshed));
-    expect(dids.map((did) => first[did]?.[0]?.handle)).toEqual(
-      dids.map((_, index) =>
-        index < MAX_HYDRATION_IDENTITY_REFRESHES ? `new-${index}.test` : `old-${index}.test`,
-      ),
+    const read = resolveProfiles(db, config, requested);
+    // All of them are in flight before any answers.
+    await vi.waitFor(() =>
+      expect(slingshot.lookups).toHaveLength(MAX_HYDRATION_IDENTITY_REFRESHES),
     );
+    slingshot.open();
+    const first = await read;
 
-    fetcher.mockClear();
-    const second = await resolveProfiles(db, config, dids);
+    const refreshed = new Set(requested.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES));
+    expect(new Set(slingshot.lookups)).toEqual(refreshed);
+    for (const [index, did] of seeded.entries()) {
+      expect(first[did]?.[0]?.handle).toBe(
+        refreshed.has(did) ? `new-${index}.test` : `old-${index}.test`,
+      );
+    }
 
-    expect(new Set(slingshotLookups(fetcher))).toEqual(
-      new Set(dids.slice(MAX_HYDRATION_IDENTITY_REFRESHES)),
+    slingshot.lookups.length = 0;
+    const second = await resolveProfiles(db, config, requested);
+
+    expect(new Set(slingshot.lookups)).toEqual(
+      new Set(requested.slice(MAX_HYDRATION_IDENTITY_REFRESHES)),
     );
-    expect(dids.map((did) => second[did]?.[0]?.handle)).toEqual(
-      dids.map((_, index) => `new-${index}.test`),
-    );
+    for (const [index, did] of seeded.entries()) {
+      expect(second[did]?.[0]?.handle).toBe(`new-${index}.test`);
+    }
   });
 });
 

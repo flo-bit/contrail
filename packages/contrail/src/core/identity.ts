@@ -114,34 +114,95 @@ export async function resolveIdentities(
 /** Most stale identities one profile hydration re-resolves before it answers.
  * The rest keep their stored handle until a later read. */
 export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
-const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 3_000;
+const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
+/** After a did:plc lookup times out, hydration in this process answers from
+ * stored handles for this long, so a slow resolver cannot hold every read. */
+export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
+
+let hydrationRefreshPausedUntil = 0;
+let hydrationRefreshes = new WeakMap<Database, Map<string, Promise<void>>>();
+
+/** @internal */
+export function __resetIdentityRefreshForTests(): void {
+  hydrationRefreshPausedUntil = 0;
+  hydrationRefreshes = new WeakMap();
+}
+
+/** Whether hydration is answering from stored handles after a timeout. */
+export function hydrationRefreshPaused(): boolean {
+  return Date.now() < hydrationRefreshPausedUntil;
+}
 
 /** Whether a stored identity is older than the refresh interval (24 hours). */
 export function identityStale(resolvedAt: number): boolean {
   return isStale(resolvedAt);
 }
 
+/** Settle with `promise`, or reject once `signal` aborts, whichever is first.
+ * A configured resolver may ignore the signal; the read does not wait on it. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function refreshIdentity(
+  db: Database,
+  did: string,
+  config?: ContrailConfig,
+): Promise<void> {
+  const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
+  try {
+    await untilAborted(fetchAndSave(db, did, undefined, config, signal), signal);
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    // A did:plc lookup that times out means the resolver or PLC is slow, so
+    // stop waiting on it for a while. A did:web host is one account's problem.
+    if (did.startsWith("did:plc:")) {
+      hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
+    }
+    // Saved like any failed lookup: the stored handle stays and is not tried
+    // again for a day, so an unreachable host costs one wait a day.
+    await saveIdentity(db, { did, handle: null, pds: null, resolved_at: Date.now() }, config);
+  }
+}
+
 /**
  * Re-resolve stored identities whose handle may be out of date, in parallel,
- * each bounded by a short timeout. A lookup that times out leaves the row as
- * it was, so a later read tries again. Profile hydration uses this so a handle
- * change reaches readers even when the account writes nothing that is indexed.
+ * each bounded by a short timeout. Concurrent calls on one `Database` object
+ * share one lookup per DID. Profile hydration uses this so a handle change
+ * reaches readers even when the account writes nothing that is indexed.
  */
 export async function refreshIdentities(
   db: Database,
   dids: string[],
   config?: ContrailConfig,
 ): Promise<void> {
+  if (hydrationRefreshPaused()) return;
+  let inFlight = hydrationRefreshes.get(db);
+  if (!inFlight) hydrationRefreshes.set(db, (inFlight = new Map()));
+  const running = inFlight;
   await Promise.allSettled(
-    [...new Set(dids)].filter(isDid).map((did) =>
-      fetchAndSave(
-        db,
-        did,
-        undefined,
-        config,
-        AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS),
-      ),
-    ),
+    [...new Set(dids)].filter(isDid).map((did) => {
+      let pending = running.get(did);
+      if (!pending) {
+        pending = refreshIdentity(db, did, config).finally(() => running.delete(did));
+        running.set(did, pending);
+      }
+      return pending;
+    }),
   );
 }
 
