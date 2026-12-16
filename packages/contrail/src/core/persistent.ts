@@ -206,9 +206,12 @@ async function streamAndFlush(
   const buffer: IngestEvent[] = [];
   // Newest account event per actor; stored state only depends on the newest.
   const accountBuffer = new Map<string, AccountUpdate>();
-  // Latest identity change per actor (a handle, or null to re-resolve);
-  // flushed in DB batches instead of serially on the stream loop.
-  const identityBuffer = new Map<string, string | null>();
+  // Latest handle per actor; flushed in DB batches instead of serially on the stream loop.
+  const identityBuffer = new Map<string, string>();
+  // Actors whose identity event named no handle (the usual case): their stored
+  // identity is marked stale. One statement covers 50, so these flush on the
+  // timer rather than at the handle-update threshold.
+  const identityStaleMarks = new Set<string>();
   const bufferAccount = (update: AccountUpdate) => {
     upsertAccountUpdate(accountBuffer, update);
   };
@@ -254,8 +257,12 @@ async function streamAndFlush(
   const flushWork = async () => {
     const checkpoint = pendingCursor;
     if (checkpoint !== null) pendingCursor = null;
-    const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
+    const identityEntries: Array<[string, string | null]> = [
+      ...identityBuffer,
+      ...[...identityStaleMarks].map((did): [string, null] => [did, null]),
+    ];
     identityBuffer.clear();
+    identityStaleMarks.clear();
     if (buffer.length > 0 || accountBuffer.size > 0) {
       const batch = buffer.splice(0);
       const flushingKnownDids = pendingKnownDids;
@@ -292,7 +299,8 @@ async function streamAndFlush(
         inFlightKnownDids = undefined;
         for (const update of accountBatch) bufferAccount(update);
         for (const [did, handle] of identityEntries) {
-          if (!identityBuffer.has(did)) identityBuffer.set(did, handle);
+          if (handle === null) identityStaleMarks.add(did);
+          else if (!identityBuffer.has(did)) identityBuffer.set(did, handle);
         }
         pendingCursor = Math.max(pendingCursor ?? 0, lastCursor);
         throw error;
@@ -502,9 +510,8 @@ async function streamAndFlush(
           cursor: event.seq,
         });
       } else if (event.kind === "identity") {
-        // An event that names no handle (the usual case) marks the stored
-        // identity stale, so its next read re-resolves it.
-        identityBuffer.set(event.did, event.identity.handle ?? null);
+        if (event.identity.handle === undefined) identityStaleMarks.add(event.did);
+        else identityBuffer.set(event.did, event.identity.handle);
       }
 
       pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
@@ -514,7 +521,8 @@ async function streamAndFlush(
       if (
         buffer.length >= batchSize ||
         accountBuffer.size >= batchSize * 10 ||
-        identityBuffer.size >= batchSize * 10
+        identityBuffer.size >= batchSize * 10 ||
+        identityStaleMarks.size >= batchSize * 500
       ) {
         await flush();
       }

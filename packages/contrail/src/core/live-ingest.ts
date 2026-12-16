@@ -96,7 +96,8 @@ export function jetstreamCheckpointStatements(
  * when it named none and the stored identity is to be re-resolved. */
 export type IdentityUpdate = readonly [did: string, handle: string | null];
 
-/** Accounts per stale-marking statement: one binding each, within D1's 100. */
+/** Accounts per stale-marking statement: one binding each, plus two, within
+ * D1's 100. */
 const STALE_MARK_CHUNK = 50;
 
 /** Flush buffered identity changes in bounded `db.batch()` chunks of at most
@@ -130,8 +131,8 @@ export async function flushIdentityUpdates(
     const chunk = stale.slice(index, index + STALE_MARK_CHUNK);
     units.push({
       entries: chunk,
-      statement: () =>
-        markIdentitiesStaleStatement(db, chunk.map(([did]) => did)),
+      statement: (updatedAt) =>
+        markIdentitiesStaleStatement(db, chunk.map(([did]) => did), updatedAt),
     });
   }
 

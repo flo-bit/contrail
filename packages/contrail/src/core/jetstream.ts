@@ -574,7 +574,7 @@ export async function ingestEvents(
       if (accountSourceItem(event)) return;
       if (event.identity.handle === undefined) {
         // Jetstream identity events normally name no handle. Mark the stored
-        // identity stale so its next read re-resolves it.
+        // identity so a read re-resolves it once the change has settled.
         if (
           identityStaleMarks.has(event.did) ||
           identityStaleMarks.size < MAX_IDENTITY_STALE_MARKS

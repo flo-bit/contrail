@@ -1,7 +1,7 @@
 import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
-import { resolveIdentityOnce } from "./client";
+import { resolveIdentityOnce, type ResolvedIdentity } from "./client";
 import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
 
@@ -114,34 +114,88 @@ export async function resolveIdentities(
 /** Most stale identities one profile hydration re-resolves before it answers.
  * The rest keep their stored handle until a later read. */
 export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
-const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 3_000;
+const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
+/** A re-resolution that settles nothing is retried after an hour, not a day,
+ * like a transient profile-fetch failure. */
+export const IDENTITY_RETRY_MS = 60 * 60 * 1000;
+/** After a lookup times out, hydration in this process answers from stored
+ * handles for this long, so a slow resolver cannot hold every read. */
+export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
+
+// Keyed by DID only, like the PDS caches in client.ts: one database per process.
+let hydrationRefreshPausedUntil = 0;
+const hydrationRefreshes = new Map<string, Promise<void>>();
+
+/** @internal */
+export function __resetIdentityRefreshForTests(): void {
+  hydrationRefreshPausedUntil = 0;
+  hydrationRefreshes.clear();
+}
 
 /** Whether a stored identity is older than the refresh interval (24 hours). */
 export function identityStale(resolvedAt: number): boolean {
   return isStale(resolvedAt);
 }
 
+/** Whether hydration is answering from stored handles after a timeout. */
+export function hydrationRefreshPaused(): boolean {
+  return Date.now() < hydrationRefreshPausedUntil;
+}
+
+async function refreshIdentity(
+  db: Database,
+  did: string,
+  config?: ContrailConfig,
+): Promise<void> {
+  const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
+  let resolved: ResolvedIdentity | undefined;
+  try {
+    resolved = await resolveIdentityOnce(did, config, signal);
+  } catch {
+    // Only an abort is thrown; other failures resolve to undefined.
+    hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
+  }
+  const now = Date.now();
+  // Only a verified handle settles the identity for a day. A failed lookup,
+  // an answer without a handle, or `handle.invalid` (often a new domain whose
+  // DNS has not propagated) is retried within the hour. A value that did come
+  // back is saved; a missing one keeps the stored value.
+  const settled = Boolean(resolved?.handle) && resolved?.handle !== "handle.invalid";
+  await saveIdentity(
+    db,
+    {
+      did,
+      handle: resolved?.handle ?? null,
+      pds: resolved?.pds ?? null,
+      resolved_at: settled ? now : now - STALE_MS + IDENTITY_RETRY_MS,
+    },
+    config,
+  );
+}
+
 /**
  * Re-resolve stored identities whose handle may be out of date, in parallel,
- * each bounded by a short timeout. A lookup that times out leaves the row as
- * it was, so a later read tries again. Profile hydration uses this so a handle
- * change reaches readers even when the account writes nothing that is indexed.
+ * each bounded by a short timeout. Concurrent calls share one lookup per DID.
+ * Profile hydration uses this so a handle change reaches readers even when
+ * the account writes nothing that is indexed.
  */
 export async function refreshIdentities(
   db: Database,
   dids: string[],
   config?: ContrailConfig,
 ): Promise<void> {
+  if (hydrationRefreshPaused()) return;
   await Promise.allSettled(
-    [...new Set(dids)].filter(isDid).map((did) =>
-      fetchAndSave(
-        db,
-        did,
-        undefined,
-        config,
-        AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS),
-      ),
-    ),
+    [...new Set(dids)].filter(isDid).map((did) => {
+      let pending = hydrationRefreshes.get(did);
+      if (!pending) {
+        pending = refreshIdentity(db, did, config).finally(() =>
+          hydrationRefreshes.delete(did),
+        );
+        hydrationRefreshes.set(did, pending);
+      }
+      return pending;
+    }),
   );
 }
 
@@ -193,23 +247,33 @@ export function applyIdentityEventStatement(
     .bind(handle, updatedAt, did);
 }
 
+/** A stale mark takes effect this long after it is written, so the resolver
+ * has seen the change before the identity is re-resolved: a lookup that still
+ * returned the old handle would settle it for another day. */
+export const IDENTITY_EVENT_SETTLE_MS = 10 * 60 * 1000;
+
 /**
- * Mark stored identities stale so the next read that checks staleness
- * re-resolves them (profile hydration, `resolveIdentity`, `resolveActor`, the
- * ingest refresh). For a Jetstream `#identity` event that names no handle,
- * which is the usual case: it says the account's handle or PDS may have
- * changed, not what to. UPDATE-only, so DIDs with no stored identity are
- * no-ops. One binding per DID; callers keep `dids` within D1's 100.
+ * Mark stored identities to be re-resolved by the first read that checks
+ * staleness (profile hydration, `resolveIdentity`, `resolveActor`, the ingest
+ * refresh) once `IDENTITY_EVENT_SETTLE_MS` has passed. For a Jetstream
+ * `#identity` event that names no handle, which is the usual case: it says
+ * the account's handle or PDS may have changed, not what to. Re-resolving
+ * updates the stored handle and PDS; `getPDS` may keep a PDS cached in memory
+ * for up to an hour. UPDATE-only, so DIDs with no stored identity are no-ops,
+ * and a row already due is left alone. Callers keep `dids` within 98, since
+ * D1 allows 100 bindings.
  */
 export function markIdentitiesStaleStatement(
   db: Database,
   dids: readonly string[],
+  now = Date.now(),
 ): Statement {
+  const dueAt = now - STALE_MS + IDENTITY_EVENT_SETTLE_MS;
   return db
     .prepare(
-      `UPDATE identities SET resolved_at = 0 WHERE did IN (${dids.map(() => "?").join(",")})`,
+      `UPDATE identities SET resolved_at = ? WHERE resolved_at > ? AND did IN (${dids.map(() => "?").join(",")})`,
     )
-    .bind(...dids);
+    .bind(dueAt, dueAt, ...dids);
 }
 
 export async function applyIdentityEvent(

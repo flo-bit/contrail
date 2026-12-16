@@ -7,6 +7,7 @@ import type {
 import { recordsTableName, normalizeProfileConfig } from "../types";
 import {
   MAX_HYDRATION_IDENTITY_REFRESHES,
+  hydrationRefreshPaused,
   identityStale,
   refreshIdentities,
   resolveIdentities,
@@ -230,9 +231,11 @@ export async function resolveProfiles(
   // record, so an account that writes nothing indexed keeps a stale handle
   // unless a read refreshes it. Re-resolve a few per read; the rest keep
   // their stored handle until a later one.
-  const staleIdentities = indexed.staleIdentities
-    .filter((did) => cachedRepositoryDecision(config, did) !== "excluded")
-    .slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
+  const staleIdentities = hydrationRefreshPaused()
+    ? []
+    : indexed.staleIdentities
+        .filter((did) => cachedRepositoryDecision(config, did) !== "excluded")
+        .slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
   if (
     !indexed.missingIdentities.length &&
     !staleIdentities.length &&

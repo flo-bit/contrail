@@ -644,9 +644,13 @@ describe("runPersistent", () => {
     const rows = await db
       .prepare("SELECT did, handle, resolved_at FROM identities ORDER BY did")
       .all<{ did: string; handle: string; resolved_at: number }>();
-    expect(rows.results).toEqual([
-      { did: "did:plc:moved", handle: "old.test", resolved_at: 0 },
+    expect(rows.results.map(({ did, handle }) => ({ did, handle }))).toEqual([
+      { did: "did:plc:moved", handle: "old.test" },
     ]);
+    // Due for re-resolution within minutes instead of a day from now.
+    const day = 24 * 60 * 60 * 1000;
+    expect(rows.results[0]!.resolved_at).toBeLessThan(fresh - day + 15 * 60 * 1000);
+    expect(rows.results[0]!.resolved_at).toBeGreaterThan(fresh - day);
   });
 
   it("checkpoints an identity-only v2 range", async () => {

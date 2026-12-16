@@ -16,7 +16,13 @@ import {
   type IngestEvent,
 } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
-import { MAX_HYDRATION_IDENTITY_REFRESHES } from "../src/core/identity";
+import {
+  HYDRATION_REFRESH_PAUSE_MS,
+  IDENTITY_EVENT_SETTLE_MS,
+  IDENTITY_RETRY_MS,
+  MAX_HYDRATION_IDENTITY_REFRESHES,
+  __resetIdentityRefreshForTests,
+} from "../src/core/identity";
 import { flushIdentityUpdates } from "../src/core/live-ingest";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
 
@@ -75,11 +81,17 @@ async function seedProfile(db: Database, did: string): Promise<void> {
 }
 
 async function storedHandle(db: Database, did: string): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT handle FROM identities WHERE did = ?")
+  return (await storedIdentity(db, did))?.handle ?? null;
+}
+
+async function storedIdentity(
+  db: Database,
+  did: string,
+): Promise<{ handle: string | null; resolved_at: number } | null> {
+  return db
+    .prepare("SELECT handle, resolved_at FROM identities WHERE did = ?")
     .bind(did)
-    .first<{ handle: string | null }>();
-  return row?.handle ?? null;
+    .first<{ handle: string | null; resolved_at: number }>();
 }
 
 /** Slingshot answers with `handles[did]`; every other request fails. */
@@ -110,14 +122,17 @@ let db: Database;
 
 beforeEach(async () => {
   __resetPdsCachesForTests();
+  __resetIdentityRefreshForTests();
   db = createTestDb();
   await initSchema(db, config);
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   __resetPdsCachesForTests();
+  __resetIdentityRefreshForTests();
 });
 
 describe("profile hydration refreshes stale handles", () => {
@@ -158,16 +173,91 @@ describe("profile hydration refreshes stale handles", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it("keeps the stored handle when the lookup fails", async () => {
+  it("keeps the stored handle when the lookup fails, and retries within the hour", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
     await seedProfile(db, did);
-    stubSlingshot({});
+    const fetcher = stubSlingshot({});
 
     const profiles = await resolveProfiles(db, config, [did]);
 
     expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
     expect(await storedHandle(db, did)).toBe("old.bsky.social");
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+
+    fetcher.mockClear();
+    vi.setSystemTime(Date.now() + IDENTITY_RETRY_MS - 60_000);
+    await resolveProfiles(db, config, [did]);
+    expect(slingshotLookups(fetcher)).toEqual([]);
+
+    vi.setSystemTime(Date.now() + 2 * 60_000);
+    await resolveProfiles(db, config, [did]);
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+  });
+
+  it("stores handle.invalid but retries it within the hour", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    stubSlingshot({ [did]: "handle.invalid" });
+
+    const profiles = await resolveProfiles(db, config, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("handle.invalid");
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "handle.invalid",
+      resolved_at: Date.now() - DAY_MS + IDENTITY_RETRY_MS,
+    });
+  });
+
+  it("shares one lookup between concurrent reads of the same identity", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({ [did]: "new.example.com" });
+
+    const [first, second] = await Promise.all([
+      resolveProfiles(db, config, [did]),
+      resolveProfiles(db, config, [did]),
+    ]);
+
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+    expect(first[did]?.[0]?.handle).toBe("new.example.com");
+    expect(second[did]?.[0]?.handle).toBe("new.example.com");
+  });
+
+  it("answers from stored handles for a minute after a lookup times out", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const [slow, other] = [didFor(0), didFor(1)];
+    for (const did of [slow, other]) {
+      await seedIdentity(db, did, `old-${did.slice(-1)}.test`, Date.now() - 2 * DAY_MS);
+      await seedProfile(db, did);
+    }
+    const lookups: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        lookups.push(new URL(String(input)).searchParams.get("identifier") ?? "");
+        // Never answers; the refresh timeout aborts it.
+        return new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      }),
+    );
+
+    const first = await resolveProfiles(db, config, [slow]);
+    expect(first[slow]?.[0]?.handle).toBe("old-0.test");
+    expect(lookups).toEqual([slow]);
+
+    const second = await resolveProfiles(db, config, [other]);
+    expect(second[other]?.[0]?.handle).toBe("old-1.test");
+    expect(lookups).toEqual([slow]);
+
+    vi.setSystemTime(Date.now() + HYDRATION_REFRESH_PAUSE_MS + 1);
+    await resolveProfiles(db, config, [other]);
+    expect(lookups).toEqual([slow, other]);
   });
 
   it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in request order`, async () => {
@@ -208,17 +298,34 @@ describe("identity events without a handle", () => {
     throw error;
   };
 
-  it("make the next read re-resolve a handle stored minutes ago", async () => {
+  it("make a read re-resolve a handle stored minutes ago, once the change has settled", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 60_000);
     await seedProfile(db, did);
     const fetcher = stubSlingshot({ [did]: "new.example.com" });
 
     await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+    // Straight after the event the resolver may not have the change yet.
+    expect((await resolveProfiles(db, config, [did]))[did]?.[0]?.handle).toBe(
+      "old.bsky.social",
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+
+    vi.setSystemTime(Date.now() + IDENTITY_EVENT_SETTLE_MS);
     const profiles = await resolveProfiles(db, config, [did]);
 
     expect(profiles[did]?.[0]?.handle).toBe("new.example.com");
     expect(slingshotLookups(fetcher)).toEqual([did]);
+  });
+
+  it("leave an identity that is already due as it is", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.test", 5);
+
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+
+    expect((await storedIdentity(db, did))?.resolved_at).toBe(5);
   });
 
   it("create no identity for an account that has none stored", async () => {
@@ -232,16 +339,16 @@ describe("identity events without a handle", () => {
   });
 
   it("win over a handle update for the same account in one flush", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
     await seedIdentity(db, did, "old.test", Date.now());
 
     await flushIdentityUpdates(db, [[did, null], [did, "named.test"]], 50, failOnError);
 
-    const row = await db
-      .prepare("SELECT handle, resolved_at FROM identities WHERE did = ?")
-      .bind(did)
-      .first<{ handle: string; resolved_at: number }>();
-    expect(row).toEqual({ handle: "named.test", resolved_at: 0 });
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "named.test",
+      resolved_at: Date.now() - DAY_MS + IDENTITY_EVENT_SETTLE_MS,
+    });
   });
 
   it("go 50 accounts to a statement", async () => {
