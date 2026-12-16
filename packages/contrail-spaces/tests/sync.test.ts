@@ -5,6 +5,7 @@ import {
   resolveConfig,
 } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb, TEST_POSTGRES } from "./helpers";
 import {
   listIsolatedWriterRecords,
   queryIsolatedRecords,
@@ -265,7 +266,7 @@ async function engineFor(
   },
   config = projection,
   extra: Partial<ConstructorParameters<typeof SpacesSyncEngine>[1]> = {},
-  db: SpacesSyncEngine["db"] = createSqliteDatabase(":memory:"),
+  db: SpacesSyncEngine["db"] = createTestDb(),
 ) {
   await initSpacesStorage(db, config);
   const engine = new SpacesSyncEngine(db, {
@@ -1871,6 +1872,7 @@ describe("Spaces sync budget", () => {
 // engine's own recovery against a real database, once on SQLite and once on
 // the local workerd D1 binding (Miniflare, as `wrangler dev --local` runs it);
 // only the host is simulated. NO_WORKERD=1 leaves the D1 half out.
+// The PostgreSQL suite runs the same cases on PGlite.
 type Raw = SpacesSyncEngine["db"];
 /** Record every write transaction as the kinds of statement in it, on any
  * database: statements are wrapped, and unwrapped again for `batch`. */
@@ -1946,7 +1948,8 @@ afterAll(async () => {
   await miniflare?.dispose();
 });
 
-describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("in-place recovery on %s", (store) => {
+const recoveryStores = TEST_POSTGRES ? ["PGlite"] : process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"];
+describe.each(recoveryStores)("in-place recovery on %s", (store) => {
   const REACTION = "garden.atmo.circle.reaction";
   const scope = { kind: "isolated" as const, key: spaceProjectionKey(SPACE, 1) };
   const noteUri = (repo: string, rkey: string) => `${SPACE}/${repo}/${COLLECTION}/${rkey}`;
@@ -1997,7 +2000,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     extra: Parameters<typeof engineFor>[2] = {},
   ) => {
     const { db, batches, cost } = recording(
-      store === "SQLite" ? createSqliteDatabase(":memory:") : await d1(),
+      store === "workerd D1" ? await d1() : createTestDb(),
     );
     const { engine } = await engineFor({ recoveryBatchSize }, config, extra, db);
     await ensureSpaceWatch(db, { spaceUri: SPACE, policy: "com.atproto.memberspace.policy" as const });
@@ -2263,12 +2266,12 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
   });
 
   it("keeps counts and search in step through a chunked rewrite and a removal", async () => {
-    let hasFts5 = true;
+    let hasSearch = true;
     try {
       if (store === "SQLite")
         await createSqliteDatabase(":memory:").prepare("CREATE VIRTUAL TABLE t USING fts5(content)").run();
     } catch {
-      hasFts5 = false;
+      hasSearch = false;
     }
     const config = resolveConfig({
       namespace: "garden.atmo.circle",
@@ -2276,7 +2279,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
       collections: {
         note: {
           collection: COLLECTION,
-          searchable: hasFts5 ? ["text"] : false,
+          searchable: hasSearch ? ["text"] : false,
           relations: { reactions: { collection: "reaction", field: "subject" } },
         },
         reaction: { collection: REACTION },
@@ -2297,7 +2300,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     const count = async () =>
       (await queryIsolatedRecords(db, config, { scope, collection: "note" })).records[0]?.counts?.reaction ?? 0;
     const search = async (term: string) =>
-      hasFts5
+      hasSearch
         ? (await queryIsolatedRecords(db, config, { scope, collection: "note", search: term })).records.length
         : null;
     const note = (text: string) => serializeRecord(COLLECTION, "n", { text });
@@ -2305,17 +2308,20 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     await recover(engine)(watch(), WRITER, star([await note("apple"), ...(await reactions(["1", "2"]))], T1), async () => {});
     await recover(engine)(watch(), CAROL, star(await reactions(["9"]), T1, CAROL), async () => {});
     expect(await count()).toBe(3);
-    if (hasFts5) expect(await search("apple")).toBe(1);
+    if (hasSearch) expect(await search("apple")).toBe(1);
 
     // Interrupted, then finished: one reaction gone, three new, the note reworded.
     const next = [await note("banana"), ...(await reactions(["2", "3", "4", "5"]))];
     await expect(recover(engine)(watch(), WRITER, star(next, T2), dieAt(3))).rejects.toThrow("worker stopped");
     await recover(engine)(watch(), WRITER, star(next, T2), async () => {});
     expect(await count()).toBe(5);
-    if (hasFts5) {
+    if (hasSearch) {
       expect(await search("apple")).toBe(0);
       expect(await search("banana")).toBe(1);
-      expect(await db.prepare("SELECT COUNT(*) AS n FROM isolated_fts_note_rows").first()).toEqual({ n: 1 });
+      const indexed = TEST_POSTGRES
+        ? "SELECT COUNT(*) AS n FROM isolated_records_note WHERE search_vector IS NOT NULL"
+        : "SELECT COUNT(*) AS n FROM isolated_fts_note_rows";
+      expect(await db.prepare(indexed).first()).toEqual({ n: 1 });
     }
 
     // Carol's repo is gone: her reaction leaves the count in the same transaction.

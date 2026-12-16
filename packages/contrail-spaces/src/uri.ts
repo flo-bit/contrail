@@ -97,7 +97,9 @@ export function formatSpaceRecordUri(input: {
   return parseSpaceRecordUri(value).uri;
 }
 
-/** Opaque key consumed by Contrail's protocol-neutral isolated projector. */
+/** Opaque key consumed by Contrail's protocol-neutral isolated projector. It is
+ * stored as text, which PostgreSQL cannot hold a NUL in; `#` cannot occur in a
+ * Space URI. */
 export function spaceProjectionKey(
   spaceUri: string,
   generation: number,
@@ -106,5 +108,5 @@ export function spaceProjectionKey(
   if (!Number.isSafeInteger(generation) || generation < 0) {
     throw new TypeError("Space generation must be a non-negative integer");
   }
-  return `${spaceUri}\u0000${generation}`;
+  return `${spaceUri}#${generation}`;
 }

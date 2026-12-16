@@ -46,6 +46,8 @@ await runtime.getSpaceRecord({ userDid: session.did, space, collection, uri });
 
 On first use of a D1 or SQLite binding, the runtime reads the schema catalog once. It skips `CREATE` statements whose definitions already match. New or differently defined objects still go through `CREATE ... IF NOT EXISTS`, and collections with relation counts still get their column checks. This trades a catalog scan for fewer round trips on Worker startup. No external migration is required **within one storage layout**. A database written by 0.6.x or earlier is a different layout and is refused, not upgraded: see [Storage layout](#storage-layout-no-upgrade-from-06x) before deploying this version over existing data.
 
+On PostgreSQL, several processes may initialize one schema at once. An object another process created first counts as created.
+
 Create event Spaces with a published memberspace policy from the start:
 
 ```ts
@@ -383,6 +385,8 @@ Synchronization authenticates each MAC-bearing response with a fresh HPKE P-256 
 
 ### Storage layout: no upgrade from 0.6.x
 
+**If upgrading from 0.7.x, also start with a fresh database.** The projection key now joins the Space URI and generation with `#` instead of a NUL. The table definitions still match on SQLite and D1, so initialization cannot detect the old keys. Projected rows and encrypted credentials under those keys will no longer match. Authorize each Space again to register its new webhook token. Until then the PDS sends the old token and receives 403.
+
 **This overrides every "no migration" and `CREATE IF NOT EXISTS` note elsewhere in this document.** Databases written by 0.6.x and earlier kept staged writer generations (`partition_generation`, `visible_writer_generation`). This version does not convert them: initialization throws `SpacesStorageLayoutError` before creating or changing anything (a runtime call fails with `Unavailable` and that error as its `cause`).
 
 - **Upgrade:** bind a new, empty private database and authorize the Spaces again. There is no in-place conversion, and none should be written: staged rows read as current would publish generations that were never made visible.
@@ -531,7 +535,7 @@ pnpm --filter @atmo-dev/contrail-spaces test:workerd
 
 The local workerd smoke exercises real signatures, HPKE KEM, published-policy record verification, STAR/MAC verification, and isolated D1 initialization without contacting any PDS. It is not a real two-account integration test.
 
-**Evidence.** Mocked unit tests; real cryptography in local workerd; and `apps/private-status` on a disposable Snowglobe network of two released PDSes (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) with real sign-in and consent, an owner, a member on another PDS, an outsider, member removal, Space deletion and recreation, in Node and as a built Worker in workerd with webhook notifications and the cron trigger. The Snowglobe run also lets a quiet circle's credential lapse with nobody signed in: it goes idle, stays listed, and the member's next visit resumes it in the same generation. **Not verified:** any production PDS, a real Cloudflare deployment, Queues, the Durable Object subscription hub, managed Spaces, authority-decided Spaces and reads without a person against a real host (unit tests only), `getSpaceBlob` against a real PDS, invitations against a real PDS, Postgres, and load.
+**Evidence.** The storage and read-session tests run on PGlite. PostgreSQL server tests cover concurrent initialization and checkpoint hashes. Mocked unit tests; real cryptography in local workerd; and `apps/private-status` on a disposable Snowglobe network of two released PDSes (`@atproto/pds` 0.6.0, `@atproto/space` 0.1.0) with real sign-in and consent, an owner, a member on another PDS, an outsider, member removal, Space deletion and recreation, in Node and as a built Worker in workerd with webhook notifications and the cron trigger. The Snowglobe run also lets a quiet circle's credential lapse with nobody signed in: it goes idle, stays listed, and the member's next visit resumes it in the same generation. **Not verified:** any production PDS, a real Cloudflare deployment, Queues, the Durable Object subscription hub, managed Spaces, authority-decided Spaces and reads without a person against a real host (unit tests only), `getSpaceBlob` against a real PDS, invitations against a real PDS, and load.
 
 Not shipped yet: RSVP application routes/editor/RSVP wiring, and deployment. Left out on purpose, each with what it would take:
 

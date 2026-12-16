@@ -7,7 +7,7 @@ import {
   queryRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import {
   createIsolatedProjection,
   deleteIsolatedWriterStatements,
@@ -16,8 +16,6 @@ import {
   queryIsolatedRecords,
   rebuildIsolatedCountsStatements,
 } from "../src/isolated-projection";
-
-const createTestDb = () => createSqliteDatabase(":memory:");
 
 let hasFts5 = false;
 try {
@@ -51,7 +49,7 @@ const config = resolveConfig({
 
 const scope = (space: string, generation = 1) => ({
   kind: "isolated" as const,
-  key: `${space}\u0000${generation}`,
+  key: `${space}#${generation}`,
 });
 
 function event(input: {
@@ -252,6 +250,61 @@ describe("isolated projection", () => {
       collection: "note",
     });
     expect(result.records[0].counts).toEqual({ reaction: 1 });
+  });
+
+  it("counts relations whose names have capitals", async () => {
+    // PostgreSQL folds unquoted table and column names to lower case.
+    const mixed = resolveConfig({
+      namespace: "garden.atmo.circle",
+      profiles: [],
+      collections: {
+        circleNote: {
+          collection: "garden.atmo.circle.circleNote",
+          relations: {
+            reactions: { collection: "noteReaction", field: "subject.uri" },
+          },
+        },
+        noteReaction: { collection: "garden.atmo.circle.noteReaction" },
+      },
+    });
+    const db = createTestDb();
+    await initIsolatedProjection(db, mixed);
+    await initIsolatedProjection(db, mixed);
+    const space = "at:space/did:plc:alice/garden.atmo.circle/self";
+    const write = (did: string, short: string, value: Record<string, unknown>) => {
+      const collection = `garden.atmo.circle.${short}`;
+      return ingestRecords(
+        db,
+        [
+          createIngestEvent({
+            uri: `${space}/${did}/${collection}/one`,
+            did,
+            collection,
+            rkey: "one",
+            operation: "create",
+            cid: "bafy-1",
+            value,
+            timeUs: 1_000_000,
+            source: { id: `space:${space}`, revision: "1", time_us: 1_000_000 },
+          }),
+        ],
+        mixed,
+        {
+          projection: createIsolatedProjection(scope(space)),
+        },
+      );
+    };
+    await write("did:plc:alice", "circleNote", { text: "hello", createdAt: "2026-08-21T00:00:00Z" });
+    await write("did:plc:bob", "noteReaction", {
+      subject: { uri: `${space}/did:plc:alice/garden.atmo.circle.circleNote/one` },
+      createdAt: "2026-08-21T00:00:01Z",
+    });
+
+    const result = await queryIsolatedRecords(db, mixed, {
+      scope: scope(space),
+      collection: "circleNote",
+    });
+    expect(result.records[0].counts).toEqual({ noteReaction: 1 });
   });
 
   it("keeps one copy: an update replaces it and a removal leaves nothing behind", async () => {

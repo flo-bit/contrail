@@ -20,7 +20,7 @@ afterEach(() => {
 it("matches real Groups standing and Spaces collection pages at both scales", async () => {
   for (const n of [10, 10000]) {
     f.db.prepare("DELETE FROM isolated_records_groupMembership WHERE rkey LIKE ?").run("did:example:%");
-    f.db.prepare(grow).run(n - 3, ALICE, `${MEMBERS}\x001`);
+    f.db.prepare(grow).run(n - 3, ALICE, `${MEMBERS}#1`);
     expect(f.db.prepare("SELECT count(*) n FROM isolated_records_groupMembership").get()?.n).toBe(n);
     const standing = await f.w.groups.standing({ userDid: ALICE, group: GROUP });
     const widths: number[] = [];
@@ -301,7 +301,7 @@ it("restarts from scratch once for a concurrent label, account removal or withdr
 
 it("does not release a partial later round or a stale panel after a successful view", async () => {
   const { db, w, read, gate } = f;
-  db.prepare(history).run(400, `${INBOX}\x001`);
+  db.prepare(history).run(400, `${INBOX}#1`);
   const legacy = await w.spaces.readSpace({ userDid: GROUP, space: INBOX }, async (reader) => {
     const uris: string[] = [];
     let cursor: string | undefined;
@@ -342,7 +342,7 @@ it("does not release a partial later round or a stale panel after a successful v
 
 it("withholds a Space being rewritten in place, and restarts once around a rewrite between pages", async () => {
   const { db, read, gate, w } = f;
-  const scope = `${POSTS}\x001`;
+  const scope = `${POSTS}#1`;
   const rows = () => db.prepare("SELECT count(*) n FROM isolated_records_gardenPost WHERE scope_key=?").get(scope)?.n;
   expect(rows()).toBe(2);
   // A chunk of Bob's new copy has landed and the worker is gone. Nothing of

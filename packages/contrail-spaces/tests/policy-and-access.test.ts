@@ -7,7 +7,7 @@ import {
   ingestRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { beforeRead, createTestDb } from "./helpers";
 import { jsonToLex } from "@atproto/lex-json";
 import {
   COMMIT_MAC_PROFILE,
@@ -199,7 +199,7 @@ async function fixture(
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
-  const db = createSqliteDatabase(":memory:");
+  const db = createTestDb();
   await initSpacesStorage(db, projection);
   const requests: Array<{ url: URL; delegation?: string }> = [];
   const pdsOf = (did: string) =>
@@ -1075,13 +1075,13 @@ describe("durable public watches", () => {
           generation: "UPDATE spaces_watches SET generation = 2",
           revocation: "DELETE FROM spaces_access_leases",
         };
-        // node:sqlite executes run synchronously, between approval and row selection.
+        // Change the grant between approval and row selection.
         const prepare = db.prepare.bind(db);
         let changed = false;
         vi.spyOn(db, "prepare").mockImplementation((sql) => {
           if (sql.includes("FROM isolated_records_event r")) {
             changed = true;
-            void prepare(changes[race]).run();
+            return beforeRead(prepare(sql), () => prepare(changes[race]).run());
           }
           return prepare(sql);
         });

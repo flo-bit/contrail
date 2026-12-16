@@ -6,7 +6,7 @@ import {
   ingestRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import { createSpacesWorker } from "../src/worker";
@@ -81,7 +81,7 @@ describe("Spaces Worker private query boundary", () => {
   it.each([false, true])(
     "reauthorizes indexed Spaces and paginates past denied leases (custom lookup=%s)",
     async (customLookup) => {
-      const db = createSqliteDatabase(":memory:");
+      const db = createTestDb();
       await initSpacesStorage(db, projection);
       const userDid = "did:plc:bob";
       const uri = (key: string) => space.replace(/self$/, key);
@@ -200,7 +200,7 @@ describe("Spaces Worker private query boundary", () => {
         },
       },
     ];
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, multiProjection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const worker = createSpacesWorker({
@@ -250,7 +250,7 @@ describe("Spaces Worker private query boundary", () => {
   });
 
   it("serves a person's reads through the integrated runtime only", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     bindRecordValidationLexicons(projection, lexicons);
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
@@ -417,7 +417,7 @@ describe("Spaces Worker private query boundary", () => {
   });
 
   it("serves managedspace checkAccess with exact lxm, optional repo, and { read, write } output", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.managedspace.policy" as const });
     const authorize = vi.fn(
@@ -527,7 +527,7 @@ describe("Spaces Worker private query boundary", () => {
   });
 
   it("confirms webhook registrations and dispatches notifySpaceUpdate variants with token auth", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const notifyToken = await spaceNotifyToken({

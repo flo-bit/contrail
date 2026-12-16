@@ -108,6 +108,12 @@ function countColumns(
   return [...result].map(([column, type]) => ({ type, column }));
 }
 
+/** PostgreSQL folds unquoted identifiers to lower case, and its catalog and
+ * result rows name them so. SQLite keeps the case they were written in. */
+function storedName(db: Database, name: string): string {
+  return getDialect(db).ftsStrategy === "virtual-table" ? name : name.toLowerCase();
+}
+
 async function isolatedTableColumns(
   db: Database,
   table: string,
@@ -126,7 +132,7 @@ async function isolatedTableColumns(
       `SELECT column_name FROM information_schema.columns
      WHERE table_schema = current_schema() AND table_name = ?`,
     )
-    .bind(table)
+    .bind(storedName(db, table))
     .all<{ column_name: string }>();
   return new Set((rows.results ?? []).map((row) => String(row.column_name)));
 }
@@ -142,7 +148,8 @@ async function ensureIsolatedCountColumns(
     if (!/^[a-zA-Z0-9_]+$/.test(column)) {
       throw new TypeError(`invalid isolated count column: ${column}`);
     }
-    if (existing.has(column)) continue;
+    const stored = storedName(db, column);
+    if (existing.has(stored)) continue;
     try {
       await db
         .prepare(
@@ -153,10 +160,10 @@ async function ensureIsolatedCountColumns(
       // Concurrent Worker initialization can race the same additive migration.
       // Suppress only when a fresh schema read proves the column now exists.
       existing = await isolatedTableColumns(db, table);
-      if (!existing.has(column)) throw error;
+      if (!existing.has(stored)) throw error;
       continue;
     }
-    existing.add(column);
+    existing.add(stored);
   }
 }
 
@@ -169,6 +176,35 @@ function countColumnForType(
     countColumns(config, short).find((item) => item.type === type)?.column ??
     null
   );
+}
+
+/** PostgreSQL's `IF NOT EXISTS` is a check, not a lock: two initializers
+ * creating one table, type or index at once can both pass it, and the later one
+ * fails on a duplicate catalog key once the first commits. The object exists by
+ * then. Same codes as Contrail core's schema setup. */
+export function isConcurrentCreateError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "42P07" || code === "42P06" || code === "42710") return true;
+  if (code !== "23505") return false;
+  const constraint = (error as { constraint?: unknown }).constraint;
+  return (
+    constraint === "pg_type_typname_nsp_index" ||
+    constraint === "pg_class_relname_nsp_index" ||
+    constraint === "pg_namespace_nspname_index"
+  );
+}
+
+/** Run one `CREATE ... IF NOT EXISTS`. After losing that race, run it once
+ * more: it finds the object and does nothing. A name something else already
+ * holds fails again. */
+async function runCreate(db: Database, sql: string): Promise<void> {
+  try {
+    await db.prepare(sql).run();
+  } catch (error) {
+    if (!isConcurrentCreateError(error)) throw error;
+    await db.prepare(sql).run();
+  }
 }
 
 /** Run schema statements that must all succeed in as few calls as the
@@ -185,7 +221,7 @@ export async function createTogether(
     try {
       await db.batch(chunk.map((sql) => db.prepare(sql)));
     } catch {
-      for (const sql of chunk) await db.prepare(sql).run();
+      for (const sql of chunk) await runCreate(db, sql);
     }
   }
 }
@@ -1152,7 +1188,7 @@ export async function queryIsolatedRecords(
     };
     const values: Record<string, number> = {};
     for (const { type, column } of counts) {
-      const value = Number(row[column] ?? 0);
+      const value = Number(row[storedName(db, column)] ?? 0);
       if (value) values[type] = value;
     }
     if (Object.keys(values).length) record.counts = values;

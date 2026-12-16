@@ -88,6 +88,8 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+      # The Spaces tests import contrail's built dist/.
+      - run: pnpm --filter @atmo-dev/contrail build
       - run: pnpm test:postgres
       - run: pnpm test:postgres:live
         env:
