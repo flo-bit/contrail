@@ -607,6 +607,48 @@ describe("runPersistent", () => {
     expect(row?.handle).toBe("newhandle.test");
   });
 
+  it("marks a stored identity stale for an identity event that names no handle", async () => {
+    const fresh = Date.now();
+    await db
+      .prepare(
+        "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)",
+      )
+      .bind("did:plc:moved", "old.test", "https://pds.test", fresh)
+      .run();
+    const events = [
+      {
+        kind: "identity" as const,
+        did: "did:plc:moved",
+        time_us: 4_050,
+        identity: { did: "did:plc:moved", time: "2026-04-01T10:00:00Z" },
+      },
+      {
+        kind: "identity" as const,
+        did: "did:plc:stranger",
+        time_us: 4_051,
+        identity: { did: "did:plc:stranger", time: "2026-04-01T10:00:00Z" },
+      },
+    ];
+    const controller = new AbortController();
+    const promise = runPersistent(db, TEST_CONFIG, {
+      batchSize: 100,
+      flushIntervalMs: 50,
+      signal: controller.signal,
+      createSubscription: () => mockSubscription(events) as any,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    controller.abort();
+    await promise;
+
+    const rows = await db
+      .prepare("SELECT did, handle, resolved_at FROM identities ORDER BY did")
+      .all<{ did: string; handle: string; resolved_at: number }>();
+    expect(rows.results).toEqual([
+      { did: "did:plc:moved", handle: "old.test", resolved_at: 0 },
+    ]);
+  });
+
   it("checkpoints an identity-only v2 range", async () => {
     const events = [
       {

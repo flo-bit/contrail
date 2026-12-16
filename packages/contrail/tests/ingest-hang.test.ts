@@ -40,7 +40,11 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
 });
 
 import { ingestEvents } from "../src/index";
-import { resolveScheduledIngestBudget, SCHEDULED_INGEST_METADATA_BYTES } from "../src/core/jetstream";
+import {
+  MAX_IDENTITY_STALE_MARKS,
+  resolveScheduledIngestBudget,
+  SCHEDULED_INGEST_METADATA_BYTES,
+} from "../src/core/jetstream";
 import { resolveConfig } from "../src/index";
 import type { ContrailConfig } from "../src/index";
 
@@ -492,6 +496,76 @@ describe("ingestEvents — bounded by the safety timeout (om-dua7)", () => {
     );
     expect(result.stats.retainedIdentityUpdates).toBe(1);
     expect(result.stats.stopReason).toBe("idle");
+  });
+
+  it("marks accounts stale for identity events that name no handle, without spending the handle cap", async () => {
+    jetstream.script = async function* (self) {
+      for (let index = 0; index < 5; index++) {
+        self.cursor = 1_700_000 + index;
+        // Jetstream's usual identity event: no handle.
+        yield {
+          kind: "identity" as const,
+          time_us: self.cursor,
+          did: `did:plc:changed-${index % 4}`,
+          identity: { did: `did:plc:changed-${index % 4}`, seq: index, time: "2026-04-01T10:00:00Z" },
+        };
+      }
+      self.cursor = 1_700_005;
+      yield {
+        kind: "identity" as const,
+        time_us: self.cursor,
+        did: "did:plc:named",
+        identity: { did: "did:plc:named", handle: "named.test", seq: 5, time: "2026-04-01T10:00:00Z" },
+      };
+    };
+
+    const result = await ingestEvents(
+      discoverableConfig(),
+      999_999,
+      budget({ maxIdentityUpdates: 1 }),
+    );
+
+    expect([...result.identityStaleMarks]).toEqual([
+      "did:plc:changed-0",
+      "did:plc:changed-1",
+      "did:plc:changed-2",
+      "did:plc:changed-3",
+    ]);
+    expect(result.identityUpdates).toEqual(new Map([["did:plc:named", "named.test"]]));
+    expect(result.stats).toMatchObject({
+      identityObservations: 6,
+      retainedIdentityStaleMarks: 4,
+      identityStaleMarksOmitted: 0,
+      retainedIdentityUpdates: 1,
+      identityUpdatesOmitted: 0,
+      stopReason: "idle",
+      lastAccountedCursor: 1_700_005,
+    });
+  });
+
+  it("bounds stale marks per drain and still accounts the omitted events", async () => {
+    const total = MAX_IDENTITY_STALE_MARKS + 2;
+    jetstream.script = async function* (self) {
+      for (let index = 0; index < total; index++) {
+        self.cursor = 1_800_000 + index;
+        yield {
+          kind: "identity" as const,
+          time_us: self.cursor,
+          did: `did:plc:sweep-${index}`,
+          identity: { did: `did:plc:sweep-${index}`, seq: index, time: "2026-04-01T10:00:00Z" },
+        };
+      }
+    };
+
+    const result = await ingestEvents(discoverableConfig(), 999_999, budget());
+
+    expect(result.identityStaleMarks.size).toBe(MAX_IDENTITY_STALE_MARKS);
+    expect(result.stats).toMatchObject({
+      retainedIdentityStaleMarks: MAX_IDENTITY_STALE_MARKS,
+      identityStaleMarksOmitted: 2,
+      stopReason: "idle",
+      lastAccountedCursor: 1_800_000 + total - 1,
+    });
   });
 
   it("retains the byte-threshold-crossing candidate and does not split equal cursors", async () => {

@@ -193,6 +193,25 @@ export function applyIdentityEventStatement(
     .bind(handle, updatedAt, did);
 }
 
+/**
+ * Mark stored identities stale so the next read that checks staleness
+ * re-resolves them (profile hydration, `resolveIdentity`, `resolveActor`, the
+ * ingest refresh). For a Jetstream `#identity` event that names no handle,
+ * which is the usual case: it says the account's handle or PDS may have
+ * changed, not what to. UPDATE-only, so DIDs with no stored identity are
+ * no-ops. One binding per DID; callers keep `dids` within D1's 100.
+ */
+export function markIdentitiesStaleStatement(
+  db: Database,
+  dids: readonly string[],
+): Statement {
+  return db
+    .prepare(
+      `UPDATE identities SET resolved_at = 0 WHERE did IN (${dids.map(() => "?").join(",")})`,
+    )
+    .bind(...dids);
+}
+
 export async function applyIdentityEvent(
   db: Database,
   did: string,

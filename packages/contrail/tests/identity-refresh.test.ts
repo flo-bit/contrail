@@ -1,8 +1,9 @@
 /** A stored handle must not outlive a handle change. Jetstream `#identity`
  *  events normally carry no handle, so contrail cannot learn the new one from
- *  the stream; profile hydration re-resolves identities older than a day
- *  instead (flo-bit/atmo-events#152: an edit link built from a handle that no
- *  longer resolved). */
+ *  the stream: such an event marks the stored identity stale, and profile
+ *  hydration re-resolves stale identities, and any older than a day
+ *  (flo-bit/atmo-events#152: an edit link built from a handle that no longer
+ *  resolved). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "./helpers";
 import { Contrail } from "../src/contrail";
@@ -16,6 +17,7 @@ import {
 } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { MAX_HYDRATION_IDENTITY_REFRESHES } from "../src/core/identity";
+import { flushIdentityUpdates } from "../src/core/live-ingest";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
 
 const PROFILE = "com.example.profile";
@@ -198,6 +200,71 @@ describe("profile hydration refreshes stale handles", () => {
     expect(dids.map((did) => second[did]?.[0]?.handle)).toEqual(
       dids.map((_, index) => `new-${index}.test`),
     );
+  });
+});
+
+describe("identity events without a handle", () => {
+  const failOnError = (_chunk: unknown, error: unknown) => {
+    throw error;
+  };
+
+  it("make the next read re-resolve a handle stored minutes ago", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 60_000);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({ [did]: "new.example.com" });
+
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+    const profiles = await resolveProfiles(db, config, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("new.example.com");
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+  });
+
+  it("create no identity for an account that has none stored", async () => {
+    const did = didFor(0);
+
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+
+    expect(
+      await db.prepare("SELECT did FROM identities WHERE did = ?").bind(did).first(),
+    ).toBeNull();
+  });
+
+  it("win over a handle update for the same account in one flush", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.test", Date.now());
+
+    await flushIdentityUpdates(db, [[did, null], [did, "named.test"]], 50, failOnError);
+
+    const row = await db
+      .prepare("SELECT handle, resolved_at FROM identities WHERE did = ?")
+      .bind(did)
+      .first<{ handle: string; resolved_at: number }>();
+    expect(row).toEqual({ handle: "named.test", resolved_at: 0 });
+  });
+
+  it("go 50 accounts to a statement", async () => {
+    const real = db;
+    const batches: number[] = [];
+    const counting: Database = {
+      ...real,
+      batch(statements) {
+        batches.push(statements.length);
+        return real.batch(statements);
+      },
+    };
+    const marks = Array.from({ length: 120 }, (_, index) => [didFor(index), null] as const);
+
+    const committed = await flushIdentityUpdates(
+      counting,
+      [[didFor(500), "named.test"], ...marks],
+      50,
+      failOnError,
+    );
+
+    expect(committed).toBe(1);
+    expect(batches).toEqual([1 + 3]);
   });
 });
 

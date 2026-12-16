@@ -13,7 +13,7 @@ import {
   saveOrderedSourcePositionStatement,
 } from "./db";
 import { createIngestEvent, recordTimeUs } from "./ingest";
-import { applyIdentityEventStatement } from "./identity";
+import { applyIdentityEventStatement, markIdentitiesStaleStatement } from "./identity";
 import type { AccountUpdate } from "./moderation";
 
 type JetstreamCommitEvent = Extract<JetstreamLiveEvent, { kind: "commit" }>;
@@ -92,28 +92,58 @@ export function jetstreamCheckpointStatements(
   ];
 }
 
-/** Flush buffered handle updates in bounded `db.batch()` chunks. Returns how
- * many chunks committed cleanly; per-chunk errors are forwarded to `onError`
- * rather than aborting forward progress. */
+/** One buffered `#identity` change: the handle the event named, or `null`
+ * when it named none and the stored identity is to be re-resolved. */
+export type IdentityUpdate = readonly [did: string, handle: string | null];
+
+/** Accounts per stale-marking statement: one binding each, within D1's 100. */
+const STALE_MARK_CHUNK = 50;
+
+/** Flush buffered identity changes in bounded `db.batch()` chunks of at most
+ * `batchSize` statements: one per handle update, one per 50 stale marks.
+ * Handle updates go first, so a stale mark for the same account wins and it
+ * is re-resolved. Returns how many chunks committed cleanly; per-chunk errors
+ * are forwarded to `onError` rather than aborting forward progress. */
 export async function flushIdentityUpdates(
   db: Database,
-  entries: ReadonlyArray<[string, string]>,
+  entries: ReadonlyArray<IdentityUpdate>,
   batchSize: number,
-  onError: (chunk: ReadonlyArray<[string, string]>, error: unknown) => void,
+  onError: (chunk: ReadonlyArray<IdentityUpdate>, error: unknown) => void,
 ): Promise<number> {
+  const units: Array<{
+    entries: ReadonlyArray<IdentityUpdate>;
+    statement: (updatedAt: number) => Statement;
+  }> = [];
+  const stale: IdentityUpdate[] = [];
+  for (const entry of entries) {
+    const [did, handle] = entry;
+    if (handle === null) stale.push(entry);
+    else {
+      units.push({
+        entries: [entry],
+        statement: (updatedAt) =>
+          applyIdentityEventStatement(db, did, handle, updatedAt),
+      });
+    }
+  }
+  for (let index = 0; index < stale.length; index += STALE_MARK_CHUNK) {
+    const chunk = stale.slice(index, index + STALE_MARK_CHUNK);
+    units.push({
+      entries: chunk,
+      statement: () =>
+        markIdentitiesStaleStatement(db, chunk.map(([did]) => did)),
+    });
+  }
+
   let committed = 0;
-  for (let index = 0; index < entries.length; index += batchSize) {
-    const chunk = entries.slice(index, index + batchSize);
+  for (let index = 0; index < units.length; index += batchSize) {
+    const chunk = units.slice(index, index + batchSize);
     try {
       const updatedAt = Date.now();
-      await db.batch(
-        chunk.map(([did, handle]) =>
-          applyIdentityEventStatement(db, did, handle, updatedAt),
-        ),
-      );
+      await db.batch(chunk.map((unit) => unit.statement(updatedAt)));
       committed++;
     } catch (error) {
-      onError(chunk, error);
+      onError(chunk.flatMap((unit) => unit.entries), error);
     }
   }
   return committed;

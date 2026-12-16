@@ -75,6 +75,15 @@ export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
  * undecided and looked up on a later cycle. */
 const MAX_EXCLUSION_LOOKUPS_PER_CYCLE = 100;
 
+/** Most distinct accounts one scheduled drain marks stale for an `#identity`
+ * event that names no handle (the usual case). A stale mark matches only a
+ * stored identity, and one statement covers 50 accounts, so this sits far
+ * above the per-handle update cap: at the about 1,100 accounts a minute seen
+ * in December 2026, the default cap of 250 would drop most of them. Over it,
+ * a stored handle is still re-resolved once it is a day old.
+ * @internal Exported for tests. */
+export const MAX_IDENTITY_STALE_MARKS = 5_000;
+
 /** Unconfirmed actors resolved by one lookup during a scheduled drain: one
  * query, since the lookup takes the whole batch as a single parameter. */
 const ACTOR_LOOKUP_BATCH = 500;
@@ -154,6 +163,10 @@ export interface ScheduledIngestCollectionStats {
   retainedCandidates: number;
   retainedIdentityUpdates: number;
   identityUpdatesOmitted: number;
+  /** Distinct accounts whose stored identity is marked stale, for identity
+   * events that named no handle. */
+  retainedIdentityStaleMarks: number;
+  identityStaleMarksOmitted: number;
   /** Account events for actors this instance holds no data for. */
   accountUpdatesFiltered: number;
   /** Known-account lookups made for dependent collections. */
@@ -366,6 +379,8 @@ export async function ingestEvents(
   events: IngestEvent[];
   lastCursor: number | null;
   identityUpdates: Map<string, string>;
+  /** Accounts whose identity event named no handle: re-resolve them. */
+  identityStaleMarks: Set<string>;
   accountUpdates: AccountUpdate[];
   stats: ScheduledIngestCollectionStats;
 }> {
@@ -389,6 +404,7 @@ export async function ingestEvents(
 
   const seenObservations = new Map<string, Set<string>>();
   const identityUpdates = new Map<string, string>();
+  const identityStaleMarks = new Set<string>();
   // Latest event per actor: the stored state only depends on the newest one.
   const accountUpdates = new Map<string, AccountUpdate>();
   // Actors with retained commits this drain; their records commit before the
@@ -418,6 +434,8 @@ export async function ingestEvents(
     retainedCandidates: 0,
     retainedIdentityUpdates: 0,
     identityUpdatesOmitted: 0,
+    retainedIdentityStaleMarks: 0,
+    identityStaleMarksOmitted: 0,
     accountUpdatesFiltered: 0,
     actorLookups: 0,
     exactDuplicatesDropped: 0,
@@ -554,7 +572,20 @@ export async function ingestEvents(
     } else if (event.kind === "identity") {
       stats.identityObservations++;
       if (accountSourceItem(event)) return;
-      if (event.identity.handle === undefined) return;
+      if (event.identity.handle === undefined) {
+        // Jetstream identity events normally name no handle. Mark the stored
+        // identity stale so its next read re-resolves it.
+        if (
+          identityStaleMarks.has(event.did) ||
+          identityStaleMarks.size < MAX_IDENTITY_STALE_MARKS
+        ) {
+          identityStaleMarks.add(event.did);
+          stats.retainedIdentityStaleMarks = identityStaleMarks.size;
+        } else {
+          stats.identityStaleMarksOmitted++;
+        }
+        return;
+      }
       if (
         identityUpdates.has(event.did) ||
         identityUpdates.size < budget.maxIdentityUpdates
@@ -721,6 +752,7 @@ export async function ingestEvents(
     events: collected,
     lastCursor,
     identityUpdates,
+    identityStaleMarks,
     accountUpdates: [...accountUpdates.values()],
     stats,
   };
@@ -804,6 +836,7 @@ export async function runIngestCycle(
     events,
     lastCursor,
     identityUpdates,
+    identityStaleMarks,
     accountUpdates,
     stats,
   } = await ingestEvents(
@@ -865,13 +898,17 @@ export async function runIngestCycle(
     }
   }
 
-  // Apply the independently capped handle changes in bounded database batches.
-  // UPDATE-only statements make unknown DIDs no-ops without spending one D1
-  // round-trip apiece. Failures are sampled into the bounded cycle summary.
+  // Apply the independently capped handle changes and stale marks in bounded
+  // database batches. UPDATE-only statements make unknown DIDs no-ops without
+  // spending one D1 round-trip apiece. Failures are sampled into the bounded
+  // cycle summary.
   let identityUpdateFailures = 0;
   databaseSubBatchesCommitted += await flushIdentityUpdates(
     db,
-    [...identityUpdates],
+    [
+      ...identityUpdates,
+      ...[...identityStaleMarks].map((did) => [did, null] as const),
+    ],
     BATCH_SIZE,
     (chunk, error) => {
       identityUpdateFailures += chunk.length;
@@ -995,6 +1032,8 @@ export async function runIngestCycle(
     retained_candidates: stats.retainedCandidates,
     retained_identity_updates: stats.retainedIdentityUpdates,
     identity_updates_omitted: stats.identityUpdatesOmitted,
+    retained_identity_stale_marks: stats.retainedIdentityStaleMarks,
+    identity_stale_marks_omitted: stats.identityStaleMarksOmitted,
     exact_duplicates_dropped: stats.exactDuplicatesDropped,
     resume_overlap_dropped: stats.resumeOverlapDropped,
     source_scope_filtered: stats.sourceScopeFiltered,

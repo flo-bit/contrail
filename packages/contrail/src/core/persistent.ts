@@ -206,8 +206,9 @@ async function streamAndFlush(
   const buffer: IngestEvent[] = [];
   // Newest account event per actor; stored state only depends on the newest.
   const accountBuffer = new Map<string, AccountUpdate>();
-  // Latest handle per actor; flushed in DB batches instead of serially on the stream loop.
-  const identityBuffer = new Map<string, string>();
+  // Latest identity change per actor (a handle, or null to re-resolve);
+  // flushed in DB batches instead of serially on the stream loop.
+  const identityBuffer = new Map<string, string | null>();
   const bufferAccount = (update: AccountUpdate) => {
     upsertAccountUpdate(accountBuffer, update);
   };
@@ -244,7 +245,7 @@ async function streamAndFlush(
   // the final flush always runs after any in-flight one.
   let flushPending: Promise<void> = Promise.resolve();
 
-  const flushIdentities = async (entries: Array<[string, string]>) => {
+  const flushIdentities = async (entries: Array<[string, string | null]>) => {
     await flushIdentityUpdates(db, entries, batchSize, (chunk, err) => {
       log.warn(`Identity update batch failed (${chunk.length}): ${err}`);
     });
@@ -500,11 +501,10 @@ async function streamAndFlush(
           timeUs: event.time_us,
           cursor: event.seq,
         });
-      } else if (
-        event.kind === "identity" &&
-        event.identity.handle !== undefined
-      ) {
-        identityBuffer.set(event.did, event.identity.handle);
+      } else if (event.kind === "identity") {
+        // An event that names no handle (the usual case) marks the stored
+        // identity stale, so its next read re-resolves it.
+        identityBuffer.set(event.did, event.identity.handle ?? null);
       }
 
       pendingCursor = Math.max(pendingCursor ?? 0, event.seq);

@@ -406,6 +406,48 @@ describe("bounded scheduled ingest cycles", () => {
     ]);
   });
 
+  it("marks stored identities stale for identity events that name no handle", async () => {
+    const real = createTestDb();
+    const output = logger();
+    const configured = config(output.value);
+    await initSchema(real, configured);
+    const fresh = Date.now();
+    await real
+      .prepare(
+        "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'a.test', NULL, ?), (?, 'b.test', NULL, ?)",
+      )
+      .bind("actor-a", fresh, "actor-b", fresh)
+      .run();
+
+    let batchCalls = 0;
+    const db: Database = {
+      ...real,
+      batch(statements) {
+        batchCalls++;
+        return real.batch(statements);
+      },
+    };
+    source.events = [
+      { kind: "identity", time_us: 1_000_001, did: "actor-a", identity: { did: "actor-a", seq: 1, time: "2026-04-01T10:00:00Z" } },
+      { kind: "identity", time_us: 1_000_002, did: "unknown", identity: { did: "unknown", seq: 2, time: "2026-04-01T10:00:00Z" } },
+    ] as unknown as typeof source.events;
+
+    await runIngestCycle(db, configured, { ...budget, maxIdentityUpdates: 1 });
+
+    expect(batchCalls).toBe(2); // one identity batch, then one cursor batch
+    expect(
+      (await real.prepare("SELECT did, handle, resolved_at FROM identities ORDER BY did").all())
+        .results,
+    ).toEqual([
+      // Handle kept until it is re-resolved; the mark only makes it stale.
+      { did: "actor-a", handle: "a.test", resolved_at: 0 },
+      { did: "actor-b", handle: "b.test", resolved_at: fresh },
+    ]);
+    const summary = output.lines.find((line) => line.text.includes("cycle summary"))?.text ?? "";
+    expect(summary).toContain('"retained_identity_stale_marks":2');
+    expect(summary).toContain('"identity_stale_marks_omitted":0');
+  });
+
   it("keeps admission diagnostics bounded as source volume grows", async () => {
     const db = createTestDb();
     const output = logger();
