@@ -19,9 +19,10 @@ export interface Identity {
   refresh_at?: number | null;
 }
 
-/** The row a refresh chose. Its write is skipped if the row has changed since
- * (a handle update, an identity event or another refresh), so a lookup that
- * started before the change cannot overwrite it. */
+/** The row a lookup started from. Its write is skipped if the row has changed
+ * since (a handle update, an identity event or another lookup), so a lookup
+ * that started before the change cannot overwrite it. `null` means there was
+ * no row: the write then never replaces one that appeared meanwhile. */
 export interface ObservedIdentity {
   did: string;
   resolved_at: number;
@@ -39,7 +40,7 @@ async function saveIdentity(
   db: Database,
   identity: Identity,
   config?: ContrailConfig,
-  observed?: ObservedIdentity,
+  observed?: ObservedIdentity | null,
 ): Promise<void> {
   // An excluded repository leaves no identity (nor label backfill) behind.
   if (identityExcluded(identity, config)) return;
@@ -50,10 +51,11 @@ async function saveIdentity(
       // a null handle when slingshot omits it). A fresh non-null value still
       // overwrites — handle changes apply normally. A lookup that brought back
       // nothing keeps `resolved_at`, which the excludeRepos.pds decision reads.
-      "INSERT INTO identities (did, handle, pds, resolved_at, refresh_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(did) DO UPDATE SET handle = COALESCE(excluded.handle, identities.handle), pds = COALESCE(excluded.pds, identities.pds), resolved_at = CASE WHEN excluded.handle IS NULL AND excluded.pds IS NULL THEN identities.resolved_at ELSE excluded.resolved_at END, refresh_at = excluded.refresh_at" +
-        (observed
-          ? " WHERE identities.resolved_at = ? AND COALESCE(identities.refresh_at, -1) = ?"
-          : ""),
+      "INSERT INTO identities (did, handle, pds, resolved_at, refresh_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(did) " +
+        (observed === null
+          ? "DO NOTHING"
+          : "DO UPDATE SET handle = COALESCE(excluded.handle, identities.handle), pds = COALESCE(excluded.pds, identities.pds), resolved_at = CASE WHEN excluded.handle IS NULL AND excluded.pds IS NULL THEN identities.resolved_at ELSE excluded.resolved_at END, refresh_at = excluded.refresh_at" +
+            (observed ? " WHERE identities.resolved_at = ? AND COALESCE(identities.refresh_at, -1) = ?" : "")),
     )
     .bind(
       identity.did,
@@ -91,7 +93,7 @@ async function saveResolution(
   resolved: ResolvedIdentity | undefined,
   cached: Identity | null | undefined,
   config?: ContrailConfig,
-  observed?: ObservedIdentity,
+  observed?: ObservedIdentity | null,
 ): Promise<Identity> {
   const now = Date.now();
   const did = resolved?.did ?? identifier;
@@ -122,7 +124,7 @@ async function fetchAndSave(
   identifier: string,
   cached?: Identity | null,
   config?: ContrailConfig,
-  observed?: ObservedIdentity,
+  observed?: ObservedIdentity | null,
 ): Promise<Identity> {
   const resolved = await resolveIdentityOnce(identifier, config);
   return saveResolution(db, identifier, resolved, cached, config, observed);
@@ -140,7 +142,7 @@ export async function resolveIdentity(
 
   if (cached && !identityDue(cached)) return cached;
 
-  return fetchAndSave(db, did, cached, config, cached ?? undefined);
+  return fetchAndSave(db, did, cached, config, cached);
 }
 
 export async function resolveIdentities(
@@ -169,7 +171,7 @@ export async function resolveIdentities(
   for (const did of dids) {
     if (map.has(did) || !isDid(did)) continue;
     try {
-      const identity = await fetchAndSave(db, did, undefined, config);
+      const identity = await fetchAndSave(db, did, undefined, config, null);
       map.set(did, identity);
     } catch {
       // Silently skip unresolvable identities
@@ -299,7 +301,9 @@ export async function resolveActor(
   const resolved = await resolveIdentityOnce(actor, config);
   if (!resolved?.did || !isDid(resolved.did)) return null;
 
-  // Skip the write if the row this lookup started from changed meanwhile.
+  // Skip the write if the row this lookup started from changed meanwhile. A
+  // handle that now names another account has no row read to compare, so
+  // that account's row is written as found.
   await saveIdentity(db, {
     did: resolved.did,
     handle: resolved.handle ?? actor,
@@ -378,7 +382,7 @@ export async function refreshStaleIdentities(
   if (unique.length === 0) return;
 
   const now = Date.now();
-  const toRefresh: Array<{ did: string; observed?: ObservedIdentity }> = [];
+  const toRefresh: Array<{ did: string; observed: ObservedIdentity | null }> = [];
 
   const BATCH = 50;
   for (let i = 0; i < unique.length; i += BATCH) {
@@ -392,7 +396,7 @@ export async function refreshStaleIdentities(
     const found = new Map((rows.results ?? []).map((r) => [r.did, r]));
     for (const did of chunk) {
       const row = found.get(did);
-      if (!row) toRefresh.push({ did });
+      if (!row) toRefresh.push({ did, observed: null });
       else if (identityDue(row, now)) toRefresh.push({ did, observed: row });
     }
   }

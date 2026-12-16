@@ -262,11 +262,15 @@ async function resolvePDSCached(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   let knownPds: string | undefined;
+  // The stored row as read (null: none), so the write below is skipped if a
+  // handle update or identity event changed it during the lookup.
+  let observed: { resolved_at: number; refresh_at: number | null } | null = null;
   if (db) {
     const cached = await db
-      .prepare("SELECT pds, handle FROM identities WHERE did = ? AND pds IS NOT NULL")
+      .prepare("SELECT pds, handle, resolved_at, refresh_at FROM identities WHERE did = ?")
       .bind(did)
-      .first<{ pds: string; handle: string | null }>();
+      .first<{ pds: string | null; handle: string | null; resolved_at: number; refresh_at: number | null }>();
+    observed = cached;
     if (cached?.pds) {
       pdsCacheSet(did, cached.pds);
       if (config) rememberRepositoryHost(config, did, cached.pds);
@@ -289,13 +293,23 @@ async function resolvePDSCached(
   if (excludedPds(config, resolved.pds)) return resolved.pds;
 
   // Persist to DB for future runs. COALESCE keeps an existing handle when this
-  // resolution didn't return one, and never nulls a good handle.
+  // resolution didn't return one, and never nulls a good handle. A handle
+  // settles the row, so it clears any earlier due time.
   if (db) {
     const statement = db
       .prepare(
-        "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT(did) DO UPDATE SET pds = excluded.pds, handle = COALESCE(excluded.handle, identities.handle), resolved_at = excluded.resolved_at"
+        "INSERT INTO identities (did, handle, pds, resolved_at, refresh_at) VALUES (?, ?, ?, ?, NULL) ON CONFLICT(did) " +
+          (observed
+            ? "DO UPDATE SET pds = excluded.pds, handle = COALESCE(excluded.handle, identities.handle), resolved_at = excluded.resolved_at, refresh_at = CASE WHEN excluded.handle IS NULL THEN identities.refresh_at ELSE NULL END WHERE identities.resolved_at = ? AND COALESCE(identities.refresh_at, -1) = ?"
+            : "DO NOTHING"),
       )
-      .bind(did, resolved.handle, resolved.pds, Date.now());
+      .bind(
+        did,
+        resolved.handle,
+        resolved.pds,
+        Date.now(),
+        ...(observed ? [observed.resolved_at, observed.refresh_at ?? -1] : []),
+      );
     const queued = labelBackfillEnqueueStatements(db, [did], config, true);
     if (queued.length) await db.batch([...queued, statement]);
     else await statement.run();

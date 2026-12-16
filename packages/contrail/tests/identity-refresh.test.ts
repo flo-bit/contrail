@@ -15,7 +15,7 @@ import {
   type Database,
   type IngestEvent,
 } from "../src/index";
-import { __resetPdsCachesForTests } from "../src/core/client";
+import { __resetPdsCachesForTests, getPDS } from "../src/core/client";
 import {
   __resetExclusionStateForTests,
   findExcludedRepositories,
@@ -145,6 +145,30 @@ function gatedSlingshot(handles: Record<string, string>) {
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Count hydration's indexed reads on `db` as they complete. Patches `db` in
+ * place, since refreshes are shared per `Database` object. */
+function countIndexedReads(db: Database): { count: number } {
+  const counter = { count: 0 };
+  const prepare = db.prepare.bind(db);
+  db.prepare = (sql: string) => {
+    const statement = prepare(sql);
+    if (!sql.includes("identity_refresh_at")) return statement;
+    const bind = statement.bind.bind(statement);
+    statement.bind = (...values: unknown[]) => {
+      const bound = bind(...values);
+      const all = bound.all.bind(bound);
+      bound.all = (async () => {
+        const result = await all();
+        counter.count++;
+        return result;
+      }) as typeof bound.all;
+      return bound;
+    };
+    return statement;
+  };
+  return counter;
+}
 const failOnError = (_chunk: unknown, error: unknown) => {
   throw error;
 };
@@ -294,12 +318,15 @@ describe("profile hydration refreshes stale handles", () => {
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
     await seedProfile(db, did);
     const slingshot = gatedSlingshot({ [did]: "new.example.com" });
+    const reads = countIndexedReads(db);
 
     const first = resolveProfiles(db, config, [did]);
     await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
-    // The second read arrives while the first one's lookup is in flight.
+    // The second read finds the same stale row while the first one's lookup
+    // is in flight.
     const second = resolveProfiles(db, config, [did]);
-    await pause(200);
+    await vi.waitFor(() => expect(reads.count).toBe(2));
+    await pause(50);
     expect(slingshot.lookups).toEqual([did]);
     slingshot.open();
 
@@ -341,6 +368,26 @@ describe("profile hydration refreshes stale handles", () => {
     expect(await storedIdentity(db, did)).toEqual({
       handle: "old.bsky.social",
       resolved_at: resolvedAt,
+      refresh_at: Date.now() + IDENTITY_EVENT_SETTLE_MS,
+    });
+  });
+
+  it("does not overwrite an identity another request stores and marks during a first lookup", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0);
+    await seedProfile(db, did);
+    const slingshot = gatedSlingshot({ [did]: "lookup.test" });
+
+    const read = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
+    await seedIdentity(db, did, "other.test", Date.now());
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+    slingshot.open();
+    await read;
+
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "other.test",
+      resolved_at: Date.now(),
       refresh_at: Date.now() + IDENTITY_EVENT_SETTLE_MS,
     });
   });
@@ -592,8 +639,53 @@ describe("identity events without a handle", () => {
   });
 });
 
+describe("getPDS", () => {
+  async function seedPartial(did: string, refreshAt: number | null): Promise<void> {
+    await db
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at, refresh_at) VALUES (?, NULL, ?, ?, ?)")
+      .bind(did, PDS, 5, refreshAt)
+      .run();
+  }
+
+  it("clears the due time when it fills in a missing handle", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0);
+    await seedPartial(did, Date.now() + IDENTITY_RETRY_MS);
+    stubSlingshot({ [did]: "filled.test" });
+
+    expect(await getPDS(did as `did:plc:${string}`, db, config)).toBe(PDS);
+
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "filled.test",
+      resolved_at: Date.now(),
+      refresh_at: null,
+    });
+  });
+
+  it("does not undo an identity event that arrives during its lookup", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0);
+    await seedPartial(did, null);
+    const slingshot = gatedSlingshot({ [did]: "lookup.test" });
+
+    const lookup = getPDS(did as `did:plc:${string}`, db, config);
+    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+    slingshot.open();
+    expect(await lookup).toBe(PDS);
+
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: null,
+      resolved_at: 5,
+      refresh_at: Date.now() + IDENTITY_EVENT_SETTLE_MS,
+    });
+  });
+});
+
 describe("the refresh_at column", () => {
   it("is added to a database created before it", async () => {
+    // An older version stored another fingerprint (MIGRATIONS is part of it),
+    // so the next start takes the full schema pass; drop it to get there.
     await db.prepare("ALTER TABLE identities DROP COLUMN refresh_at").run();
     await db.prepare("DELETE FROM _contrail_meta WHERE key = 'schema_fingerprint'").run();
     await initSchema(db, config);
