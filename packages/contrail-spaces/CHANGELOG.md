@@ -1,5 +1,27 @@
 # @atmo-dev/contrail-spaces
 
+## 0.7.0
+
+### Minor Changes
+
+- cf25f60: `getSpaceState()` also returns `authoritySyncedAt`: when the authority's own repo in the Space was last known read to the end. It moves only at the end of a pass that read the writer listing to its end with nothing left unfinished and no failure pending for that repo (as of the pass's start), or on an authorization that found nothing written since. `lastSyncedAt` keeps its meaning (a pass ended, finished or not). One small table is added (`spaces_authority_sync`, `CREATE IF NOT EXISTS`); nothing else changes for existing applications.
+- cf25f60: `getSpaceBlob` no longer takes a citation from a copy that is being rewritten: if a rewrite of the Space began after the access check, or the writer's checkpoint is incomplete, no host is asked, and after the fetch a person is authorized again as for a batch of records (a read without a person needs the same public edition and no rewrite). A `checkLeases` type's `localAccess` yes is not used once the lease it was told of has expired. No call changes.
+
+  The README now states what a record deletion leaves behind (a tombstone with the record's URI, writer DID and prior CID, for as long as that writer is in that Space generation) and puts the 0.6.x storage layout refusal ahead of the older additive-upgrade notes.
+
+- cf25f60: One stored copy per record, recovered in place. Staged writer generations and the visible-partition join on every read are gone. A full recovery is verified completely first, then writes only what differs from the stored copy: in one transaction with its checkpoint when that is at most `recoveryBatchSize` writes and removals, otherwise in bounded chunks. While a chunked recovery is unfinished the writer has no checkpoint revision, every read of that Space fails with `Unavailable` (`Forbidden` for a person without a grant), `localAccess` is not asked and is not shown the Space, and the next sync recovers in full, never incrementally.
+
+  **Storage layout change.** A database written by an earlier version is not converted: initialization throws `SpacesStorageLayoutError` before creating or changing anything. Bind a new, empty database and authorize the Spaces again. To roll back, deploy the previous version against the previous database.
+
+- cf25f60: Two options, both off by default, for applications that sync an authority's own access records (such as `@atmo-dev/contrail-groups` for group hosts).
+
+  `localAccess` lets the application serve an authority-decided Space to a person who holds no live read grant, from what it already knows. It is asked only for a Space whose published policy the type's `authority` hook accepted, only for reads, and never for a read without a person. A yes is used only if every Space the hook read from through `context.stored` is still the copy that was loaded (same generation, no rewrite begun since): one more statement per decision.
+
+  `renewCredentialAttempts` lets one credential renewal try more than one sponsor: a sponsor the authority refuses loses their read grant for the Space, and `renewCredential` is called again with the refused DIDs in `refused`.
+
+- cf25f60: `snapshot`: one consistent, bounded read of up to four of an authority's own stored Spaces (facts, exact records, pages by exact seek, the caller's own statements) in one database call, for trusted code that decides for other people from those records. A Space type takes part with a `storedInSnapshot` rule. Supported on D1 (its `batch`) and on any database with `readBatch`, which the SQLite adapter has from `@atmo-dev/contrail` 0.42.0: one read transaction on one connection. Everywhere else, including the SQLite adapter of an older core, the call fails with `SnapshotUnsupported` and reads nothing. A grant or credential that ran out while the snapshot was read is reported as absent.
+- cf25f60: A Space type can set its own `accessLeaseMs` (`spaceTypes[type].accessLeaseMs`). It takes the place of the application's `accessLeaseMs` for Spaces of that type: how long a read grant lasts after the authority accepted a person, and how long a followed public snapshot may be served. Unset by default; nothing changes for existing applications.
+
 ## 0.6.0
 
 ### Minor Changes
