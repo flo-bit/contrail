@@ -1,0 +1,137 @@
+diff --git a/crates/group-host/src/config.rs b/crates/group-host/src/config.rs
+index f626ffa..834fd08 100644
+--- a/crates/group-host/src/config.rs
++++ b/crates/group-host/src/config.rs
+@@ -92,6 +92,14 @@ pub struct Config {
+     /// Whether it limits how much one caller asks, `RATE_LIMITS`: `on`,
+     /// unless `off` (`limits`).
+     pub rate_limits: bool,
++    /// A PEM file of certificate authorities its requests to other servers
++    /// trust beside the public ones, `EXTRA_CA_CERTS`, read as it starts
++    /// ([`crate::trust`]): for a network of test servers with its own.
++    pub extra_ca_certs: Option<PathBuf>,
++    /// Whether it fetches from private addresses on https too,
++    /// `PRIVATE_ADDRESSES`: `off`, unless `on`, for a network of test
++    /// servers. On http, it always does.
++    pub private_addresses: bool,
+     /// How it shows itself to people: its name, logo and pages.
+     pub brand: Brand,
+ }
+@@ -321,6 +329,15 @@ impl Config {
+             Some("off") => false,
+             Some(other) => bail!("RATE_LIMITS is on or off, not {other}"),
+         };
++        // Empty, as a compose file passes one left unset, it names none.
++        let extra_ca_certs = var("EXTRA_CA_CERTS")
++            .filter(|path| !path.is_empty())
++            .map(PathBuf::from);
++        let private_addresses = match var("PRIVATE_ADDRESSES").as_deref() {
++            None | Some("off") => false,
++            Some("on") => true,
++            Some(other) => bail!("PRIVATE_ADDRESSES is on or off, not {other}"),
++        };
+         let invite_required = match var("INVITE_REQUIRED").as_deref() {
+             None | Some("true" | "on") => true,
+             Some("false" | "off") => false,
+@@ -350,6 +367,8 @@ impl Config {
+             logs_keep,
+             domain_check_at,
+             rate_limits,
++            extra_ca_certs,
++            private_addresses,
+             brand,
+         })
+     }
+diff --git a/crates/group-host/src/lib.rs b/crates/group-host/src/lib.rs
+index 8118bbc..921df93 100644
+--- a/crates/group-host/src/lib.rs
++++ b/crates/group-host/src/lib.rs
+@@ -73,6 +73,7 @@ pub mod time;
+ pub mod token_writes;
+ pub mod xrpc;
+ 
++use anyhow::Context;
+ use atproto_client::guard::{Dns, Guard, Guarded};
+ use atproto_client::identity::{self, HandleResolver, Resolver};
+ use atproto_client::lexicon;
+@@ -140,7 +141,7 @@ impl Host {
+         let logs = logs::Logs::open(&config.data_dir.join("logs.sqlite"), config.logs_keep)?;
+         let stats = stats::Stats::open(&config.data_dir.join("stats.sqlite"))?;
+         let plc = plc::Directory::new(&config.plc_url);
+-        let guard = match config.public_url.starts_with("http://") {
++        let guard = match config.public_url.starts_with("http://") || config.private_addresses {
+             true => Guard::allowing_private(),
+             false => Guard::strict(),
+         };
+@@ -195,10 +196,41 @@ pub const OUTGOING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
+ pub const IDLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(4);
+ 
+ /// What every client of the host's for other servers is built from.
++static EXTRA_ROOTS: std::sync::RwLock<Vec<reqwest::Certificate>> =
++    std::sync::RwLock::new(Vec::new());
++
++/// Has every client built from now on trust the certificate authorities
++/// in the PEM file `config` names, `EXTRA_CA_CERTS`, beside the public
++/// ones; refused unless it holds at least one, each a certificate.
++pub fn trust(config: &Config) -> anyhow::Result<()> {
++    let Some(path) = &config.extra_ca_certs else {
++        return Ok(());
++    };
++    let named = path.display();
++    let refused = || format!("EXTRA_CA_CERTS is no PEM file of certificates: {named}");
++    let pem = std::fs::read(path).with_context(refused)?;
++    let roots = reqwest::Certificate::from_pem_bundle(&pem).with_context(refused)?;
++    let add = reqwest::ClientBuilder::add_root_certificate;
++    let checked = roots.iter().cloned().fold(reqwest::Client::builder(), add);
++    if roots.is_empty() || checked.build().is_err() {
++        anyhow::bail!(refused());
++    }
++    *EXTRA_ROOTS.write().expect("not poisoned") = roots;
++    Ok(())
++}
++
++fn with_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
++    let roots = EXTRA_ROOTS.read().expect("not poisoned").clone();
++    let add = reqwest::ClientBuilder::add_root_certificate;
++    roots.into_iter().fold(builder, add)
++}
++
+ pub fn client_builder() -> reqwest::ClientBuilder {
+-    reqwest::Client::builder()
+-        .timeout(OUTGOING_TIMEOUT)
+-        .pool_idle_timeout(IDLE_AT_MOST)
++    with_roots(
++        reqwest::Client::builder()
++            .timeout(OUTGOING_TIMEOUT)
++            .pool_idle_timeout(IDLE_AT_MOST),
++    )
+ }
+ 
+ /// How long the host waits on a read that runs long by nature, a file or
+@@ -211,11 +243,13 @@ const READING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 *
+ /// on after [`READING_TIMEOUT`] in all, or once its server is silent for
+ /// [`OUTGOING_TIMEOUT`], before answering or partway through the answer.
+ fn reading_client_builder() -> reqwest::ClientBuilder {
+-    reqwest::Client::builder()
+-        .connect_timeout(OUTGOING_TIMEOUT)
+-        .read_timeout(OUTGOING_TIMEOUT)
+-        .timeout(READING_TIMEOUT)
+-        .pool_idle_timeout(IDLE_AT_MOST)
++    with_roots(
++        reqwest::Client::builder()
++            .connect_timeout(OUTGOING_TIMEOUT)
++            .read_timeout(OUTGOING_TIMEOUT)
++            .timeout(READING_TIMEOUT)
++            .pool_idle_timeout(IDLE_AT_MOST),
++    )
+ }
+ 
+ /// A client for the host's requests to other servers.
+@@ -872,6 +906,7 @@ pub const USAGE: &str = "usage: group-host                 serve, as the environ
+ /// What `group-host` does with `args` (without its own name): serves,
+ /// or moves the host, printing what it did.
+ pub async fn run(args: &[String], config: Config) -> anyhow::Result<()> {
++    trust(&config)?;
+     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+     match args.as_slice() {
+         [] => serve(config).await,

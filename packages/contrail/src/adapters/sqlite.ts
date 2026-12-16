@@ -4,6 +4,7 @@ import { sqliteDialect } from "../core/dialect";
 
 interface SqliteStatement extends Statement {
   _runSync(): unknown;
+  _allSync(): unknown[];
 }
 
 export function createSqliteDatabase(path: string): Database {
@@ -16,6 +17,7 @@ export function createSqliteDatabase(path: string): Database {
     boundValues: any[] = []
   ): SqliteStatement {
     const runSync = () => getPrepared().run(...boundValues);
+    const allSync = () => getPrepared().all(...boundValues) as unknown[];
     return {
       bind(...values: any[]): SqliteStatement {
         return wrapStatement(getPrepared, values);
@@ -24,8 +26,9 @@ export function createSqliteDatabase(path: string): Database {
         return runSync();
       },
       _runSync: runSync,
+      _allSync: allSync,
       async all<T>() {
-        return { results: getPrepared().all(...boundValues) as T[] };
+        return { results: allSync() as T[] };
       },
       async first<T>() {
         return (getPrepared().get(...boundValues) as T) ?? null;
@@ -48,6 +51,24 @@ export function createSqliteDatabase(path: string): Database {
         for (const stmt of stmts) {
           results.push((stmt as SqliteStatement)._runSync());
         }
+        raw.exec("COMMIT");
+        return results;
+      } catch (error) {
+        raw.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    async readBatch(stmts: Statement[]): Promise<{ results: any[] }[]> {
+      const own = stmts as SqliteStatement[];
+      if (own.some((stmt) => typeof stmt?._allSync !== "function")) {
+        throw new Error("readBatch takes statements prepared by this database");
+      }
+      // One deferred transaction on this connection, run without yielding:
+      // every statement reads the snapshot the first one took, whatever
+      // another connection or process commits meanwhile.
+      raw.exec("BEGIN");
+      try {
+        const results = own.map((stmt) => ({ results: stmt._allSync() }));
         raw.exec("COMMIT");
         return results;
       } catch (error) {

@@ -1,0 +1,15 @@
+{
+	"name": "contrail-groups-snowglobe",
+	"private": true,
+	"type": "module",
+	"packageManager": "pnpm@12.26.0",
+	"description": "@atmo-dev/contrail-groups against a real group host and a real PDS on this machine, with the index in workerd. Not part of the workspace.",
+	"scripts": {
+		"test": "node run.mjs"
+	},
+	"devDependencies": {
+		"@atcute/oauth-node-client": "^2.0.1",
+		"@openmeet/snowglobe": "0.8.0",
+		"yaml": "^2.9.1"
+	}
+}

@@ -1,0 +1,61 @@
+# A local-only network for one run of the suite: one PDS, one group host and a private PLC
+# directory. `node run.mjs` copies this under a random name with its own state and removes it
+# afterwards. The same setup as atmo-groups' integration/snowglobe, with two more accounts.
+globe: contrailgroups
+
+pds:
+  # The released PDS: @atproto/pds 0.6.x with @atproto/space 0.1.0 (image of November 30, 2026).
+  # Pinned by digest. arm64 and amd64.
+  - name: home
+    image: ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
+
+grouphosts:
+  # bluesky-social/group-host v0.14.0 with the private-network patch: group-host/build.sh.
+  - name: gh
+    kind: atgrp
+    image: atmo-groups-grouphost:0.14.0-private
+
+services:
+  relay: auto
+  jetstream: false
+  slingshot: false
+  pdsls: false
+  cdn: false
+
+# The org.atgrp lexicons, published to this network's own authority only.
+lexicons:
+  authority: home
+  publish: ../lexicons/org
+
+# Real accounts on this private PDS. Snowglobe generates their passwords; they exist only here.
+# alice starts the group (admin), bob becomes a moderator, carol a plain member, dave is
+# removed, erin never joins.
+accounts:
+  - alice@home
+  - bob@home
+  - carol@home
+  - dave@home
+  - erin@home
+
+apps:
+  - name: tests
+    env:
+      GROUPS_DOMAIN: ${domain}
+      GROUPS_PLC_URL: ${services.plc.url}
+      GROUPS_PDS_URL: ${pds.home.url}
+      GROUPS_HOST_URL: ${grouphosts.gh.url}
+      ALICE_HANDLE: ${accounts.alice.handle}
+      ALICE_DID: ${accounts.alice.did}
+      ALICE_PASSWORD: ${accounts.alice.password}
+      BOB_HANDLE: ${accounts.bob.handle}
+      BOB_DID: ${accounts.bob.did}
+      BOB_PASSWORD: ${accounts.bob.password}
+      CAROL_HANDLE: ${accounts.carol.handle}
+      CAROL_DID: ${accounts.carol.did}
+      CAROL_PASSWORD: ${accounts.carol.password}
+      DAVE_HANDLE: ${accounts.dave.handle}
+      DAVE_DID: ${accounts.dave.did}
+      DAVE_PASSWORD: ${accounts.dave.password}
+      ERIN_HANDLE: ${accounts.erin.handle}
+      ERIN_DID: ${accounts.erin.did}
+      ERIN_PASSWORD: ${accounts.erin.password}

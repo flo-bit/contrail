@@ -6,7 +6,7 @@ import {
 } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
 import {
-  activateIsolatedPartitionStatement,
+  listIsolatedWriterRecords,
   queryIsolatedRecords,
 } from "../src/isolated-projection";
 import {
@@ -27,7 +27,8 @@ import type {
   SpaceRefString,
   TidString,
 } from "@atproto/syntax";
-import { describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { SpaceCredentialTransport, type RepoOp } from "../src/protocol";
 import { createSpaceRecordValidation } from "../src/validation";
 import {
@@ -37,10 +38,16 @@ import {
   SpacesSyncEngine,
 } from "../src/sync";
 import {
+  acquireSyncLease,
+  certifiedAuthority,
   ensureSpaceWatch,
+  getAuthoritySyncedAt,
   getRepoState,
   getSpaceWatch,
   hasAccessLease,
+  listRepoStates,
+  markAuthoritySynced,
+  syncLeaseFenceStatements,
   initSpacesStorage,
   loadCredential,
   saveAccessLease,
@@ -88,6 +95,8 @@ function watch(): SpaceWatch {
     policy: "com.atproto.memberspace.policy",
     publicRead: false,
     publicUntil: null,
+    rebuilding: false,
+    rebuilds: 0,
   };
 }
 
@@ -97,10 +106,10 @@ function localState(): SpaceRepoState {
     spaceGeneration: 1,
     repoDid: WRITER,
     pdsUrl: "https://writer.test",
-    visibleWriterGeneration: 1,
     rev: T1,
     ltHash: new RepoCommit().setHash.state(),
     commitHash: new Uint8Array(32),
+    incomplete: false,
   };
 }
 
@@ -256,8 +265,8 @@ async function engineFor(
   },
   config = projection,
   extra: Partial<ConstructorParameters<typeof SpacesSyncEngine>[1]> = {},
+  db: SpacesSyncEngine["db"] = createSqliteDatabase(":memory:"),
 ) {
-  const db = createSqliteDatabase(":memory:");
   await initSpacesStorage(db, config);
   const engine = new SpacesSyncEngine(db, {
     projection: config,
@@ -481,13 +490,6 @@ describe("Spaces incremental synchronization", () => {
     ];
     let index = 0;
     const transport = transportFor(() => Response.json(pages[index++]));
-    await db.batch([
-      activateIsolatedPartitionStatement(db, {
-        scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
-        partition: WRITER,
-        generation: 1,
-      }),
-    ]);
     await incremental(engine)(watch(), localState(), transport, async () => {});
     const result = await queryIsolatedRecords(db, projection, {
       scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
@@ -563,7 +565,6 @@ describe("Spaces incremental synchronization", () => {
       expect(invalidCheckpoint).toMatchObject({
         rev: T4,
         commitHash: invalidCommit.data,
-        visibleWriterGeneration: 1,
       });
       expect(
         await db
@@ -658,13 +659,6 @@ describe("Spaces incremental synchronization", () => {
         repo: WRITER,
         rev: T3,
       });
-      await db.batch([
-        activateIsolatedPartitionStatement(db, {
-          scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
-          partition: WRITER,
-          generation: 1,
-        }),
-      ]);
       await incremental(engine)(
         watch(),
         localState(),
@@ -762,13 +756,6 @@ describe("Spaces incremental synchronization", () => {
         rev: T3,
       });
       if (mode === "incremental") {
-        await db.batch([
-          activateIsolatedPartitionStatement(db, {
-            scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
-            partition: WRITER,
-            generation: 1,
-          }),
-        ]);
         await incremental(engine)(
           watch(),
           localState(),
@@ -849,14 +836,6 @@ describe("Spaces incremental synchronization", () => {
           { headers: { "content-type": "application/json" } },
         ),
     );
-
-    await db.batch([
-      activateIsolatedPartitionStatement(db, {
-        scope: { kind: "isolated", key: spaceProjectionKey(SPACE, 1) },
-        partition: WRITER,
-        generation: 1,
-      }),
-    ]);
     await incremental(engine)(watch(), localState(), transport, async () => {});
 
     const result = await queryIsolatedRecords(db, projection, {
@@ -916,9 +895,9 @@ describe("Spaces incremental synchronization", () => {
       await db
         .prepare(
           `SELECT operation FROM isolated_record_versions
-       WHERE scope_key = ? AND partition_key = ? AND partition_generation = ?`,
+       WHERE scope_key = ? AND did = ?`,
         )
-        .bind(spaceProjectionKey(SPACE, 1), WRITER, 1)
+        .bind(spaceProjectionKey(SPACE, 1), WRITER)
         .first(),
     ).toEqual({
       operation: "delete",
@@ -1056,15 +1035,6 @@ describe("prepareRecord", () => {
         async () => {},
       );
       return { cids, commit };
-    }
-    if (!after) {
-      await engine.db.batch([
-        activateIsolatedPartitionStatement(engine.db, {
-          scope,
-          partition: WRITER,
-          generation: 1,
-        }),
-      ]);
     }
     await incremental(engine)(
       watch(),
@@ -1612,7 +1582,7 @@ describe("sync lifecycle", () => {
     ]);
     const checkpoint = await getRepoState(db, watch(), WRITER);
     expect(checkpoint?.rev).toBe(T2);
-    expect(checkpoint?.visibleWriterGeneration).toBe(2);
+    expect(checkpoint?.incomplete).toBe(false);
     expect(checkpoint?.commitHash).toEqual(empty.data);
     expect(
       (
@@ -1654,7 +1624,6 @@ describe("sync lifecycle", () => {
     expect(await getRepoState(db, watch(), WRITER)).toMatchObject({
       rev: T2,
       pdsUrl: "https://new-writer.test",
-      visibleWriterGeneration: 1,
       commitHash: before.commitHash,
     });
     expect(
@@ -1801,7 +1770,7 @@ describe("sync lifecycle", () => {
 });
 
 describe("STAR recovery", () => {
-  it("verifies a full archive before activating it, and preserves it after a failed replacement", async () => {
+  it("verifies a full archive before writing it, and preserves it after a failed replacement", async () => {
     const { db, engine } = await engineFor();
     const record = await serializeRecord(COLLECTION, "one", {
       text: "verified",
@@ -1859,9 +1828,10 @@ describe("STAR recovery", () => {
     expect(result.records.map((row) => JSON.parse(row.record!).text)).toEqual([
       "verified",
     ]);
-    expect(
-      (await getRepoState(db, watch(), WRITER))?.visibleWriterGeneration,
-    ).toBe(1);
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({
+      rev: T3,
+      incomplete: false,
+    });
     expect(requests).toBe(3);
     expect(shares.size).toBe(3);
     expect(engine.identities.resolveKemKey).toHaveBeenLastCalledWith(
@@ -1894,5 +1864,469 @@ describe("Spaces sync budget", () => {
     expect(() => resolveSpacesSyncBudget({ recoveryBatchSize: 0 })).toThrow(
       "syncBudget.recoveryBatchSize must be an integer from 1 through 50",
     );
+  });
+});
+
+// One copy per writer, rewritten where it stands. Everything here runs the
+// engine's own recovery against a real database, once on SQLite and once on
+// the local workerd D1 binding (Miniflare, as `wrangler dev --local` runs it);
+// only the host is simulated. NO_WORKERD=1 leaves the D1 half out.
+type Raw = SpacesSyncEngine["db"];
+/** Record every write transaction as the kinds of statement in it, on any
+ * database: statements are wrapped, and unwrapped again for `batch`. */
+function recording(raw: Raw) {
+  const batches: string[][] = [];
+  /** Executed binding calls: one `first`, `all`, `run` or `batch` each. */
+  const cost = { reads: 0, runs: 0, transactions: 0, statements: 0 };
+  const kind = (sql: string) =>
+    /spaces_repo_state[\s\S]*incomplete, updated_at\)\s+VALUES \(\?, \?, \?, \?, '',/.test(sql)
+      ? "incomplete"
+      : /INSERT INTO spaces_repo_state/.test(sql)
+        ? "checkpoint"
+        : /INSERT INTO isolated_records_/.test(sql)
+          ? "rows"
+          : /DELETE FROM isolated_records_/.test(sql)
+            ? "removals"
+            : /spaces_writer_clock/.test(sql)
+              ? "clock"
+              : null;
+  type Inner = ReturnType<Raw["prepare"]>;
+  const inner = new WeakMap<object, { statement: Inner; kind: string | null }>();
+  const wrap = (statement: Inner, k: string | null): Inner => {
+    const wrapped = {
+      bind: (...values: unknown[]) => wrap(statement.bind(...values), k),
+      run: () => (cost.runs++, statement.run()),
+      all: () => (cost.reads++, statement.all()),
+      first: (...args: unknown[]) => (cost.reads++, (statement.first as (...a: unknown[]) => unknown)(...args)),
+    } as unknown as Inner;
+    inner.set(wrapped, { statement, kind: k });
+    return wrapped;
+  };
+  const db = {
+    ...raw,
+    prepare: (sql: string) => wrap(raw.prepare(sql), kind(sql)),
+    batch: async (statements: Inner[]) => {
+      const unwrapped = statements.map((statement) => inner.get(statement)!);
+      const kinds = [...new Set(unwrapped.map((entry) => entry.kind))].filter(
+        (k): k is string => k !== null,
+      );
+      if (kinds.length) batches.push(kinds);
+      cost.transactions++;
+      cost.statements += statements.length;
+      return raw.batch(unwrapped.map((entry) => entry.statement));
+    },
+  } as unknown as Raw;
+  return { db, batches, cost };
+}
+
+let miniflare: { getD1Database(name: string): Promise<unknown>; dispose(): Promise<void> } | undefined;
+let d1Count = 0;
+const D1_SLOTS = 16;
+async function d1(): Promise<Raw> {
+  if (!miniflare) {
+    const require = createRequire(import.meta.url);
+    const { Miniflare, convertV4MiniflareOptions } = createRequire(require.resolve("wrangler"))("miniflare");
+    miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        cf: false,
+        modules: true,
+        script: "export default {fetch(){return new Response()}}",
+        compatibilityDate: "2026-04-01",
+        d1Databases: Array.from({ length: D1_SLOTS }, (_, index) => `DB${index}`),
+        outboundService: () => {
+          throw Error("network");
+        },
+      }),
+    );
+  }
+  if (d1Count >= D1_SLOTS) throw new Error("add D1 slots");
+  return (await miniflare!.getD1Database(`DB${d1Count++}`)) as Raw;
+}
+afterAll(async () => {
+  await miniflare?.dispose();
+});
+
+describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("in-place recovery on %s", (store) => {
+  const REACTION = "garden.atmo.circle.reaction";
+  const scope = { kind: "isolated" as const, key: spaceProjectionKey(SPACE, 1) };
+  const noteUri = (repo: string, rkey: string) => `${SPACE}/${repo}/${COLLECTION}/${rkey}`;
+  const notes = (values: Record<string, string>) =>
+    Promise.all(
+      Object.entries(values).map(([rkey, text]) => serializeRecord(COLLECTION, rkey, { text })),
+    );
+  type Records = Awaited<ReturnType<typeof notes>>;
+  const star = (records: Records, rev: TidString, repo: string = WRITER) =>
+    starTransport(
+      RepoCommit.fromRecords(records).toCommit({ space: SPACE, repo: repo as DidString, rev }),
+      records,
+    );
+  const stored = async (db: Raw, did: string = WRITER) =>
+    Object.fromEntries(
+      (
+        await queryIsolatedRecords(db, projection, { scope, collection: COLLECTION, did, limit: 200 })
+      ).records.map((row) => [row.rkey, JSON.parse(row.record!).text as string]),
+    );
+  /** A lease check that fails on its `n`th call: the worker dies there. */
+  const dieAt = (n: number) => {
+    let calls = 0;
+    return async () => {
+      if (++calls === n) throw new Error("worker stopped");
+    };
+  };
+  type FullRecover = (
+    watch: SpaceWatch,
+    repo: string,
+    transport: SpaceCredentialTransport,
+    lease: () => Promise<void>,
+    fence?: () => ReturnType<typeof syncLeaseFenceStatements>,
+  ) => Promise<void>;
+  const recover = (engine: SpacesSyncEngine) =>
+    (engine as unknown as { recoverRepo: FullRecover }).recoverRepo.bind(engine);
+  type SyncOnce = (
+    watch: SpaceWatch,
+    repo: string,
+    transport: SpaceCredentialTransport,
+    lease: () => Promise<void>,
+    fence: () => ReturnType<typeof syncLeaseFenceStatements>,
+  ) => Promise<void>;
+  const syncOnce = (engine: SpacesSyncEngine) =>
+    (engine as unknown as { syncRepoOnce: SyncOnce }).syncRepoOnce.bind(engine);
+  const setup = async (
+    recoveryBatchSize: number,
+    config = projection,
+    extra: Parameters<typeof engineFor>[2] = {},
+  ) => {
+    const { db, batches, cost } = recording(
+      store === "SQLite" ? createSqliteDatabase(":memory:") : await d1(),
+    );
+    const { engine } = await engineFor({ recoveryBatchSize }, config, extra, db);
+    await ensureSpaceWatch(db, { spaceUri: SPACE, policy: "com.atproto.memberspace.policy" as const });
+    batches.length = 0;
+    const reset = () => Object.assign(cost, { reads: 0, runs: 0, transactions: 0, statements: 0 });
+    reset();
+    return { db, engine, batches, cost, reset };
+  };
+
+  it("leaves an ordinary incremental sync at one lookup and one transaction, whatever the writer holds", async () => {
+    const { db, engine, batches, cost, reset } = await setup(50);
+    const costs = [];
+    for (const held of [3, 300]) {
+      const texts = Object.fromEntries(
+        Array.from({ length: held }, (_, index) => [`k${String(index).padStart(3, "0")}`, `v${index}`]),
+      );
+      const before = await notes(texts);
+      await recover(engine)(watch(), WRITER, star(before, T1), async () => {});
+      const [changed, added] = await notes({ k000: "changed", new: "added" });
+      const after = [...before.filter((record) => record.rkey !== "k000" && record.rkey !== "k001"), changed, added];
+      const ops: RepoOp[] = [
+        { rev: T2, collection: COLLECTION, rkey: "k000", cid: changed.cid.toString(), prev: before[0].cid.toString(), value: { text: "changed" } },
+        { rev: T2, collection: COLLECTION, rkey: "k001", cid: null, prev: before[1].cid.toString() },
+        { rev: T2, collection: COLLECTION, rkey: "new", cid: added.cid.toString(), prev: null, value: { text: "added" } },
+      ];
+      const commit = RepoCommit.fromRecords(after).toCommit({ space: SPACE, repo: WRITER, rev: T2 });
+      const local = (await getRepoState(db, watch(), WRITER))!;
+      batches.length = 0;
+      reset();
+      await incremental(engine)(watch(), local, opsTransport(ops, commit), async () => {});
+      costs.push({ ...cost });
+      expect(batches).toEqual([["rows", "removals", "checkpoint", "clock"]]);
+      expect(await db.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first()).toEqual({ n: held });
+      expect((await listIsolatedWriterRecords(db, scope, WRITER)).filter((row) => ["k000", "k001", "new"].includes(row.rkey)).map((row) => [row.rkey, row.cid])).toEqual([
+        ["k000", changed.cid.toString()],
+        ["new", added.cid.toString()],
+      ]);
+      expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ rev: T2, incomplete: false });
+      expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
+      await db.batch([db.prepare("DELETE FROM isolated_records_note"), db.prepare("DELETE FROM isolated_record_versions"), db.prepare("DELETE FROM spaces_repo_state")]);
+    }
+    // Version lookup, row lookup, one transaction of five statements.
+    expect(costs[0]).toEqual({ reads: 2, runs: 0, transactions: 1, statements: 5 });
+    expect(costs[1]).toEqual(costs[0]);
+  });
+
+  it("writes only what differs, with the checkpoint, in one transaction", async () => {
+    const { db, engine, batches } = await setup(50);
+    await recover(engine)(watch(), WRITER, star(await notes({ a: "a1", b: "b1", c: "c1" }), T1), async () => {});
+    const indexedAt = async () =>
+      Object.fromEntries(
+        (
+          await db
+            .prepare("SELECT rkey, indexed_at FROM isolated_records_note WHERE scope_key = ?")
+            .bind(scope.key)
+            .all<{ rkey: string; indexed_at: number }>()
+        ).results.map((row) => [row.rkey, Number(row.indexed_at)]),
+      );
+    const before = await indexedAt();
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    batches.length = 0;
+    await recover(engine)(watch(), WRITER, star(await notes({ a: "a1", b: "b2", d: "d1" }), T2), async () => {});
+    expect(batches).toEqual([["rows", "removals", "checkpoint", "clock"]]);
+    expect(await stored(db)).toEqual({ a: "a1", b: "b2", d: "d1" });
+    const after = await indexedAt();
+    expect(after.a).toBe(before.a); // the unchanged record was not written
+    expect(after.b).toBeGreaterThan(before.b);
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ rev: T2, incomplete: false });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false, rebuilds: 0 });
+    // Exactly one physical row per record: nothing staged, nothing retired.
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first()).toEqual({ n: 3 });
+    expect((await listIsolatedWriterRecords(db, scope, WRITER)).map((row) => row.rkey)).toEqual(["a", "b", "d"]);
+
+    // Nothing changed at all: the checkpoint still moves, no row is written.
+    batches.length = 0;
+    await recover(engine)(watch(), WRITER, star(await notes({ a: "a1", b: "b2", d: "d1" }), T3), async () => {});
+    expect(batches).toEqual([["checkpoint", "clock"]]);
+    expect((await getRepoState(db, watch(), WRITER))?.rev).toBe(T3);
+  });
+
+  it("says a large rewrite is incomplete before the first row, and never checkpoints part of one", async () => {
+    const { db, engine, batches } = await setup(2);
+    const first = { a: "a1", b: "b1", c: "c1", d: "d1", e: "e1" };
+    await recover(engine)(watch(), WRITER, star(await notes(first), T1), async () => {});
+    // Marker alone, then bounded chunks without a checkpoint, then the checkpoint alone.
+    expect(batches).toEqual([["incomplete", "clock"], ["rows"], ["rows"], ["rows"], ["checkpoint", "clock"]]);
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false, rebuilds: 1 });
+    expect(await stored(db)).toEqual(first);
+    const clock = () => db.prepare("SELECT token FROM spaces_writer_clock").first<{ token: string }>();
+    const tokenBefore = (await clock())!.token;
+
+    // The worker dies right after the marker: no row has changed.
+    const second = { a: "a2", b: "b2", c: "c2", d: "d1", f: "f1", g: "g1" }; // e gone
+    await expect(
+      recover(engine)(watch(), WRITER, star(await notes(second), T2), dieAt(2)),
+    ).rejects.toThrow("worker stopped");
+    expect(await stored(db)).toEqual(first);
+    const marked = await getRepoState(db, watch(), WRITER);
+    expect(marked).toMatchObject({ incomplete: true, rev: "" });
+    expect(marked!.commitHash).toHaveLength(0);
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true, rebuilds: 2 });
+    expect((await clock())!.token).not.toBe(tokenBefore);
+
+    // It dies again, two chunks in: some rows new, some old, one removal pending.
+    await expect(
+      recover(engine)(watch(), WRITER, star(await notes(second), T2), dieAt(4)),
+    ).rejects.toThrow("worker stopped");
+    const partial = await stored(db);
+    expect(partial).not.toEqual(first);
+    expect(partial).not.toEqual(second);
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ incomplete: true, rev: "" });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true });
+
+    // The next sync may not read operations onto that base. The repo has
+    // meanwhile changed again: a record written by the dead attempt is gone,
+    // another changed, one never seen appears.
+    const third = { a: "a3", c: "c2", d: "d1", g: "g1", h: "h1" }; // b, f gone
+    const paths: string[] = [];
+    const transport = star(await notes(third), T3);
+    await syncOnce(engine)(
+      watch(),
+      WRITER,
+      {
+        fetch: async (input: unknown, init?: RequestInit) => {
+          paths.push(new URL(String(input instanceof Request ? input.url : input)).pathname);
+          return transport.fetch(input as never, init as never, WRITER);
+        },
+      } as unknown as SpaceCredentialTransport,
+      async () => {},
+      () => [],
+    );
+    expect(paths).toEqual(["/xrpc/com.atproto.space.getRepo"]);
+    expect(await stored(db)).toEqual(third);
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ incomplete: false, rev: T3 });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM isolated_records_note").first()).toEqual({ n: 5 });
+    expect((await listIsolatedWriterRecords(db, scope, WRITER)).map((row) => row.rkey)).toEqual(["a", "c", "d", "g", "h"]);
+  });
+
+  it("rolls a stale worker's marker and chunks back, leaving the checkpoint whole", async () => {
+    const { db, engine } = await setup(2);
+    const first = { a: "a1", b: "b1", c: "c1" };
+    await recover(engine)(watch(), WRITER, star(await notes(first), T1), async () => {});
+    const lease = { spaceUri: SPACE, generation: 1, repoDid: WRITER };
+    const fenceOf = (owner: string) => () => syncLeaseFenceStatements(db, { ...lease, owner });
+    expect(await acquireSyncLease(db, { ...lease, owner: "current", ttlMs: 60_000 })).toBe(true);
+
+    // Never held the lease: not even the marker lands.
+    const second = await notes({ a: "a2", b: "b2", c: "c2", d: "d1" });
+    await expect(
+      recover(engine)(watch(), WRITER, star(second, T2), async () => {}, fenceOf("stale")),
+    ).rejects.toThrow(/spaces_sync_fence|CHECK/i);
+    expect(await stored(db)).toEqual(first);
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ incomplete: false, rev: T1 });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false, rebuilds: 1 });
+
+    // Loses the lease between chunks: the chunk in flight rolls back whole
+    // and no checkpoint is written over the other worker's.
+    let checks = 0;
+    const losing = async () => {
+      if (++checks === 3)
+        await db.prepare("UPDATE spaces_sync_leases SET owner = 'other'").run();
+    };
+    await expect(
+      recover(engine)(watch(), WRITER, star(second, T2), losing, fenceOf("current")),
+    ).rejects.toThrow(/spaces_sync_fence|CHECK/i);
+    expect(await stored(db)).toEqual({ a: "a2", b: "b2", c: "c1" }); // one chunk of two landed
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ incomplete: true, rev: "" });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true });
+    // The worker that now holds the lease finishes from whatever is there.
+    await recover(engine)(watch(), WRITER, star(second, T2), async () => {}, fenceOf("other"));
+    expect(await stored(db)).toEqual({ a: "a2", b: "b2", c: "c2", d: "d1" });
+    expect(await getRepoState(db, watch(), WRITER)).toMatchObject({ incomplete: false, rev: T2 });
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
+  });
+
+  it("keeps the Space closed until every writer being rewritten is whole", async () => {
+    const { db, engine, batches } = await setup(1);
+    const CAROL = "did:plc:carol";
+    await recover(engine)(watch(), WRITER, star(await notes({ a: "a1", b: "b1" }), T1), async () => {});
+    await recover(engine)(watch(), CAROL, star(await notes({ x: "x1", y: "y1" }), T1, CAROL), async () => {});
+    await expect(
+      recover(engine)(watch(), WRITER, star(await notes({ a: "a2", b: "b2" }), T2), dieAt(3)),
+    ).rejects.toThrow("worker stopped");
+    // Two writers at once, their chunks interleaved.
+    await Promise.all([
+      recover(engine)(watch(), CAROL, star(await notes({ x: "x2", y: "y2", z: "z1" }), T2, CAROL), async () => {}),
+      (async () => {
+        await expect(
+          recover(engine)(watch(), WRITER, star(await notes({ a: "a3", b: "b3" }), T3), dieAt(3)),
+        ).rejects.toThrow("worker stopped");
+      })(),
+    ]);
+    expect(await stored(db, CAROL)).toEqual({ x: "x2", y: "y2", z: "z1" });
+    expect(await getRepoState(db, watch(), CAROL)).toMatchObject({ incomplete: false, rev: T2 });
+    // Carol is whole; Bob is not. The Space stays closed.
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true });
+    expect((await listRepoStates(db, watch())).filter((state) => state.incomplete).map((state) => state.repoDid)).toEqual([WRITER]);
+    // What is left differs in one record only: that fits one transaction,
+    // which is also the one that ends the rewrite.
+    batches.length = 0;
+    await recover(engine)(watch(), WRITER, star(await notes({ a: "a3", b: "b3" }), T3), async () => {});
+    expect(batches).toEqual([["rows", "checkpoint", "clock"]]);
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
+    expect(await stored(db)).toEqual({ a: "a3", b: "b3" });
+    expect(await stored(db, CAROL)).toEqual({ x: "x2", y: "y2", z: "z1" });
+  });
+
+  it("holds nothing certified against the authority's repo while it is rewritten", async () => {
+    const { db, engine } = await setup(1);
+    const ALICE = "did:plc:alice";
+    const policy = await serializeRecord(POLICY_COLLECTION, "self", { $type: POLICY_COLLECTION, policy: MEMBERS_POLICY });
+    const records = async (texts: Record<string, string>) => [policy, ...(await notes(texts))];
+    await recover(engine)(watch(), ALICE, star(await records({ a: "a1" }), T1, ALICE), async () => {});
+    const state = (await getRepoState(db, watch(), ALICE))!;
+    expect((await checkpointPolicy(db, state))?.policy_cid).toBe(policy.cid.toString());
+    await db.prepare("UPDATE spaces_watches SET space_rev = ?").bind(T1).run();
+    await markAuthoritySynced(db, watch(), 1234, T1, state);
+    const certified = async () => certifiedAuthority(db, (await getSpaceWatch(db, SPACE))!);
+    expect(await certified()).toMatchObject({ rev: T1 });
+    expect(await getAuthoritySyncedAt(db, watch())).toBe(1234);
+
+    await expect(
+      recover(engine)(watch(), ALICE, star(await records({ a: "a2", b: "b1" }), T2, ALICE), dieAt(3)),
+    ).rejects.toThrow("worker stopped");
+    expect(await certified()).toBeNull();
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true });
+    const marked = (await getRepoState(db, watch(), ALICE))!;
+    expect(marked.incomplete).toBe(true);
+    expect(await checkpointPolicy(db, marked)).toBeNull();
+
+    await recover(engine)(watch(), ALICE, star(await records({ a: "a2", b: "b1" }), T2, ALICE), async () => {});
+    const whole = (await getRepoState(db, watch(), ALICE))!;
+    expect(whole).toMatchObject({ incomplete: false, rev: T2 });
+    expect((await checkpointPolicy(db, whole))?.policy_cid).toBe(policy.cid.toString());
+    // The earlier read-to-the-end still happened; the new revision is
+    // certified only by a pass that establishes it.
+    expect(await getAuthoritySyncedAt(db, watch())).toBe(1234);
+    expect(await certified()).toBeNull();
+  });
+
+  it("removes a writer whose repo is gone, also from the middle of a rewrite", async () => {
+    const { db, engine } = await setup(1);
+    const CAROL = "did:plc:carol";
+    await recover(engine)(watch(), WRITER, star(await notes({ a: "a1", b: "b1" }), T1), async () => {});
+    await recover(engine)(watch(), CAROL, star(await notes({ x: "x1" }), T1, CAROL), async () => {});
+    await expect(
+      recover(engine)(watch(), WRITER, star(await notes({ a: "a2", b: "b2", c: "c1" }), T2), dieAt(3)),
+    ).rejects.toThrow("worker stopped");
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: true });
+    await syncOnce(engine)(
+      watch(),
+      WRITER,
+      { fetch: async () => Response.json({ error: "RepoNotFound" }, { status: 400 }) } as unknown as SpaceCredentialTransport,
+      async () => {},
+      () => [],
+    );
+    expect(await stored(db)).toEqual({});
+    expect(await listIsolatedWriterRecords(db, scope, WRITER)).toEqual([]);
+    expect(await getRepoState(db, watch(), WRITER)).toBeNull();
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ rebuilding: false });
+    expect(await stored(db, CAROL)).toEqual({ x: "x1" });
+  });
+
+  it("keeps counts and search in step through a chunked rewrite and a removal", async () => {
+    let hasFts5 = true;
+    try {
+      if (store === "SQLite")
+        await createSqliteDatabase(":memory:").prepare("CREATE VIRTUAL TABLE t USING fts5(content)").run();
+    } catch {
+      hasFts5 = false;
+    }
+    const config = resolveConfig({
+      namespace: "garden.atmo.circle",
+      profiles: [],
+      collections: {
+        note: {
+          collection: COLLECTION,
+          searchable: hasFts5 ? ["text"] : false,
+          relations: { reactions: { collection: "reaction", field: "subject" } },
+        },
+        reaction: { collection: REACTION },
+      },
+    });
+    const { db, engine } = await setup(2, config, {
+      spaceTypes: {
+        "garden.atmo.circle": {
+          collections: [COLLECTION, REACTION],
+          policy: { $type: "com.atproto.memberspace.policy" },
+        },
+      },
+    });
+    const CAROL = "did:plc:carol";
+    const subject = noteUri(WRITER, "n");
+    const reactions = (rkeys: string[]) =>
+      Promise.all(rkeys.map((rkey) => serializeRecord(REACTION, rkey, { subject })));
+    const count = async () =>
+      (await queryIsolatedRecords(db, config, { scope, collection: "note" })).records[0]?.counts?.reaction ?? 0;
+    const search = async (term: string) =>
+      hasFts5
+        ? (await queryIsolatedRecords(db, config, { scope, collection: "note", search: term })).records.length
+        : null;
+    const note = (text: string) => serializeRecord(COLLECTION, "n", { text });
+
+    await recover(engine)(watch(), WRITER, star([await note("apple"), ...(await reactions(["1", "2"]))], T1), async () => {});
+    await recover(engine)(watch(), CAROL, star(await reactions(["9"]), T1, CAROL), async () => {});
+    expect(await count()).toBe(3);
+    if (hasFts5) expect(await search("apple")).toBe(1);
+
+    // Interrupted, then finished: one reaction gone, three new, the note reworded.
+    const next = [await note("banana"), ...(await reactions(["2", "3", "4", "5"]))];
+    await expect(recover(engine)(watch(), WRITER, star(next, T2), dieAt(3))).rejects.toThrow("worker stopped");
+    await recover(engine)(watch(), WRITER, star(next, T2), async () => {});
+    expect(await count()).toBe(5);
+    if (hasFts5) {
+      expect(await search("apple")).toBe(0);
+      expect(await search("banana")).toBe(1);
+      expect(await db.prepare("SELECT COUNT(*) AS n FROM isolated_fts_note_rows").first()).toEqual({ n: 1 });
+    }
+
+    // Carol's repo is gone: her reaction leaves the count in the same transaction.
+    await syncOnce(engine)(
+      watch(),
+      CAROL,
+      { fetch: async () => Response.json({ error: "RepoNotFound" }, { status: 400 }) } as unknown as SpaceCredentialTransport,
+      async () => {},
+      () => [],
+    );
+    expect(await count()).toBe(4);
+    expect(await getRepoState(db, watch(), CAROL)).toBeNull();
   });
 });

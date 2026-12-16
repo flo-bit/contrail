@@ -1,0 +1,70 @@
+{
+  "name": "@atmo-dev/contrail-groups",
+  "version": "0.0.0",
+  "description": "Atmosphere Groups (org.atgrp) on Contrail Spaces: groups read from the local index, the group host asked only to sync and to write",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flo-bit/contrail.git",
+    "directory": "packages/contrail-groups"
+  },
+  "keywords": [
+    "atproto",
+    "atmosphere",
+    "groups",
+    "atgrp",
+    "spaces",
+    "contrail"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "import": "./dist/client.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:built": "node tests/built-entries.mjs",
+    "test:integration": "cd integration && node run.mjs"
+  },
+  "dependencies": {
+    "@atcute/cbor": "^2.3.8",
+    "@atcute/cid": "^2.5.0"
+  },
+  "peerDependencies": {
+    "@atmo-dev/contrail-spaces": ">=0.7.0"
+  },
+  "peerDependenciesMeta": {
+    "@atmo-dev/contrail-spaces": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@atmo-dev/contrail": "workspace:*",
+    "@atmo-dev/contrail-spaces": "workspace:*",
+    "@cloudflare/workers-types": "^5.20260804.1",
+    "@types/node": "^26.1.2",
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.10",
+    "wrangler": "^4.118.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

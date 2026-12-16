@@ -15,6 +15,7 @@ import {
 } from "./fixtures/published-policy";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
+  beginRepoRebuildStatements,
   ensureSpaceWatch,
   getSpaceWatch,
   initSpacesStorage,
@@ -115,7 +116,6 @@ async function fixture(
       spaceGeneration: 1,
       repoDid: owner,
       pdsUrl: "https://pds.example",
-      visibleWriterGeneration: 1,
       rev: "3kaaaaaaaaaaa",
       ltHash: new Uint8Array(4),
       commitHash: new Uint8Array(4),
@@ -146,12 +146,7 @@ async function fixture(
     ],
     projection,
     {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: owner,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     },
   );
@@ -286,11 +281,19 @@ describe("read grants", () => {
   });
 
   it("reports sync progress to readers only", async () => {
-    const { runtime } = await fixture();
-    expect(await runtime.getSpaceState({ userDid: guest, space })).toEqual({
+    const { runtime, db } = await fixture();
+    const state = await runtime.getSpaceState({ userDid: guest, space });
+    expect(state).toEqual({
+      generation: 1,
+      credentialExpiresAt: expect.any(String),
       writers: [owner],
       failedWriters: [],
     });
+    expect(Date.parse(state.credentialExpiresAt!)).toBeGreaterThan(Date.now());
+    await db.prepare(`UPDATE spaces_credentials SET expires_at = 0`).run();
+    expect(await runtime.getSpaceState({ userDid: guest, space })).not.toHaveProperty("credentialExpiresAt");
+    await db.prepare(`DELETE FROM spaces_credentials`).run();
+    expect(await runtime.getSpaceState({ userDid: guest, space })).not.toHaveProperty("credentialExpiresAt");
     await expect(
       runtime.getSpaceState({ userDid: outsider, space }),
     ).rejects.toMatchObject({ code: "Forbidden" });
@@ -314,12 +317,7 @@ describe("paging records", () => {
       }),
     );
     await ingestRecords(db, events, projection, {
-      projection: createIsolatedProjection({
-        scope: { kind: "isolated", key: spaceProjectionKey(space, 1) },
-        partition: guest,
-        generation: 1,
-        activate: true,
-      }),
+      projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, 1) }),
       skipDiagnostics: true,
     });
     await expect(
@@ -535,6 +533,80 @@ describe("blobs cited by private records", () => {
       }),
     ).rejects.toMatchObject({ code: "BlobTooLarge" });
     expect(small.requests).toEqual([]);
+  });
+
+  // A record first visible in an unfinished chunk of a rewrite is not a
+  // citation: the copy it is part of is not whole.
+  describe("while the writer's copy is rewritten", () => {
+    const unavailable = { code: "Unavailable", status: 503, outcome: "unavailable" };
+    type Db = Awaited<ReturnType<typeof fixture>>["db"];
+    const begin = (db: Db) =>
+      db.batch(beginRepoRebuildStatements(db, { spaceUri: space, generation: 1 }, owner, "https://pds.example"));
+    const finish = (db: Db) =>
+      saveRepoStateStatement(db, {
+        spaceUri: space,
+        spaceGeneration: 1,
+        repoDid: owner,
+        pdsUrl: "https://pds.example",
+        rev: "3kaaaaaaaaaab",
+        ltHash: new Uint8Array(4),
+        commitHash: new Uint8Array(4),
+      }).run();
+    const cases = [
+      ["left open", false],
+      ["finished", true],
+    ] as const;
+
+    it.each(cases)("asks no host when it began after admission and is %s", async (_name, done) => {
+      const { db, runtime, requests } = await fixture(blobHost(picture));
+      const prepare = db.prepare.bind(db);
+      let armed = true;
+      db.prepare = (sql: string) => {
+        // Right before the record is looked up: after the watch and the grant.
+        if (armed && /isolated_records_note/.test(sql)) {
+          armed = false;
+          // The adapter runs these synchronously.
+          void begin(db);
+          if (done) void finish(db);
+        }
+        return prepare(sql);
+      };
+      for (const userDid of [guest, owner]) {
+        armed = true;
+        await expect(
+          runtime.getSpaceBlob({ userDid, space, uri, cid: pictureCid }),
+        ).rejects.toMatchObject(unavailable);
+        expect(armed).toBe(false);
+        if (!done) await finish(db);
+      }
+      expect(requests).toEqual([]);
+      // Whole again: served.
+      const blob = await runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid });
+      expect(Buffer.from(blob.bytes).equals(Buffer.from(picture))).toBe(true);
+    });
+
+    it.each(cases)("releases no bytes when it began during the fetch and is %s", async (_name, done) => {
+      let during: (() => Promise<unknown>) | undefined;
+      const host = blobHost(picture);
+      const { db, runtime, requests } = await fixture(async (url, request) => {
+        await during?.();
+        return host(url, request);
+      });
+      during = async () => {
+        await begin(db);
+        if (done) await finish(db);
+      };
+      await expect(
+        runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
+      ).rejects.toMatchObject(unavailable);
+      expect(requests.filter((url) => url.pathname.endsWith("getBlob"))).toHaveLength(1);
+      if (!done) await finish(db);
+      // The grant lapsing during the fetch is a refusal, as for records.
+      during = () => db.prepare("UPDATE spaces_access_leases SET expires_at = 0").run();
+      await expect(
+        runtime.getSpaceBlob({ userDid: guest, space, uri, cid: pictureCid }),
+      ).rejects.toMatchObject({ code: "Forbidden" });
+    });
   });
 
   it("reports a blob its host no longer has as not found", async () => {
@@ -774,6 +846,14 @@ describe("review fixes", () => {
       expect(lines.join("\n")).not.toContain(secret);
   });
 
+  it("rejects a Space type's accessLeaseMs that is not a positive integer", async () => {
+    await expect(
+      fixture(undefined, {
+        spaceTypes: { [type]: { collections: [collection], accessLeaseMs: 0 } },
+      }),
+    ).rejects.toThrow(`spaceTypes.${type}.accessLeaseMs`);
+  });
+
   it("rejects an out-of-range scheduled limit", async () => {
     await expect(
       fixture(undefined, { scheduledReconcileLimit: 51 }),
@@ -786,9 +866,13 @@ describe("review fixes", () => {
     { accessLeaseMs: 3_600_000, expected: 600_000 },
     // The default, 15 minutes, is also cut to the credential's 10.
     { accessLeaseMs: undefined, expected: 600_000 },
+    // A Space type's own length takes the application's place, either way.
+    { accessLeaseMs: 300_000, typeLeaseMs: 1_000, expected: 1_000 },
+    { accessLeaseMs: 1_000, typeLeaseMs: 120_000, expected: 120_000 },
+    { accessLeaseMs: undefined, typeLeaseMs: 3_600_000, expected: 600_000 },
   ])(
-    "grants read for accessLeaseMs=$accessLeaseMs, never past the credential's expiry",
-    async ({ accessLeaseMs, expected }) => {
+    "grants read for accessLeaseMs=$accessLeaseMs (type: $typeLeaseMs), never past the credential's expiry",
+    async ({ accessLeaseMs, typeLeaseMs, expected }: { accessLeaseMs?: number; typeLeaseMs?: number; expected: number }) => {
       const { runtime } = await fixture(
         async (url, request) => {
           if (url.pathname.endsWith("listWriters"))
@@ -825,6 +909,7 @@ describe("review fixes", () => {
             [type]: {
               collections: [collection],
               authority: ({ published }) => published?.$type === "org.atgrp.policy",
+              ...(typeLeaseMs === undefined ? {} : { accessLeaseMs: typeLeaseMs }),
             },
           },
         },
@@ -849,6 +934,73 @@ describe("review fixes", () => {
       });
     },
   );
+
+  it("asks localAccess only for an authority-decided Space, a person and no live grant", async () => {
+    const localAccess = vi.fn(async () => true);
+    const { db, runtime } = await fixture(undefined, {
+      localAccess,
+      spaceTypes: {
+        [type]: { collections: [collection], authority: () => true },
+      },
+    });
+    await ensureSpaceWatch(db, { spaceUri: groupSpace, policy: "authority" });
+    // A baseline policy never reaches the hook.
+    await expect(
+      runtime.listSpaceRecords({ userDid: outsider, space, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    // Nor does a read without a person.
+    await expect(
+      runtime.listSpaceRecords({ space: groupSpace, collection }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+    expect(localAccess).not.toHaveBeenCalled();
+
+    expect(
+      (
+        await runtime.listSpaceRecords({
+          userDid: outsider,
+          space: groupSpace,
+          collection,
+        })
+      ).records,
+    ).toEqual([]);
+    expect(localAccess).toHaveBeenCalledWith(
+      {
+        userDid: outsider,
+        spaceUri: groupSpace,
+        authorityDid: owner,
+        spaceType: type,
+      },
+      expect.objectContaining({ db }),
+    );
+    expect(
+      await runtime.getAccess({ userDid: outsider, space: groupSpace }),
+    ).toEqual({ read: true });
+
+    localAccess.mockResolvedValue(false);
+    await expect(
+      runtime.listSpaceRecords({
+        userDid: outsider,
+        space: groupSpace,
+        collection,
+      }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+  });
+
+  it("does not serve an authority-decided Space without a grant when localAccess is not set", async () => {
+    const { db, runtime } = await fixture(undefined, {
+      spaceTypes: {
+        [type]: { collections: [collection], authority: () => true },
+      },
+    });
+    await ensureSpaceWatch(db, { spaceUri: groupSpace, policy: "authority" });
+    await expect(
+      runtime.listSpaceRecords({
+        userDid: outsider,
+        space: groupSpace,
+        collection,
+      }),
+    ).rejects.toMatchObject({ code: "Forbidden" });
+  });
 
   it("keeps only a well-formed avatar reference", async () => {
     const { runtime } = await fixture(

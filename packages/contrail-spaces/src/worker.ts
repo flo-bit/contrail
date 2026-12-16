@@ -32,7 +32,6 @@ import {
   ensureSpaceWatch,
   getRepoState,
   getSpaceWatch,
-  hasAccessLease,
   listRepoStates,
   loadMemberList,
   saveMemberList,
@@ -42,15 +41,20 @@ import {
   listConnectedSpaceWatches,
   listInvitedSpaceWatches,
   listRepoFailures,
+  getAuthoritySyncedAt,
+  markAuthoritySynced,
+  certifiedAuthority,
   loadAccessLease,
+  loadReadGrant,
   purgeSpaceGeneration,
+  rebuildState,
   rediscoverSpace,
-  revBefore,
   saveAccessLease,
   saveCredential,
   spaceNotifyToken,
   updateWatch,
   verifyNotifyToken,
+  watchesWhole,
   type SpaceWatch,
 } from "./storage";
 import {
@@ -66,6 +70,13 @@ import {
 } from "./sync";
 import { parseSpaceRecordUri, parseSpaceUri, spaceProjectionKey } from "./uri";
 import { createSpaceRecordValidation } from "./validation";
+import {
+  planSnapshot,
+  readTogether,
+  SnapshotUnsupportedError,
+  type SpaceSnapshot,
+  type SpaceSnapshotInput,
+} from "./snapshot";
 import { followPublic, publicEdition, unfollowPublic, type PublicFollow } from "./public-watch";
 import { anonymousFence, beginDirect, denyPublic, directEdition } from "./anonymous";
 import { isSyncedSpacePolicy } from "./policy";
@@ -75,6 +86,16 @@ const SUBSCRIBE_SPACE_METHOD = "subscribeSpace";
 const LIST_SPACES_METHOD = "listSpaces";
 const LIST_SPACE_RECORDS_METHOD = "listSpaceRecords";
 const GET_SPACE_RECORD_METHOD = "getSpaceRecord";
+const READ_SPACE_METHOD = "readSpace";
+/** One `readSpace` session: how many reads, and for how long. */
+const READ_SESSION_READS = 100;
+const READ_SESSION_MS = 30_000;
+
+/** What a `readSpace` callback threw, carried out past the wrapper that
+ * turns every other error into a `SpacesRuntimeError`. */
+class SessionFailure {
+  constructor(readonly thrown: unknown) {}
+}
 
 export interface SpaceAuthorizationInput {
   /** Undefined when a managing-app `checkAccess` call has no `repo`
@@ -96,6 +117,68 @@ export interface PublicSnapshot {
   checkedAt: string;
   expiresAt: string;
   records: (Record<string, unknown> | null)[];
+}
+
+/** What one `listSpaceRecords` call takes besides the person and the Space. */
+export interface SpaceListInput {
+  collection: string;
+  limit?: number;
+  cursor?: string;
+  search?: string;
+  did?: string;
+  filters?: Record<string, string>;
+  /** Match any of up to 80 strings on one queryable field. May include did and pagination. */
+  filterIn?: { field: string; values: readonly string[] };
+  rangeFilters?: Record<string, { min?: string; max?: string }>;
+}
+
+/** One person's reads of one Space inside `readSpace`. Local reads only. It
+ * stops working when the callback returns. */
+export interface SpaceReader {
+  /** The Space generation every read here comes from. */
+  readonly generation: number;
+  /** When the authority last accepted this person's own delegation, while
+   * that grant is live. */
+  readonly grantedAt?: string;
+  /** As `getSpaceFreshness`. */
+  freshness(): Promise<{ generation: number; authoritySyncedAt?: string }>;
+  /** As `listSpaceRecords`. */
+  listRecords<T = Record<string, unknown>>(
+    input: SpaceListInput,
+  ): Promise<{
+    records: T[];
+    cursor?: string;
+    references: Record<string, Record<string, unknown>>;
+  }>;
+  /** As `getSpaceRecords`. */
+  getRecords<T = Record<string, unknown>>(input: {
+    collection: string;
+    uris: readonly string[];
+  }): Promise<{ records: (T | null)[] }>;
+}
+
+/** The stored copy of an authority's own Spaces, read as that authority,
+ * for one `localAccess` decision. Each answer is null for a Space that is not
+ * served here (not synced, paused, another authority's, or vetoed by
+ * `allowStored`). Nothing is kept between decisions. */
+export interface StoredSpaces {
+  generation(space: string): Promise<number | null>;
+  /** `getSpaceFreshness().authoritySyncedAt`, in milliseconds. */
+  authoritySyncedAt(space: string): Promise<number | null>;
+  /** Exact records in input order, null for each missing one. */
+  records(
+    space: string,
+    collection: string,
+    uris: readonly string[],
+  ): Promise<(Record<string, unknown> | null)[] | null>;
+}
+
+/** A `localAccess` answer that also names what it rests on. A read that
+ * checks again before it answers (`readSpace`, `getSpaceRecords`) is
+ * released only if the second answer carries the same `evidence`. */
+export interface LocalAccessAnswer {
+  read: boolean;
+  evidence?: string;
 }
 
 export interface IntegratedSpacesRuntime {
@@ -159,13 +242,57 @@ export interface IntegratedSpacesRuntime {
   }): Promise<{ queued: boolean }>;
   /** Sync progress for a Space the user can read. */
   getSpaceState(input: { userDid: string; space: string }): Promise<{
+    generation: number;
+    /** Expiry of the current shared sync credential, not a read grant. */
+    credentialExpiresAt?: string;
+    /** When a pass last ended, finished or not. Not a statement that any
+     * writer was read: use `authoritySyncedAt` for that. */
     lastSyncedAt?: string;
+    /** When the authority's own repo in the Space (its policy, and whatever
+     * else it writes there) was last known read to the end: the start of the
+     * last pass that read the writer listing to its end with nothing left
+     * unfinished and no failure pending for that repo, or an authorization
+     * that found nothing written since. A pass that failed, ran out of
+     * time, found the repo busy or died does not move it. */
+    authoritySyncedAt?: string;
     spaceRev?: string;
     writers: string[];
     /** Writers whose host failed; their records may be stale or missing. */
     failedWriters: string[];
     error?: string;
   }>;
+  /** The two fields of `getSpaceState` that say how current the copy is,
+   * under the same check and without reading the rest. */
+  getSpaceFreshness(input: { userDid: string; space: string }): Promise<{
+    generation: number;
+    authoritySyncedAt?: string;
+  }>;
+  /** Several local reads of one Space for one person (or, without one, of a
+   * public Space) under one authorization. The person is authorized before
+   * the callback runs and authorized again, from the database, after it
+   * returns: its result is released only if they may still read and the
+   * Space generation and what the decision rested on are unchanged.
+   * Otherwise everything read is discarded and this throws `Forbidden`.
+   * Return data only through the callback's result, and do nothing in it
+   * but read: no writes, no host or network calls, no streaming. A session
+   * is one bounded unit of work (at most 100 reads, 30 seconds); it cannot
+   * be kept, and each page or request opens its own. */
+  readSpace<T>(
+    input: { userDid?: string; space: string },
+    read: (reader: SpaceReader) => Promise<T>,
+  ): Promise<T>;
+  /** One consistent, bounded read of up to four of an authority's own
+   * stored Spaces, as the authority: what is known of each (generation,
+   * writer clock, freshness, one named person's grant) with exact records
+   * and pages, in one transaction and one database call. Local only, no
+   * writes. It decides nothing about any person: the caller is the
+   * authority's own trusted code, and what it releases to someone else is
+   * its decision, made from these facts and made again from a second
+   * snapshot before anything read is shown. A Space the authority is not
+   * served here comes back null with none of its records. Fails with
+   * `SnapshotUnsupported` where a Space type has no `storedInSnapshot` rule
+   * or the database cannot read several statements as one. */
+  snapshot(input: SpaceSnapshotInput): Promise<SpaceSnapshot>;
   listSpaces(input: {
     userDid: string;
     cursor?: string;
@@ -231,19 +358,10 @@ export interface IntegratedSpacesRuntime {
     /** Public application origin used for the browser WebSocket. */
     endpoint?: string;
   }): Promise<{ url: string; expiresAt: string }>;
-  listSpaceRecords<T = Record<string, unknown>>(input: {
+  listSpaceRecords<T = Record<string, unknown>>(input: SpaceListInput & {
     /** Absent for a read of a public Space without a person. */
     userDid?: string;
     space: string;
-    collection: string;
-    limit?: number;
-    cursor?: string;
-    search?: string;
-    did?: string;
-    filters?: Record<string, string>;
-    /** Match any of up to 80 strings on one queryable field. May include did and pagination. */
-    filterIn?: { field: string; values: readonly string[] };
-    rangeFilters?: Record<string, { min?: string; max?: string }>;
   }): Promise<{
     records: T[];
     cursor?: string;
@@ -316,7 +434,8 @@ export interface SpacesWorkerOptions<
    * authority last accepted their delegation (default 15 minutes, and never
    * past the expiry of the credential that exchange returned: 10 minutes
    * from the reference PDS). This bounds how long a member removed by
-   * another application can still read. */
+   * another application can still read. A Space type's own `accessLeaseMs`
+   * takes its place for Spaces of that type. */
   accessLeaseMs?: number;
   /** How names for DIDs in private records are found (`namePeople`). */
   people?: SpacePeopleOptions<{ env: Env }>;
@@ -331,9 +450,43 @@ export interface SpacesWorkerOptions<
    * credential expires, until a user calls authorizeSpace again. This does
    * not grant or extend anyone's read access. */
   renewCredential?: (
-    input: { space: string; authorityDid: string; viewerDid?: string },
+    input: {
+      space: string;
+      authorityDid: string;
+      viewerDid?: string;
+      /** See `renewCredentialAttempts`. */
+      refused?: readonly string[];
+    },
     context: { env: Env },
   ) => Promise<CredentialRenewal | null>;
+  /** How many sponsors one renewal may try (default 1: a refusal ends it).
+   * Above 1, a sponsor whose delegation the authority refuses loses their
+   * read grant for the Space, and `renewCredential` is called again with
+   * `refused` listing everyone refused so far in this renewal. It ends when
+   * the hook returns null or someone already refused. */
+  renewCredentialAttempts?: number;
+  /** Serve an authority-decided Space to a person who holds no read grant
+   * for it, from what the application already knows. Off unless set. Asked
+   * only for a Space whose published policy the type's `authority` hook
+   * accepted, only for reads, and only when the person has no live grant
+   * unless the type opts into checkLeases;
+   * return true to serve the stored copy without asking the authority. The
+   * application then owns that decision and how stale it may be: nothing
+   * here bounds it. Never asked for baseline policies or reads without a
+   * person. `stored` (always given by this runtime) reads the authority's
+   * own Spaces for this decision; the Space being decided is the one
+   * already loaded and checked. */
+  localAccess?: (
+    input: {
+      userDid: string;
+      spaceUri: string;
+      authorityDid: string;
+      spaceType: string;
+      hasLease?: boolean;
+      generation?: number;
+    },
+    context: { env: Env; db: Database; stored?: StoredSpaces },
+  ) => boolean | LocalAccessAnswer | Promise<boolean | LocalAccessAnswer>;
   /** Opt in to PDS webhook registration inside `authorizeSpaceSync`. Because
    * the space host confirms new registrations synchronously via
    * `com.atproto.space.confirmRegistration`, enable this only when
@@ -345,7 +498,7 @@ export interface SpacesWorkerOptions<
   /** How far before expiry background sync renews the stored credential and
    * its co-expiring webhook registration (default five minutes). */
   credentialRenewalWindowMs?: number;
-  /** Independent whole-repo incremental and staged-recovery work bounds. */
+  /** Independent whole-repo incremental and recovery work bounds. */
   syncBudget?: SpacesSyncBudgetOptions;
   maxRepoStarBytes?: number;
   protocol?: ProtocolOptions;
@@ -626,7 +779,7 @@ function spaceRecordRef(value: unknown): ReturnType<typeof parseSpaceRecordUri> 
 
 /** The runtime's answer for a failure that came from a host or from this
  * service's own credential state. */
-function runtimeFailure(error: unknown): unknown {
+function runtimeFailure(error: unknown): SpacesRuntimeError {
   if (error instanceof SpaceCredentialMissingError) {
     return new SpacesRuntimeError(
       "CredentialMissing",
@@ -846,6 +999,23 @@ export function createSpacesWorker<
     (!Number.isSafeInteger(options.accessLeaseMs) || options.accessLeaseMs < 1)
   ) {
     throw new TypeError("accessLeaseMs must be a positive integer");
+  }
+  for (const [name, type] of Object.entries(options.spaceTypes)) {
+    if (
+      type.accessLeaseMs !== undefined &&
+      (!Number.isSafeInteger(type.accessLeaseMs) || type.accessLeaseMs < 1)
+    ) {
+      throw new TypeError(
+        `spaceTypes.${name}.accessLeaseMs must be a positive integer`,
+      );
+    }
+  }
+  const attempts = options.renewCredentialAttempts;
+  if (
+    attempts !== undefined &&
+    (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 20)
+  ) {
+    throw new TypeError("renewCredentialAttempts must be an integer from 1 to 20");
   }
   if (
     options.reconcileIntervalMs !== undefined &&
@@ -1094,12 +1264,18 @@ export function createSpacesWorker<
       accessLeaseMs: options.accessLeaseMs,
       fullReconcileIntervalMs: options.fullReconcileIntervalMs,
       renewCredential: options.renewCredential
-        ? ({ spaceUri, authorityDid, viewerDid }) =>
+        ? ({ spaceUri, authorityDid, viewerDid, refused }) =>
             options.renewCredential!(
-              { space: spaceUri, authorityDid, viewerDid },
+              {
+                space: spaceUri,
+                authorityDid,
+                viewerDid,
+                ...(refused ? { refused } : {}),
+              },
               { env },
             )
         : undefined,
+      renewCredentialAttempts: options.renewCredentialAttempts,
       notificationRegistration: registrationModeFor(env),
       credentialRenewalWindowMs: options.credentialRenewalWindowMs,
       syncBudget,
@@ -1133,36 +1309,187 @@ export function createSpacesWorker<
     else ctx.waitUntil(fallback());
   };
 
-  const approvedDirect = (db: Database, watch: SpaceWatch) =>
+  const storedAllowed = (db: Database, watch: SpaceWatch, anonymous: boolean) =>
+    options.spaceTypes[watch.spaceType]?.allowStored?.(watch.authorityDid, watch.spaceUri, db, anonymous) ?? true;
+  const approvedDirect = async (db: Database, watch: SpaceWatch) =>
     options.spaceTypes[watch.spaceType] && watch.publicRead && watch.policy &&
+    (await storedAllowed(db, watch, true)) &&
     watch.policy !== "com.atproto.managedspace.policy"
       ? directEdition(db, watch.spaceUri, watch.generation)
       : null;
 
+  /** The authority's own Spaces for one `localAccess` decision: what the
+   * runtime answers the authority itself (a served watch, `allowStored`,
+   * the type's collections), without loading or checking twice the watch
+   * this decision is already about. */
+  const storedSpaces = (db: Database, decided: SpaceWatch, active: () => boolean) => {
+    const watches = new Map<string, Promise<SpaceWatch | null>>([
+      [decided.spaceUri, Promise.resolve(decided)],
+    ]);
+    /** Every Space this decision read something of after loading its watch. */
+    const read = new Set<string>();
+    const served = (space: string, reads = true) => {
+      if (!active()) throw invalidRequest("this access decision has ended");
+      if (reads) read.add(space);
+      let found = watches.get(space);
+      if (!found) {
+        found = (async () => {
+          let parsed;
+          try {
+            parsed = parseSpaceUri(space);
+          } catch {
+            return null;
+          }
+          if (parsed.authorityDid !== decided.authorityDid) return null;
+          const watch = await getSpaceWatch(db, parsed.uri);
+          return watch &&
+            (watch.status === "active" || watch.status === "idle") &&
+            !watch.rebuilding &&
+            (await storedAllowed(db, watch, false))
+            ? watch
+            : null;
+        })();
+        watches.set(space, found);
+      }
+      return found;
+    };
+    const stored: StoredSpaces = {
+      // The watch alone, loaded in one statement: nothing to check again.
+      generation: async (space) => (await served(space, false))?.generation ?? null,
+      async authoritySyncedAt(space) {
+        const watch = await served(space);
+        return watch ? getAuthoritySyncedAt(db, watch) : null;
+      },
+      async records(space, collection, uris) {
+        const watch = await served(space);
+        const short = Object.entries(projection.collections).find(
+          ([, candidate]) => candidate.collection === collection,
+        )?.[0];
+        if (
+          !watch ||
+          !short ||
+          !options.spaceTypes[watch.spaceType]?.collections.includes(collection)
+        )
+          return null;
+        const wanted = batchValues(uris);
+        const result = await queryIsolatedRecords(db, projection, {
+          scope: {
+            kind: "isolated",
+            key: spaceProjectionKey(watch.spaceUri, watch.generation),
+          },
+          collection: short,
+          uris: wanted,
+          limit: wanted.length,
+        });
+        const found = new Map(
+          result.records.map((row) => [
+            row.uri,
+            parsedRecord(row as unknown as Record<string, unknown>),
+          ]),
+        );
+        return wanted.map((uri) => found.get(uri) ?? null);
+      },
+    };
+    return {
+      stored,
+      /** The last thing before a "yes" resting on these reads is used. Each
+       * watch was loaded once and its rows read after: a rewrite that began
+       * in between, finished or not, may have supplied some of them. Every
+       * Space the decision read from, the one decided included, must still
+       * be the copy that was loaded: one statement for all of them. */
+      async whole() {
+        const used = (await Promise.all([...read].map((space) => watches.get(space)!))).filter(
+          (watch): watch is SpaceWatch => watch !== null,
+        );
+        return watchesWhole(db, used);
+      },
+    };
+  };
+
+  /** One authorization, with what a later one is compared to: the person's
+   * live grant when it was looked at, and the evidence `localAccess` named. */
+  type AccessDecision = {
+    allowed: boolean;
+    lease?: Awaited<ReturnType<typeof loadAccessLease>>;
+    revocations?: number;
+    evidence?: string;
+    /** Not decided: the stored copy is being rewritten, and this person
+     * already holds a grant, so they may be told so. */
+    rebuilding?: boolean;
+  };
+  const accessDecision = async (
+    env: Env,
+    db: Database,
+    watch: SpaceWatch,
+    input: SpaceAuthorizationInput,
+  ): Promise<AccessDecision> => {
+    const no = { allowed: false };
+    if (input.userDid && !(await storedAllowed(db, watch, false))) return no;
+    if (input.userDid && input.userDid === watch.authorityDid) return { allowed: true };
+    if (!options.spaceTypes[watch.spaceType] || !watch.policy) return no;
+    if (watch.policy === "com.atproto.managedspace.policy") {
+      if (!options.authorization) return no;
+      return { allowed: await options.authorization.authorize(input, { env, db }) };
+    }
+    if (input.action === "write") return no; // Read credentials never prove writer eligibility.
+    if (!input.userDid) {
+      // A read without a person: the authority issued a credential without a
+      // delegation and the verified policy says anyone may read.
+      return { allowed: Boolean(await approvedDirect(db, watch)) };
+    }
+    const grant = await loadReadGrant(db, {
+      userDid: input.userDid,
+      spaceUri: input.spaceUri,
+      generation: watch.generation,
+    });
+    const hasLease = grant.lease !== null;
+    const check = watch.policy === "authority" && options.spaceTypes[watch.spaceType]?.checkLeases;
+    if (hasLease && !check) return { allowed: true, ...grant };
+    if (!options.localAccess || watch.policy !== "authority") return { allowed: false, ...grant };
+    // `localAccess` decides from stored records. A copy that is half
+    // rewritten proves nothing about anyone, in either direction.
+    if (watch.rebuilding) return { allowed: false, ...grant, rebuilding: hasLease };
+    let deciding = true;
+    try {
+      const { stored, whole } = storedSpaces(db, watch, () => deciding);
+      const answer = await options.localAccess(
+        {
+          userDid: input.userDid,
+          spaceUri: input.spaceUri,
+          ...(check ? { hasLease, generation: watch.generation } : {}),
+          authorityDid: watch.authorityDid,
+          spaceType: watch.spaceType,
+        },
+        { env, db, stored },
+      );
+      deciding = false;
+      const read =
+        answer === true || (!!answer && typeof answer === "object" && answer.read === true);
+      if (!read) return { allowed: false, ...grant };
+      // As for the Space decided itself, above: no "yes" from half a copy.
+      if (!(await whole())) return { allowed: false, ...grant, rebuilding: hasLease };
+      // The hook was told of a live grant, and it and the check above took
+      // their time. A "yes" that may rest on that grant is not given once
+      // the grant has run out. Last, with nothing awaited after it.
+      if (check && grant.lease && grant.lease.expiresAt <= Date.now())
+        return { allowed: false, revocations: grant.revocations, lease: null };
+      return {
+        allowed: true,
+        ...grant,
+        ...(typeof answer === "object" && typeof answer.evidence === "string"
+          ? { evidence: answer.evidence }
+          : {}),
+      };
+    } finally {
+      deciding = false;
+    }
+  };
   const accessAllowed = async (
     env: Env,
     db: Database,
     watch: SpaceWatch,
     input: SpaceAuthorizationInput,
-  ): Promise<boolean> => {
-    if (input.userDid && input.userDid === watch.authorityDid) return true;
-    if (!options.spaceTypes[watch.spaceType] || !watch.policy) return false;
-    if (watch.policy === "com.atproto.managedspace.policy") {
-      if (!options.authorization) return false;
-      return options.authorization.authorize(input, { env, db });
-    }
-    if (input.action === "write") return false; // Read credentials never prove writer eligibility.
-    if (!input.userDid) {
-      // A read without a person: the authority issued a credential without a
-      // delegation and the verified policy says anyone may read.
-      return Boolean(await approvedDirect(db, watch));
-    }
-    return hasAccessLease(db, {
-      userDid: input.userDid,
-      spaceUri: input.spaceUri,
-      generation: watch.generation,
-    });
-  };
+  ): Promise<boolean> => (await accessDecision(env, db, watch, input)).allowed;
 
   const integrated = (
     env: Env,
@@ -1172,20 +1499,32 @@ export function createSpacesWorker<
     /** A read through the integrated runtime. Without a person only the
      * public grant counts: a managed Space's authorizer is never asked about
      * a read nobody can be named for. */
-    const readAllowed = (
+    const readDecision = (
       watch: SpaceWatch,
       userDid: string | undefined,
       spaceUri: string,
       method: string,
-    ) =>
+    ): Promise<AccessDecision> =>
       !userDid && watch.policy === "com.atproto.managedspace.policy"
-        ? Promise.resolve(false)
-        : accessAllowed(env, db, watch, {
+        ? Promise.resolve({ allowed: false })
+        : accessDecision(env, db, watch, {
             userDid,
             spaceUri,
             action: "read",
             method,
           });
+    const forbidden = () =>
+      new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+    /** A writer's copy is part-way through a rewrite. Nothing is served
+     * from the Space until it is whole: not records, not what is derived
+     * from them. It ends by itself; ask again. */
+    const rebuilding = () =>
+      new SpacesRuntimeError(
+        "Unavailable",
+        503,
+        "Space is being synchronized",
+        "unavailable",
+      );
     const ready = async () => {
       await init;
       return { db, engine };
@@ -1218,13 +1557,64 @@ export function createSpacesWorker<
         );
       }
       const edition = userDid ? undefined : await approvedDirect(db, watch);
-      if (userDid ? !(await readAllowed(watch, userDid, parsed.uri, method)) : !edition)
-        throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
-      return { parsed, watch, edition: edition?.id };
+      const decision = userDid
+        ? await readDecision(watch, userDid, parsed.uri, method)
+        : undefined;
+      // Only someone already entitled is told the Space is being rewritten;
+      // anyone else gets the answer of a Space they may not read.
+      if (decision?.rebuilding) throw rebuilding();
+      if (userDid ? !decision?.allowed : !edition) throw forbidden();
+      if (watch.rebuilding) throw rebuilding();
+      return {
+        parsed,
+        watch,
+        edition: edition?.id,
+        evidence: decision?.evidence,
+        lease: decision?.lease,
+        revocations: decision?.revocations,
+      };
     };
+    type Access = Awaited<ReturnType<typeof activeWatch>>;
     const recheckAnonymous = async (edition: string | undefined, watch: SpaceWatch) => {
       if (edition !== undefined && (await approvedDirect(db, watch))?.id !== edition)
-        throw new SpacesRuntimeError("Forbidden", 403, "Space access denied");
+        throw forbidden();
+    };
+    /** The last thing before rows read under `access` are released without
+     * a full second authorization: one statement. No rewrite is under way
+     * and none began since admission, so none can have begun and ended
+     * either. A read is several statements (the page, then what it refers
+     * to); this is what makes their result one whole copy. */
+    const whole = async (access: Access) => {
+      const now = await rebuildState(db, access.watch);
+      if (!now) throw forbidden();
+      if (now.rebuilding || now.rebuilds !== access.watch.rebuilds)
+        throw rebuilding();
+    };
+    /** Authorize again from the database, as if for the first time, and
+     * require the same generation, public edition and evidence. Nothing
+     * read under `access` may be released before this returns. */
+    const recheck = async (
+      access: Access,
+      userDid: string | undefined,
+      space: string,
+      method: string,
+    ) => {
+      const current = await activeWatch(userDid, space, method);
+      // A rewrite began and ended in between: some of what was read may be
+      // from the middle of it. Not a refusal; the next read is whole.
+      if (
+        current.watch.generation === access.watch.generation &&
+        current.watch.rebuilds !== access.watch.rebuilds
+      )
+        throw rebuilding();
+      if (
+        current.watch.generation !== access.watch.generation ||
+        current.edition !== access.edition ||
+        current.revocations !== access.revocations ||
+        current.lease?.evidence !== access.lease?.evidence ||
+        current.evidence !== access.evidence
+      )
+        throw forbidden();
     };
     const assertCollectionForSpace = (watch: SpaceWatch, collection: string) => {
       if (!options.spaceTypes[watch.spaceType]?.collections.includes(collection)) {
@@ -1241,6 +1631,28 @@ export function createSpacesWorker<
         ]),
       );
 
+    const collectionEntry = (collection: string) => {
+      const entry = Object.entries(projection.collections).find(
+        ([, candidate]) => candidate.collection === collection,
+      );
+      if (!entry) throw invalidRequest("unknown collection");
+      return entry;
+    };
+    /** The query for one collection of a Space already authorized. */
+    const recordQuery = (access: Access, collection: string) => {
+      const [short, config] = collectionEntry(collection);
+      assertCollectionForSpace(access.watch, collection);
+      return {
+        config,
+        query: {
+          scope: {
+            kind: "isolated" as const,
+            key: spaceProjectionKey(access.parsed.uri, access.watch.generation),
+          },
+          collection: short,
+        },
+      };
+    };
     const recordRead = async (
       {
         userDid,
@@ -1250,40 +1662,90 @@ export function createSpacesWorker<
       operation: string,
     ) => {
       await ready();
-      const entry = Object.entries(projection.collections).find(
-        ([, candidate]) => candidate.collection === collection,
-      );
-      if (!entry) throw invalidRequest("unknown collection");
-      const [short, config] = entry;
+      const [short] = collectionEntry(collection);
       const method = collectionMethod(namespace, short, operation);
-      const { parsed, watch, edition } = await activeWatch(
-        userDid,
-        space,
-        method,
-      );
-      assertCollectionForSpace(watch, collection);
+      const access = await activeWatch(userDid, space, method);
       return {
-        config,
-        query: {
-          scope: {
-            kind: "isolated" as const,
-            key: spaceProjectionKey(parsed.uri, watch.generation),
-          },
-          collection: short,
-        },
+        access,
         async finish(batch: boolean) {
-          if (batch && userDid) {
-            const current = await activeWatch(userDid, space, method);
-            if (current.watch.generation !== watch.generation)
-              throw new SpacesRuntimeError(
-                "Forbidden",
-                403,
-                "Space access denied",
-              );
-          } else {
-            await recheckAnonymous(edition, watch);
-          }
+          // `recheck` reads the watch again and compares `rebuilds` itself.
+          if (batch && userDid) return recheck(access, userDid, space, method);
+          await recheckAnonymous(access.edition, access.watch);
+          await whole(access);
         },
+      };
+    };
+    const listRecords = async <T>(access: Access, input: SpaceListInput) => {
+      const { query, config } = recordQuery(access, input.collection);
+      const { filterIn, did } = input;
+      let match;
+      if (filterIn !== undefined) {
+        if (
+          !filterIn ||
+          typeof filterIn.field !== "string" ||
+          !Object.hasOwn(config.queryable ?? {}, filterIn.field) ||
+          (did !== undefined && !validDid(did)) ||
+          input.search ||
+          Object.keys(input.filters ?? {}).length ||
+          Object.keys(input.rangeFilters ?? {}).length
+        )
+          throw invalidRequest("invalid indexed batch filter");
+        match = {
+          field: filterIn.field,
+          values: batchValues(filterIn.values),
+        };
+      }
+      const limit = input.limit ?? 50;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+        throw invalidRequest("invalid limit");
+      }
+      const result = await queryIsolatedRecords(db, projection, {
+        ...query,
+        filterIn: match,
+        ...(did ? { did } : {}),
+        limit,
+        cursor: input.cursor,
+        search: input.search,
+        filters: input.filters ?? {},
+        rangeFilters: input.rangeFilters ?? {},
+      });
+      return {
+        batch: !!match,
+        page: {
+          records: result.records.map((row) =>
+            parsedRecord(row as unknown as Record<string, unknown>),
+          ) as T[],
+          ...(result.cursor ? { cursor: result.cursor } : {}),
+          references: references(
+            result.references as unknown as Record<string, unknown>,
+          ),
+        },
+      };
+    };
+    const getRecords = async <T>(
+      access: Access,
+      input: { collection: string; uris: readonly string[] },
+    ) => {
+      const { query } = recordQuery(access, input.collection);
+      const uris = batchValues(input.uris);
+      const result = await queryIsolatedRecords(db, projection, {
+        ...query,
+        uris,
+        limit: uris.length,
+      });
+      const found = new Map(
+        result.records.map((row) => [
+          row.uri,
+          parsedRecord(row as unknown as Record<string, unknown>) as T,
+        ]),
+      );
+      return { records: uris.map((uri) => found.get(uri) ?? null) };
+    };
+    const freshness = async (watch: SpaceWatch) => {
+      const at = await getAuthoritySyncedAt(db, watch);
+      return {
+        generation: watch.generation,
+        ...(at !== null ? { authoritySyncedAt: new Date(at).toISOString() } : {}),
       };
     };
 
@@ -1335,6 +1797,7 @@ export function createSpacesWorker<
           return { uri: record.uri, collection: entry[0] };
         });
         await ready();
+        if (type.allowStored && !(await type.allowStored(parsed.authorityDid, parsed.uri, db, true))) return null;
         const before = await publicEdition(db, parsed.uri);
         if (!before) return null;
         const { edition, ...info } = before;
@@ -1397,6 +1860,7 @@ export function createSpacesWorker<
           }
         }
         const userDid = input.userDid;
+        const authorizedAt = Date.now();
         const existingWatch = await getSpaceWatch(db, parsed.uri);
         if (!anonymous) {
           if (existingWatch?.status === "hidden" && input.rediscover !== true) {
@@ -1447,7 +1911,8 @@ export function createSpacesWorker<
           // new host asked once, before any grant is dropped.
           transport = await engine.identities.withPds(
             parsed.authorityDid,
-            (pds) => {
+            async (pds) => {
+              await engine.checkHost(parsed.uri, pds);
               authorityPds = pds;
               return authorizeSpaceSync({
                 authorityPds: pds,
@@ -1518,6 +1983,8 @@ export function createSpacesWorker<
           lastFullReconcileAt: null,
           publicRead: false,
           publicUntil: null,
+          rebuilding: false,
+          rebuilds: 0,
           ...(fresh ? {} : existingWatch),
           // A new or rediscovered Space is decided afresh.
           policy: fresh ? null : existingWatch!.policy,
@@ -1591,7 +2058,10 @@ export function createSpacesWorker<
         });
         const leaseExpiry = Math.min(
           transport.expiresAt,
-          Date.now() + (options.accessLeaseMs ?? 15 * 60_000),
+          authorizedAt +
+            (options.spaceTypes[parsed.type]?.accessLeaseMs ??
+              options.accessLeaseMs ??
+              15 * 60_000),
         );
         if (userDid) {
           const saved = await saveAccessLease(db, {
@@ -1616,14 +2086,15 @@ export function createSpacesWorker<
         const verification = input.verifyWriters && input.wait && !anonymous
           ? { generation: targetGeneration, spaceRev: transport.spaceRev, complete: false }
           : undefined;
-        const alreadyCaughtUp = Boolean(
+        const alreadyCaughtUp = (
           !verification && !anonymous && existingWatch &&
           existingWatch.status === "active" &&
           existingWatch.lastReconciledAt !== null &&
           existingWatch.spaceRev !== null &&
           transport.spaceRev !== undefined &&
-          !revBefore(existingWatch.spaceRev, transport.spaceRev) &&
-          (await listRepoFailures(db, watch)).length === 0,
+          existingWatch.spaceRev === transport.spaceRev &&
+          (await listRepoFailures(db, watch)).length === 0 &&
+          await certifiedAuthority(db, watch)
         );
         await updateWatch(db, parsed.uri, {
           status: "active",
@@ -1643,13 +2114,17 @@ export function createSpacesWorker<
             : {}),
           expectedGeneration: watch.generation,
         });
+        // The authority just issued a credential at the revision already
+        // processed here with no writer failing: nothing was written since,
+        // its own repo included.
+        if (alreadyCaughtUp) await markAuthoritySynced(db, watch, authorizedAt, transport.spaceRev!, alreadyCaughtUp);
         if (!alreadyCaughtUp) {
           // An approval is tied to this exact verified anonymous transport;
           // do not send credentials or grant authority through a queue.
           const direct = fence ? { fence, cid, transport, expiresAt: leaseExpiry } : undefined;
           if (input.wait) {
             try {
-              await engine.reconcileSpace(parsed.uri, { direct, verification });
+              await engine.reconcileSpace(parsed.uri, { direct, verification, issuedRev: transport.spaceRev });
             } catch (error) {
               throw runtimeFailure(error);
             }
@@ -1790,7 +2265,11 @@ export function createSpacesWorker<
         if (input.userDid !== undefined && !validDid(input.userDid))
           throw invalidRequest("invalid user DID");
         const watch = await getSpaceWatch(db, parsed.uri);
-        if (!watch || (watch.status !== "active" && watch.status !== "idle"))
+        if (
+          !watch ||
+          (watch.status !== "active" && watch.status !== "idle") ||
+          watch.rebuilding
+        )
           return { read: false };
         if (!input.userDid) {
           const approved = await approvedDirect(db, watch);
@@ -1798,17 +2277,22 @@ export function createSpacesWorker<
             ? { read: true, expiresAt: new Date(approved.expiresAt).toISOString() }
             : { read: false };
         }
-        const read = await readAllowed(
+        const decision = await readDecision(
           watch,
           input.userDid,
           parsed.uri,
           `${namespace}.getAccess`,
         );
-        const lease = await loadAccessLease(db, {
-          userDid: input.userDid,
-          spaceUri: parsed.uri,
-          generation: watch.generation,
-        });
+        const read = decision.allowed;
+        // The grant the decision already looked at, when it looked.
+        const lease =
+          decision.lease !== undefined
+            ? decision.lease
+            : await loadAccessLease(db, {
+                userDid: input.userDid,
+                spaceUri: parsed.uri,
+                generation: watch.generation,
+              });
         return {
           read,
           ...(read && lease
@@ -1842,19 +2326,154 @@ export function createSpacesWorker<
           input.space,
           `${namespace}.getSpaceState`,
         );
-        const [states, failures] = await Promise.all([
+        const [states, failures, fresh, credential] = await Promise.all([
           listRepoStates(db, watch),
           listRepoFailures(db, watch),
+          freshness(watch),
+          db.prepare(`SELECT expires_at FROM spaces_credentials WHERE space_uri = ? AND space_generation = ? AND expires_at > ?`)
+            .bind(watch.spaceUri, watch.generation, Date.now()).first<{ expires_at: number | string }>(),
         ]);
         return {
+          generation: watch.generation,
+          ...(credential ? { credentialExpiresAt: new Date(Number(credential.expires_at)).toISOString() } : {}),
           ...(watch.lastReconciledAt !== null
             ? { lastSyncedAt: new Date(watch.lastReconciledAt).toISOString() }
+            : {}),
+          ...(fresh.authoritySyncedAt
+            ? { authoritySyncedAt: fresh.authoritySyncedAt }
             : {}),
           ...(watch.spaceRev ? { spaceRev: watch.spaceRev } : {}),
           writers: states.map((state) => state.repoDid).sort(),
           failedWriters: failures.map((failure) => failure.repoDid).sort(),
           ...(watch.lastError ? { error: watch.lastError } : {}),
         };
+      },
+
+      async snapshot(input) {
+        await ready();
+        if (
+          !input ||
+          typeof input !== "object" ||
+          !validDid(input.authorityDid) ||
+          (input.userDid !== undefined && !validDid(input.userDid)) ||
+          !Array.isArray(input.spaces)
+        )
+          throw invalidRequest("invalid snapshot");
+        let plan;
+        try {
+          plan = planSnapshot(db, projection, options.spaceTypes, input, Date.now());
+          const rows = await readTogether(db, plan.statements);
+          return plan.read(rows, Date.now());
+        } catch (error) {
+          if (error instanceof SnapshotUnsupportedError)
+            throw new SpacesRuntimeError("SnapshotUnsupported", 501, error.message, "request");
+          if (error instanceof TypeError) throw invalidRequest(error.message);
+          throw error;
+        }
+      },
+
+      async getSpaceFreshness(input) {
+        await ready();
+        const { watch } = await activeWatch(
+          input.userDid,
+          input.space,
+          `${namespace}.getSpaceState`,
+        );
+        return freshness(watch);
+      },
+
+      async readSpace<T>(
+        input: Parameters<IntegratedSpacesRuntime["readSpace"]>[0],
+        read: (reader: SpaceReader) => Promise<T>,
+      ) {
+        await ready();
+        if (!input || typeof input !== "object" || typeof read !== "function")
+          throw invalidRequest("expected a Space and a read callback");
+        const { userDid, space } = input;
+        const method = `${namespace}.${READ_SPACE_METHOD}`;
+        const access = await activeWatch(userDid, space, method);
+        const { watch } = access;
+        const deadline = Date.now() + READ_SESSION_MS;
+        const late = () =>
+          new SpacesRuntimeError(
+            "Unavailable",
+            503,
+            "Read session took too long",
+            "unavailable",
+          );
+        let open = true;
+        let reads = 0;
+        let pending = 0;
+        let failure: SpacesRuntimeError | undefined;
+        const managedMethods = new Set<string>();
+        /** One local read of the session. A managing app's authorizer hears
+         * of each read by its own method, as outside a session. */
+        const step = async <R>(
+          collection: string | undefined,
+          operation: string,
+          work: () => Promise<R>,
+        ): Promise<R> => {
+          pending++;
+          try {
+            if (!open) throw invalidRequest("this read session has ended");
+            if (++reads > READ_SESSION_READS)
+              throw invalidRequest("too many reads in one session");
+            if (Date.now() > deadline) throw late();
+            if (watch.policy === "com.atproto.managedspace.policy") {
+              const managed = collection
+                ? collectionMethod(namespace, collectionEntry(collection)[0], operation)
+                : `${namespace}.${operation}`;
+              if (!(await readDecision(watch, userDid, access.parsed.uri, managed)).allowed)
+                throw forbidden();
+              managedMethods.add(managed);
+            }
+            const result = await work();
+            if (!open) throw invalidRequest("this read session has ended");
+            return result;
+          } catch (error) {
+            failure ??= runtimeFailure(error);
+            throw failure;
+          } finally {
+            pending--;
+          }
+        };
+        const reader: SpaceReader = {
+          generation: watch.generation,
+          ...(access.lease
+            ? { grantedAt: new Date(access.lease.grantedAt).toISOString() }
+            : {}),
+          freshness: () => step(undefined, "getSpaceState", () => freshness(watch)),
+          listRecords: <R>(list: SpaceListInput) =>
+            step(list?.collection, LIST_SPACE_RECORDS_METHOD, async () =>
+              (await listRecords<R>(access, list)).page,
+            ),
+          getRecords: <R>(get: { collection: string; uris: readonly string[] }) =>
+            step(get?.collection, GET_SPACE_RECORD_METHOD, () =>
+              getRecords<R>(access, get),
+            ),
+        };
+        let result: T;
+        try {
+          result = await read(reader);
+        } catch (error) {
+          // The application's own error, or a reader's (already a runtime
+          // error): it leaves as thrown, and nothing read leaves with it.
+          throw new SessionFailure(error);
+        } finally {
+          open = false;
+        }
+        if (failure) throw failure;
+        if (pending) throw invalidRequest("unfinished reads in session");
+        if (Date.now() > deadline) throw late();
+        // A managing app can revoke just one collection while still allowing
+        // the general readSpace method. Check each distinct permission used.
+        for (const managed of managedMethods) {
+          if (!(await readDecision(watch, userDid, access.parsed.uri, managed)).allowed)
+            throw forbidden();
+        }
+        await recheck(access, userDid, space, method);
+        if (Date.now() > deadline) throw late();
+        return result;
       },
 
       async listSpaceMembers(input) {
@@ -1950,11 +2569,9 @@ export function createSpacesWorker<
       async getSpaceBlob(input) {
         await ready();
         const record = spaceRecordRef(input.uri);
-        const { parsed, watch, edition } = await activeWatch(
-          input.userDid,
-          input.space,
-          `${namespace}.getSpaceBlob`,
-        );
+        const method = `${namespace}.getSpaceBlob`;
+        const access = await activeWatch(input.userDid, input.space, method);
+        const { parsed, watch } = access;
         if (record.spaceUri !== parsed.uri)
           throw invalidRequest("record is not in this Space");
         assertCollectionForSpace(watch, record.collection);
@@ -1987,8 +2604,13 @@ export function createSpacesWorker<
         if (!cited) throw missing();
         if (cited.size > maxBytes)
           throw new SpacesRuntimeError("BlobTooLarge", 413);
+        // The citation is only as good as the copy it was read from: a
+        // rewrite that began since admission may have written this record
+        // and not yet the rest. No host is asked on that.
+        await whole(access);
         // The writer may have been removed since the record was read.
-        if (!(await getRepoState(db, watch, record.writerDid))) throw missing();
+        const writer = await getRepoState(db, watch, record.writerDid);
+        if (!writer || writer.incomplete) throw missing();
         let bytes: Uint8Array | null;
         try {
           bytes = await engine.readBlob(watch, {
@@ -1999,7 +2621,14 @@ export function createSpacesWorker<
         } catch (error) {
           throw runtimeFailure(error);
         }
-        await recheckAnonymous(edition, watch);
+        // The fetch took time. A person is authorized again as for a batch
+        // of records; without one the same edition must still stand. Either
+        // way no rewrite began meanwhile.
+        if (input.userDid) await recheck(access, input.userDid, input.space, method);
+        else {
+          await recheckAnonymous(access.edition, watch);
+          await whole(access);
+        }
         if (!bytes) throw missing();
         return { bytes, mimeType: cited.mimeType, size: bytes.byteLength };
       },
@@ -2182,84 +2811,35 @@ export function createSpacesWorker<
       async listSpaceRecords<T = Record<string, unknown>>(
         input: Parameters<IntegratedSpacesRuntime["listSpaceRecords"]>[0],
       ) {
-        const { query, config, finish } = await recordRead(
+        const { access, finish } = await recordRead(
           input,
           LIST_SPACE_RECORDS_METHOD,
         );
-        const { filterIn, did } = input;
-        let match;
-        if (filterIn !== undefined) {
-          if (
-            !filterIn ||
-            typeof filterIn.field !== "string" ||
-            !Object.hasOwn(config.queryable ?? {}, filterIn.field) ||
-            (did !== undefined && !validDid(did)) ||
-            input.search ||
-            Object.keys(input.filters ?? {}).length ||
-            Object.keys(input.rangeFilters ?? {}).length
-          )
-            throw invalidRequest("invalid indexed batch filter");
-          match = {
-            field: filterIn.field,
-            values: batchValues(filterIn.values),
-          };
-        }
-        const limit = input.limit ?? 50;
-        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
-          throw invalidRequest("invalid limit");
-        }
-        const result = await queryIsolatedRecords(db, projection, {
-          ...query,
-          filterIn: match,
-          ...(did ? { did } : {}),
-          limit,
-          cursor: input.cursor,
-          search: input.search,
-          filters: input.filters ?? {},
-          rangeFilters: input.rangeFilters ?? {},
-        });
-        await finish(!!match);
-        return {
-          records: result.records.map((row) =>
-            parsedRecord(row as unknown as Record<string, unknown>),
-          ) as T[],
-          ...(result.cursor ? { cursor: result.cursor } : {}),
-          references: references(
-            result.references as unknown as Record<string, unknown>,
-          ),
-        };
+        const { batch, page } = await listRecords<T>(access, input);
+        await finish(batch);
+        return page;
       },
 
       async getSpaceRecords<T = Record<string, unknown>>(
         input: Parameters<IntegratedSpacesRuntime["getSpaceRecords"]>[0],
       ) {
-        const { query, finish } = await recordRead(
+        const { access, finish } = await recordRead(
           input,
           GET_SPACE_RECORD_METHOD,
         );
-        const uris = batchValues(input.uris);
-        const result = await queryIsolatedRecords(db, projection, {
-          ...query,
-          uris,
-          limit: uris.length,
-        });
+        const found = await getRecords<T>(access, input);
         await finish(true);
-        const found = new Map(
-          result.records.map((row) => [
-            row.uri,
-            parsedRecord(row as unknown as Record<string, unknown>) as T,
-          ]),
-        );
-        return { records: uris.map((uri) => found.get(uri) ?? null) };
+        return found;
       },
 
       async getSpaceRecord<T = Record<string, unknown>>(
         input: Parameters<IntegratedSpacesRuntime["getSpaceRecord"]>[0],
       ) {
-        const { query, finish } = await recordRead(
+        const { access, finish } = await recordRead(
           input,
           GET_SPACE_RECORD_METHOD,
         );
+        const { query } = recordQuery(access, input.collection);
         const result = await queryIsolatedRecords(db, projection, {
           ...query,
           uri: input.uri,
@@ -2286,6 +2866,7 @@ export function createSpacesWorker<
           (method as (...args: unknown[]) => Promise<unknown>)
             .apply(methods, args)
             .catch((error: unknown) => {
+              if (error instanceof SessionFailure) throw error.thrown;
               throw runtimeFailure(error);
             }),
       ]),

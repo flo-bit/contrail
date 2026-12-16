@@ -1,0 +1,39 @@
+{
+  "lexicon": 1,
+  "id": "org.atgrp.internal.redeemInviteCode",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Use an invite code to become one of the people this host starts groups for (a founder), spending one of its uses. A founder starts any number of groups after, and moves groups and accounts here, with no code. A caller who already is one spends nothing. By service auth or the console's session cookie.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "code"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "maxLength": 64,
+              "description": "An invite code, as createInviteCode made it. Case and the spaces around it are ignored."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      "errors": [
+        {
+          "name": "InvalidInviteCode",
+          "description": "No such code, or it is disabled, has no uses left, or the caller has used it before."
+        }
+      ]
+    }
+  }
+}

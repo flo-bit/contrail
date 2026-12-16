@@ -324,6 +324,7 @@ export interface StoredSpaceCredential {
   token: string;
   privateKey: string;
   expiresAt: number;
+  spaceRev?: string;
 }
 export class SpaceCredentialTransport {
   constructor(
@@ -346,6 +347,7 @@ export class SpaceCredentialTransport {
       }),
       value.expiresAt,
       fetchImpl,
+      value.spaceRev,
     );
   }
   async serialize(): Promise<StoredSpaceCredential> {
@@ -354,6 +356,7 @@ export class SpaceCredentialTransport {
       token: this.token,
       privateKey: btoa(String.fromCharCode(...(await this.key.export()))),
       expiresAt: this.expiresAt,
+      spaceRev: this.spaceRev,
     };
   }
   fetch = async (

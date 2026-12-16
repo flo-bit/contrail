@@ -72,15 +72,17 @@ try {
   console.log("local D1: fresh vs reused runtime, access + newest record");
   console.table(startup);
   for (const sample of startup) {
-    // Same six read statements plus one catalog read on a new runtime.
-    assert.equal(sample.statements, sample.phase === "cold" ? 7 : 6);
+    // Same seven read statements (the last: no rewrite began since the read
+    // was admitted) plus one catalog read on a new runtime.
+    assert.equal(sample.statements, sample.phase === "cold" ? 8 : 7);
     assert.equal(sample.writes, 0);
   }
   console.log(
     "local D1: 50 exact records + 249 matches in two pages + 3 writer labels",
     batchCost,
   );
-  assert.equal(batchCost.statements, 16); // watch, approval, data, same approval per call
+  // Per call: watch, approval, data, same approval, no rewrite since admission.
+  assert.equal(batchCost.statements, 20);
   assert.equal(batchCost.writes, 0);
   assert.ok(batchCost.maxBinds <= 100);
   console.log("local D1: 20 authority records, two writers", localRead);

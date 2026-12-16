@@ -5,14 +5,18 @@
 export { SpaceSubscriptionHub, SpacesRuntimeError, createSpacesWorker } from "./worker";
 export type {
   IntegratedSpacesRuntime,
+  LocalAccessAnswer,
   PublicFollow,
   PublicSnapshot,
   SpacesErrorOutcome,
   SpaceAuthorizationInput,
+  SpaceListInput,
+  SpaceReader,
   SpacesLogger,
   SpacesWorkerEnv,
   SpacesWorkerHandler,
   SpacesWorkerOptions,
+  StoredSpaces,
 } from "./worker";
 export type {
   CredentialRenewal,
@@ -38,6 +42,8 @@ export {
 } from "./uri";
 export type { ParsedSpaceRecordUri, ParsedSpaceUri } from "./uri";
 export { generateCredentialEncryptionKey } from "./crypto";
+// Thrown at initialization for a database in an older, staged layout.
+export { SpacesStorageLayoutError } from "./storage";
 
 // Live reads from a PDS with a Space credential, outside the projection. The
 // PDS enforces access: a credential is issued only for a person's own
@@ -60,3 +66,10 @@ export type {
   ProtocolOptions,
   StoredSpaceCredential,
 } from "./protocol";
+export type {
+  SnapshotCursor,
+  SnapshotRecord,
+  SpaceFacts,
+  SpaceSnapshot,
+  SpaceSnapshotInput,
+} from "./snapshot";

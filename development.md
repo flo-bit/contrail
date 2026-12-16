@@ -29,7 +29,7 @@ pnpm bench:cost:ci      # local D1 row-cost ceiling checks
 
 ## Releasing
 
-Uses Changesets for `@atmo-dev/contrail` and `@atmo-dev/contrail-spaces`:
+Uses Changesets for the three public packages: `@atmo-dev/contrail`, `@atmo-dev/contrail-spaces` and `@atmo-dev/contrail-groups`:
 
 ```bash
 pnpm changeset
@@ -37,4 +37,4 @@ pnpm changeset version
 pnpm release
 ```
 
-`pnpm release` (CI only) publishes each public package whose version is not on npm yet, via `scripts/release.mjs` instead of `changeset publish`: to `latest`. Both packages release regular versions; before 1.0 a minor may change the API. A core minor does not bump `@atmo-dev/contrail-spaces` while its peer range still covers it (`onlyUpdatePeerDependentsWhenOutOfRange`).
+`pnpm release` (CI only) publishes each public package whose version is not on npm yet, via `scripts/release.mjs` instead of `changeset publish`: to `latest`, in a fixed order (core, then Spaces, then Groups), so a package is never out before the peer it needs. `node scripts/release.mjs --dry-run` prints that order and publishes nothing. All packages release regular versions; before 1.0 a minor may change the API. A core minor does not bump `@atmo-dev/contrail-spaces` while its peer range still covers it (`onlyUpdatePeerDependentsWhenOutOfRange`).

@@ -20,10 +20,9 @@ import {
   type Statement,
 } from "@atmo-dev/contrail";
 import {
-  activateIsolatedPartitionStatement,
   createIsolatedProjection,
-  deleteIsolatedPartitionGeneration,
-  hideIsolatedPartitionStatement,
+  deleteIsolatedWriterStatements,
+  listIsolatedWriterRecords,
   rebuildIsolatedCountsStatements,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
@@ -50,6 +49,7 @@ import {
 import {
   acquireSyncLease,
   advanceSpaceRev,
+  beginRepoRebuildStatements,
   dropCredential,
   clearRepoFailure,
   clearRepoFailureStatement,
@@ -60,11 +60,14 @@ import {
   invalidateRevokedCredential,
   listDueWatches,
   listRepoFailures,
+  markAuthoritySynced,
+  certifiedAuthority,
   listRepoStates,
   loadCredential,
   purgeSpaceGeneration,
   recordRepoFailure,
   releaseSyncLease,
+  revokeAccessLeases,
   renewSyncLease,
   REPO_FAILURE_MAX_BACKOFF_MS,
   revBefore,
@@ -99,6 +102,25 @@ export interface SpaceTypeConfig {
    * Return true only for hosts and policies the application trusts to
    * enforce their own rules. */
   authority?: (input: AuthorityPolicyInput) => boolean | Promise<boolean>;
+  /** Optional application trust boundary, including before exchanging delegations. */
+  allowHost?: (authority: string, origin: string, db: Database) => Promise<boolean>;
+  /** Veto stored reads, including owner and anonymous reads. */
+  allowStored?: (authority: string, space: string, db: Database, anonymous: boolean) => Promise<boolean>;
+  /** `allowStored` for a snapshot (`IntegratedSpacesRuntime.snapshot`), which
+   * may not read on its own: the one statement that answers it for an
+   * authority, run inside the snapshot's transaction, and the verdict on its
+   * rows. It must refuse whatever `allowStored` refuses for the authority's
+   * own read. A type without it has no Space in a snapshot. Types that share
+   * one rule object share one statement. */
+  storedInSnapshot?: {
+    statement(authority: string, db: Database): Statement;
+    allow(authority: string, space: string, rows: readonly unknown[]): boolean;
+  };
+  /** Require localAccess even with a live personal lease (authority policies only). */
+  checkLeases?: boolean;
+  /** How long a read grant for a Space of this type lasts, in place of the
+   * application's `accessLeaseMs`. Never past the credential's own expiry. */
+  accessLeaseMs?: number;
 }
 
 /** How a Space's access was decided, from its verified published policy. */
@@ -121,7 +143,9 @@ export interface SpacesSyncBudget {
   /** Maximum whole-repo operations verified from one incremental checkpoint.
    * Operations from excluded collections still consume this bound. */
   maxIncrementalOperations: number;
-  /** Maximum in-scope records projected by one staged recovery batch. */
+  /** Maximum record writes and removals in one recovery transaction. A
+   * recovery that changes no more than this commits once, with its
+   * checkpoint. A larger one is not served until its last chunk is in. */
   recoveryBatchSize: number;
 }
 
@@ -206,7 +230,14 @@ export interface SpacesSyncConfig {
     authorityDid: string;
     /** The user whose delegation produced the previous credential. */
     viewerDid?: string;
+    /** Sponsors the authority refused earlier in this renewal. Present only
+     * with `renewCredentialAttempts` above 1 and after a refusal. */
+    refused?: readonly string[];
   }) => Promise<CredentialRenewal | null>;
+  /** How many sponsors one renewal may try (default 1). Above 1, a sponsor
+   * the authority refuses loses their read grant for the Space and the hook
+   * is asked again with `refused` naming everyone refused so far. */
+  renewCredentialAttempts?: number;
   /** Opt in to PDS webhook registration inside `authorizeSpaceSync`. Requires
    * `serviceEndpoint` to serve `confirmRegistration` and `notifySpaceUpdate`. */
   notificationRegistration?: NotificationRegistrationMode;
@@ -363,6 +394,13 @@ export class SyncDeadlineExceededError extends Error {
     this.name = "SyncDeadlineExceededError";
   }
 }
+
+/** How soon a writer left part-way through a rewrite is tried again. */
+const REBUILD_RETRY_MS = 60_000;
+
+/** `source.cursor` of a projected value that the app's `prepareRecord`
+ * cleaned: it is not the value its CID names. */
+const PREPARED = "prepared";
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.byteLength !== right.byteLength) return false;
@@ -579,6 +617,7 @@ export class SpacesSyncEngine {
     try {
       // A host the writer left answers "not found" too: look again first.
       return await this.identities.withPds(input.repo, async (pds) => {
+        if (input.repo === watch.authorityDid) await this.checkHost(watch.spaceUri, pds);
         const bytes = await getSpaceBlob(transport, pds, {
           space: watch.spaceUri,
           ...input,
@@ -599,19 +638,50 @@ export class SpacesSyncEngine {
    * an unreachable webhook endpoint.
    * A usable stored credential outlives a failed renewal. Without one, a
    * failing hook is transient and must not pause the Space; only "no session
-   * can mint" (null) or an authority refusal does. */
+   * can mint" (null) or an authority refusal does.
+   * With `renewCredentialAttempts` above 1, a refused sponsor loses their
+   * read grant for the Space and the hook is asked for another. */
   private async renewCredential(
     watch: SpaceWatch,
     viewerDid: string | undefined,
     required: boolean,
   ): Promise<boolean> {
+    const attempts = this.config.renewCredentialAttempts ?? 1;
+    const refused: string[] = [];
+    for (;;) {
+      const result = await this.renewCredentialOnce(
+        watch,
+        viewerDid,
+        required,
+        attempts > 1 ? refused : undefined,
+      );
+      if (typeof result === "boolean") return result;
+      refused.push(result.refused);
+      await revokeAccessLeases(this.db, {
+        userDid: result.refused,
+        spaceUri: watch.spaceUri,
+      });
+      if (refused.length >= attempts) return false;
+    }
+  }
+
+  /** One sponsor. With `refused` (more than one attempt allowed), a refusal
+   * of the sponsor's delegation is returned instead of ending the renewal. */
+  private async renewCredentialOnce(
+    watch: SpaceWatch,
+    viewerDid: string | undefined,
+    required: boolean,
+    refused: readonly string[] | undefined,
+  ): Promise<boolean | { refused: string }> {
+    let renewal: CredentialRenewal | null = null;
     const mintDelegation = async (): Promise<CredentialRenewal | null> => {
       const renewal = await this.config.renewCredential!({
         spaceUri: watch.spaceUri,
         authorityDid: watch.authorityDid,
         viewerDid: viewerDid || undefined,
+        ...(refused?.length ? { refused: [...refused] } : {}),
       });
-      if (!renewal) return null;
+      if (!renewal || refused?.includes(renewal.userDid)) return null;
       const failure = delegationFailure(renewal.delegation, {
         userDid: renewal.userDid,
         spaceUri: watch.spaceUri,
@@ -620,7 +690,6 @@ export class SpacesSyncEngine {
       return renewal;
     };
     try {
-      let renewal: CredentialRenewal | null = null;
       let notify: NotifyRegistration | undefined;
       if (this.notificationsEnabled()) {
         const token = await spaceNotifyToken({
@@ -635,6 +704,7 @@ export class SpacesSyncEngine {
       const exchanged = await this.identities.withPds(
         watch.authorityDid,
         async (authorityPds) => {
+          await this.checkHost(watch.spaceUri, authorityPds);
           renewal = await mintDelegation();
           if (!renewal) return null;
           registeredNotify = Boolean(notify);
@@ -700,12 +770,20 @@ export class SpacesSyncEngine {
       if (error instanceof SpaceProtocolError && error.deleted) throw error;
       // This person may not, or must sign in again: nobody can renew, which
       // makes the Space idle, not paused.
-      const refused =
+      const declined =
         error instanceof SpaceProtocolError && error.outcome !== "unavailable";
-      if (required && !refused) throw error;
+      if (required && !declined) throw error;
       this.logger.warn(
         `[spaces] credential renewal failed: ${describeFailure(error)}`,
       );
+      const sponsor = (renewal as CredentialRenewal | null)?.userDid;
+      if (
+        refused &&
+        sponsor &&
+        error instanceof SpaceProtocolError &&
+        error.outcome === "refused"
+      )
+        return { refused: sponsor };
       return false;
     }
   }
@@ -717,12 +795,10 @@ export class SpacesSyncEngine {
     transport: SpaceCredentialTransport,
   ): Promise<void> {
     try {
-      await this.identities.withPds(watch.authorityDid, (authorityPds) =>
-        listWriters(transport, authorityPds, {
-          space: watch.spaceUri,
-          limit: 1,
-        }),
-      );
+      await this.identities.withPds(watch.authorityDid, async (authorityPds) => {
+        await this.checkHost(watch.spaceUri, authorityPds);
+        return listWriters(transport, authorityPds, { space: watch.spaceUri, limit: 1 });
+      });
     } catch (error) {
       if (spaceClaim(error)) throw error;
       // An unreachable authority confirms nothing.
@@ -736,13 +812,14 @@ export class SpacesSyncEngine {
     const watch = await getSpaceWatch(this.db, spaceUri);
     if (!watch || watch.status === "hidden") return false;
     try {
-      await this.identities.withPds(watch.authorityDid, (authorityPds) =>
-        authorizeSpaceSync({
+      await this.identities.withPds(watch.authorityDid, async (authorityPds) => {
+        await this.checkHost(watch.spaceUri, authorityPds);
+        return authorizeSpaceSync({
           authorityPds,
           spaceUri: watch.spaceUri,
           fetch: this.config.protocol?.fetch,
-        }),
-      );
+        });
+      });
       return false;
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) {
@@ -829,6 +906,13 @@ export class SpacesSyncEngine {
    * otherwise). Throws a refusal (`PolicyNotPublished`, `PolicyMismatch`,
    * `PolicyVerificationFailed`, `PolicyChanged`) or, for an outage, the
    * error as it came. */
+  async checkHost(space: string, host: string) {
+    const { type, authorityDid } = parseSpaceUri(space);
+    const allow = this.config.spaceTypes[type]?.allowHost;
+    if (allow && !(await allow(authorityDid, new URL(host).origin, this.db)))
+      throw new SpaceProtocolError(403, "HostNotAllowed", "Space host not allowed");
+  }
+
   async validateWatch(
     watch: SpaceWatch,
     suppliedTransport?: SpaceCredentialTransport,
@@ -858,7 +942,8 @@ export class SpacesSyncEngine {
         forceRefresh,
       );
       // A host the authority left answers "no policy" too: look again first.
-      return this.identities.withPds(parsed.authorityDid, (pds) => {
+      return this.identities.withPds(parsed.authorityDid, async (pds) => {
+        await this.checkHost(watch.spaceUri, pds);
         authorityPds = pds;
         return getPublishedPolicyRecord(transport, pds, watch.spaceUri, {
           kemDidKey,
@@ -1008,12 +1093,14 @@ export class SpacesSyncEngine {
       // Never use a stored viewer's transport or a delegation renewal hook.
       const transport = await this.identities.withPds(
         parsed.authorityDid,
-        (authorityPds) =>
-          authorizeSpaceSync({
+        async (authorityPds) => {
+          await this.checkHost(parsed.uri, authorityPds);
+          return authorizeSpaceSync({
             authorityPds,
             spaceUri: parsed.uri,
             fetch: this.config.protocol?.fetch,
-          }),
+          });
+        },
       );
       const { decision, cid } = await this.validatePolicy(
         existing ?? {
@@ -1033,7 +1120,8 @@ export class SpacesSyncEngine {
       }
       const until = Math.min(
         transport.expiresAt,
-        checkedAt + (this.config.accessLeaseMs ?? 15 * 60_000),
+        checkedAt +
+          (type.accessLeaseMs ?? this.config.accessLeaseMs ?? 15 * 60_000),
       );
       if (
         Date.now() < Math.min(deadline, until) &&
@@ -1080,7 +1168,7 @@ export class SpacesSyncEngine {
       await failPublic(this.db, job, delay, "partial");
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.deleted) {
-        // A first pass may already have connected and staged rows.
+        // A first pass may already have connected and written rows.
         await denyPublic(this.db, parsed.uri, generation, true);
         const watch = await getSpaceWatch(this.db, parsed.uri);
         if (watch?.generation === generation && watch.status !== "hidden")
@@ -1171,6 +1259,7 @@ export class SpacesSyncEngine {
     options: {
       deadline?: number;
       preferredRepo?: string;
+      issuedRev?: string;
       full?: boolean;
       publicPass?: PublicPass;
       direct?: DirectPass;
@@ -1213,11 +1302,13 @@ export class SpacesSyncEngine {
       }
     }
     let watch = found;
-    const deadline = options.deadline ?? Date.now() + 25_000;
+    const startedAt = Date.now();
+    const deadline = options.deadline ?? startedAt + 25_000;
     let credential: LoadedCredentialTransport | undefined;
     let authorityPds: string | undefined;
     try {
       authorityPds = await this.identities.resolvePds(watch.authorityDid);
+      await this.checkHost(watch.spaceUri, authorityPds);
       if (!publicPass) {
         credential = await this.transport(watch, {
           authorityPds,
@@ -1345,11 +1436,13 @@ export class SpacesSyncEngine {
         : watch.lastReconciledAt;
       const gcStale = lastComplete !== null && Date.now() - lastComplete >= WRITER_GC_WINDOW_MS;
       const authorityState = local.get(watch.authorityDid);
+      const prior = watch.spaceRev && await certifiedAuthority(this.db, watch);
       const needsPolicyProof = Boolean((publicPass || direct) &&
         (!authorityState || !(await checkpointPolicy(this.db, authorityState))?.policy_cid));
       const full =
         Boolean(direct || verification) || needsPolicyProof || options.full === true ||
         gcStale ||
+        (authorityState && !prior) ||
         !watch.spaceRev ||
         !watch.lastFullReconcileAt ||
         Date.now() - watch.lastFullReconcileAt >=
@@ -1411,8 +1504,7 @@ export class SpacesSyncEngine {
             removed.push(entry.repo);
             continue;
           }
-          if (publicPass || direct || verification)
-            targets.set(entry.repo, { rev: entry.repoRev, hash: entry.data });
+          targets.set(entry.repo, { rev: entry.repoRev, hash: entry.data });
           seenActiveWriters.add(entry.repo);
           const state = local.get(entry.repo);
           if (
@@ -1434,8 +1526,19 @@ export class SpacesSyncEngine {
         if (pass.stopped) break;
         if (pageRev && (!listedRev || revBefore(listedRev, pageRev)))
           listedRev = pageRev;
-        if (!publicPass && pageRev && !pass.unfinished)
-          await advanceSpaceRev(this.db, watch, { spaceRev: pageRev });
+        // A successful fetch can still be behind the listing. Never skip that
+        // target on the next pass. Failed writers already have a retry queue.
+        if (!publicPass && pageRev && !pass.unfinished) {
+          const states = new Map((await listRepoStates(this.db, watch)).map(s => [s.repoDid, s]));
+          const retry = new Set((await listRepoFailures(this.db, watch)).map(f => f.repoDid));
+          for (const entry of latestByRepo.values()) {
+            if (entry.$type !== "com.atproto.space.defs#repoWrite" || retry.has(entry.repo)) continue;
+            const state = states.get(entry.repo);
+            if (!state || state.rev !== entry.repoRev || !bytesEqual(state.commitHash, entry.data))
+              pass.unfinished = true;
+          }
+          if (!pass.unfinished) await advanceSpaceRev(this.db, watch, { spaceRev: pageRev });
+        }
         // Empty is terminal only without a continuation. A cyclic cursor is
         // incomplete and must never reach the missing-writer repair below.
         const next = page.cursor;
@@ -1478,6 +1581,13 @@ export class SpacesSyncEngine {
         if (pass.stopped) break;
         if (!attempted.has(repoDid)) await sync(repoDid);
       }
+      // A writer left part-way through a rewrite keeps the whole Space
+      // closed, and a worker that died there recorded no failure. Finish it
+      // on every pass, whether or not the listing mentions it.
+      for (const state of local.values()) {
+        if (pass.stopped) break;
+        if (state.incomplete && !attempted.has(state.repoDid)) await sync(state.repoDid);
+      }
       if (pass.halted) return;
 
       const now = Date.now();
@@ -1485,22 +1595,32 @@ export class SpacesSyncEngine {
       const remainingFailures = await listRepoFailures(this.db, watch);
       // An anonymous grant requires the full set of verified targets. Read
       // the token before comparing; a concurrent commit invalidates approval.
-      // Only the revision issued to this caller counts, not a stored or renewed credential.
+      // Cover both this caller's issuance and the credential used for this pass.
+      // Only an already certified incremental cursor can stand in for an
+      // unchanged authority absent from the listing.
       const issuedRev = verification ? verification.spaceRev : direct?.transport.spaceRev ?? transport.spaceRev;
-      if ((publicPass || direct || verification) && listed && listedRev && !pass.unfinished &&
-          !remainingFailures.length && targets.has(watch.authorityDid) &&
-          (verification ? isValidTid(issuedRev) && !revBefore(listedRev, issuedRev)
-            : !issuedRev || !revBefore(listedRev, issuedRev))) {
-        const clock = direct ? await writerClock(this.db, spaceUri, watch.generation) : null;
-        const states = await listRepoStates(this.db, watch);
+      const clock = direct ? await writerClock(this.db, spaceUri, watch.generation) : null;
+      const states = await listRepoStates(this.db, watch);
+      const authority = states.find(state => state.repoDid === watch.authorityDid);
+      const target = targets.get(watch.authorityDid) ??
+        (!full && !attempted.has(watch.authorityDid) && prior ? { rev: prior.rev, hash: prior.commitHash } : undefined);
+      const processed = listedRev ?? (!full ? watch.spaceRev : null);
+      const complete = listed && !pass.unfinished && !pass.stopped &&
+        latestWatch?.generation === watch.generation && latestWatch.status === "active" &&
+        processed && (publicPass || latestWatch.spaceRev === processed) &&
+        [issuedRev, options.issuedRev, transport.spaceRev, watch.spaceRev].every(
+          rev => !rev || !revBefore(processed, rev)) &&
+        (!verification || isValidTid(issuedRev)) &&
+        !remainingFailures.some(f => f.repoDid === watch.authorityDid) &&
+        authority && target && target.rev === authority.rev && bytesEqual(target.hash, authority.commitHash);
+      if (complete && authority && processed && !publicPass)
+        await markAuthoritySynced(this.db, watch, startedAt, processed, authority);
+      if (complete && authority && (publicPass || direct || verification) && !remainingFailures.length) {
         if (states.length === targets.size && states.every(state => {
           const target = targets.get(state.repoDid);
           return target && target.rev === state.rev && bytesEqual(target.hash, state.commitHash);
         })) {
-          const authority = states.find(state => state.repoDid === watch.authorityDid)!;
-          if (verification && latestWatch?.status === "active" &&
-              latestWatch.generation === watch.generation && verification.generation === watch.generation)
-            verification.complete = true;
+          if (verification) verification.complete = true;
           if (publicPass) publicPass.authority = authority;
           if (direct && clock) await this.approveDirectSet(watch, direct, clock.token, authority);
         }
@@ -1945,9 +2065,12 @@ export class SpacesSyncEngine {
         }
       }
       const message = errorMessage(error);
+      // An unfinished rewrite closes the Space to everyone: do not let its
+      // retry back off to an hour.
+      const unfinished = !takedown && (await getRepoState(this.db, watch, repoDid))?.incomplete;
       const failure = await recordRepoFailure(this.db, watch, repoDid, {
         error: message,
-        retryInMs: takedown ? REPO_FAILURE_MAX_BACKOFF_MS : undefined,
+        retryInMs: takedown ? REPO_FAILURE_MAX_BACKOFF_MS : unfinished ? REBUILD_RETRY_MS : undefined,
         fence: options.publicPass ? fence() : undefined,
       });
       this.logger.warn(
@@ -1974,14 +2097,21 @@ export class SpacesSyncEngine {
     requirePolicy = false,
   ): Promise<void> {
     const state = await getRepoState(this.db, watch, repoDid);
-    // Upgrade old checkpoints with no whole-repo policy evidence via STAR.
-    if (!state || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
+    // Upgrade old checkpoints with no whole-repo policy evidence via STAR. An
+    // unfinished rewrite is no base for an incremental read: recover in full.
+    if (!state || state.incomplete || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
       try {
         await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
       } catch (error) {
         // A repo that has never been written (or was GC'd after being cleared)
         // answers RepoNotFound; treat it as an empty repo.
-        if (error instanceof SpaceProtocolError && error.repoNotFound) return;
+        if (error instanceof SpaceProtocolError && error.repoNotFound) {
+          if (state) {
+            await assertLease();
+            await this.removeWriter(watch, state, fence, { clearFailure: true });
+          }
+          return;
+        }
         throw error;
       }
       return;
@@ -2179,6 +2309,7 @@ export class SpacesSyncEngine {
           id: `space:${watch.spaceUri}:${watch.generation}`,
           revision: operation.rev,
           time_us: observedAt,
+          cursor: prepared ? PREPARED : null,
         },
       });
       if (source) {
@@ -2209,7 +2340,9 @@ export class SpacesSyncEngine {
     }
     await assertLease();
     const checkpoint = saveRepoStateStatement(this.db, {
-      ...local,
+      spaceUri: local.spaceUri,
+      spaceGeneration: local.spaceGeneration,
+      repoDid: local.repoDid,
       pdsUrl: writerPds,
       rev: commit.rev,
       ltHash: state.setHash.state(),
@@ -2228,11 +2361,7 @@ export class SpacesSyncEngine {
         ? this.config.preparedProjection!
         : this.config.projection;
       await ingestRecords(this.db, events, ingestConfig, {
-        projection: createIsolatedProjection({
-          scope: this.scope(watch),
-          partition: local.repoDid,
-          generation: local.visibleWriterGeneration,
-        }),
+        projection: createIsolatedProjection(this.scope(watch)),
         trailingStatements,
         skipDiagnostics: true,
       });
@@ -2255,6 +2384,8 @@ export class SpacesSyncEngine {
       const resolvedEndpoint = forceRefreshKem
         ? await this.identities.resolvePds(input.repo)
         : endpoint;
+      if (input.repo === parseSpaceUri(input.space).authorityDid)
+        await this.checkHost(input.space, resolvedEndpoint);
       const page = await listRepoOps(transport, resolvedEndpoint, input, {
         ...options,
         kemDidKey,
@@ -2295,8 +2426,6 @@ export class SpacesSyncEngine {
     assertLease: () => Promise<void>,
     fence: () => Statement[] = () => [],
   ): Promise<void> {
-    const prior = await getRepoState(this.db, watch, repoDid);
-    const writerGeneration = (prior?.visibleWriterGeneration ?? 0) + 1;
     let writerPds = await this.identities.resolvePds(repoDid);
     const recover = async (forceRefresh: boolean) => {
       const kemDidKey = await this.identities.resolveKemKey(
@@ -2304,6 +2433,7 @@ export class SpacesSyncEngine {
         forceRefresh,
       );
       if (forceRefresh) writerPds = await this.identities.resolvePds(repoDid);
+      if (repoDid === watch.authorityDid) await this.checkHost(watch.spaceUri, writerPds);
       const response = await getRepoStar(transport, writerPds, {
         space: watch.spaceUri,
         repo: repoDid,
@@ -2381,75 +2511,111 @@ export class SpacesSyncEngine {
           id: `space:${watch.spaceUri}:${watch.generation}`,
           revision: recovered.commit.rev,
           time_us: observedAt,
+          cursor: prep.prepared ? PREPARED : null,
         },
       });
+      // As on the incremental path: an invalid current record is left out
+      // (and removed below if held), anything else stops the recovery before
+      // a row changes.
+      const failure = await validateCanonicalRecord(
+        prep.prepared ? this.config.preparedProjection! : this.config.projection,
+        event,
+        prep.value,
+      );
+      if (failure === "lexicon_validation") continue;
+      if (failure) throw new Error(`Recovery record validation failed: ${failure}`);
       if (prep.prepared) prepared.add(event);
       events.push(event);
     }
 
-    const target = {
-      scope: this.scope(watch),
-      partition: repoDid,
-      generation: writerGeneration,
-    };
-    await assertLease();
-    await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
-      ...target,
-      trailingStatements: fence(),
-    });
-    const chunkSize = this.budget.recoveryBatchSize;
-    for (let offset = 0; offset < events.length; offset += chunkSize) {
-      await assertLease();
-      const chunk = events.slice(offset, offset + chunkSize);
+    // One copy, rewritten where it stands. Only what differs from the repo
+    // just verified is written: records that are new or have another CID, and
+    // a removal for everything held that the repo no longer has (or that is
+    // no longer kept). An interrupted earlier attempt is simply part of what
+    // is held, so a retry converges on the same result. The same CID is the
+    // same stored value only where the app's hook cleaned neither: a cleaned
+    // value is written again, so a changed or removed hook takes effect here.
+    const scope = this.scope(watch);
+    const held = await listIsolatedWriterRecords(this.db, scope, repoDid);
+    const unchanged = new Map(
+      held.filter((row) => row.cursor !== PREPARED).map((row) => [row.uri, row.cid]),
+    );
+    const kept = new Set(events.map((event) => event.uri));
+    const mutations: IngestEvent[] = events.filter(
+      (event) => prepared.has(event) || unchanged.get(event.uri) !== event.cid,
+    );
+    for (const row of held) {
+      if (kept.has(row.uri)) continue;
+      mutations.push(
+        createIngestEvent({
+          uri: row.uri,
+          did: repoDid,
+          collection: row.collection,
+          rkey: row.rkey,
+          operation: "delete",
+          cid: null,
+          timeUs: observedAt,
+          indexedAt: observedAt,
+          source: {
+            id: `space:${watch.spaceUri}:${watch.generation}`,
+            revision: recovered.commit.rev,
+            time_us: observedAt,
+          },
+        }),
+      );
+    }
+    const ingest = async (chunk: IngestEvent[], trailingStatements: Statement[]) => {
+      if (!chunk.length) return this.db.batch(trailingStatements);
       // verifyRepoStarFull checked every CID; see incrementalRepo.
       const ingestConfig = chunk.some((event) => prepared.has(event))
         ? this.config.preparedProjection!
         : this.config.projection;
+      // Every record here passed validation above, so none is dropped. One
+      // that a collection's `recordFilter` turns down is projected as a
+      // removal in the same transaction.
       await ingestRecords(this.db, chunk, ingestConfig, {
-        projection: createIsolatedProjection(target),
+        projection: createIsolatedProjection(scope),
         authoritativeSourceObservation: true,
         skipDiagnostics: true,
-        trailingStatements: fence(),
+        trailingStatements,
       });
-    }
-
-    await assertLease();
-    const checkpoint = saveRepoStateStatement(this.db, {
-      spaceUri: watch.spaceUri,
-      spaceGeneration: watch.generation,
-      repoDid,
-      pdsUrl: writerPds,
-      visibleWriterGeneration: writerGeneration,
-      rev: recovered.commit.rev,
-      ltHash: RepoCommit.fromRecords(recovered.records).setHash.state(),
-      commitHash: recovered.commit.data,
-    });
-    await this.db.batch([
-      activateIsolatedPartitionStatement(this.db, {
-        ...target,
-        activate: true,
+    };
+    const complete = () => [
+      saveRepoStateStatement(this.db, {
+        spaceUri: watch.spaceUri,
+        spaceGeneration: watch.generation,
+        repoDid,
+        pdsUrl: writerPds,
+        rev: recovered.commit.rev,
+        ltHash: RepoCommit.fromRecords(recovered.records).setHash.state(),
+        commitHash: recovered.commit.data,
       }),
-      ...rebuildIsolatedCountsStatements(
-        this.db,
-        this.config.projection,
-        this.scope(watch),
-      ),
-      checkpoint,
       writerChanged(this.db, watch.spaceUri, watch.generation),
       ...(repoDid === watch.authorityDid ? [policyCheckpoint(this.db, watch.spaceUri, watch.generation,
         recovered.commit.rev, recovered.commit.data,
         recovered.records.find(r => r.collection === POLICY_COLLECTION && r.rkey === "self")?.cid.toString() ?? null)] : []),
       ...fence(),
-    ]);
-    if (prior && prior.visibleWriterGeneration !== writerGeneration) {
-      await assertLease();
-      await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
-        scope: this.scope(watch),
-        partition: repoDid,
-        generation: prior.visibleWriterGeneration,
-        trailingStatements: fence(),
-      });
+    ];
+    const chunkSize = this.budget.recoveryBatchSize;
+    await assertLease();
+    if (mutations.length <= chunkSize) {
+      // The usual case: rows, derived state and checkpoint in one transaction.
+      await ingest(mutations, complete());
+      return;
     }
+    // Too much for one transaction. Say so durably before the first row
+    // changes; the Space is not served again until the checkpoint below.
+    await this.db.batch([
+      ...beginRepoRebuildStatements(this.db, watch, repoDid, writerPds),
+      writerChanged(this.db, watch.spaceUri, watch.generation),
+      ...fence(),
+    ]);
+    for (let offset = 0; offset < mutations.length; offset += chunkSize) {
+      await assertLease();
+      await ingest(mutations.slice(offset, offset + chunkSize), fence());
+    }
+    await assertLease();
+    await this.db.batch(complete());
   }
 
   private async deleteSpace(watch: SpaceWatch): Promise<void> {
@@ -2464,8 +2630,15 @@ export class SpacesSyncEngine {
     fence: () => Statement[],
     options: { clearFailure?: boolean } = {},
   ): Promise<void> {
+    // Rows, counts and checkpoint leave together. An unfinished rewrite of
+    // this writer ends here too: its marker is the checkpoint row.
     await this.db.batch([
-      hideIsolatedPartitionStatement(this.db, this.scope(watch), state.repoDid),
+      ...deleteIsolatedWriterStatements(
+        this.db,
+        this.config.projection,
+        this.scope(watch),
+        state.repoDid,
+      ),
       ...rebuildIsolatedCountsStatements(
         this.db,
         this.config.projection,
@@ -2478,12 +2651,6 @@ export class SpacesSyncEngine {
         : []),
       ...fence(),
     ]);
-    await deleteIsolatedPartitionGeneration(this.db, this.config.projection, {
-      scope: this.scope(watch),
-      partition: state.repoDid,
-      generation: state.visibleWriterGeneration,
-      trailingStatements: fence(),
-    });
     await this.config.onInvalidate?.(watch.spaceUri);
   }
 }

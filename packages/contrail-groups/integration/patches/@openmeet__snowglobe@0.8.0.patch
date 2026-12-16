@@ -1,0 +1,60 @@
+diff --git a/lib/commands/up.mjs b/lib/commands/up.mjs
+index 473974296f37189659ecf6b55e3af374f2df82b3..e23653dd8e71414d4c881a677380e405ab5b9650 100644
+--- a/lib/commands/up.mjs
++++ b/lib/commands/up.mjs
+@@ -344,7 +344,7 @@ export async function up({ file, root = ROOT, env = process.env, log = () => {}
+   // shows that an app reaches it by name: with no name router, a globe that up put on 127.0.0.3 is
+   // up and healthy, and the first request an app makes is refused at 127.0.0.1.
+   const leaf = readFileSync(join(p.https, 'leaf.crt'), 'utf8');
+-  const res = await tryName(() => nameReaches(domain, { leaf, ca: readFileSync(p.ca, 'utf8') }));
++  const res = await tryName(() => nameReaches(domain, { leaf, ca: readFileSync(p.ca, 'utf8'), port: Number(setting('SG_HTTPS_PORT', { root, env }) || 443) }));
+   const finding = nameFinding({ bind, routed, res });
+   if (finding !== 'reached') {
+     const kept = res.address ? keptBy(state, res.address) : [];
+diff --git a/lib/env.mjs b/lib/env.mjs
+index 42f2f36e3b2127b9b9cc0d397372522794f71157..d3cfdff4b9b17ea5ad10c68cfc6757dc0ee41b53 100644
+--- a/lib/env.mjs
++++ b/lib/env.mjs
+@@ -283,7 +283,7 @@ export function resolveBind({ root = ROOT, state, env = process.env } = {}) {
+ 
+ // The ports a snowglobe publishes on its address: nginx, and the tools (each can be moved with its SG_..._PORT).
+ // Tap's is probed whether or not this globe runs Tap: an address another globe's Tap answers on is not free.
+-const PUBLISHED = [['', 443], ['SG_PROXY_PORT', 1080], ['SG_MAILDEV_WEB_PORT', 1081], ['SG_MAILDEV_SMTP_PORT', 1026], ['SG_PLC_PORT', 2582], ['SG_JETSTREAM_PORT', 6008], ['SG_JETSTREAM_METRICS_PORT', 6009], ['SG_TAP_PORT', 2480]];
++const PUBLISHED = [['SG_HTTPS_PORT', 443], ['SG_PROXY_PORT', 1080], ['SG_MAILDEV_WEB_PORT', 1081], ['SG_MAILDEV_SMTP_PORT', 1026], ['SG_PLC_PORT', 2582], ['SG_JETSTREAM_PORT', 6008], ['SG_JETSTREAM_METRICS_PORT', 6009], ['SG_TAP_PORT', 2480]];
+ 
+ // Whether something already answers on any port a snowglobe would publish on a loopback address.
+ export async function addressBusy(address, { root = ROOT, env = process.env } = {}) {
+@@ -538,6 +538,9 @@ export function snowglobeRequest(url, { method = 'GET', headers = {}, body, root
+     options.ca = readFileSync(paths(root, state).ca);
+     options.lookup = (_host, opts, cb) =>
+       opts?.all ? cb(null, [{ address: bind, family: 4 }]) : cb(null, bind, 4);
++    // App-scoped patch: the host port nginx is published on, when 443 is taken.
++    const published = Number(setting('SG_HTTPS_PORT', { root, env }) || 443);
++    if (published !== 443 && !new URL(url).port) options.port = published;
+   }
+   return new Promise((done, fail) => {
+     const req = request(url, options, (res) => {
+diff --git a/lib/render.mjs b/lib/render.mjs
+index 660997c4aa2695129a69ed9178836800d7a43153..b6eef9d1ee0128589f770968b44b2e22e49f6d77 100644
+--- a/lib/render.mjs
++++ b/lib/render.mjs
+@@ -244,7 +244,9 @@ export function renderGlobe(globe, base, { stateDir, globeDir = join(stateDir ??
+           DATA_DIR: '/data',
+           PLC_URL: 'http://plc:2582',
+           // A handle at its own name, through nginx; nothing asks the public network.
+-          HANDLE_RESOLVERS: 'well-known:https',
++          HANDLE_RESOLVERS: 'well-known',
++          // App-scoped patch: a test network starts groups for anyone signed in (host 0.9+ asks an invite otherwise).
++          INVITE_REQUIRED: 'false',
+           // Where the console's "Create one" sends someone with no account.
+           SIGNUP_PDS: `https://${host(seed)}`,
+           // A test network wants no rate limits.
+@@ -489,7 +491,7 @@ export function renderGlobe(globe, base, { stateDir, globeDir = join(stateDir ??
+     image: 'nginx:1.30-alpine',
+     restart: 'unless-stopped',
+     depends_on: { plc: healthy, ...Object.fromEntries(globe.pds.map((p) => [svc(p), healthy])) },
+-    ports: ['${SG_BIND:-127.0.0.1}:443:443'],
++    ports: ['${SG_BIND:-127.0.0.1}:${SG_HTTPS_PORT:-443}:443'],
+     extra_hosts: [
+       // This machine, where an app registered with bin/snowglobe.mjs app listens.
+       'host.docker.internal:host-gateway',
