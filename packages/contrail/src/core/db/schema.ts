@@ -138,7 +138,8 @@ CREATE TABLE IF NOT EXISTS identities (
   did TEXT PRIMARY KEY,
   handle TEXT,
   pds TEXT,
-  resolved_at ${dialect.bigintType} NOT NULL
+  resolved_at ${dialect.bigintType} NOT NULL,
+  refresh_at ${dialect.bigintType}
 );
 CREATE INDEX IF NOT EXISTS idx_identities_handle ON identities(handle);
 CREATE TABLE IF NOT EXISTS record_versions (
@@ -767,6 +768,7 @@ const MIGRATIONS: MigrationOp[] = [
   { table: "discovery", column: "last_error", columnDef: "TEXT" },
   { table: "discovery", column: "last_attempt_at", columnDef: "BIGINT" },
   { table: "discovery", column: "next_retry_at", columnDef: "BIGINT" },
+  { table: "identities", column: "refresh_at", columnDef: "BIGINT" },
   {
     table: "feed_backfills",
     column: "retries",

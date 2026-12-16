@@ -8,9 +8,10 @@ import { recordsTableName, normalizeProfileConfig } from "../types";
 import {
   MAX_HYDRATION_IDENTITY_REFRESHES,
   hydrationRefreshPaused,
-  identityStale,
+  identityDue,
   refreshIdentities,
   resolveIdentities,
+  type ObservedIdentity,
 } from "../identity";
 import { getPDS } from "../client";
 import { cachedRepositoryDecision } from "../exclusion";
@@ -106,6 +107,7 @@ interface IndexedProfileRow extends Omit<RecordRow, "collection"> {
   indexed_uri: string | null;
   identity_did: string | null;
   identity_resolved_at: number | null;
+  identity_refresh_at: number | null;
   handle: string | null;
   hidden: number;
   miss_until: string | null;
@@ -121,8 +123,9 @@ async function readIndexedProfiles(
 ) {
   const result: Record<string, ProfileEntry[]> = {};
   const missingIdentities = new Set<string>();
-  // Stored identities older than the refresh interval.
-  const staleIdentities = new Set<string>();
+  // Stored identities due for a lookup, as read (a refresh writes only if the
+  // row is unchanged since).
+  const staleIdentities = new Map<string, ObservedIdentity>();
   const missingProfiles: Array<{ did: string; profile: ProfileConfig }> = [];
   const handles = new Map<string, string | null>();
   const visibleDids = new Set<string>();
@@ -142,7 +145,7 @@ async function readIndexedProfiles(
            SELECT requested.did, requested.uri, r.uri AS indexed_uri,
                   r.rkey, r.cid, r.record, r.time_us, r.indexed_at,
                   i.did AS identity_did, i.resolved_at AS identity_resolved_at,
-                  i.handle, m.value AS miss_until
+                  i.refresh_at AS identity_refresh_at, i.handle, m.value AS miss_until
            FROM requested
            LEFT JOIN ${table} r ON r.uri = requested.uri
            LEFT JOIN identities i ON i.did = requested.did
@@ -167,7 +170,14 @@ async function readIndexedProfiles(
         visibleDids.add(row.did);
         handles.set(row.did, row.handle);
         if (!row.identity_did) missingIdentities.add(row.did);
-        else if (identityStale(row.identity_resolved_at ?? 0)) staleIdentities.add(row.did);
+        else {
+          const observed = {
+            did: row.did,
+            resolved_at: row.identity_resolved_at ?? 0,
+            refresh_at: row.identity_refresh_at,
+          };
+          if (identityDue(observed, now)) staleIdentities.set(row.did, observed);
+        }
         if (row.indexed_uri) {
           (result[row.did] ??= []).push({
             ...formatProfile({ ...row, collection }),
@@ -192,7 +202,10 @@ async function readIndexedProfiles(
     missingIdentities: [...missingIdentities],
     // In request order (row order differs by database), so the callers'
     // first DIDs, such as record authors, are refreshed first.
-    staleIdentities: dids.filter((did) => staleIdentities.has(did)),
+    staleIdentities: dids.flatMap((did) => {
+      const observed = staleIdentities.get(did);
+      return observed ? [observed] : [];
+    }),
     missingProfiles,
   };
 }
@@ -234,7 +247,7 @@ export async function resolveProfiles(
   const staleIdentities = hydrationRefreshPaused()
     ? []
     : indexed.staleIdentities
-        .filter((did) => cachedRepositoryDecision(config, did) !== "excluded")
+        .filter(({ did }) => cachedRepositoryDecision(config, did) !== "excluded")
         .slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
   if (
     !indexed.missingIdentities.length &&

@@ -37,6 +37,7 @@ const BIGINT_COLUMNS = new Set([
   "indexed_at",
   "last_seen_at",
   "resolved_at",
+  "refresh_at",
   "total",
   "revision",
   "head_position",

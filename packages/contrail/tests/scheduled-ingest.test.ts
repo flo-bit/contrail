@@ -437,18 +437,18 @@ describe("bounded scheduled ingest cycles", () => {
     expect(batchCalls).toBe(2); // one identity batch, then one cursor batch
     const rows = (
       await real
-        .prepare("SELECT did, handle, resolved_at FROM identities ORDER BY did")
-        .all<{ did: string; handle: string; resolved_at: number }>()
+        .prepare("SELECT did, handle, resolved_at, refresh_at FROM identities ORDER BY did")
+        .all<{ did: string; handle: string; resolved_at: number; refresh_at: number | null }>()
     ).results;
-    // Handle kept until it is re-resolved; the mark makes it due within minutes.
-    expect(rows.map(({ did, handle }) => ({ did, handle }))).toEqual([
-      { did: "actor-a", handle: "a.test" },
-      { did: "actor-b", handle: "b.test" },
+    // Handle kept until it is re-resolved; the mark makes it due in minutes.
+    expect(rows.map(({ did, handle, resolved_at }) => ({ did, handle, resolved_at }))).toEqual([
+      { did: "actor-a", handle: "a.test", resolved_at: fresh },
+      { did: "actor-b", handle: "b.test", resolved_at: fresh },
     ]);
-    const day = 24 * 60 * 60 * 1000;
-    expect(rows[0]!.resolved_at).toBeLessThan(fresh - day + 15 * 60 * 1000);
-    expect(rows[0]!.resolved_at).toBeGreaterThan(fresh - day);
-    expect(rows[1]!.resolved_at).toBe(fresh);
+    const settle = 10 * 60 * 1000;
+    expect(rows[0]!.refresh_at).toBeGreaterThanOrEqual(fresh + settle);
+    expect(rows[0]!.refresh_at).toBeLessThanOrEqual(Date.now() + settle);
+    expect(rows[1]!.refresh_at).toBeNull();
     const summary = output.lines.find((line) => line.text.includes("cycle summary"))?.text ?? "";
     expect(summary).toContain('"retained_identity_stale_marks":2');
     expect(summary).toContain('"identity_stale_marks_omitted":0');

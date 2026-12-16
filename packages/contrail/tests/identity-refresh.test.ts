@@ -17,6 +17,10 @@ import {
 } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import {
+  __resetExclusionStateForTests,
+  findExcludedRepositories,
+} from "../src/core/exclusion";
+import {
   HYDRATION_REFRESH_PAUSE_MS,
   IDENTITY_EVENT_SETTLE_MS,
   IDENTITY_RETRY_MS,
@@ -37,12 +41,13 @@ const networkOverrides = {
     },
   } as unknown as DidDocumentResolver,
 };
-const config = resolveConfig({
+const BASE = {
   namespace: "com.example",
   collections: {},
   profiles: [{ collection: PROFILE, shortName: "profile" }],
   networkOverrides,
-});
+};
+const config = resolveConfig(BASE);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PDS = "https://pds.example";
 
@@ -85,14 +90,17 @@ async function storedHandle(db: Database, did: string): Promise<string | null> {
   return (await storedIdentity(db, did))?.handle ?? null;
 }
 
-async function storedIdentity(
-  db: Database,
-  did: string,
-): Promise<{ handle: string | null; resolved_at: number } | null> {
+interface StoredIdentity {
+  handle: string | null;
+  resolved_at: number;
+  refresh_at: number | null;
+}
+
+async function storedIdentity(db: Database, did: string): Promise<StoredIdentity | null> {
   return db
-    .prepare("SELECT handle, resolved_at FROM identities WHERE did = ?")
+    .prepare("SELECT handle, resolved_at, refresh_at FROM identities WHERE did = ?")
     .bind(did)
-    .first<{ handle: string | null; resolved_at: number }>();
+    .first<StoredIdentity>();
 }
 
 /** Slingshot answers with `handles[did]`; every other request fails. */
@@ -111,6 +119,35 @@ function stubSlingshot(handles: Record<string, string>) {
   vi.stubGlobal("fetch", fetcher);
   return fetcher;
 }
+
+/** Like `stubSlingshot`, but every answer waits until `open()`, so a test can
+ * act while lookups are in flight. */
+function gatedSlingshot(handles: Record<string, string>) {
+  const lookups: string[] = [];
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const identifier = url.searchParams.get("identifier") ?? "";
+      if (!url.pathname.endsWith("resolveMiniDoc")) return new Response("not found", { status: 404 });
+      lookups.push(identifier);
+      await gate;
+      return handles[identifier]
+        ? new Response(JSON.stringify({ did: identifier, handle: handles[identifier], pds: PDS }), {
+            status: 200,
+          })
+        : new Response("not found", { status: 404 });
+    }),
+  );
+  return { lookups, open: () => open() };
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const failOnError = (_chunk: unknown, error: unknown) => {
+  throw error;
+};
 
 function slingshotLookups(fetcher: ReturnType<typeof stubSlingshot>): string[] {
   return fetcher.mock.calls
@@ -211,20 +248,25 @@ describe("profile hydration refreshes stale handles", () => {
     expect(await storedIdentity(db, did)).toEqual({
       handle: "handle.invalid",
       resolved_at: Date.now(),
+      refresh_at: null,
     });
   });
 
   it("retries a failed ingest refresh within the hour too", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
-    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    const resolvedAt = Date.now() - 2 * DAY_MS;
+    await seedIdentity(db, did, "old.bsky.social", resolvedAt);
     stubSlingshot({});
 
     await refreshStaleIdentities(db, [did], config);
 
+    // A failed lookup says nothing about the PDS, so the time it was last
+    // resolved (which excludeRepos.pds reads) stays.
     expect(await storedIdentity(db, did)).toEqual({
       handle: "old.bsky.social",
-      resolved_at: Date.now() - DAY_MS + IDENTITY_RETRY_MS,
+      resolved_at: resolvedAt,
+      refresh_at: Date.now() + IDENTITY_RETRY_MS,
     });
   });
 
@@ -251,16 +293,76 @@ describe("profile hydration refreshes stale handles", () => {
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
     await seedProfile(db, did);
-    const fetcher = stubSlingshot({ [did]: "new.example.com" });
+    const slingshot = gatedSlingshot({ [did]: "new.example.com" });
 
-    const [first, second] = await Promise.all([
-      resolveProfiles(db, config, [did]),
-      resolveProfiles(db, config, [did]),
-    ]);
+    const first = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
+    // The second read arrives while the first one's lookup is in flight.
+    const second = resolveProfiles(db, config, [did]);
+    await pause(200);
+    expect(slingshot.lookups).toEqual([did]);
+    slingshot.open();
 
-    expect(slingshotLookups(fetcher)).toEqual([did]);
-    expect(first[did]?.[0]?.handle).toBe("new.example.com");
-    expect(second[did]?.[0]?.handle).toBe("new.example.com");
+    expect((await first)[did]?.[0]?.handle).toBe("new.example.com");
+    expect((await second)[did]?.[0]?.handle).toBe("new.example.com");
+    expect(slingshot.lookups).toEqual([did]);
+  });
+
+  it("does not overwrite a handle update that arrives during the lookup", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    const slingshot = gatedSlingshot({ [did]: "lookup.test" });
+
+    const read = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
+    await flushIdentityUpdates(db, [[did, "event.test"]], 50, failOnError);
+    slingshot.open();
+
+    expect((await read)[did]?.[0]?.handle).toBe("event.test");
+    expect(await storedHandle(db, did)).toBe("event.test");
+  });
+
+  it("does not undo an identity event that arrives during the lookup", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0);
+    const resolvedAt = Date.now() - 2 * DAY_MS;
+    await seedIdentity(db, did, "old.bsky.social", resolvedAt);
+    await seedProfile(db, did);
+    // The lookup started before the event, so it may still have the old answer.
+    const slingshot = gatedSlingshot({ [did]: "old.bsky.social" });
+
+    const read = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(slingshot.lookups).toEqual([did]));
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+    slingshot.open();
+    await read;
+
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "old.bsky.social",
+      resolved_at: resolvedAt,
+      refresh_at: Date.now() + IDENTITY_EVENT_SETTLE_MS,
+    });
+  });
+
+  it("answers without waiting on a DID resolver that ignores the timeout", async () => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    // Slingshot fails, so the lookup falls back to the configured resolver.
+    stubSlingshot({});
+    const hanging = resolveConfig({
+      ...BASE,
+      networkOverrides: {
+        resolver: { resolve: () => new Promise(() => {}) } as unknown as DidDocumentResolver,
+      },
+    });
+
+    const started = Date.now();
+    const profiles = await resolveProfiles(db, hanging, [did]);
+
+    expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
+    expect(Date.now() - started).toBeLessThan(4_000);
   });
 
   it("answers from stored handles for a minute after a lookup times out", async () => {
@@ -285,9 +387,11 @@ describe("profile hydration refreshes stale handles", () => {
     const first = await resolveProfiles(db, config, [slow]);
     expect(first[slow]?.[0]?.handle).toBe("old-0.test");
     expect(lookups).toEqual([slow]);
-    expect((await storedIdentity(db, slow))?.resolved_at).toBe(
-      Date.now() - DAY_MS + IDENTITY_RETRY_MS,
-    );
+    expect(await storedIdentity(db, slow)).toEqual({
+      handle: "old-0.test",
+      resolved_at: Date.now() - 2 * DAY_MS,
+      refresh_at: Date.now() + IDENTITY_RETRY_MS,
+    });
 
     const second = await resolveProfiles(db, config, [other]);
     expect(second[other]?.[0]?.handle).toBe("old-1.test");
@@ -328,44 +432,48 @@ describe("profile hydration refreshes stale handles", () => {
     expect(profiles[plc]?.[0]?.handle).toBe("new.test");
   });
 
-  it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in request order`, async () => {
+  it(`re-resolves at most ${MAX_HYDRATION_IDENTITY_REFRESHES} stale identities per read, in parallel and in request order`, async () => {
     const count = MAX_HYDRATION_IDENTITY_REFRESHES + 5;
-    const dids = Array.from({ length: count }, (_, index) => didFor(index));
+    const seeded = Array.from({ length: count }, (_, index) => didFor(index));
     const handles: Record<string, string> = {};
-    for (const [index, did] of dids.entries()) {
+    for (const [index, did] of seeded.entries()) {
       await seedIdentity(db, did, `old-${index}.test`, Date.now() - 2 * DAY_MS);
       await seedProfile(db, did);
       handles[did] = `new-${index}.test`;
     }
-    const fetcher = stubSlingshot(handles);
+    // Requested in the reverse of the order they were stored.
+    const requested = [...seeded].reverse();
+    const slingshot = gatedSlingshot(handles);
 
-    const first = await resolveProfiles(db, config, dids);
-
-    const refreshed = dids.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
-    expect(new Set(slingshotLookups(fetcher))).toEqual(new Set(refreshed));
-    expect(dids.map((did) => first[did]?.[0]?.handle)).toEqual(
-      dids.map((_, index) =>
-        index < MAX_HYDRATION_IDENTITY_REFRESHES ? `new-${index}.test` : `old-${index}.test`,
-      ),
+    const read = resolveProfiles(db, config, requested);
+    // All of them are in flight before any answers.
+    await vi.waitFor(() =>
+      expect(slingshot.lookups).toHaveLength(MAX_HYDRATION_IDENTITY_REFRESHES),
     );
+    slingshot.open();
+    const first = await read;
 
-    fetcher.mockClear();
-    const second = await resolveProfiles(db, config, dids);
+    const refreshed = new Set(requested.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES));
+    expect(new Set(slingshot.lookups)).toEqual(refreshed);
+    for (const [index, did] of seeded.entries()) {
+      expect(first[did]?.[0]?.handle).toBe(
+        refreshed.has(did) ? `new-${index}.test` : `old-${index}.test`,
+      );
+    }
 
-    expect(new Set(slingshotLookups(fetcher))).toEqual(
-      new Set(dids.slice(MAX_HYDRATION_IDENTITY_REFRESHES)),
+    slingshot.lookups.length = 0;
+    const second = await resolveProfiles(db, config, requested);
+
+    expect(new Set(slingshot.lookups)).toEqual(
+      new Set(requested.slice(MAX_HYDRATION_IDENTITY_REFRESHES)),
     );
-    expect(dids.map((did) => second[did]?.[0]?.handle)).toEqual(
-      dids.map((_, index) => `new-${index}.test`),
-    );
+    for (const [index, did] of seeded.entries()) {
+      expect(second[did]?.[0]?.handle).toBe(`new-${index}.test`);
+    }
   });
 });
 
 describe("identity events without a handle", () => {
-  const failOnError = (_chunk: unknown, error: unknown) => {
-    throw error;
-  };
-
   it("make a read re-resolve a handle stored minutes ago, once the change has settled", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const did = didFor(0);
@@ -394,9 +502,46 @@ describe("identity events without a handle", () => {
 
     await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
 
-    expect((await storedIdentity(db, did))?.resolved_at).toBe(
-      Date.now() - DAY_MS + IDENTITY_EVENT_SETTLE_MS,
-    );
+    expect(await storedIdentity(db, did)).toEqual({
+      handle: "old.test",
+      resolved_at: 5,
+      refresh_at: Date.now() + IDENTITY_EVENT_SETTLE_MS,
+    });
+  });
+
+  it("leave the excludeRepos.pds decision to the newest resolved PDS", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const BRIDGY = "https://atproto.brid.gy";
+    const excluding = resolveConfig({ ...BASE, excludeRepos: { pds: [BRIDGY] } });
+    const local = createTestDb();
+    await initSchema(local, excluding);
+    const did = didFor(0);
+    // repo_hosts saw the account move off the excluded host two days ago; the
+    // identity from three days ago still names the old host.
+    await local
+      .prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .bind(did, PDS, Date.now() - 2 * DAY_MS)
+      .run();
+    await local
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
+      .bind(did, "someone.brid.gy", `${BRIDGY}/`, Date.now() - 3 * DAY_MS)
+      .run();
+    stubSlingshot({});
+    const excluded = async () => {
+      // A new process: nothing decided in memory.
+      __resetExclusionStateForTests(excluding);
+      return (await findExcludedRepositories(local, excluding, [did])).excluded.has(did);
+    };
+    expect(await excluded()).toBe(false);
+
+    await flushIdentityUpdates(local, [[did, null]], 50, failOnError);
+    expect(await excluded()).toBe(false);
+
+    // Once the mark is due, a lookup that fails changes nothing either.
+    vi.setSystemTime(Date.now() + IDENTITY_EVENT_SETTLE_MS);
+    await refreshStaleIdentities(local, [did], excluding);
+    expect((await storedIdentity(local, did))?.refresh_at).toBe(Date.now() + IDENTITY_RETRY_MS);
+    expect(await excluded()).toBe(false);
   });
 
   it("create no identity for an account that has none stored", async () => {
@@ -418,7 +563,8 @@ describe("identity events without a handle", () => {
 
     expect(await storedIdentity(db, did)).toEqual({
       handle: "named.test",
-      resolved_at: Date.now() - DAY_MS + IDENTITY_EVENT_SETTLE_MS,
+      resolved_at: Date.now(),
+      refresh_at: Date.now() + IDENTITY_EVENT_SETTLE_MS,
     });
   });
 
@@ -443,6 +589,20 @@ describe("identity events without a handle", () => {
 
     expect(committed).toBe(1);
     expect(batches).toEqual([1 + 3]);
+  });
+});
+
+describe("the refresh_at column", () => {
+  it("is added to a database created before it", async () => {
+    await db.prepare("ALTER TABLE identities DROP COLUMN refresh_at").run();
+    await db.prepare("DELETE FROM _contrail_meta WHERE key = 'schema_fingerprint'").run();
+    await initSchema(db, config);
+    const did = didFor(0);
+    await seedIdentity(db, did, "old.test", 5);
+
+    await flushIdentityUpdates(db, [[did, null]], 50, failOnError);
+
+    expect((await storedIdentity(db, did))?.refresh_at).toBeGreaterThan(5);
   });
 });
 

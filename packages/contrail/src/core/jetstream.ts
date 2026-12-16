@@ -79,8 +79,10 @@ const MAX_EXCLUSION_LOOKUPS_PER_CYCLE = 100;
  * event that names no handle (the usual case). A stale mark matches only a
  * stored identity, and one statement covers 50 accounts, so this sits far
  * above the per-handle update cap: at the about 1,100 accounts a minute seen
- * in December 2026, the default cap of 250 would drop most of them. Over it,
- * a stored handle is still re-resolved once it is a day old.
+ * in December 2026, the default cap of 250 would drop most of them. The cap
+ * counts accounts before they are matched, so in a long backlog it can fill
+ * with accounts that have no stored identity. Over it, a stored handle is
+ * still re-resolved once it is a day old.
  * @internal Exported for tests. */
 export const MAX_IDENTITY_STALE_MARKS = 5_000;
 
