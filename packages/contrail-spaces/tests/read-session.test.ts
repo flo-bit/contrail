@@ -798,8 +798,7 @@ describe("readSpace", () => {
         arm(async () => {});
         expect(await read(runtime)).toEqual(expected);
         const undisturbed = executed.length;
-        expect(executed.at(-1)).toMatch(/FROM spaces_watches w WHERE w\.space_uri = \? AND w\.generation = \?/);
-        expect(executed.filter((sql) => /incomplete = 1\) AS rebuilding\s+FROM spaces_watches w/.test(sql))).toHaveLength(1);
+        expect(executed.at(-1)).toMatch(userDid ? /FROM spaces_access_leases/ : /FROM spaces_watches w WHERE w\.space_uri = \? AND w\.generation = \?/);
 
         // Begun after admission and still under way: the rows just read are
         // half of the new copy.
@@ -830,7 +829,7 @@ describe("readSpace", () => {
         await expect(read(runtime)).rejects.toMatchObject(forbidden);
       });
 
-      it("costs one statement more than the read itself", async () => {
+      it("checks a person's grant again and closes anonymous reads on the same edition", async () => {
         const { runtime, executed, arm } = await open();
         const cost = async (read: () => Promise<unknown>) => {
           arm(async () => {});
@@ -843,15 +842,11 @@ describe("readSpace", () => {
         };
         const record = await cost(() => one(runtime));
         const list = await cost(() => page(runtime));
-        expect(record.filter((kind) => kind === "whole")).toHaveLength(1);
-        expect(list.filter((kind) => kind === "whole")).toHaveLength(1);
-        expect(record.at(-1)).toBe("whole");
-        expect(list.at(-1)).toBe("whole");
         expect({ record, list }).toEqual(
           userDid
             ? {
-                record: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "whole"],
-                list: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "whole"],
+                record: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "spaces_watches", "spaces_access_leases"],
+                list: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "spaces_watches", "spaces_access_leases"],
               }
             : {
                 record: ["spaces_watches", "spaces_anonymous", "isolated_records_note", "spaces_anonymous", "whole"],

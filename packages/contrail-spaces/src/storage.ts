@@ -115,7 +115,7 @@ export interface SpaceRepoFailure {
  * without IF NOT EXISTS. Require an exact match otherwise: missing objects,
  * older definitions and even formatting differences take the usual idempotent
  * DDL path. Never infer anything about grants or data from this snapshot. */
-async function existingCreates(db: Database) {
+async function existingCreates(db: Database, format: string) {
   if (getDialect(db).engine !== "sqlite")
     return Object.assign(() => false, { staged: await stagedLayout(db) });
   const { results } = await db
@@ -125,6 +125,11 @@ async function existingCreates(db: Database) {
          AND (tbl_name GLOB 'spaces_*' OR tbl_name GLOB 'isolated_*')`,
     )
     .all<{ sql: string }>();
+  // The format marker is the name of the existing writer index, not another
+  // table or a migration. Check before any DDL, even if the old DB is empty.
+  if (results.some(({ sql }) => /CREATE TABLE (spaces_watches|isolated_record_versions)\b/i.test(sql)) &&
+      !results.some(({ sql }) => sql.includes(`INDEX ${format} `)))
+    throw new SpacesStorageLayoutError();
   const definitions = new Set(results.map(({ sql }) => sql));
   return Object.assign(
     (sql: string) => definitions.has(sql.replace(" IF NOT EXISTS", "")),
@@ -141,7 +146,7 @@ async function existingCreates(db: Database) {
 export class SpacesStorageLayoutError extends Error {
   constructor() {
     super(
-      "This database holds the staged-generation Spaces layout of an older " +
+      "This database holds an incompatible or staged-generation Spaces layout of an older " +
         "@atmo-dev/contrail-spaces. This version keeps one copy per writer and " +
         "does not convert or modify it. Point this version at a new, empty " +
         "database and authorize the Spaces again; keep the old database " +
@@ -165,10 +170,19 @@ async function stagedLayout(db: Database): Promise<boolean> {
 export async function initSpacesStorage(
   db: Database,
   projection: ContrailConfig,
+  orders: import("./isolated-projection").SpaceOrders = {},
 ): Promise<void> {
-  const exists = await existingCreates(db);
+  const config = Object.entries(projection.collections).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([short, { collection }]) => [short, collection ?? short, orders[collection ?? short]?.version ?? null]);
+  for (const [nsid, order] of Object.entries(orders)) {
+    if (!config.some(([, name]) => name === nsid) || !Number.isSafeInteger(order.version) || order.version < 1)
+      throw new TypeError("invalid Space order configuration");
+  }
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(config)));
+  const format = "idx_isolated_versions_writer_v2_" + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  const exists = await existingCreates(db, format);
   if (exists.staged) throw new SpacesStorageLayoutError();
-  await initIsolatedProjection(db, projection, exists);
+  await initIsolatedProjection(db, projection, exists, orders, format);
   const bigint = db.dialect?.bigintType ?? "INTEGER";
   const statements = [
     `CREATE TABLE IF NOT EXISTS spaces_transaction_guard (

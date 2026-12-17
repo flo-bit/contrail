@@ -76,7 +76,7 @@ const legacy = async (w: World, userDid: string, space = FORUM) => {
 describe("the bounded reader", () => {
   it("withholds the 61-minute-old Garden target even after refreshing just the roster", async () => {
     const w = await warm();
-    const input = posts(BOB, { upkeep: false, cleanMeta: true, gate: v => v.standing.member && v.standing.fresh });
+    const input = { ...posts(BOB, { cleanMeta: true, gate: v => v.standing.member && v.standing.fresh }), upkeep: false };
     const before = await w.groups.read(input);
     if (!before.read) throw Error();
     w.host.readers.set(FORUM, ["admin"]);

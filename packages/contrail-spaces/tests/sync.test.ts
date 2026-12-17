@@ -2262,7 +2262,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     expect(await stored(db, CAROL)).toEqual({ x: "x1" });
   });
 
-  it("keeps counts and search in step through a chunked rewrite and a removal", async () => {
+  it("keeps records and search in step through a chunked rewrite and a removal", async () => {
     let hasFts5 = true;
     try {
       if (store === "SQLite")
@@ -2295,7 +2295,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     const reactions = (rkeys: string[]) =>
       Promise.all(rkeys.map((rkey) => serializeRecord(REACTION, rkey, { subject })));
     const count = async () =>
-      (await queryIsolatedRecords(db, config, { scope, collection: "note" })).records[0]?.counts?.reaction ?? 0;
+      (await queryIsolatedRecords(db, config, { scope, collection: "reaction" })).records.length;
     const search = async (term: string) =>
       hasFts5
         ? (await queryIsolatedRecords(db, config, { scope, collection: "note", search: term })).records.length

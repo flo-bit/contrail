@@ -23,7 +23,7 @@ import {
   createIsolatedProjection,
   deleteIsolatedWriterStatements,
   listIsolatedWriterRecords,
-  rebuildIsolatedCountsStatements,
+  type SpaceOrders,
 } from "./isolated-projection";
 import { delegationFailure } from "./crypto";
 import { anonymousFence, approveDirect, checkpointPolicy, denyPublic, policyCheckpoint, POLICY_COLLECTION, writerChanged, writerClock, type DirectAttempt } from "./anonymous";
@@ -205,6 +205,7 @@ export type PrepareSpaceRecord = (
 
 export interface SpacesSyncConfig {
   projection: ContrailConfig;
+  orders?: SpaceOrders;
   /** Per-collection cleaning before strict validation, keyed by NSID. */
   prepareRecord?: Readonly<Record<string, PrepareSpaceRecord>>;
   /** `projection` bound to the same record validator, with core's CID re-check
@@ -1192,12 +1193,10 @@ export class SpacesSyncEngine {
     const deadline = options.deadline ?? Date.now() + 25_000;
     // Paused Spaces are retried with backoff; the retry is a full pass, so it
     // succeeds only when the authority accepts a credential and its policy
-    // verifies. Idle ones only when a credential can be renewed unattended.
+    // verifies. Idle Spaces wake only on demand, not on every cron pass.
     const watches = options.publicOnly
       ? []
-      : await listDueWatches(this.db, Date.now(), limit, {
-          includeIdle: Boolean(this.config.renewCredential),
-        });
+      : await listDueWatches(this.db, Date.now(), limit);
     const desired = await duePublic(this.db, Date.now(), limit);
     const jobs = [
       ...watches.map((watch) => ({
@@ -2361,7 +2360,7 @@ export class SpacesSyncEngine {
         ? this.config.preparedProjection!
         : this.config.projection;
       await ingestRecords(this.db, events, ingestConfig, {
-        projection: createIsolatedProjection(this.scope(watch)),
+        projection: createIsolatedProjection(this.scope(watch), this.config.orders),
         trailingStatements,
         skipDiagnostics: true,
       });
@@ -2574,7 +2573,7 @@ export class SpacesSyncEngine {
       // that a collection's `recordFilter` turns down is projected as a
       // removal in the same transaction.
       await ingestRecords(this.db, chunk, ingestConfig, {
-        projection: createIsolatedProjection(scope),
+        projection: createIsolatedProjection(scope, this.config.orders),
         authoritativeSourceObservation: true,
         skipDiagnostics: true,
         trailingStatements,
@@ -2630,7 +2629,7 @@ export class SpacesSyncEngine {
     fence: () => Statement[],
     options: { clearFailure?: boolean } = {},
   ): Promise<void> {
-    // Rows, counts and checkpoint leave together. An unfinished rewrite of
+    // Rows and checkpoint leave together. An unfinished rewrite of
     // this writer ends here too: its marker is the checkpoint row.
     await this.db.batch([
       ...deleteIsolatedWriterStatements(
@@ -2638,11 +2637,6 @@ export class SpacesSyncEngine {
         this.config.projection,
         this.scope(watch),
         state.repoDid,
-      ),
-      ...rebuildIsolatedCountsStatements(
-        this.db,
-        this.config.projection,
-        this.scope(watch),
       ),
       deleteRepoStateStatement(this.db, watch, state.repoDid),
       writerChanged(this.db, watch.spaceUri, watch.generation),

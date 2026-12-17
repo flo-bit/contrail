@@ -23,7 +23,7 @@ const config = resolveConfig({
 });
 
 describe("Spaces storage initialization and fencing", () => {
-  it("repairs missing objects across configurations and concurrent initializers", async () => {
+  it("repairs missing indexes concurrently but refuses different projection formats before DDL", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, config);
     await db.prepare("DROP INDEX idx_exact_isolated_records_note").run();
@@ -39,27 +39,12 @@ describe("Spaces storage initialization and fencing", () => {
         reply: { collection: "garden.example.reply" },
       },
     });
-    await Promise.all([
-      initSpacesStorage(db, config),
-      initSpacesStorage(db, expanded),
-      initSpacesStorage(db, expanded),
-    ]);
+    await expect(initSpacesStorage(db, expanded)).rejects.toThrow("incompatible");
+    await expect(initSpacesStorage(db, config, { "garden.example.note": { version: 1, instant: () => 1 } })).rejects.toThrow("incompatible");
+    expect(await db.prepare("SELECT sql FROM sqlite_master WHERE name='spaces_direct_grants'").first()).toBeNull();
+    await Promise.all([initSpacesStorage(db, config), initSpacesStorage(db, config)]);
     await db.prepare("SELECT edition FROM spaces_direct_grants").all();
-    for (const index of [
-      "idx_exact_isolated_records_note",
-      "idx_isolated_records_note_text",
-    ]) {
-      await db
-        .prepare(
-          `SELECT count_reply FROM isolated_records_note INDEXED BY ${index}`,
-        )
-        .all();
-    }
-    await db
-      .prepare(
-        "SELECT uri FROM isolated_records_reply INDEXED BY idx_isolated_records_reply_parent",
-      )
-      .all();
+    await db.prepare("SELECT uri FROM isolated_records_note INDEXED BY idx_exact_isolated_records_note").all();
   });
 
   it("retries interrupted creation and only skips known definitions", async () => {
@@ -99,7 +84,7 @@ describe("Spaces storage initialization and fencing", () => {
           },
         },
       }),
-    ).rejects.toThrow("invalid isolated query field");
+    ).rejects.toThrow("incompatible");
   });
 
   it("keeps canonical tables and retries missing optional FTS on restart", async () => {

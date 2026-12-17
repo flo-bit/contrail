@@ -398,6 +398,8 @@ export interface SpacesWorkerOptions<
   Env extends SpacesWorkerEnv = SpacesWorkerEnv,
 > {
   projection: ContrailConfig;
+  /** Optional normalized ordering keys by collection NSID. */
+  orders?: import("./isolated-projection").SpaceOrders;
   lexicons?: readonly object[];
   /** Clean a private record before strict Lexicon validation, keyed by
    * collection NSID. The hook gets a copy of the author's record after its
@@ -1243,7 +1245,7 @@ export function createSpacesWorker<
     let init = initialized.get(db as object);
     if (!init) {
       init = validation.ready
-        .then(() => initSpacesStorage(db, projection))
+        .then(() => initSpacesStorage(db, projection, options.orders))
         .catch((error) => {
           // Do not cache transient storage/setup failures across requests.
           initialized.delete(db as object);
@@ -1254,6 +1256,7 @@ export function createSpacesWorker<
     const engine = new SpacesSyncEngine(db, {
       logger,
       projection,
+      orders: options.orders,
       prepareRecord,
       preparedProjection,
       spaceTypes: options.spaceTypes,
@@ -1667,9 +1670,9 @@ export function createSpacesWorker<
       const access = await activeWatch(userDid, space, method);
       return {
         access,
-        async finish(batch: boolean) {
+        async finish() {
           // `recheck` reads the watch again and compares `rebuilds` itself.
-          if (batch && userDid) return recheck(access, userDid, space, method);
+          if (userDid) return recheck(access, userDid, space, method);
           await recheckAnonymous(access.edition, access.watch);
           await whole(access);
         },
@@ -2815,8 +2818,8 @@ export function createSpacesWorker<
           input,
           LIST_SPACE_RECORDS_METHOD,
         );
-        const { batch, page } = await listRecords<T>(access, input);
-        await finish(batch);
+        const { page } = await listRecords<T>(access, input);
+        await finish();
         return page;
       },
 
@@ -2828,7 +2831,7 @@ export function createSpacesWorker<
           GET_SPACE_RECORD_METHOD,
         );
         const found = await getRecords<T>(access, input);
-        await finish(true);
+        await finish();
         return found;
       },
 
@@ -2845,7 +2848,7 @@ export function createSpacesWorker<
           uri: input.uri,
           limit: 1,
         });
-        await finish(false);
+        await finish();
         const record = result.records[0];
         if (!record) throw new SpacesRuntimeError("RecordNotFound", 404);
         return {
