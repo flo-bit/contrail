@@ -140,6 +140,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
   path: string;
   collections: Record<string, string>;
   types: Record<string, string[]>;
+  orders?: SpacesWorkerOptions["orders"]; 
 }) {
   const raw = createSqliteDatabase(fixture?.path ?? ":memory:");
   const extra = Object.fromEntries(Object.entries(fixture?.collections ?? {}).map(
@@ -173,6 +174,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
   const make = (database: Database) => {
     const index = createGroupsIndex({ hosts: [HOST], ...options });
     const extended = index.extend({
+      orders: fixture?.orders,
       projection: {
         namespace: "com.example.private",
         profiles: [],
@@ -342,7 +344,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
       ],
       loose,
       {
-        projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, generation) }),
+        projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, generation) }, fixture?.orders),
         ...(fixture ? { trailingStatements: [writerChanged(raw, space, generation)] } : {}),
         skipDiagnostics: true,
       } as never,

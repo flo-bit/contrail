@@ -114,6 +114,8 @@ export interface SpaceTypeConfig {
    * one rule object share one statement. */
   storedInSnapshot?: {
     statement(authority: string, db: Database): Statement;
+    /** Same rows, with an `authority` column for partitioning. */
+    many?(authorities: string[], db: Database): Statement;
     allow(authority: string, space: string, rows: readonly unknown[]): boolean;
   };
   /** Require localAccess even with a live personal lease (authority policies only). */

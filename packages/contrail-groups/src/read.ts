@@ -258,7 +258,7 @@ export function createGroupReader(
 
     const snapshot = async (request: Omit<SpaceSnapshotInput, "authorityDid" | "spaces">) => {
       const statements =
-        2 + (request.records?.length ?? 0) + (request.lists?.length ?? 0) + (request.also?.length ?? 0);
+        2 + new Set(request.records?.map(r => r.collection)).size + (request.lists?.length ?? 0) + (request.also?.length ?? 0);
       if (
         cost.statements + statements > READ_STATEMENTS ||
         Date.now() - started > READ_MS

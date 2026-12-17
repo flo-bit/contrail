@@ -2357,14 +2357,14 @@ export function createSpacesWorker<
         if (
           !input ||
           typeof input !== "object" ||
-          !validDid(input.authorityDid) ||
+          (input.authorityDid !== null && !validDid(input.authorityDid)) ||
           (input.userDid !== undefined && !validDid(input.userDid)) ||
           !Array.isArray(input.spaces)
         )
           throw invalidRequest("invalid snapshot");
         let plan;
         try {
-          plan = planSnapshot(db, projection, options.spaceTypes, input, Date.now());
+          plan = planSnapshot(db, projection, options.spaceTypes, input, Date.now(), options.orders);
           const rows = await readTogether(db, plan.statements);
           return plan.read(rows, Date.now());
         } catch (error) {

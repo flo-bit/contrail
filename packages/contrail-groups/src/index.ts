@@ -169,7 +169,12 @@ export interface Opened {
   policy?: unknown;
 }
 
+import { queryGroups, type GroupQuery, type GroupPage } from "./query.js";
+export type { GroupQuery, GroupPage } from "./query.js";
+
 export interface GroupsRuntime {
+  /** Local authorized membership feed over exactly the selected targets. */
+  query(input: GroupQuery): Promise<GroupPage>;
   /** Decide whether a visitor may read a Space of a group now, and say who
    * to read it as. Local when the roster is fresh; otherwise the members
    * Space is refreshed with the visitor's own delegation first. A stale
@@ -400,6 +405,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     storedInSnapshot: {
       statement: (group, db) =>
         db.prepare(`SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0`).bind(group),
+      many: (groups, db) => db.prepare(`SELECT group_did AS authority, origin FROM groups_hosts
+        WHERE moved = 0 AND group_did IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(groups)),
       allow: (_group, _space, rows) => {
         const origin = (rows[0] as { origin?: unknown } | undefined)?.origin;
         return typeof origin === "string" && hosts.has(origin);
@@ -1123,6 +1130,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         ]);
         if (here.cutOff || everywhere.cutOff) return EVERYTHING;
         return takenDown(group, here.rows, everywhere.rows, now);
+      },
+
+      async query(input) {
+        await store.ready();
+        return queryGroups(spaces, env[binding] as GroupsDatabase, { rosterMaxAgeMs, membersWarmMs }, env.SPACES_CREDENTIAL_ENCRYPTION_KEY, input);
       },
 
       async read(input) {

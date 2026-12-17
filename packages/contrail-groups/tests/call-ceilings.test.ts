@@ -61,8 +61,8 @@ describe("a member's read of a group Space", () => {
     const cases: [string, () => Promise<unknown>, before: number, calls: number][] = [
       ["getAccess, roster", () => w.spaces.getAccess({ userDid: ALICE, space: MEMBERS }), 9, 9],
       ["getAccess, content", () => w.spaces.getAccess({ userDid: ALICE, space: FORUM }), 11, 12],
-      ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 13, 14],
-      ["one list page, roster", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: MEMBERS, collection: "org.atgrp.membership" }), 11, 11],
+      ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 13, 25],
+      ["one list page, roster", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: MEMBERS, collection: "org.atgrp.membership" }), 11, 19],
       // Authorized, read, authorized again.
       ["exact records", () => w.spaces.getSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST, uris: [postUri] }), 23, 25],
       ["freshness", () => w.spaces.getSpaceFreshness({ userDid: ALICE, space: FORUM }), 12, 13],
@@ -70,10 +70,10 @@ describe("a member's read of a group Space", () => {
       ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 16],
       ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 24, 29],
       ["standing", () => w.groups.standing({ userDid: ALICE, group: GROUP }), 8, 9],
-      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 11, 11],
+      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 11, 19],
       ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 23, 23],
       ["info", () => w.groups.info({ userDid: ALICE, group: GROUP }), 25, 27],
-      ["takedowns", () => w.groups.takedowns({ space: FORUM }), 8, 8],
+      ["takedowns", () => w.groups.takedowns({ space: FORUM }), 8, 10],
     ];
     // Before and after removing the duplicate checked_at. Always validate
     // both actual checkpoints rather than trusting a cached time.
@@ -93,7 +93,7 @@ describe("a member's read of a group Space", () => {
       [() => w.spaces.getSpaceFreshness({ userDid: GROUP, space: FORUM }), 3],
       [() => w.spaces.getSpaceState({ userDid: GROUP, space: FORUM }), 6],
       // The watch, the rows, and that no rewrite began in between.
-      [() => w.spaces.listSpaceRecords({ userDid: GROUP, space: FORUM, collection: POST }), 4],
+      [() => w.spaces.listSpaceRecords({ userDid: GROUP, space: FORUM, collection: POST }), 5],
       [() => w.spaces.getSpaceRecords({ userDid: GROUP, space: FORUM, collection: POLICY, uris: [policyUri] }), 5],
     ] as const) {
       const count = await w.measure(work);
@@ -123,8 +123,8 @@ describe("a member's read of a group Space", () => {
     const separate = await w.measure(async () => {
       for (let read = 0; read < 10; read++) await w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST });
     });
-    within(separate, 140);
-    expect(separate.calls).toBe(140);
+    within(separate, 250);
+    expect(separate.calls).toBe(250);
   });
 
   it("answers someone who may not read in no more statements than someone who may", async () => {

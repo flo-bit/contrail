@@ -125,12 +125,12 @@ describe("the bounded reader", () => {
       }
       // Admission, labels, one page, admission: the same at either size.
       expect(costs).toEqual([
-        { calls: 4, statements: 21 },
-        { calls: 4, statements: 21 },
+        { calls: 4, statements: 19 },
+        { calls: 4, statements: 19 },
       ]);
     }
     // Without takedowns there is no label snapshot.
-    expect((await w.groups.read(posts(ALICE, { takedowns: false }))).cost).toEqual({ calls: 3, statements: 17 });
+    expect((await w.groups.read(posts(ALICE, { takedowns: false }))).cost).toEqual({ calls: 3, statements: 15 });
     expect(w.calls).toEqual([]);
   });
 
@@ -164,7 +164,7 @@ describe("the bounded reader", () => {
     const before = await w.raw.prepare("SELECT total_changes() AS n").first<{ n: number }>();
     const count = await w.measure(() => w.groups.read(posts(ALICE)));
     expect(count.result.read).toBe(true);
-    expect(count.statements).toBe(21);
+    expect(count.statements).toBe(19);
     expect(count.batches).toBe(0);
     expect(await w.raw.prepare("SELECT total_changes() AS n").first()).toEqual(before);
     expect(w.calls).toEqual([]);
@@ -383,7 +383,7 @@ describe("the bounded reader", () => {
     expect(found.lists[1].records.map((row) => [row.uri, row.value])).toEqual([
       [`${MEMBERS}/${GROUP}/org.atgrp.rule/one`, { $type: "org.atgrp.rule", title: "Be kind" }],
     ]);
-    expect(found.cost).toEqual({ calls: 4, statements: 22 });
+    expect(found.cost).toEqual({ calls: 4, statements: 20 });
     // A collection the members Space does not hold is refused, not read from the target.
     await expect(
       w.groups.read(posts(ALICE, { lists: [{ collection: POST, in: "members" }] })),
@@ -421,7 +421,7 @@ describe("the bounded reader", () => {
       expect((await w.spaces.getAccess({ userDid: ALICE, space: INBOX })).read).toBe(false);
       const found = await w.groups.read(inbox(ALICE));
       expect(uris(found)).toEqual([[`${INBOX}/${GROUP}/${REPORT}/r2`, `${INBOX}/${GROUP}/${REPORT}/r1`]]);
-      expect(found.cost).toEqual({ calls: 3, statements: 17 });
+      expect(found.cost).toEqual({ calls: 3, statements: 15 });
       // Bob is a member without the role; Erin is nobody; neither passes.
       expect(await w.groups.read(inbox(BOB))).toMatchObject({ read: false, reason: "closed" });
       expect(await w.groups.read(inbox(ERIN))).toMatchObject({ read: false, reason: "closed" });
