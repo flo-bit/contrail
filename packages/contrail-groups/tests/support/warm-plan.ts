@@ -7,7 +7,7 @@ import {
   parsePublishedPolicy,
   parseRole,
   spaceRecordUri,
-} from "../../src/client/index.js";
+} from "@atmo-dev/groups";
 import { canRead, roleGrant, rulesOf, standingOf, takenDown } from "../../src/rules.js";
 import { GROUP, HOST, MEMBERS, META, MEMBERSHIP, POLICY, ROLE, spaceOf } from "./runtime.js";
 

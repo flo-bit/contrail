@@ -11,10 +11,15 @@
 // in one direction only for reads: the host may say yes where this says no.
 // A switched-off group is the exception; its Spaces are refused at the next
 // sync.
-import { actionsOf, type GroupAction } from "./client/scopes.js";
+import {
+  actionsOf,
+  GROUP_POLICY_TYPE,
+  mayRead,
+  mayWrite,
+  type GroupAction,
+  type GroupPolicy,
+} from "@atmo-dev/groups";
 
-/** The policy type whose Spaces a group host decides by these rules. */
-export const GROUP_POLICY = "org.atgrp.policy";
 /** The label that takes content down. */
 export const TAKEDOWN = "!takedown";
 
@@ -38,28 +43,14 @@ export function rolesOf(membership: unknown): string[] {
   return strings(object(membership)?.roles);
 }
 
-export interface PolicyGrant {
-  role: string;
-  read: boolean;
-  write: boolean;
-  permissions: string[];
-}
-
-/** A Space's `org.atgrp.policy`, as the host reads it (`Policy::of`). */
-export interface SpaceRules {
-  publicRead: boolean;
-  unlisted: boolean;
-  grants: PolicyGrant[];
-}
-
 /** The group policy inside a Space's published `com.atproto.space.policy`
  * record, or the policy object itself. Null for any other kind of policy
  * (memberspace, managedspace, personalspace) and for no record: the host
  * decides those by other rules, which are not mirrored. */
-export function rulesOf(published: unknown): SpaceRules | null {
+export function rulesOf(published: unknown): GroupPolicy | null {
   const record = object(published);
   const policy = object(record?.policy) ?? record;
-  if (!policy || policy.$type !== GROUP_POLICY) return null;
+  if (!policy || policy.$type !== GROUP_POLICY_TYPE) return null;
   const grants = Array.isArray(policy.grants) ? policy.grants : [];
   return {
     publicRead: policy.publicRead === true,
@@ -80,26 +71,19 @@ export function rulesOf(published: unknown): SpaceRules | null {
  * public; else those whose roles are granted `read`. Roles compose by union.
  * False without a group policy. */
 export function canRead(
-  rules: SpaceRules | null,
+  rules: GroupPolicy | null,
   roles: readonly string[],
 ): boolean {
-  if (!rules) return false;
-  return (
-    rules.publicRead ||
-    rules.grants.some((grant) => grant.read && roles.includes(grant.role))
-  );
+  return !!rules && mayRead(rules, roles);
 }
 
 /** Whether a holder of `roles` writes their own records in the Space
  * (`writes_own`). Never by `publicRead`. */
 export function canWrite(
-  rules: SpaceRules | null,
+  rules: GroupPolicy | null,
   roles: readonly string[],
 ): boolean {
-  if (!rules) return false;
-  return rules.grants.some(
-    (grant) => grant.write && roles.includes(grant.role),
-  );
+  return !!rules && mayWrite(rules, roles);
 }
 
 /** A role's group-wide grant, by its record (`Grant::of`). */

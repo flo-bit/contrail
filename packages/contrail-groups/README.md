@@ -6,11 +6,11 @@
 
 A group's roster, roles, rules, Space index, each Space's policy and the group's labels are all records in the group's own Spaces. Contrail Spaces already syncs them. This package reads them where they are stored and decides access from them with the host's own rules, so a normal page makes no request to the group host.
 
-Checked against group host **0.14.0**. Needs `@atmo-dev/contrail-spaces` 0.7.0 or later (an optional peer: the `/client` entry works without it).
+Checked against group host **0.14.0**. Install both peers: `@atmo-dev/contrail-spaces` 0.7.0 or later and `@atmo-dev/groups` ^0.6.0.
 
-## Two entry points
+## Migrating from the unpublished client
 
-**`@atmo-dev/contrail-groups/client`** has no index and no database. It is the write side of `@atmo-dev/groups` 0.6.0: joining and leaving, invites, admitting and removing members, roles, rules, the group's about and join policy, creating and changing Spaces, a member's own records in a Space (`createSpaceRepo`), the sign-in scopes, Space addresses, record parsers and the host lookup. Its own Space reader and its live read functions are gone; reads belong to the index. What it still reads from the host is listed under [What stays live](#what-stays-live).
+The index has one entry point. Import `createGroups`, scopes, record parsers and group types directly from `@atmo-dev/groups`, repo, CID and picture helpers from `@atmo-dev/groups/space`, and browser-safe addresses from `@atmo-dev/groups/ids`. Direct-only apps need no Groups index. In indexed apps use the SDK for [live operations](#what-stays-live), not as a fallback after the index declines a read.
 
 **`@atmo-dev/contrail-groups`** is the index, on top of `@atmo-dev/contrail-spaces`:
 
@@ -94,6 +94,9 @@ Apply `takedowns` to every list. It reads up to 10,000 labels per Space. An inco
 Writes go through the client. Wrap it once so the index follows:
 
 ```ts
+import { createGroups } from '@atmo-dev/groups';
+
+const client = createGroups();
 const asGroup = index.group(client.group(groupSession));
 await asGroup.setMemberRoles(did, ['moderator']); // the roster is synced before this returns
 ```
@@ -194,10 +197,10 @@ done
 ls "$out"
 ```
 
-In the consumer replace all three archives together, regenerate the lockfile with its own pinned pnpm and existing lexicon constraints, and verify a frozen install resolves to these exact builds. Recheck both package entries, a cold denial, a warm read with the network blocked and removal before rollout. Select such builds by hash, never by version string: a local pack can carry a version number that is also on the registry with different code.
+In the consumer replace all three archives together, regenerate the lockfile with its own pinned pnpm and existing lexicon constraints, and verify a frozen install resolves to these exact builds. Recheck the index and standalone SDK, a cold denial, a warm read with the network blocked and removal before rollout. Select such builds by hash, never by version string: a local pack can carry a version number that is also on the registry with different code.
 
 ## Evidence
 
-- Unit tests: mirrored rules, index against a stand-in runtime, and client. `tests/read-sessions.test.ts` and `tests/call-ceilings.test.ts` run the index over the real Spaces runtime and a real SQLite database, with only the host stood in: changes landing in the middle of a read, and what each read executes.
+- Unit tests: mirrored rules and index against a stand-in runtime. Direct client tests live in the standalone SDK. `tests/read-sessions.test.ts` and `tests/call-ceilings.test.ts` run the index over the real Spaces runtime and a real SQLite database, with only the host stood in: changes landing in the middle of a read, and what each read executes.
 - `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; idle and wake; a refused sponsor; the group's own session as sponsor; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
 - Not shown: more than one PDS, a production host, a deployed Worker, Postgres, load, rosters past a few members.

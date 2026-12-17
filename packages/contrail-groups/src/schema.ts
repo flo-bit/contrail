@@ -19,13 +19,11 @@ import {
   CONFIRMATION_COLLECTION,
   LABEL_COLLECTION,
   MEMBERSHIP_COLLECTION,
-  MEMBERS_SPACE_TYPE,
-  META_SPACE_TYPE,
   ROLE_COLLECTION,
   RULE_COLLECTION,
   SPACE_INDEX_COLLECTION,
   SPACE_POLICY_COLLECTION,
-} from "./client/ids.js";
+} from "@atmo-dev/groups/ids";
 
 /** The record schemas of a group's own records, with what they refer to. The
  * labeler declaration is left out: nothing here reads it, and it refers to
@@ -82,5 +80,3 @@ export const MEMBERS_COLLECTIONS = [
   SPACE_INDEX_COLLECTION,
   ...EVERY_SPACE,
 ] as const;
-
-export { MEMBERS_SPACE_TYPE, META_SPACE_TYPE };

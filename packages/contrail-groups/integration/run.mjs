@@ -136,7 +136,7 @@ async function main() {
 		}
 		if (!(reuse && remove)) {
 			// The suite runs the built packages, in Node and in workerd.
-			for (const file of ['../dist/index.js', '../dist/client.js', '../../contrail-spaces/dist/worker.js'])
+			for (const file of ['../dist/index.js', '../../contrail-spaces/dist/worker.js'])
 				if (!existsSync(resolve(root, file)))
 					throw new Error('Build the packages first: `pnpm build` at the repository root.');
 			await run(

@@ -12,7 +12,7 @@ import type {
 import { vi } from "vitest";
 import { createGroupsIndex, type GroupsIndexOptions } from "../../src/index.js";
 import { groupsStore } from "../../src/store.js";
-import { recordCid } from "../../src/client/space/cid.js";
+import { recordCid } from "@atmo-dev/groups/space";
 
 // The sibling package's sources, not its build: its storage is internal, and
 // a test of the pair must not depend on a stale `dist`. Loaded by path so

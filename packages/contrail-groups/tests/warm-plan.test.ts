@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { parsePublishedPolicy } from "../src/client/index.js";
+import { parsePublishedPolicy } from "@atmo-dev/groups";
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { ALICE, BOB, ERIN, GROUP, LABEL, MEMBERS, META, MINUTE, ROLE } from "./support/runtime.js";
 import { setup, sqlite, grow, history, type Fixture } from "./support/warm-fixture.js";

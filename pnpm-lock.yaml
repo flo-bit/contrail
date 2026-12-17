@@ -253,13 +253,6 @@ importers:
         version: 4.123.0(@cloudflare/workers-types@5.20260815.1)
 
   packages/contrail-groups:
-    dependencies:
-      '@atcute/cbor':
-        specifier: ^2.3.8
-        version: 2.3.8(@atcute/cid@2.5.0)
-      '@atcute/cid':
-        specifier: ^2.5.0
-        version: 2.5.0
     devDependencies:
       '@atmo-dev/contrail':
         specifier: workspace:*
@@ -267,6 +260,9 @@ importers:
       '@atmo-dev/contrail-spaces':
         specifier: workspace:*
         version: link:../contrail-spaces
+      '@atmo-dev/groups':
+        specifier: 0.6.0
+        version: 0.6.0(@atcute/lexicons@3.0.0)
       '@cloudflare/workers-types':
         specifier: ^5.20260804.1
         version: 5.20260815.1
@@ -475,6 +471,19 @@ packages:
       '@atcute/cid': ^2.5.0
       '@atcute/lexicons': ^3.0.0
 
+  '@atcute/space@0.1.0':
+    resolution: {integrity: sha512-rybJ70o2b0resXvSeCqREu2OVTBD224aEn0Gx1Mrvk33QL1zvrYNWYUVi2v6DxvAJ+gaWv/IUzMwEGRBnuIu7w==}
+    peerDependencies:
+      '@atcute/cbor': ^2.0.0
+      '@atcute/cid': ^2.0.0
+      '@atcute/crypto': ^3.0.0
+      '@atcute/lexicons': ^3.0.0
+
+  '@atcute/star@0.2.1':
+    resolution: {integrity: sha512-rgNUBJIr8hiPBm2dU0dChAUyzbflzzr1pBCon7LXXyxzsJsrPz1zS5sNVBIi3edfwB6gCYGfKK4Vlidfyd7Wnw==}
+    peerDependencies:
+      '@atcute/cbor': ^2.0.0
+
   '@atcute/tid@1.1.4':
     resolution: {integrity: sha512-RVjGAxu+WgcQjs7AkicZKOqLOncnuXh7a0xUHTfXTYZjXSszB7jBLgrcLWjpU0mBTko9dT+GajsXAcBGYmzYKQ==}
 
@@ -496,10 +505,17 @@ packages:
   '@atcute/varint@2.0.2':
     resolution: {integrity: sha512-/+hS1juMgnmf6eL6lICUkTw7wcGTo3I+Q0L1PI521mUz77rGSC6nXAUNKtvm2wYJpuWdEGq+GILGoYkOArn0TQ==}
 
+  '@atcute/varint@2.0.3':
+    resolution: {integrity: sha512-z+tnyZvNvdDLzfXP2ufY40stWeYBh5U7xs5LKWljSDtL2XenJHDXOBk1suQ8PTibW3Sk0yAejt14YY6VDP8PhA==}
+
   '@atcute/xrpc-server@3.0.0':
     resolution: {integrity: sha512-3oH1M5ZtrWoO2XZq2aRd1lVcF3JmYlmEzU2TLbUaa+4wOXgO5rsbTZoewOb2YykN6c39mIo6JqQxYcmzTbF+cg==}
     peerDependencies:
       '@atcute/lexicons': ^3.0.0
+
+  '@atmo-dev/groups@0.6.0':
+    resolution: {integrity: sha512-Lv5JtoKODesSSujwFIuroXZ5s77rgg41tE8D55RN9Ahs4SPBFmnOP+QfXgeCdfUKW2RDyGcA5v1Nhp+gh/s9wA==}
+    engines: {node: '>=22'}
 
   '@atmo-dev/kit@0.33.0':
     resolution: {integrity: sha512-DoZS7I4XQufCmvJMtNg9MRTjl1LDdO2BBJC61lzS0rpFBio/jtYinIOMivb0kJ/CivWhbfutphh4BEOI90JDEA==}
@@ -4747,6 +4763,22 @@ snapshots:
       '@atcute/uint8array': 1.2.1
       '@mary-ext/ds-queue': 0.1.0
 
+  '@atcute/space@0.1.0(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@atcute/cid@2.5.0)(@atcute/crypto@3.0.0)(@atcute/lexicons@3.0.0)':
+    dependencies:
+      '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
+      '@atcute/cid': 2.5.0
+      '@atcute/crypto': 3.0.0
+      '@atcute/lexicons': 3.0.0
+      '@atcute/multibase': 1.2.5
+      '@atcute/star': 0.2.1(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))
+      '@atcute/uint8array': 1.2.1
+
+  '@atcute/star@0.2.1(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))':
+    dependencies:
+      '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
+      '@atcute/uint8array': 1.2.1
+      '@atcute/varint': 2.0.3
+
   '@atcute/tid@1.1.4':
     dependencies:
       '@atcute/time-ms': 1.3.3
@@ -4769,6 +4801,8 @@ snapshots:
 
   '@atcute/varint@2.0.2': {}
 
+  '@atcute/varint@2.0.3': {}
+
   '@atcute/xrpc-server@3.0.0(@atcute/cid@2.5.0)(@atcute/lexicons@3.0.0)(typescript@6.0.3)':
     dependencies:
       '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
@@ -4783,6 +4817,15 @@ snapshots:
     transitivePeerDependencies:
       - '@atcute/cid'
       - typescript
+
+  '@atmo-dev/groups@0.6.0(@atcute/lexicons@3.0.0)':
+    dependencies:
+      '@atcute/cbor': 2.3.8(@atcute/cid@2.5.0)
+      '@atcute/cid': 2.5.0
+      '@atcute/crypto': 3.0.0
+      '@atcute/space': 0.1.0(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@atcute/cid@2.5.0)(@atcute/crypto@3.0.0)(@atcute/lexicons@3.0.0)
+    transitivePeerDependencies:
+      - '@atcute/lexicons'
 
   '@atmo-dev/kit@0.33.0(@atcute/cbor@2.3.8(@atcute/cid@2.5.0))(@sveltejs/kit@3.5.0(@sveltejs/vite-plugin-svelte@7.3.1(svelte@5.57.3(@typescript-eslint/types@8.66.0))(vite@8.4.1(@types/node@26.1.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.6)))(svelte@5.57.3(@typescript-eslint/types@8.66.0))(typescript@6.0.3)(vite@8.4.1(@types/node@26.1.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.6)))(@tiptap/extensions@3.35.1(@tiptap/core@3.35.1(@tiptap/pm@3.35.1))(@tiptap/pm@3.35.1))(svelte@5.57.3(@typescript-eslint/types@8.66.0))(tailwindcss@4.3.5)(typescript@6.0.3)':
     dependencies:

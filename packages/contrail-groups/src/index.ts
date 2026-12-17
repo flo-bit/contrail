@@ -16,14 +16,24 @@ import type {
   SpacesWorkerOptions,
   StoredSpaces,
 } from "@atmo-dev/contrail-spaces";
-import type { GroupClient } from "./client/group.js";
-import type { GroupRef } from "./client/hosts.js";
 import {
+  type GroupClient,
+  type GroupMeta,
+  type GroupRef,
+  type GroupRole,
+  type GroupRoster,
+  type PersonClient,
+  metaOf,
+  parseRole,
+  rosterOf,
   ABOUT_COLLECTION,
   CONFIG_COLLECTION,
   CONFIRMATION_COLLECTION,
+  GROUP_POLICY_TYPE,
   LABEL_COLLECTION,
   MEMBERSHIP_COLLECTION,
+  MEMBERS_SPACE_TYPE,
+  META_SPACE_TYPE,
   ROLE_COLLECTION,
   RULE_COLLECTION,
   SPACE_INDEX_COLLECTION,
@@ -34,14 +44,9 @@ import {
   parseSpaceRecordUri,
   parseSpaceUri,
   spaceRecordUri,
-} from "./client/ids.js";
-import { metaOf, type GroupMeta } from "./client/meta.js";
-import type { PersonClient } from "./client/person.js";
-import { parseRole, type GroupRole } from "./client/records.js";
-import { rosterOf, type GroupRoster } from "./client/roster.js";
-import type { SpaceRepo } from "./client/space/repo.js";
+} from "@atmo-dev/groups";
+import type { SpaceRepo } from "@atmo-dev/groups/space";
 import {
-  GROUP_POLICY,
   actionsFor,
   canRead,
   roleGrant,
@@ -55,9 +60,7 @@ import {
 import {
   EVERY_SPACE,
   MEMBERS_COLLECTIONS,
-  MEMBERS_SPACE_TYPE,
   META_COLLECTIONS,
-  META_SPACE_TYPE,
   groupCollections,
   groupLexicons,
 } from "./schema.js";
@@ -95,9 +98,6 @@ export {
   groupCollections,
   groupLexicons,
 } from "./schema.js";
-export type { GroupMeta } from "./client/meta.js";
-export type { GroupRole } from "./client/records.js";
-export type { GroupRoster, RosterMember } from "./client/roster.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -393,7 +393,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
   let attached: Spaces<Env> | undefined;
 
   const authority: NonNullable<SpaceTypeConfig["authority"]> = ({ host, published }) =>
-    hosts.has(host) && published?.$type === GROUP_POLICY;
+    hosts.has(host) && published?.$type === GROUP_POLICY_TYPE;
 
   const trust = {
     authority,
@@ -786,7 +786,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         return {
           did,
           admin: actionsFor(grants, roles).includes("group.configure"),
-          reads: rules ? canRead(rules, roles) : false,
+          reads: canRead(rules, roles),
           member: roles.length > 0,
         };
       })
@@ -1159,9 +1159,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
               lists.flatMap((found) =>
                 found.rows.flatMap((row) => {
                   const ref = parseSpaceRecordUri(row.uri);
-                  return ref
-                    ? [{ collection: ref.collection, rkey: ref.rkey, value: row.value }]
-                    : [];
+                  if (!ref || ref.repo !== group || ref.space !== membersSpaceUri(group)) return [];
+                  const { value, cid, uri } = row;
+                  if (!value || typeof value !== "object" || Array.isArray(value) || typeof cid !== "string")
+                    return [];
+                  return [{ uri, cid, collection: ref.collection, rkey: ref.rkey, value: value as Record<string, unknown> }];
                 }),
               ),
               confirmations.rows.map((row) => ({ did: row.did, empty: false })),

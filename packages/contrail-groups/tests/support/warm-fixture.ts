@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parsePublishedPolicy } from "../../src/client/index.js";
+import { parsePublishedPolicy } from "@atmo-dev/groups";
 import { ALICE, BOB, GROUP, MEMBERS, POLICY, world } from "./runtime.js";
 import { collections, digest, INBOX, POSTS, selection, types, type Batch, type Gate } from "./warm-plan.js";
 

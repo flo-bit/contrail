@@ -20,12 +20,12 @@ import {
 	GROUP_SPACES_UPDATE_SCOPE,
 	LABEL_COLLECTION,
 	createGroups,
-	createSpaceRepo,
 	groupSpaceReadScope,
 	groupSpaceWriteScope,
 	membersSpaceUri,
 	metaSpaceUri
-} from '../dist/client.js';
+} from '@atmo-dev/groups';
+import { createSpaceRepo } from '@atmo-dev/groups/space';
 import { account, hostUrl, plcUrl, random, routed, signIn, signInAsGroup } from './network.mjs';
 
 const root = fileURLToPath(new URL('./', import.meta.url));

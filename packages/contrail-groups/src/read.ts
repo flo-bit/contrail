@@ -37,8 +37,9 @@ import {
   membershipRkey,
   metaSpaceUri,
   parseSpaceUri,
-} from "./client/ids.js";
-import { parseRole, type GroupRole } from "./client/records.js";
+  parseRole,
+  type GroupRole,
+} from "@atmo-dev/groups";
 import { decide, freshAt, syncedAtOf, type SpaceTimes, type Windows } from "./decision.js";
 import { roleGrant, standingOf, takenDown, type Standing, type TakenDown } from "./rules.js";
 import type { GroupsDatabase, PersonRow, SpaceRow } from "./store.js";

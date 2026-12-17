@@ -9,8 +9,7 @@ import type {
   SpacesWorkerOptions,
 } from "@atmo-dev/contrail-spaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GroupClient } from "../src/client/group.js";
-import type { PersonClient } from "../src/client/person.js";
+import type { GroupClient, PersonClient } from "@atmo-dev/groups";
 import {
   createGroupsIndex,
   groupCollections,
@@ -757,7 +756,11 @@ describe("local views", () => {
   });
 
   it("reads info and the roster as the visitor, and not for a stranger", async () => {
-    const { groups } = fixture();
+    const { groups, put, source } = fixture();
+    put(MEMBERS, BOB, "org.atgrp.confirmation", "self", { createdAt: "2026-01-01T00:00:00Z" });
+    // Even a row returned by the group filter must name the group as writer in its URI.
+    put(MEMBERS, BOB, "org.atgrp.membership", ERIN, { roles: ["admin"], createdAt: "2026-01-01T00:00:00Z" });
+    source.get(MEMBERS)!.at(-1)!.did = GROUP;
     await groups.open({ userDid: ALICE, space: MEMBERS, delegation: token(ALICE) });
     await groups.open({ userDid: ALICE, space: META, delegation: token(ALICE) });
     expect(await groups.info({ userDid: ALICE, group: GROUP })).toMatchObject({
@@ -767,6 +770,7 @@ describe("local views", () => {
     });
     const roster = await groups.roster({ userDid: ALICE, group: GROUP });
     expect(roster?.members.map((member) => member.did).sort()).toEqual([ALICE, BOB, CAROL]);
+    expect(roster?.members.filter((member) => member.confirmed).map((member) => member.did)).toEqual([BOB]);
     expect(roster?.roles.map((role) => role.id).sort()).toEqual(["admin", "member", "moderator"]);
     expect(await groups.roster({ userDid: ERIN, group: GROUP })).toBeNull();
     expect(await groups.info({ userDid: ERIN, group: GROUP })).toBeNull();
