@@ -85,6 +85,23 @@ it.each(['omitted','no policy','not readable'])('withdraws a warm non-target wit
   expect((await read(FORUM)).read).toBe(true);
 });
 
+it.each([0, 1])('returns a denied warm sibling despite a concurrent refusal at +%i ms', async delta => {
+  const {w,input,view,read} = await setup();
+  await w.groups.renew({...input, spaces:[STAFF]});
+  expect((await read(STAFF)).read).toBe(true);
+  const refusedAt = Date.now() + delta;
+  input.getGroupView.mockImplementation(async () => {
+    await w.store.refuse(ALICE,STAFF,refusedAt);
+    view.spaces!.pop();
+    return view;
+  });
+  expect(await w.groups.renew({...input, spaces:[FORUM]})).toEqual({renewed:[FORUM],refused:[STAFF]});
+  await w.store.accept(ALICE,STAFF,refusedAt);
+  expect((await read(STAFF)).read).toBe(false);
+  await w.store.accept(ALICE,STAFF,refusedAt + 1);
+  expect((await read(STAFF)).read).toBe(true);
+});
+
 it('does not turn a partial view into individual channel refusals', async () => {
   const {w,input,view} = await setup();
   view.spaces = [];

@@ -57,8 +57,8 @@ export async function renewGroup(runtime: IntegratedSpacesRuntime, db: GroupsDat
   const denied = await db.prepare(`INSERT INTO groups_refusals (space_uri,user_did,refused_at)
     SELECT space_uri,user_did,? FROM groups_acceptances
     WHERE user_did=? AND space_uri GLOB ? AND space_uri NOT IN (SELECT value FROM json_each(?))
-    ON CONFLICT(space_uri,user_did) DO UPDATE SET refused_at=excluded.refused_at
-    WHERE groups_refusals.refused_at < excluded.refused_at RETURNING space_uri`)
+    ON CONFLICT(space_uri,user_did) DO UPDATE SET refused_at=MAX(groups_refusals.refused_at,excluded.refused_at)
+    RETURNING space_uri`)
     .bind(at, userDid, `at:space/${group}/*`, JSON.stringify([...readable.keys()])).all<{space_uri:string}>();
   const refused = denied.results.map(row => row.space_uri);
   const grants = [];
