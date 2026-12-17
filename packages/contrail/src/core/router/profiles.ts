@@ -6,7 +6,6 @@ import type {
 } from "../types";
 import { recordsTableName, normalizeProfileConfig } from "../types";
 import {
-  MAX_HYDRATION_IDENTITY_REFRESHES,
   hydrationRefreshPaused,
   identityStale,
   refreshIdentities,
@@ -19,6 +18,10 @@ import type { Did } from "@atcute/lexicons";
 import { batchedInQuery, formatRecord } from "./helpers";
 import type { SelfLabel } from "../labels";
 import { visibleRecordSql, hiddenSubjects } from "../moderation";
+
+/** Most stale identities one profile hydration re-resolves before it answers.
+ * The rest keep their stored handle until a later read. */
+export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
 
 export interface ProfileEntry {
   did: string;

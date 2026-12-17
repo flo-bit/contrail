@@ -17,10 +17,10 @@ import {
 import { __resetPdsCachesForTests } from "../src/core/client";
 import {
   HYDRATION_REFRESH_PAUSE_MS,
-  MAX_HYDRATION_IDENTITY_REFRESHES,
   __resetIdentityRefreshForTests,
   hydrationRefreshPaused,
 } from "../src/core/identity";
+import { MAX_HYDRATION_IDENTITY_REFRESHES } from "../src/core/router/profiles";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
 
 const PROFILE = "com.example.profile";

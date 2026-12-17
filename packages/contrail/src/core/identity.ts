@@ -6,6 +6,10 @@ import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./
 import { labelBackfillEnqueueStatements } from "./moderation";
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
+/** After a did:plc lookup times out, hydration in this process answers from
+ * stored handles for this long, so a slow resolver cannot hold every read. */
+export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
 
 export interface Identity {
   did: string;
@@ -120,14 +124,6 @@ export async function resolveIdentities(
 
   return map;
 }
-
-/** Most stale identities one profile hydration re-resolves before it answers.
- * The rest keep their stored handle until a later read. */
-export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
-const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
-/** After a did:plc lookup times out, hydration in this process answers from
- * stored handles for this long, so a slow resolver cannot hold every read. */
-export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
 
 let hydrationRefreshPausedUntil = 0;
 
