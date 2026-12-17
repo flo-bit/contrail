@@ -643,6 +643,33 @@ describe("durable public watches", () => {
     wait: true,
   });
 
+  it("renews exact private evidence without replaying writers and fences a higher advertised revision", async () => {
+    const authority: Authority = {
+      spaceRev: "3kaaaaaaaaaaa", policy: GROUP_POLICY,
+      records: { one: { $type: collection, name: "Garden" } },
+    };
+    const { runtime, requests, db } = await fixture(
+      { [type]: { ...eventsAndGroups(), checkLeases: true } }, { [groupSpace]: authority },
+    );
+    const renew = () => runtime.authorizeSpace({ ...member(), renewOnly: true });
+    const credential = () => db.prepare("SELECT * FROM spaces_credentials").first();
+    await expect(renew()).rejects.toMatchObject({ code: "RefreshRequired" });
+    expect(requests).toHaveLength(0);
+    await runtime.authorizeSpace(member());
+    const original = await credential();
+    requests.length = 0;
+    await renew();
+    expect(await credential()).toEqual(original);
+    expect(requests.some(r => r.url.pathname.endsWith("authorizeSpaceSync"))).toBe(true);
+    expect(requests.some(r => r.url.pathname.endsWith("listWriters"))).toBe(false);
+    const fresh = () => runtime.getSpaceFreshness({ space: groupSpace, userDid: group });
+    expect((await fresh()).authoritySyncedAt).toBeTruthy();
+    authority.spaceRev = "3kbbbbbbbbbbb";
+    await expect(renew()).rejects.toMatchObject({ code: "RefreshRequired" });
+    expect((await fresh()).authoritySyncedAt).toBeUndefined();
+    expect(await credential()).toEqual(original);
+  });
+
   it("only reports writer verification for authenticated, waiting opt-ins", async () => {
     const { runtime, authority, requests } = await setup();
     authority.spaceRev = "3kaaaaaaaaaaa";
@@ -1901,7 +1928,8 @@ describe("durable public watches", () => {
       authority.outage = "policy";
       clock.mockReturnValue(now + 602_000);
       await tick();
-      expect(await snapshot()).toEqual(renewed);
+      // A missed renewal no longer extends a public edition past five minutes.
+      expect(await snapshot()).toBeNull();
       clock.mockReturnValue(Date.parse(renewed!.expiresAt));
       expect(await snapshot()).toBeNull();
     } finally {

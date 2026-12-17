@@ -1124,7 +1124,7 @@ export class SpacesSyncEngine {
       const until = Math.min(
         transport.expiresAt,
         checkedAt +
-          (type.accessLeaseMs ?? this.config.accessLeaseMs ?? 15 * 60_000),
+          (type.accessLeaseMs ?? this.config.accessLeaseMs ?? 5 * 60_000),
       );
       if (
         Date.now() < Math.min(deadline, until) &&
@@ -1303,6 +1303,7 @@ export class SpacesSyncEngine {
       }
     }
     let watch = found;
+    let verifiedPolicy: string | undefined;
     const startedAt = Date.now();
     const deadline = options.deadline ?? startedAt + 25_000;
     let credential: LoadedCredentialTransport | undefined;
@@ -1316,10 +1317,14 @@ export class SpacesSyncEngine {
           checkNotificationRegistration: true,
         });
         const { transport } = credential;
-        const decision = await this.validateWatch(watch, transport);
+        const boundPolicy = watch.policy === "authority" && this.config.spaceTypes[watch.spaceType]?.checkLeases;
+        const verified = boundPolicy ? await this.validatePolicy(watch, transport) : undefined;
+        verifiedPolicy = verified?.cid;
+        const decision = verified?.decision ?? await this.validateWatch(watch, transport);
         // The authority accepted the credential and its policy verified: an
         // idle or paused Space syncs again.
-        await updateWatch(this.db, watch.spaceUri, {
+        if (watch.status !== "active" || watch.publicRead !== decision.publicRead || !decision.publicRead)
+          await updateWatch(this.db, watch.spaceUri, {
           status: "active",
           publicRead: decision.publicRead,
           ...(decision.publicRead ? {} : { publicUntil: null }),
@@ -1438,7 +1443,7 @@ export class SpacesSyncEngine {
       const gcStale = lastComplete !== null && Date.now() - lastComplete >= WRITER_GC_WINDOW_MS;
       const authorityState = local.get(watch.authorityDid);
       const prior = watch.spaceRev && await certifiedAuthority(this.db, watch);
-      const needsPolicyProof = Boolean((publicPass || direct) &&
+      const needsPolicyProof = Boolean((publicPass || direct || verifiedPolicy) &&
         (!authorityState || !(await checkpointPolicy(this.db, authorityState))?.policy_cid));
       const full =
         Boolean(direct || verification) || needsPolicyProof || options.full === true ||
@@ -1517,9 +1522,10 @@ export class SpacesSyncEngine {
           )
             stale.push(entry.repo);
         }
-        if (preferred && stale.includes(preferred)) {
-          stale.splice(stale.indexOf(preferred), 1);
-          stale.unshift(preferred);
+        const first = stale.includes(watch.authorityDid) ? watch.authorityDid : preferred;
+        if (first && stale.includes(first)) {
+          stale.splice(stale.indexOf(first), 1);
+          stale.unshift(first);
         }
         for (const repoDid of stale) if (!(await sync(repoDid))) break;
         if (pass.stopped) break;
@@ -1529,7 +1535,7 @@ export class SpacesSyncEngine {
           listedRev = pageRev;
         // A successful fetch can still be behind the listing. Never skip that
         // target on the next pass. Failed writers already have a retry queue.
-        if (!publicPass && pageRev && !pass.unfinished) {
+        if (!publicPass && pageRev && !pass.unfinished && pageRev !== watch.spaceRev) {
           const states = new Map((await listRepoStates(this.db, watch)).map(s => [s.repoDid, s]));
           const retry = new Set((await listRepoFailures(this.db, watch)).map(f => f.repoDid));
           for (const entry of latestByRepo.values()) {
@@ -1601,8 +1607,9 @@ export class SpacesSyncEngine {
       // unchanged authority absent from the listing.
       const issuedRev = verification ? verification.spaceRev : direct?.transport.spaceRev ?? transport.spaceRev;
       const clock = direct ? await writerClock(this.db, spaceUri, watch.generation) : null;
-      const states = await listRepoStates(this.db, watch);
-      const authority = states.find(state => state.repoDid === watch.authorityDid);
+      const states = publicPass || direct || verification ? await listRepoStates(this.db, watch) : null;
+      const authority = states ? states.find(state => state.repoDid === watch.authorityDid)
+        : await getRepoState(this.db, watch, watch.authorityDid);
       const target = targets.get(watch.authorityDid) ??
         (!full && !attempted.has(watch.authorityDid) && prior ? { rev: prior.rev, hash: prior.commitHash } : undefined);
       const processed = listedRev ?? (!full ? watch.spaceRev : null);
@@ -1613,10 +1620,11 @@ export class SpacesSyncEngine {
           rev => !rev || !revBefore(processed, rev)) &&
         (!verification || isValidTid(issuedRev)) &&
         !remainingFailures.some(f => f.repoDid === watch.authorityDid) &&
-        authority && target && target.rev === authority.rev && bytesEqual(target.hash, authority.commitHash);
+        authority && target && target.rev === authority.rev && bytesEqual(target.hash, authority.commitHash) &&
+        (!verifiedPolicy || (await checkpointPolicy(this.db, authority))?.policy_cid === verifiedPolicy);
       if (complete && authority && processed && !publicPass)
         await markAuthoritySynced(this.db, watch, startedAt, processed, authority);
-      if (complete && authority && (publicPass || direct || verification) && !remainingFailures.length) {
+      if (complete && authority && states && !remainingFailures.length) {
         if (states.length === targets.size && states.every(state => {
           const target = targets.get(state.repoDid);
           return target && target.rev === state.rev && bytesEqual(target.hash, state.commitHash);

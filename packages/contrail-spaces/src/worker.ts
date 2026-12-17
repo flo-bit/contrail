@@ -27,7 +27,8 @@ import {
 } from "./protocol";
 import {
   revokeAccessLeases,
-  loadRevocationCounter,
+  renewableAuthority,
+  requireAuthorityRev,
   deleteExpiredAccessLeases,
   ensureSpaceWatch,
   getRepoState,
@@ -182,6 +183,8 @@ export interface LocalAccessAnswer {
 }
 
 export interface IntegratedSpacesRuntime {
+  /** Extensions must wait for layout validation before initializing their own tables. */
+  ready?(): Promise<void>;
   /** Trusted app configuration, not a browser operation. No network I/O. */
   follow(input: PublicFollow): Promise<void>;
   unfollow(input: { space: string }): Promise<void>;
@@ -204,6 +207,8 @@ export interface IntegratedSpacesRuntime {
     /** With userDid and wait, force a full listing and report whether this
      * attempt verified every listed writer at the issued Space revision. */
     verifyWriters?: boolean;
+    /** Only renew an unchanged private projection. Never start reconciliation. */
+    renewOnly?: boolean;
   }): Promise<{
     space: string;
     generation: number;
@@ -1753,6 +1758,7 @@ export function createSpacesWorker<
     };
 
     const methods: IntegratedSpacesRuntime = {
+      async ready() { await init; },
       async follow(input) {
         const parsed = spaceRef(input.space);
         const type = options.spaceTypes[parsed.type];
@@ -1865,6 +1871,9 @@ export function createSpacesWorker<
         const userDid = input.userDid;
         const authorizedAt = Date.now();
         const existingWatch = await getSpaceWatch(db, parsed.uri);
+        if (input.renewOnly && (anonymous || input.verifyWriters || input.rediscover ||
+            !existingWatch?.spaceRev || existingWatch.status !== "active" || existingWatch.rebuilding))
+          throw new SpacesRuntimeError("RefreshRequired", 409);
         if (!anonymous) {
           if (existingWatch?.status === "hidden" && input.rediscover !== true) {
             throw new SpacesRuntimeError(
@@ -1883,17 +1892,9 @@ export function createSpacesWorker<
         }
         // Read before asking the authority: a revocation after this point
         // wins over the grant this call would save.
-        const revocationsSeen = userDid
-          ? await loadRevocationCounter(db, { userDid, spaceUri: parsed.uri })
-          : 0;
-        const existingLease =
-          existingWatch && userDid
-            ? await loadAccessLease(db, {
-                userDid,
-                spaceUri: parsed.uri,
-                generation: existingWatch.generation,
-              })
-            : null;
+        const { revocations: revocationsSeen, lease: existingLease } = userDid
+          ? await loadReadGrant(db, { userDid, spaceUri: parsed.uri, generation: existingWatch?.generation ?? 1 })
+          : { revocations: 0, lease: null };
         let authorityPds = "";
         const encryptionKey = stringBinding(env, encryptionBinding);
         const targetGeneration = existingWatch ? existingWatch.generation : 1;
@@ -1970,6 +1971,9 @@ export function createSpacesWorker<
           throw runtimeFailure(error);
         }
         const fresh = !existingWatch || existingWatch.status === "hidden";
+        if (existingWatch?.spaceRev && transport.spaceRev && transport.spaceRev > existingWatch.spaceRev &&
+            options.spaceTypes[parsed.type]?.checkLeases)
+          await requireAuthorityRev(db, existingWatch, transport.spaceRev);
         const provisionalWatch: SpaceWatch = {
           spaceUri: parsed.uri,
           authorityDid: parsed.authorityDid,
@@ -2028,6 +2032,35 @@ export function createSpacesWorker<
             throw notPublic();
           }
         }
+        const leaseExpiry = Math.min(transport.expiresAt, authorizedAt +
+          (options.spaceTypes[parsed.type]?.accessLeaseMs ?? options.accessLeaseMs ?? 5 * 60_000));
+        const personal = async (generation: number) => {
+          if (!userDid) return;
+          if (!(await saveAccessLease(db, { userDid, spaceUri: parsed.uri, generation,
+            expiresAt: leaseExpiry, revocationsSeen })))
+            throw new SpacesRuntimeError("Forbidden", 403, "Space access denied", "refused");
+        };
+        // A personal renewal is not a request to replace another person's
+        // working sync transport. Still verify the MAC and published CID.
+        if (userDid && !notify && !input.verifyWriters && !input.rediscover && existingWatch?.status === "active" &&
+            !existingWatch.rebuilding && !existingWatch.lastError && existingWatch.lastReconciledAt &&
+            existingWatch.policy === decision.policy && !decision.publicRead &&
+            existingWatch.spaceRev && existingWatch.spaceRev === transport.spaceRev) {
+          const authority = await renewableAuthority(db, existingWatch, cid);
+          if (authority) {
+            if (authority.expiresAt <= Date.now() + (options.credentialRenewalWindowMs ?? 60_000)) {
+              await saveCredential(db, { spaceUri: parsed.uri, generation: targetGeneration,
+                viewerDid: userDid, credential: await transport.serialize(), encryptionKey });
+            }
+            await personal(targetGeneration);
+            await markAuthoritySynced(db, existingWatch, authorizedAt, transport.spaceRev, authority);
+            return { space: parsed.uri, generation: targetGeneration, accessExpiresAt: new Date(leaseExpiry).toISOString() };
+          }
+        }
+        if (input.renewOnly) {
+          if (!decision.publicRead && existingWatch?.publicRead) await denyPublic(db, parsed.uri, targetGeneration);
+          throw new SpacesRuntimeError("RefreshRequired", 409);
+        }
         // Record verified policy loss before any fallible credential or
         // personal lease write, including a concurrent viewer revocation.
         if (!decision.publicRead) await denyPublic(db, parsed.uri, targetGeneration);
@@ -2059,45 +2092,20 @@ export function createSpacesWorker<
           encryptionKey,
           anonymous: fence,
         });
-        const leaseExpiry = Math.min(
-          transport.expiresAt,
-          authorizedAt +
-            (options.spaceTypes[parsed.type]?.accessLeaseMs ??
-              options.accessLeaseMs ??
-              15 * 60_000),
-        );
-        if (userDid) {
-          const saved = await saveAccessLease(db, {
-            userDid,
-            spaceUri: parsed.uri,
-            generation: watch.generation,
-            expiresAt: leaseExpiry,
-            revocationsSeen,
-          });
-          if (!saved) {
-            // The application revoked this person while the authority was
-            // being asked.
-            throw new SpacesRuntimeError(
-              "Forbidden",
-              403,
-              "Space access denied",
-              "refused",
-            );
-          }
-        }
+        await personal(watch.generation);
         // A verified read cannot reuse an earlier pass, even at the same revision.
         const verification = input.verifyWriters && input.wait && !anonymous
           ? { generation: targetGeneration, spaceRev: transport.spaceRev, complete: false }
           : undefined;
         const alreadyCaughtUp = (
           !verification && !anonymous && existingWatch &&
-          existingWatch.status === "active" &&
-          existingWatch.lastReconciledAt !== null &&
+          (existingWatch.status === "active" || existingWatch.status === "idle") &&
+          !existingWatch.rebuilding && existingWatch.lastReconciledAt !== null &&
           existingWatch.spaceRev !== null &&
           transport.spaceRev !== undefined &&
           existingWatch.spaceRev === transport.spaceRev &&
           (await listRepoFailures(db, watch)).length === 0 &&
-          await certifiedAuthority(db, watch)
+          await certifiedAuthority(db, watch, options.spaceTypes[parsed.type]?.checkLeases ? cid : undefined)
         );
         await updateWatch(db, parsed.uri, {
           status: "active",

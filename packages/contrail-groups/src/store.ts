@@ -105,10 +105,11 @@ export interface GroupsStore {
   refusals(spaceUri: string): Promise<Map<string, number>>;
 }
 
-export function groupsStore(db: GroupsDatabase): GroupsStore {
+export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<void> | undefined): GroupsStore {
   let init = ready.get(db);
   if (!init) {
     init = (async () => {
+      await beforeCreate?.();
       // One call for a new isolate. A batch that fails is run again one
       // statement at a time, so the statement that failed is the error.
       try {
@@ -212,7 +213,8 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     remember: (userDid, space, epoch, evidence) => run(async () => {
       await db.prepare(`INSERT INTO groups_acceptances (user_did, space_uri, epoch, evidence) VALUES (?, ?, ?, ?)
         ON CONFLICT(user_did, space_uri) DO UPDATE SET epoch = excluded.epoch, evidence = excluded.evidence
-        WHERE groups_acceptances.epoch <= excluded.epoch`).bind(userDid, space, epoch, evidence).run();
+        WHERE groups_acceptances.epoch < excluded.epoch OR
+          (groups_acceptances.epoch = excluded.epoch AND groups_acceptances.evidence <> excluded.evidence)`).bind(userDid, space, epoch, evidence).run();
     }),
     prove: (userDid, group, now, epoch) =>
       run(async () => {

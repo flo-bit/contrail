@@ -1072,19 +1072,13 @@ describe("renewing a sync credential", () => {
     expect((await renew(MEMBERS))?.userDid).toBe(ALICE);
     expect((await renew(META))?.userDid).toBe(GROUP);
     later(25 * HOUR);
-    expect((await renew(MEMBERS))?.userDid).toBe(GROUP);
+    expect(await renew(MEMBERS)).toBeNull();
   });
 
-  it("lets a content Space go idle a day after it was last opened, the roster after a week", async () => {
+  it("stops sponsoring inactive content and controls after one access window", async () => {
     const { renew } = await setup([ALICE]);
-    later(23 * HOUR);
-    expect((await renew(FORUM))?.userDid).toBe(ALICE);
-    later(2 * HOUR);
-    expect(await renew(FORUM)).toBeNull();
-    expect((await renew(MEMBERS))?.userDid).toBe(ALICE);
-    expect((await renew(META))?.userDid).toBe(ALICE);
-    later(7 * 24 * HOUR);
-    expect(await renew(MEMBERS)).toBeNull();
+    later(6 * MINUTE);
+    for (const space of [FORUM, MEMBERS, META]) expect(await renew(space)).toBeNull();
   });
 
   it("takes the warm limits from settings and wakes a Space when it is opened again", async () => {

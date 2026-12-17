@@ -84,6 +84,7 @@ export async function queryGroups(runtime: IntegratedSpacesRuntime, db: GroupsDa
     const now = Date.now();
     const rows = new Map((found.also[0] as Record<string, unknown>[]).map(row => [row.uri, row]));
     const fences = new Map<string, string>();
+    const deadlines = new Map<string, number>();
     for (const source of selected) {
       const { space, members } = source;
       if (!allowed(source)) continue;
@@ -103,9 +104,16 @@ export async function queryGroups(runtime: IntegratedSpacesRuntime, db: GroupsDa
         if (!decision.read || !decision.found?.allowed) return null;
         return [facts.generation, facts.rebuilds, facts.clock, facts.revocations, facts.lease.evidence, decision.evidence];
       });
-      if (proof.every(Boolean)) fences.set(space, JSON.stringify(proof));
+      if (proof.every(Boolean)) {
+        fences.set(space, JSON.stringify(proof));
+        deadlines.set(space, Math.min(...[members, space].flatMap(uri => {
+          const facts = found.spaces[spaces.indexOf(uri)]!;
+          return [facts.lease!.expiresAt, facts.authoritySyncedAt! + windows.rosterMaxAgeMs,
+            Number(rows.get(uri)?.proven_at) + windows.membersWarmMs];
+        })));
+      }
     }
-    return { fences, payload: found.records.slice(addresses.length) };
+    return { fences, deadlines, payload: found.records.slice(addresses.length) };
   };
   const start = await inspect();
   const admitted = selected.filter(s => start.fences.has(s.space));
@@ -153,5 +161,6 @@ export async function queryGroups(runtime: IntegratedSpacesRuntime, db: GroupsDa
     if (!body || body.uri !== row.uri || body.cid !== row.cid || body.did !== row.did) return closed();
     records.push({ ...body, timeUs: row.timeUs });
   }
+  if (complete.some(s => !allowed(s) || Date.now() >= end.deadlines.get(s.space)!)) return closed();
   return { records, partial: complete.length !== wanted.length, ...(cursor ? { cursor } : {}) };
 }

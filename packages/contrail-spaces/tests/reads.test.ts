@@ -865,7 +865,7 @@ describe("review fixes", () => {
     // Never past the expiry of the credential the authority returned.
     { accessLeaseMs: 3_600_000, expected: 600_000 },
     // The default, 15 minutes, is also cut to the credential's 10.
-    { accessLeaseMs: undefined, expected: 600_000 },
+    { accessLeaseMs: undefined, expected: 300_000 },
     // A Space type's own length takes the application's place, either way.
     { accessLeaseMs: 300_000, typeLeaseMs: 1_000, expected: 1_000 },
     { accessLeaseMs: 1_000, typeLeaseMs: 120_000, expected: 120_000 },

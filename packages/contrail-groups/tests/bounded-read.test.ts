@@ -170,7 +170,7 @@ describe("the bounded reader", () => {
     expect(w.calls).toEqual([]);
   });
 
-  it("leaves upkeep to open, behind the answer, and to the application when told to", async () => {
+  it("does not reopen or write on successful warm reads", async () => {
     const w = await warm();
     const visited = async (space: string) =>
       Number((await w.raw.prepare("SELECT visited_at FROM groups_spaces WHERE space_uri = ?").bind(space).first<{ visited_at: number }>())?.visited_at ?? 0);
@@ -180,16 +180,15 @@ describe("the bounded reader", () => {
     await w.settled();
     expect(await visited(FORUM)).toBe(before);
     vi.setSystemTime(Date.now() + 2 * MINUTE);
-    // Due, and not this read's to do.
+    // Still within the lease: no maintenance.
     const hands = await w.groups.read(posts(ALICE, { upkeep: false } as never));
-    expect(hands).toMatchObject({ read: true, due: { visit: true, members: { visit: true } } });
+    expect(hands).toMatchObject({ read: true, due: { visit: false, members: { visit: false } } });
     await w.settled();
     expect(await visited(FORUM)).toBe(before);
-    // Due, and done by open once the answer is out.
+    // Nor when upkeep is enabled.
     expect((await w.groups.read(posts(ALICE))).read).toBe(true);
     await w.settled();
-    expect(await visited(FORUM)).toBeGreaterThan(before);
-    expect(await visited(MEMBERS)).toBeGreaterThan(before);
+    expect(await visited(FORUM)).toBe(before);
     expect(w.calls).toEqual([]);
   });
 

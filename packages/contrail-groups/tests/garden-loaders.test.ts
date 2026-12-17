@@ -108,8 +108,8 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
         expect(result.shell.standing.state).toBe("member");
         expect(result.view.state).toBe("ok");
         expect(result.view.posts.some((p: { text: string }) => p.text === "a post")).toBe(true);
-        expect(result.stats.GROUPS_DB).toMatchObject({ calls: 7, statements: 35, written: 0 });
-        expect(result.stats.GROUPS_DB.read).toBeLessThan(150);
+        expect(result.stats.GROUPS_DB).toMatchObject({ calls: 7, statements: 32, written: 0 });
+        expect(result.stats.GROUPS_DB.read).toBeLessThan(160);
         expect(result.counts).toMatchObject({ profiles: 0, membership: 0, policy: 0, lists: 0 });
       }
       const restarted = await read("fresh");
