@@ -27,7 +27,7 @@ it.each([undefined, 5*MINUTE])("uses one authenticated view, absolute expiry and
   const {w,input,read} = await setup(option);
   expect((await read(FORUM)).read).toBe(false);
   const start = Date.now();
-  expect((await w.groups.renew(input)).sort()).toEqual([...input.spaces].sort());
+  expect((await w.groups.renew(input)).renewed.sort()).toEqual([...input.spaces].sort());
   expect(input.getGroupView).toHaveBeenCalledTimes(1);
   expect(w.calls).toEqual([]);
   const ttl = option ?? 60*MINUTE;
@@ -54,7 +54,8 @@ it.each(["missing", "wrong type", "wrong policy", "revoked", "never accepted", "
     if(kind === 'refused') await w.store.refuse(ALICE,FORUM,Date.now());
     return view;
   });
-  expect(await w.groups.renew(input)).toEqual([STAFF]);
+  expect((await w.groups.renew(input)).renewed).toEqual([STAFF]);
+  if (kind === 'wrong policy') expect((await w.store.person(ALICE,GROUP,FORUM)).refused).toBe(false);
   expect((await read(FORUM)).read).toBe(false);
   expect((await read(STAFF)).read).toBe(true);
 });
@@ -70,6 +71,38 @@ it.each(['disabled','roles','identity','duplicate','anonymous','incomplete','una
   if(kind==='unavailable') input.getGroupView.mockRejectedValue(new Error('offline'));
   await expect(w.groups.renew(input)).rejects.toThrow();
   expect((await read(FORUM)).read).toBe(false);
+});
+
+it.each(['omitted','no policy','not readable'])('withdraws a warm non-target with a complete view: %s', async kind => {
+  const {w,input,view,read} = await setup();
+  await w.groups.renew({...input, spaces:[STAFF]});
+  expect((await read(STAFF)).read).toBe(true);
+  if (kind === 'omitted') view.spaces!.pop();
+  if (kind === 'no policy') delete view.spaces![2].policy;
+  if (kind === 'not readable') view.spaces![2].policy!.grants[0].read = false;
+  expect(await w.groups.renew({...input, spaces:[FORUM]})).toEqual({renewed:[FORUM],refused:[STAFF]});
+  expect((await read(STAFF)).read).toBe(false);
+  expect((await read(FORUM)).read).toBe(true);
+});
+
+it('does not turn a partial view into individual channel refusals', async () => {
+  const {w,input,view} = await setup();
+  view.spaces = [];
+  await expect(w.groups.renew(input)).rejects.toThrow();
+  for (const uri of input.spaces) expect((await w.store.person(ALICE,GROUP,uri)).refused).toBe(false);
+});
+
+it('does not wake stale channels or renew their leases without a live transport', async () => {
+  const {w,input,read} = await setup();
+  await w.raw.prepare('UPDATE spaces_authority_sync SET synced_at=1 WHERE space_uri<>?').bind(MEMBERS).run();
+  await w.raw.prepare('UPDATE spaces_credentials SET expires_at=1').run();
+  expect(await w.groups.renew(input)).toEqual({ renewed: [], refused: [] });
+  expect(input.getGroupView).not.toHaveBeenCalled();
+  await w.synced(FORUM);
+  expect(await w.groups.renew(input)).toEqual({ renewed: [FORUM], refused: [] });
+  expect((await read(STAFF)).read).toBe(false);
+  expect(w.calls).toEqual([]);
+  expect(await w.raw.prepare('SELECT status, last_error FROM spaces_watches WHERE space_uri=?').bind(STAFF).first()).toMatchObject({status:'active',last_error:null});
 });
 
 it('a newer refusal survives earlier and concurrent approvals',async () => {

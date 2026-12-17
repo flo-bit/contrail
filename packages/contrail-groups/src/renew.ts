@@ -9,7 +9,8 @@ export interface GroupRenewal {
   origin: string;
   /** Only exact targets covered by the current personal session's read scopes. */
   spaces: readonly string[];
-  /** Fresh authenticated SDK getGroupView, never a cached or public view. */
+  /** Complete, fresh authenticated SDK getGroupView. Never filter to the requested targets:
+   * omission from the full list revokes previously accepted channel reads. */
   getGroupView(): Promise<HostGroupView>;
 }
 
@@ -29,11 +30,15 @@ export async function renewGroup(runtime: IntegratedSpacesRuntime, db: GroupsDat
     { space: members, collection: MEMBERSHIP_COLLECTION, rkeys: [membershipRkey(userDid)] },
     ...spaces.map(space => ({ space, collection: SPACE_POLICY_COLLECTION, rkeys: ["self"] })),
   ] });
+  const skipped = { renewed: [], refused: [] };
   const roster = before.spaces[0];
-  if (!roster?.lease || !roster.authoritySyncedAt || Date.now() - roster.authoritySyncedAt >= maxAge) return [];
-  if (!before.spaces.slice(1).some(facts => facts?.authoritySyncedAt)) return [];
-  const roles = rolesOf(before.records[0]?.[0]?.value);
+  if (!roster?.lease || !roster.authoritySyncedAt || Date.now() - roster.authoritySyncedAt >= maxAge) return skipped;
   const at = Date.now();
+  const actionable = before.spaces.map(facts => facts && !facts.failing && facts.policy === "authority" &&
+    facts.authoritySyncedAt !== null && (at - facts.authoritySyncedAt < maxAge
+      ? !facts.lease : (facts.credentialExpiresAt ?? 0) > at));
+  if (!actionable.slice(1).some(Boolean)) return skipped;
+  const roles = rolesOf(before.records[0]?.[0]?.value);
   const view = await input.getGroupView();
   if (view.did !== group || view.deactivated || !view.viewer?.member || !view.spaces || !view.roles ||
       !roles.length || JSON.stringify([...roles].sort()) !== JSON.stringify([...view.viewer.roles].sort()) ||
@@ -41,26 +46,32 @@ export async function renewGroup(runtime: IntegratedSpacesRuntime, db: GroupsDat
     await store.unprove(userDid, group);
     throw new Error("group standing changed");
   }
+  const readable = new Map(view.spaces.filter(s => s.type === parseSpaceUri(s.uri)?.type &&
+    s.policy && canRead(s.policy, roles)).map(s => [s.uri, s.policy]));
+  if (!readable.has(members) || JSON.stringify(readable.get(members)) !== JSON.stringify(rulesOf(before.records[1]?.[0]?.value))) {
+    await store.unprove(userDid, group);
+    throw new Error("group policy changed");
+  }
+  // The host lists the whole group. Unreadable unlisted Spaces disappear entirely.
+  // A changed but readable policy needs a fresh exact exchange, not a refusal.
+  const denied = await db.prepare(`INSERT INTO groups_refusals (space_uri,user_did,refused_at)
+    SELECT space_uri,user_did,? FROM groups_acceptances
+    WHERE user_did=? AND space_uri GLOB ? AND space_uri NOT IN (SELECT value FROM json_each(?))
+    ON CONFLICT(space_uri,user_did) DO UPDATE SET refused_at=excluded.refused_at
+    WHERE groups_refusals.refused_at < excluded.refused_at RETURNING space_uri`)
+    .bind(at, userDid, `at:space/${group}/*`, JSON.stringify([...readable.keys()])).all<{space_uri:string}>();
+  const refused = denied.results.map(row => row.space_uri);
   const grants = [];
   for (const [i, uri] of spaces.entries()) {
-    const entry = view.spaces.find(s => s.uri === uri);
+    if (!i || !actionable[i] || !readable.has(uri)) continue;
     const facts = before.spaces[i];
     const published = before.records[1+i]?.[0];
     const policy = rulesOf(published?.value);
-    if (!entry?.policy || entry.type !== parseSpaceUri(uri)?.type || !canRead(entry.policy, roles) ||
-        JSON.stringify(entry.policy) !== JSON.stringify(policy)) {
-      if (!i) {
-        await store.unprove(userDid, group);
-        throw new Error("group policy changed");
-      }
-      if (facts) await store.refuse(userDid, uri, at);
-      continue;
-    }
-    if (!i || !published?.cid || facts?.policy !== "authority" || !facts.authoritySyncedAt || facts.failing) continue;
+    if (!facts || !published?.cid || JSON.stringify(readable.get(uri)) !== JSON.stringify(policy)) continue;
     grants.push({ uri, generation: facts.generation, revocations: facts.revocations,
       evidence: JSON.stringify([roster.generation, facts.generation, roles, published.cid]) });
   }
-  if (!grants.length || Date.now() >= Math.min(at + maxAge, roster.lease.expiresAt)) return [];
+  if (!grants.length || Date.now() >= Math.min(at + maxAge, roster.lease.expiresAt)) return { renewed: [], refused };
   // One atomic batch grant. As in saveAccessLease, a concurrent revocation wins.
   // Never update credentials or advance the content checkpoint here.
   const saved = await db.prepare(`INSERT INTO spaces_access_leases
@@ -83,5 +94,5 @@ export async function renewGroup(runtime: IntegratedSpacesRuntime, db: GroupsDat
   for (let i = 0; i < stale.length; i += 2) {
     await Promise.allSettled(stale.slice(i, i + 2).map(space => runtime.syncSpace({ userDid: group, space, wait: true })));
   }
-  return renewed;
+  return { renewed, refused };
 }
