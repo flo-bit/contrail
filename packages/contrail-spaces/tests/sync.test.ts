@@ -2235,7 +2235,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     expect((await checkpointPolicy(db, whole))?.policy_cid).toBe(policy.cid.toString());
     // The earlier read-to-the-end still happened; the new revision is
     // certified only by a pass that establishes it.
-    expect(await getAuthoritySyncedAt(db, watch())).toBe(1234);
+    expect(await getAuthoritySyncedAt(db, watch())).toBeNull();
     expect(await certified()).toBeNull();
   });
 

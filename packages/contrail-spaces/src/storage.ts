@@ -1427,18 +1427,29 @@ export async function certifiedAuthority(db: Database, watch: SpaceWatch) {
   return row && { rev: row.repo_rev, commitHash: asBytes(row.repo_hash, "commit hash") };
 }
 
+/** A timestamp is not a certificate. Bind it to the currently served watch,
+ * processed listing and exact verified authority checkpoint, in one statement. */
+export const AUTHORITY_TIME = `(SELECT s.synced_at FROM spaces_authority_sync s
+  JOIN spaces_repo_state r ON r.space_uri = s.space_uri AND r.space_generation = s.space_generation
+    AND r.repo_did = w.authority_did AND r.rev = s.repo_rev AND r.commit_hash = s.repo_hash
+    AND r.incomplete = 0
+  WHERE s.space_uri = w.space_uri AND s.space_generation = w.generation
+    AND s.certified_rev = w.space_rev AND NOT EXISTS (
+      SELECT 1 FROM spaces_repo_failures f WHERE f.space_uri = w.space_uri
+      AND f.space_generation = w.generation AND f.repo_did = w.authority_did))`;
+
 export async function getAuthoritySyncedAt(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
 ): Promise<number | null> {
   const row = await db
     .prepare(
-      `SELECT synced_at FROM spaces_authority_sync
-       WHERE space_uri = ? AND space_generation = ?`,
+      `SELECT ${AUTHORITY_TIME} AS synced_at FROM spaces_watches w
+       WHERE w.space_uri = ? AND w.generation = ?`,
     )
     .bind(watch.spaceUri, watch.generation)
     .first<{ synced_at: number | string }>();
-  return row ? Number(row.synced_at) : null;
+  return row?.synced_at == null ? null : Number(row.synced_at);
 }
 
 export const REPO_FAILURE_MAX_BACKOFF_MS = 60 * 60_000;

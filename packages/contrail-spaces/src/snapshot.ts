@@ -150,6 +150,8 @@ function record(row: Record<string, unknown>): SnapshotRecord {
   };
 }
 
+import { AUTHORITY_TIME } from "./storage.js";
+
 /** The statements of one snapshot and how to read their rows. Pure apart
  * from preparing statements. Throws `TypeError` for a request it cannot
  * take; the caller turns that into its own error. */
@@ -201,8 +203,7 @@ export function planSnapshot(
              AND i.space_generation = w.generation AND i.incomplete = 1) AS rebuilding,
            (SELECT c.token FROM spaces_writer_clock c
              WHERE c.space_uri = w.space_uri AND c.generation = w.generation) AS clock,
-           (SELECT s.synced_at FROM spaces_authority_sync s
-             WHERE s.space_uri = w.space_uri AND s.space_generation = w.generation) AS synced_at,
+           ${AUTHORITY_TIME} AS synced_at,
            (SELECT d.expires_at FROM spaces_credentials d WHERE d.space_uri = w.space_uri
              AND d.space_generation = w.generation AND d.expires_at > ?) AS credential_expires_at,
            EXISTS (SELECT 1 FROM spaces_repo_state a WHERE a.space_uri = w.space_uri

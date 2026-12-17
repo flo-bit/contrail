@@ -23,20 +23,14 @@ export interface Windows {
 }
 
 export const freshAt = (at: number | null | undefined, { now, rosterMaxAgeMs }: Windows) =>
-  typeof at === "number" && now - at < rosterMaxAgeMs;
-
-/** Whether the copy of that time kept here settles it: still fresh, and
- * from after the application's last write to the Space. */
-export const currentRow = (row: SpaceRow | null | undefined, windows: Windows) =>
-  Boolean(row && row.checkedAt > row.wroteAt && freshAt(row.checkedAt, windows));
+  typeof at === "number" && at > 0 && at <= now && now - at < rosterMaxAgeMs;
 
 /** When the Space was last known current, or 0 when that is from before the
  * application last wrote to it: what was read before a write is not the
  * Space now. */
 export function syncedAtOf({ row, at }: SpaceTimes, windows: Windows): number {
-  if (row && currentRow(row, windows)) return row.checkedAt;
   const found = at ?? 0;
-  return found > (row?.wroteAt ?? 0) ? found : 0;
+  return found > (row?.wroteAt ?? 0) && freshAt(found, windows) ? found : 0;
 }
 
 export interface Evidence {
@@ -82,10 +76,8 @@ export const accepted = (person: PersonRow, evidence: Evidence | null): evidence
   person.accepted?.epoch === person.epoch &&
   person.accepted.evidence === evidence.key;
 
-/** The last step, once the evidence is the accepted one. A role the policy
- * lets read needs a live proof of membership and a fresh roster. Anything
- * else is a host's own exception and needs the live personal grant; it
- * cannot be inferred from a missing membership after a normal grant. */
+/** Roles and prior observations can veto, never grant. A live personal
+ * authority answer is mandatory even if the group policy looks permissive. */
 export function reads(input: {
   person: PersonRow;
   evidence: Evidence;
@@ -94,11 +86,9 @@ export function reads(input: {
   windows: Windows;
 }): boolean {
   const { person, evidence, windows } = input;
-  return evidence.allowed
-    ? person.provenAt !== null &&
-        windows.now - person.provenAt < windows.membersWarmMs &&
-        input.rosterFresh
-    : input.hasLease && (!evidence.member || input.rosterFresh);
+  return input.hasLease && input.rosterFresh && (!evidence.allowed ||
+    (person.provenAt !== null && person.provenAt <= windows.now &&
+      windows.now - person.provenAt < windows.membersWarmMs));
 }
 
 /** What a later decision is compared to. */

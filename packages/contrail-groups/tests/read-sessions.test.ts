@@ -119,16 +119,14 @@ describe("a session over a group Space", () => {
   it("discards an in-flight read on direct revocation even when the roster still grants access", async () => {
     const w = await warm();
     const principal = { userDid: ALICE, space: FORUM };
-    // First with a lease, then on local evidence alone. A new decision may
-    // still be positive, but the result from before the revoke must not escape.
-    for (const leased of [true, false]) {
+    {
       await expect(w.spaces.readSpace(principal, async (reader) => {
-        expect(Boolean(reader.grantedAt)).toBe(leased);
+        expect(reader.grantedAt).toBeDefined();
         const page = await reader.listRecords({ collection: POST });
         await w.spaces.revokeAccess(principal);
         return page;
       })).rejects.toMatchObject(forbidden);
-      expect((await w.spaces.getAccess(principal)).read).toBe(true);
+      expect((await w.spaces.getAccess(principal)).read).toBe(false);
     }
   });
 
@@ -362,13 +360,11 @@ describe("open with its policy", () => {
     });
     // Without it the answer is what it always was.
     expect(await w.groups.open({ userDid: ALICE, space: FORUM })).toEqual({ read: true, as: ALICE, via: "grant" });
-    // Once the host's own grant has lapsed the roster explains the read.
+    // A roster cannot extend an expired grant.
     await w.raw.prepare("UPDATE spaces_access_leases SET expires_at = ?").bind(Date.now() - 1).run();
     expect(await w.groups.open({ userDid: ALICE, space: FORUM, policy: true })).toEqual({
-      read: true,
-      as: ALICE,
-      via: "roster",
-      policy: forumPolicy,
+      read: false,
+      reason: "reauthorize",
     });
     await w.settled();
     expect(w.calls).toEqual([]);
@@ -387,12 +383,11 @@ describe("open with its policy", () => {
 
   it("gives nobody a policy they may not read", async () => {
     const w = await warm();
-    // Without a delegation the Space is asked for as anyone, and is not public.
-    const closed = { read: false, reason: "refused" };
-    for (const userDid of [ERIN, CAROL, undefined])
+    const closed = { read: false, reason: "reauthorize" };
+    for (const userDid of [ERIN, CAROL])
       expect(await w.groups.open({ userDid, space: FORUM, policy: true })).toEqual(closed);
     expect(await w.groups.open({ userDid: BOB, space: STAFF, policy: true })).toEqual(closed);
-    expect(await w.groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB), policy: true })).toEqual(closed);
+    expect(await w.groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB), policy: true })).toEqual({ read: false, reason: "refused" });
   });
 
   for (const [name, change, options] of changes) {
@@ -400,14 +395,14 @@ describe("open with its policy", () => {
       const w = await warm(options);
       w.during(reads("groupPolicy"), () => change(w, ALICE, FORUM), 1);
       // No delegation: only the stored copy could let her in, and it does
-      // not. What is left is to ask for the Space as anyone, which it is not.
+      // not. No anonymous fallback.
       expect(await w.groups.open({ userDid: ALICE, space: FORUM, policy: true })).toEqual({
         read: false,
-        reason: "refused",
+        reason: "reauthorize",
       });
       expect(w.idle()).toBe(true);
       await w.settled();
-      expect(w.calls).toEqual(["authorize anyone com.example.forum/self"]);
+      expect(w.calls).toEqual([]);
     });
   }
 

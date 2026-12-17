@@ -17,7 +17,6 @@ import {
   POST,
   world,
   type Count,
-  type World,
 } from "./support/runtime.js";
 
 beforeEach(() => {
@@ -43,24 +42,14 @@ async function warm() {
   expect((await w.visit(ALICE, META)).read).toBe(true);
   return w;
 }
-/** The copy of the freshness time kept by Groups is unused: as after an
- * application's own sync that did not go through `open` or `changed`. */
-async function copyUnused(w: World) {
-  await w.raw.prepare("UPDATE groups_spaces SET checked_at = 0").run();
-}
 
 const postUri = `${FORUM}/${BOB}/${POST}/p1`;
 
 describe("a member's read of a group Space", () => {
-  it("keeps the freshness copy from the very first exchange with the host", async () => {
+  it("never serves a detached authority checkpoint, even with live grants", async () => {
     const w = await warm();
-    const rows = await w.store.rows([MEMBERS, FORUM, META]);
-    for (const space of [MEMBERS, FORUM, META]) expect(rows.get(space)?.checkedAt).toBeGreaterThan(0);
-    // So the first warm read already costs what every later one does.
-    const first = await w.measure(() => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }));
-    await copyUnused(w);
-    const without = await w.measure(() => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }));
-    expect(first.calls).toBeLessThan(without.calls);
+    await w.raw.prepare("UPDATE spaces_repo_state SET rev='3kaaaaaaaaaab' WHERE space_uri=?").bind(FORUM).run();
+    expect((await w.spaces.getAccess({userDid: ALICE, space: FORUM})).read).toBe(false);
   });
 
   it("decides once per call, in a bounded number of statements", async () => {
@@ -69,7 +58,7 @@ describe("a member's read of a group Space", () => {
     // Space it read from was rewritten while it was read. One per decision,
     // so two for a read that authorizes twice. (`standing` and `takedowns`
     // read as the group and make no such decision.)
-    const cases: [string, () => Promise<unknown>, calls: number, unused: number][] = [
+    const cases: [string, () => Promise<unknown>, before: number, calls: number][] = [
       ["getAccess, roster", () => w.spaces.getAccess({ userDid: ALICE, space: MEMBERS }), 9, 9],
       ["getAccess, content", () => w.spaces.getAccess({ userDid: ALICE, space: FORUM }), 11, 12],
       ["one list page", () => w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST }), 13, 14],
@@ -86,24 +75,14 @@ describe("a member's read of a group Space", () => {
       ["info", () => w.groups.info({ userDid: ALICE, group: GROUP }), 25, 27],
       ["takedowns", () => w.groups.takedowns({ space: FORUM }), 8, 8],
     ];
-    const measured: Record<string, [number, number]> = {};
-    for (const [name, work, calls] of cases) {
+    // Before and after removing the duplicate checked_at. Always validate
+    // both actual checkpoints rather than trusting a cached time.
+    for (const [name, work, , calls] of cases) {
       const count = await w.measure(work);
-      measured[name] = [count.calls, 0];
       unbatched(count);
       within(count, calls);
       expect(count.result, name).not.toBeNull();
     }
-    await copyUnused(w);
-    for (const [name, work, , unused] of cases) {
-      await copyUnused(w); // `open` behind a page may have brought it back
-      const count = await w.measure(work);
-      measured[name][1] = count.calls;
-      unbatched(count);
-      within(count, unused);
-    }
-    // What was measured when these ceilings were set (copy current, unused).
-    expect(measured).toEqual(Object.fromEntries(cases.map(([name, , calls, unused]) => [name, [calls, unused]])));
   });
 
   it("reads as the group without a decision", async () => {
@@ -133,7 +112,7 @@ describe("a member's read of a group Space", () => {
           return rows;
         }),
       );
-    for (const [reads, calls] of [[1, 23], [3, 25], [10, 32]] as const) {
+    for (const [reads, calls] of [[1, 25], [3, 27], [10, 34]] as const) {
       const count = await session(reads);
       expect(count.result).toBe(3 * reads);
       unbatched(count);
@@ -144,8 +123,8 @@ describe("a member's read of a group Space", () => {
     const separate = await w.measure(async () => {
       for (let read = 0; read < 10; read++) await w.spaces.listSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST });
     });
-    within(separate, 130);
-    expect(separate.calls).toBe(130);
+    within(separate, 140);
+    expect(separate.calls).toBe(140);
   });
 
   it("answers someone who may not read in no more statements than someone who may", async () => {

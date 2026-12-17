@@ -33,7 +33,6 @@ const SCHEMA = [
      space_uri TEXT PRIMARY KEY,
      group_did TEXT NOT NULL,
      visited_at BIGINT NOT NULL,
-     checked_at BIGINT NOT NULL DEFAULT 0,
      wrote_at BIGINT NOT NULL DEFAULT 0
    )`,
   `CREATE INDEX IF NOT EXISTS groups_spaces_by_group
@@ -51,9 +50,6 @@ const ready = new WeakMap<object, Promise<void>>();
 export interface SpaceRow {
   /** When someone last opened it here. */
   visitedAt: number;
-  /** A copy of when Spaces last knew the group's own repo in it read to the
-   * end, taken after an exchange with its host that brought it there. */
-  checkedAt: number;
   /** When the application last wrote to it through here: nothing read
    * before then is current. */
   wroteAt: number;
@@ -94,9 +90,8 @@ export interface GroupsStore {
   /** The rows of several Spaces in one statement; none for one not visited. */
   rows(spaces: readonly string[]): Promise<Map<string, SpaceRow>>;
   visit(spaces: readonly string[], group: string, now: number): Promise<void>;
-  /** Only for a Space already visited: this never adds one. Only forward:
-   * an older time never replaces a newer one. */
-  checked(spaceUri: string, now: number): Promise<void>;
+  /** Clear only writes strictly before the verified pass began. */
+  settled(spaceUri: string, at: number): Promise<void>;
   wrote(spaceUri: string, group: string, now: number): Promise<void>;
   spacesOf(group: string): Promise<string[]>;
   forgetSpace(spaceUri: string): Promise<void>;
@@ -130,10 +125,9 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     return work();
   };
   const spaceRow = (
-    row: Record<"visited_at" | "checked_at" | "wrote_at", number | string>,
+    row: Record<"visited_at" | "wrote_at", number | string>,
   ): SpaceRow => ({
     visitedAt: Number(row.visited_at),
-    checkedAt: Number(row.checked_at),
     wroteAt: Number(row.wrote_at),
   });
   return {
@@ -191,13 +185,12 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
             `SELECT
                (SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0) AS origin,
                (SELECT visited_at FROM groups_spaces WHERE space_uri = ?) AS visited_at,
-               (SELECT checked_at FROM groups_spaces WHERE space_uri = ?) AS checked_at,
                (SELECT wrote_at FROM groups_spaces WHERE space_uri = ?) AS wrote_at`,
           )
-          .bind(group, spaceUri, spaceUri, spaceUri)
+          .bind(group, spaceUri, spaceUri)
           .first<
             { origin: string | null } &
-              Record<"visited_at" | "checked_at" | "wrote_at", number | string | null>
+              Record<"visited_at" | "wrote_at", number | string | null>
           >();
         return {
           origin: row?.origin ?? null,
@@ -205,7 +198,6 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
             row?.visited_at != null
               ? spaceRow({
                   visited_at: row.visited_at,
-                  checked_at: row.checked_at ?? 0,
                   wrote_at: row.wrote_at ?? 0,
                 })
               : null,
@@ -269,23 +261,23 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
       run(async () => {
         const row = await db
           .prepare(
-            `SELECT visited_at, checked_at, wrote_at FROM groups_spaces WHERE space_uri = ?`,
+            `SELECT visited_at, wrote_at FROM groups_spaces WHERE space_uri = ?`,
           )
           .bind(spaceUri)
-          .first<Record<"visited_at" | "checked_at" | "wrote_at", number | string>>();
+          .first<Record<"visited_at" | "wrote_at", number | string>>();
         return row ? spaceRow(row) : null;
       }),
     rows: (spaces) =>
       run(async () => {
         const { results } = await db
           .prepare(
-            `SELECT space_uri, visited_at, checked_at, wrote_at FROM groups_spaces
+            `SELECT space_uri, visited_at, wrote_at FROM groups_spaces
              WHERE space_uri IN (${spaces.map(() => "?").join(", ")})`,
           )
           .bind(...spaces)
           .all<
             { space_uri: string } &
-              Record<"visited_at" | "checked_at" | "wrote_at", number | string>
+              Record<"visited_at" | "wrote_at", number | string>
           >();
         return new Map(results.map((row) => [row.space_uri, spaceRow(row)]));
       }),
@@ -302,20 +294,20 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           ),
         );
       }),
-    checked: (spaceUri, now) =>
+    settled: (spaceUri, now) =>
       run(async () => {
         await db
           .prepare(
-            `UPDATE groups_spaces SET checked_at = ? WHERE space_uri = ? AND checked_at < ?`,
+            `UPDATE groups_spaces SET wrote_at = 0 WHERE space_uri = ? AND wrote_at > 0 AND wrote_at < ?`,
           )
-          .bind(now, spaceUri, now)
+          .bind(spaceUri, now)
           .run();
       }),
     wrote: (spaceUri, group, now) =>
       run(async () => {
         await db
           .prepare(`INSERT INTO groups_spaces (space_uri, group_did, visited_at, wrote_at) VALUES (?, ?, 0, ?)
-             ON CONFLICT(space_uri) DO UPDATE SET wrote_at = excluded.wrote_at, checked_at = 0`)
+             ON CONFLICT(space_uri) DO UPDATE SET wrote_at = excluded.wrote_at WHERE groups_spaces.wrote_at < excluded.wrote_at`)
           .bind(spaceUri, group, now)
           .run();
       }),

@@ -215,6 +215,13 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
       const began = Date.now() + 1;
       vi.setSystemTime(began + 1);
       const watch = await storage.ensureSpaceWatch(raw, { spaceUri: space, policy: "authority" });
+      await raw.batch([
+        raw.prepare("UPDATE spaces_watches SET space_rev = '3kaaaaaaaaaaa' WHERE space_uri = ?").bind(space),
+        raw.prepare(`INSERT INTO spaces_repo_state(space_uri,space_generation,repo_did,pds_url,rev,lt_hash,commit_hash,incomplete,updated_at)
+          VALUES (?,?,?,'https://host.example','3kaaaaaaaaaaa',?,?,0,?)
+          ON CONFLICT(space_uri,space_generation,repo_did) DO UPDATE SET rev=excluded.rev,commit_hash=excluded.commit_hash`)
+          .bind(space, watch.generation, watch.authorityDid, new Uint8Array(4), new Uint8Array(4), began),
+      ]);
       await storage.markAuthoritySynced(raw, watch, began, "3kaaaaaaaaaaa", {
         rev: "3kaaaaaaaaaaa",
         commitHash: new Uint8Array(4),

@@ -178,7 +178,7 @@ it.each([
       case "dirty":
         return w.store.wrote(POSTS, GROUP, Date.now());
       case "freshness":
-        return db.exec("UPDATE groups_spaces SET checked_at=0; UPDATE spaces_authority_sync SET synced_at=1");
+        return db.exec("UPDATE spaces_authority_sync SET synced_at=1");
       case "generation":
         return db.exec("UPDATE spaces_watches SET generation=2");
       case "quarantine":

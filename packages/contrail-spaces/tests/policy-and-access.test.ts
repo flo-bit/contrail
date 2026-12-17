@@ -823,7 +823,7 @@ describe("durable public watches", () => {
           await pass().catch(() => {});
           const now = await state();
           // The pass itself is on record; the authority's repo is not.
-          expect(now.authoritySyncedAt).toBe(before);
+          expect(now.authoritySyncedAt).toBe(mode === "backed off" ? undefined : before);
           expect(Date.parse(now.lastSyncedAt!)).toBeGreaterThan(Date.parse(before!));
         }
       } finally {

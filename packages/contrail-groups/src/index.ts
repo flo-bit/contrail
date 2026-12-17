@@ -66,7 +66,6 @@ import {
 } from "./schema.js";
 import {
   accepted,
-  currentRow,
   decisionEvidence,
   evidenceOf,
   freshAt,
@@ -388,8 +387,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     throw new TypeError(`maxSponsors must be at most ${MAX_SPONSORS}`);
   const binding = options.database ?? "DB";
   const ownTypes = new Set(options.ownTypes ?? []);
-  /** Content Spaces being refreshed behind a page, one pass each. */
-  const refreshing = new Map<string, Promise<void>>();
   let attached: Spaces<Env> | undefined;
 
   const authority: NonNullable<SpaceTypeConfig["authority"]> = ({ host, published }) =>
@@ -418,7 +415,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       // the copy was last brought up to date. One statement for both.
       const { origin, space: row } = await store.pinned(group, space);
       if (!origin || !hosts.has(origin)) return false;
-      return !row?.wroteAt || row.checkedAt > row.wroteAt;
+      return !row?.wroteAt;
     },
   } satisfies Partial<SpaceTypeConfig>;
 
@@ -569,10 +566,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       };
     };
 
-    /** Whether the copy of that time kept here settles it: still fresh,
-     * and from after the application's last write to the Space. */
-    const current = (row: SpaceRow | null | undefined) => currentRow(row, windows());
-
     /** What one decision about `space` knows of freshness, each fact loaded
      * once: the rows kept here for the Space and the roster, and when the
      * group's own repo in each was last read to the end
@@ -601,10 +594,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
        * to the Space: what was read before a write is not the Space now. */
       const syncedAt = async (target: string) => {
         const kept = await row(target);
-        // The time Spaces has is read only when the copy kept here does not
-        // settle it; the rule is `syncedAtOf` either way.
         return syncedAtOf(
-          { row: kept, at: kept && current(kept) ? null : await at(target) },
+          { row: kept, at: await at(target) },
           windows(),
         );
       };
@@ -616,9 +607,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         rosterFresh: async () => fresh(await syncedAt(members)),
       };
     };
-    const syncedAt = (space: string, group: string, known?: SpaceRow | null) =>
-      facts(group, space, undefined, known).syncedAt(space);
-
     /** An exchange with the host that began at `since` just returned. The
      * time the group's own repo was read to the end, only if by something
      * that started no earlier; then the copy here is brought up to it. A
@@ -628,7 +616,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     const mark = async (space: string, group: string, since: number): Promise<number | null> => {
       const at = await groupReader(group).syncedAt(space);
       if (at === null || at < since) return null;
-      await store.checked(space, at);
+      await store.settled(space, at);
       return at;
     };
 
@@ -671,21 +659,17 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       stored?: StoredSpaces,
     ): Promise<boolean | LocalAccessAnswer> => {
       const group = parseSpaceUri(space)?.authority;
-      if (!group) return false;
+      if (!group || !hasLease) return false;
       const person = await store.person(userDid, group, space);
       if (person.refused) return false;
       const known = facts(group, space, groupReader(group, stored));
       const snapshot = await evidence(userDid, group, space, known);
       if (!accepted(person, snapshot)) return false;
-      // The roster's age is read only where the rule (`reads`) asks for it.
-      const needsRoster = snapshot.allowed
-        ? person.provenAt !== null && Date.now() - person.provenAt < membersWarmMs
-        : hasLease && snapshot.member;
       const read = readsOn({
         person,
         evidence: snapshot,
         hasLease,
-        rosterFresh: needsRoster ? await known.rosterFresh() : false,
+        rosterFresh: await known.rosterFresh() && fresh(await known.syncedAt(space)),
         windows: windows(),
       });
       if (!read || !stored) return read;
@@ -708,9 +692,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       pages,
       reading,
       facts,
-      syncedAt,
       mark,
-      current,
       computed,
       evidence,
       roleGrants,
@@ -804,13 +786,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     const {
       spaces,
       store,
-      current,
       one,
       all,
       pages,
       reading,
       facts,
-      syncedAt,
       mark,
       evidence,
     } = core(env, ctx);
@@ -819,60 +799,16 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     const access = async (userDid: string | undefined, space: string): Promise<Access> =>
       (await local(() => spaces.getAccess({ userDid, space }))) ?? { read: false };
 
-    /** Bring a stored content Space up to date without holding the page. */
-    const refresh = (
-      userDid: string,
-      space: string,
-      group: string,
-      row: SpaceRow | null,
-      delegation: ((space: string) => Promise<string>) | undefined,
-    ) => {
-      if (space === membersSpaceUri(group) || current(row)) return;
-      if (refreshing.has(space)) return;
-      const work = (async () => {
-        if (Date.now() - (await syncedAt(space, group, row)) < rosterMaxAgeMs) return;
-        // Nobody's delegation to ask with: whatever sync credential the
-        // Space still has, or its next sponsor, brings it up to date.
-        const token =
-          delegation && userDid !== group
-            ? await delegation(space).catch(() => undefined)
-            : undefined;
-        if (token === undefined) {
-          await spaces.syncSpace({ userDid: group, space });
-          return;
-        }
-        const since = Date.now();
-        try {
-          await spaces.authorizeSpace({ userDid, space, delegation: token, wait: true });
-          await store.accept(userDid, space);
-          await mark(space, group, since);
-        } catch (error) {
-          if (failure(error) !== "refused") return;
-          // What is stored said yes and the host says no, for this Space:
-          // it is closed to this person until the host says yes again, and
-          // it is synced now so nobody else is served the old policy.
-          await store.refuse(userDid, space, Date.now());
-          await local(() => spaces.syncSpace({ userDid: group, space, wait: true }));
-        }
-      })()
-        .catch(() => {})
-        .finally(() => refreshing.delete(space));
-      refreshing.set(space, work);
-      ctx.waitUntil(work);
-    };
-
     const anonymous = async (
       space: string,
       reason: Opened["reason"],
       reads: (userDid: undefined, space: string) => Promise<Access>,
-      marks: Map<string, number>,
     ): Promise<Opened> => {
       if ((await reads(undefined, space)).read) return { read: true, via: "public" };
       try {
         await spaces.authorizeSpace({ space, wait: true });
         const group = parseSpaceUri(space)!.authority;
-        const at = await mark(space, group, 0);
-        if (at !== null) marks.set(space, at);
+        await mark(space, group, 0);
         if ((await reads(undefined, space)).read) return { read: true, via: "public" };
       } catch (error) {
         const outcome = failure(error);
@@ -960,16 +896,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         const group = ref.authority;
         const members = membersSpaceUri(group);
         const row = await store.space(space);
-        /** Times an exchange with the host left for a Space that had no row
-         * yet: a visit makes the row, and then they are written down. */
-        const marks = new Map<string, number>();
-        const visit = async (targets: string[]) => {
-          await store.visit(targets, group, Date.now());
-          for (const target of targets) {
-            const at = marks.get(target);
-            if (at !== undefined) await store.checked(target, at);
-          }
-        };
+        const visit = (targets: string[]) => store.visit(targets, group, Date.now());
         /** The policy read under the authorization that last let them in. */
         let policy: unknown;
         const policyUri = spaceRecordUri(space, group, SPACE_POLICY_COLLECTION, "self");
@@ -1018,7 +945,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           await visit([...new Set([space, members, metaSpaceUri(group)])]);
           return answer;
         };
-        if (!userDid) return visited(await anonymous(space, undefined, reads, marks));
+        if (!userDid) return visited(await anonymous(space, undefined, reads));
 
         const allowed = await reads(userDid, space);
         if (allowed.read) {
@@ -1027,11 +954,9 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             as: userDid,
             via: allowed.grantedAt ? "grant" : "roster",
           });
-          // Last, so nothing of it runs before the answer is on its way.
-          refresh(userDid, space, group, row, delegation);
           return opened;
         }
-        if (!delegation) return visited(await anonymous(space, undefined, reads, marks));
+        if (!delegation) return { read: false, reason: "reauthorize" };
 
         // Capture the epoch before minting. A concurrent removal makes both
         // the proof and every acceptance from this visit unusable.
@@ -1056,9 +981,10 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             }
             return outcome === "request" ? "unavailable" : outcome;
           }
-          const at = await mark(target, group, since);
-          if (at !== null) marks.set(target, at);
           const known = facts(group, target);
+          const at = await known.at(target);
+          if (!at || at < since) return "unavailable";
+          if ((await known.row(target))?.wroteAt) await store.settled(target, at);
           const snapshot = await evidence(userDid, group, target, known);
           if (!snapshot) return "unavailable";
           if (target === members) {
@@ -1076,7 +1002,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         if (space !== members && (!reason || reason === "refused")) {
           if (!reason && (await reads(userDid, space)).read) {
             const opened = await visited({ read: true, as: userDid, via: "roster" });
-            refresh(userDid, space, group, row, delegation);
             return opened;
           }
           // A person refused membership may have an imported exact exception.
@@ -1084,7 +1009,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         }
         return visited(
           reason
-            ? await anonymous(space, reason, reads, marks)
+            ? { read: false, reason }
             : { read: true, as: userDid, via: "host" },
         );
       },
@@ -1210,18 +1135,9 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           membersWarmMs,
           visitStepMs: VISIT_STEP,
         })(input);
-        // Upkeep stays what `open` does, behind the answer: the visit that
-        // keeps the group's Spaces in sync, and a refresh past the window.
-        if (found.read && input.upkeep !== false && (found.due.visit || found.due.refresh)) {
-          const own = ownTypes.has(parseSpaceUri(input.space)?.type ?? "");
-          ctx.waitUntil(
-            this.open(
-              own
-                ? { userDid: input.group, space: input.space }
-                : { userDid: input.userDid, space: input.space, delegation: input.delegation },
-            ).catch(() => {}),
-          );
-        }
+        // A successful read already proved freshness. Only coalesce demand.
+        if (found.read && input.upkeep !== false && found.due.visit)
+          ctx.waitUntil(store.visit([input.space], input.group, Date.now()).catch(() => {}));
         return found;
       },
 

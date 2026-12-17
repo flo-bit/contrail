@@ -74,6 +74,33 @@ const legacy = async (w: World, userDid: string, space = FORUM) => {
 };
 
 describe("the bounded reader", () => {
+  it("withholds the 61-minute-old Garden target even after refreshing just the roster", async () => {
+    const w = await warm();
+    const input = posts(BOB, { upkeep: false, cleanMeta: true, gate: v => v.standing.member && v.standing.fresh });
+    const before = await w.groups.read(input);
+    if (!before.read) throw Error();
+    w.host.readers.set(FORUM, ["admin"]);
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
+    await w.synced(MEMBERS);
+    // Isolate control age from the independent personal deadline.
+    await w.raw.prepare("UPDATE spaces_access_leases SET expires_at=?").bind(Date.now() + MINUTE).run();
+    expect((await w.groups.read(input)).read).toBe(false);
+    expect((await w.groups.read({ ...input, lists: [], takedowns: false, confirmRevision: before.revision })).read).toBe(false);
+    expect((await w.visit(BOB, FORUM)).read).toBe(false);
+    w.host.readers.set(FORUM, ["member"]);
+    w.host.down = true;
+    expect((await w.visit(BOB, FORUM)).read).toBe(false);
+    w.host.down = false;
+    expect((await w.visit(BOB, FORUM)).read).toBe(true);
+    expect((await w.groups.read(input)).read).toBe(true);
+  });
+
+  it.each([-1, 0, 1, -300001])("checks the target window through release (%i ms)", async delta => {
+    const w = await warm();
+    await w.raw.prepare("UPDATE spaces_authority_sync SET synced_at=? WHERE space_uri=?").bind(Date.now() - 5 * MINUTE - delta, FORUM).run();
+    expect((await w.groups.read(posts(BOB))).read).toBe(delta === -1);
+  });
+
   it("returns what open, standing and a read session return, at 10 and at 10,000 members", async () => {
     const w = await warm();
     for (const size of [10, 10_000]) {
@@ -510,18 +537,18 @@ describe("the bounded reader", () => {
       // Admission, one page, admission.
       expect(await late(3)(request)).toMatchObject({ read: false, reason: "closed" });
     });
-    it("costs a member with a proof of their own one read, not their access", async () => {
+    it("cannot be replaced by a membership proof", async () => {
       const w = await warm();
-      // Bob's grant from the host runs out mid-read; his read never rested on it.
+      // Bob's grant from the host runs out mid-read.
       await w.raw.prepare("UPDATE spaces_access_leases SET expires_at = ? WHERE user_did = ?").bind(Date.now() + 10, BOB).run();
       w.during(/FROM groups_refusals/, async () => vi.advanceTimersByTime(10), 1);
       const found = await w.groups.read(posts(BOB));
       expect(w.idle()).toBe(true);
       // The grant going is a change in what the two admissions saw, so this
-      // read is not released; the next one is, on his proof alone.
+      // read is not released; the next one needs a new personal grant.
       expect(found).toMatchObject({ read: false, reason: "closed" });
       const next = await w.groups.read(posts(BOB));
-      expect(next).toMatchObject({ read: true, view: { target: { lease: null } } });
+      expect(next).toMatchObject({ read: false, reason: "closed" });
     });
   });
 

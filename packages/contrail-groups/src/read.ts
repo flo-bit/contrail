@@ -220,7 +220,7 @@ export function createGroupReader(
              WHERE a.user_did = ? AND a.space_uri = x.space_uri) AS accepted_epoch,
            (SELECT a.evidence FROM groups_acceptances a
              WHERE a.user_did = ? AND a.space_uri = x.space_uri) AS accepted_evidence,
-           g.visited_at, g.checked_at, g.wrote_at
+           g.visited_at, g.wrote_at
          FROM wanted x LEFT JOIN groups_spaces g ON g.space_uri = x.space_uri`,
       )
       .bind(...targets, userDid, userDid, group, userDid, group, userDid, userDid);
@@ -326,7 +326,6 @@ export function createGroupReader(
             row?.visited_at != null
               ? {
                   visitedAt: Number(row.visited_at),
-                  checkedAt: Number(row.checked_at ?? 0),
                   wroteAt: Number(row.wrote_at ?? 0),
                 }
               : null,
@@ -334,7 +333,7 @@ export function createGroupReader(
       };
       if (input.cleanMeta) {
         const row = person(meta).row;
-        if (row?.wroteAt && row.checkedAt <= row.wroteAt) return { ok: false, reason: "unavailable" };
+        if (row?.wroteAt) return { ok: false, reason: "unavailable" };
       }
       const membership = found.records[0]?.[0]?.value ?? null;
       const describe = (target: string, index: number): GroupReadSpace & { times: SpaceTimes } => {
@@ -350,6 +349,7 @@ export function createGroupReader(
         };
       };
       const described = targets.map(describe);
+      if (described.some((target) => !target.syncedAt)) return { ok: false, reason: "closed" };
       const decisions = targets.map((target, index) => {
         // Read as the group: the person is decided for the members Space
         // alone, and the application's gate answers for the target.

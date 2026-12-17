@@ -163,7 +163,8 @@ describe("readSpace", () => {
     const tables = sqls.map((sql) => /FROM (spaces_watches|spaces_access_leases)/.exec(sql)?.[1] ?? "read");
     expect(tables.slice(0, 2)).toEqual(["spaces_watches", "spaces_access_leases"]);
     expect(tables.slice(-2)).toEqual(["spaces_watches", "spaces_access_leases"]);
-    expect(tables.filter((table) => table === "spaces_watches")).toHaveLength(2);
+    // The requested authority time also checks the watch cursor.
+    expect(tables.filter((table) => table === "spaces_watches")).toHaveLength(3);
   });
 
   it("refuses a person without access before the callback runs", async () => {
@@ -417,10 +418,11 @@ describe("readSpace", () => {
       expect(await reader.authoritySyncedAt(groupSpace)).toBeNull();
       // Another Space of the same authority: its watch once, however often asked.
       expect(await reader.generation(rosterSpace)).toBe(1);
-      expect(await reader.authoritySyncedAt(rosterSpace)).toBe(1234);
+      // The synthetic timestamp has no corresponding checkpoint.
+      expect(await reader.authoritySyncedAt(rosterSpace)).toBeNull();
       const found = await reader.records(rosterSpace, collection, [noteUri(rosterSpace, "two"), noteUri(rosterSpace, "none")]);
       expect(found?.map((row) => (row as { uri: string } | null)?.uri ?? null)).toEqual([noteUri(rosterSpace, "two"), null]);
-      expect(sqls.filter((sql) => sql.includes("FROM spaces_watches"))).toHaveLength(1);
+      expect(sqls.filter((sql) => sql.includes("FROM spaces_watches") && !sql.includes("spaces_authority_sync"))).toHaveLength(1);
       // Nothing outside the type's collections, of another authority, unsynced or paused.
       expect(await reader.records(rosterSpace, other, [])).toBeNull();
       expect(await reader.generation(`at:space/${guest}/${type}/one`)).toBeNull();

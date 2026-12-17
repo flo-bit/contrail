@@ -99,6 +99,7 @@ const basic = { authorityDid: owner, spaces: [space] };
 describe("snapshot", () => {
   it("returns the facts, exact records and pages the authority's own reads return", async () => {
     const { db, runtime } = await fixture();
+    await db.prepare("UPDATE spaces_watches SET space_rev='3kaaaaaaaaaaa' WHERE space_uri=?").bind(space).run();
     await markAuthoritySynced(db, { spaceUri: space, generation: 1 }, 1234, "3kaaaaaaaaaaa", { rev: "3kaaaaaaaaaaa", commitHash: new Uint8Array(4) });
     await saveRepoStateStatement(db, { spaceUri: space, spaceGeneration: 1, repoDid: owner, pdsUrl: "https://pds.example", rev: "3kaaaaaaaaaaa", ltHash: new Uint8Array(4), commitHash: new Uint8Array(4) }).run();
     await saveAccessLease(db, { userDid: guest, spaceUri: space, generation: 1, expiresAt: Date.now() + 60_000 });

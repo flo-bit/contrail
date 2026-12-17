@@ -278,7 +278,7 @@ describe("opening a Space", () => {
     expect(calls).toEqual([]);
   });
 
-  it("serves from the roster alone once the host's own grant has lapsed", async () => {
+  it("requires both personal grants again even with a freshly synced roster and target", async () => {
     const { groups, calls, grants, sync, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
     await settled();
@@ -290,10 +290,10 @@ describe("opening a Space", () => {
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
       read: true,
       as: CAROL,
-      via: "roster",
+      via: "host",
     });
     await settled();
-    expect(calls).toEqual([]);
+    expect(calls).toEqual([`authorize ${CAROL} org.atgrp.members/self`, `authorize ${CAROL} com.example.forum/self`]);
   });
 
   it("refreshes a roster older than the window with the visitor's delegation before serving", async () => {
@@ -304,10 +304,10 @@ describe("opening a Space", () => {
     calls.length = 0;
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toMatchObject({
       read: true,
-      via: "roster",
+      via: "host",
     });
     expect(calls[0]).toBe(`authorize ${CAROL} org.atgrp.members/self`);
-    // The stored forum is served and brought up to date behind the page.
+    // Both checks complete before release.
     await settled();
     expect(calls).toEqual([
       `authorize ${CAROL} org.atgrp.members/self`,
@@ -319,9 +319,9 @@ describe("opening a Space", () => {
     const { groups, calls, settled } = fixture({ rosterMaxAgeMs: 30 * MINUTE });
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
     await settled();
-    later(20 * MINUTE);
+    later(2 * MINUTE);
     calls.length = 0;
-    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("roster");
+    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("grant");
     await settled();
     expect(calls).toEqual([]);
   });
@@ -375,10 +375,10 @@ describe("opening a Space", () => {
     });
     // Each visit asks again: nothing local stands in for the host's no.
     expect(calls).toContain(`authorize ${ERIN} org.atgrp.members/self`);
-    // Without a delegation only the public path is tried.
+    // No implicit anonymous fallback.
     calls.length = 0;
     expect((await groups.open({ userDid: ERIN, space: FORUM })).read).toBe(false);
-    expect(calls).toEqual(["authorize anyone com.example.forum/self"]);
+    expect(calls).toEqual([]);
   });
 
   it("follows a role change at the next roster sync", async () => {
@@ -450,6 +450,7 @@ describe("opening a Space", () => {
 
   it("retains imported exceptions only for their own exact live lease", async () => {
     const { groups, exceptions, grants } = fixture();
+    await groups.open({ userDid: ALICE, space: MEMBERS, delegation: token(ALICE) });
     exceptions.add(`${ERIN} ${STAFF}`);
     const input = { userDid: ERIN, space: STAFF };
     expect((await groups.open({ ...input, delegation: token(ERIN) })).read).toBe(true);
@@ -606,7 +607,7 @@ describe("opening a Space", () => {
     expect((await groups.open({ userDid: CAROL, space: MEMBERS })).read).toBe(true);
   });
 
-  it("refreshes a stale Space as the group when the visitor's delegation cannot be minted", async () => {
+  it("withholds a stale Space when the visitor's delegation cannot be minted", async () => {
     const { groups, sync, grants, calls, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
     await settled();
@@ -622,9 +623,9 @@ describe("opening a Space", () => {
           throw Object.assign(new Error("expired"), { status: 401 });
         },
       }),
-    ).toMatchObject({ read: true, via: "roster" });
+    ).toMatchObject({ read: false, reason: "reauthorize" });
     await settled();
-    expect(calls).toEqual(["sync com.example.forum/self"]);
+    expect(calls).toEqual([]);
   });
 
   it("stops serving a Space to someone its host refused, and keeps them in the group", async () => {
@@ -636,9 +637,9 @@ describe("opening a Space", () => {
     put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
     later(6 * MINUTE);
     failing.add(FORUM); // and the forum cannot be synced for now
-    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).read).toBe(true);
+    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).read).toBe(false);
     await settled();
-    // The host refused her behind that page: the group tries to sync it.
+    // The host refused her before release: the group tries to sync it.
     expect(calls).toContain("sync com.example.forum/self");
     for (let visit = 0; visit < 2; visit++)
       expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
@@ -651,14 +652,14 @@ describe("opening a Space", () => {
     calls.length = 0;
     expect((await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) })).read).toBe(true);
     expect(calls).toEqual([]);
-    // Loosened again: the host's yes lifts it.
+    // Loosened again: a verified refresh and the host's yes lift it.
+    failing.clear();
     put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "member", read: true }]));
     expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("host");
     await settled();
     later(6 * MINUTE);
-    failing.clear();
     await groups.changed({ group: GROUP });
-    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(true);
+    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
   });
 
   it("syncs a tightened Space as soon as its host refuses someone", async () => {
@@ -676,7 +677,7 @@ describe("opening a Space", () => {
     expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
   });
 
-  it("serves a public Space and gives a reason for a private one when no delegation can be minted", async () => {
+  it("never substitutes a public grant for missing personal consent", async () => {
     const { groups, settled } = fixture();
     await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) });
     await groups.open({ space: META });
@@ -686,8 +687,8 @@ describe("opening a Space", () => {
     };
     const expired = Object.assign(new Error("ScopeMissing"), { status: 403 });
     expect(await groups.open({ userDid: CAROL, space: META, delegation: broken(expired) })).toEqual({
-      read: true,
-      via: "public",
+      read: false,
+      reason: "reauthorize",
     });
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: broken(expired) })).toEqual({
       read: false,
@@ -1034,8 +1035,8 @@ describe("renewing a sync credential", () => {
     const next = await renew(FORUM, [ALICE]);
     expect([BOB, CAROL]).toContain(next?.userDid);
     // With the host's grant gone too (Spaces drops it), the roster alone no
-    // longer serves her that Space. The rest of the group it still does.
-    grants.clear();
+    // longer serves her that Space. The roster grant is independent.
+    grants.delete(`${ALICE} ${FORUM}`);
     sync(MEMBERS);
     expect((await groups.open({ userDid: ALICE, space: FORUM })).read).toBe(false);
     expect((await groups.open({ userDid: ALICE, space: MEMBERS })).read).toBe(true);
