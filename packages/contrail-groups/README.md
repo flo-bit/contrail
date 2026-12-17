@@ -25,7 +25,7 @@ The index has one entry point. Import `createGroups`, scopes, record parsers and
 
 1. **Prove the exact Space.** On a person's first visit, `open` asks the approved host for the members Space, then for the requested Space if different. Supply the visitor's delegation for both. Another member's successful sync proves nothing about this visitor. Use `open`, not a bare `spaces.authorizeSpace`, to establish a Groups reader.
 2. **Reuse only compatible evidence.** A warm read needs the same person's exact acceptance, the same members and target Space generations, roles and policy CID, and a fresh roster that still permits the read. A new combination needs host acceptance even when both copies are recent. A live lease cannot override a changed roster, dirty policy, refusal or removal. Only a personal, exact, live host grant can support an imported exception not explained by the roster.
-3. **Both controls must be fresh.** Require the person's live exact grant and current, verified authority checkpoints for members and target, strictly inside `rosterMaxAgeMs` (default 5 minutes). A roster never substitutes for the target grant. Renew on demand or withhold the result.
+3. **Both controls must be fresh.** Require the person's live exact grant and current, verified authority checkpoints for members and target, strictly inside `rosterMaxAgeMs` (default one hour). A roster never substitutes for the target grant. Renew on demand or withhold the result.
 4. **Content is served as stored.** A content Space older than the window is served from the stored copy and refreshed behind the page.
 5. **Everyone else goes to the host.** Someone the roster does not explain (never a member, removed, or holding access the host keeps privately) gets no computed grant. The host is asked with their own delegation, or without one for a public Space.
 
@@ -89,7 +89,7 @@ A page that reads the Space more than once should do it in one `runtime.readSpac
 
 `open({ ..., policy: true })` also returns `opened.policy`, the Space's stored `com.atproto.space.policy` record, read between the two authorizations of one session. An application that checks the policy itself (which role reads, which writes) should take it from there rather than read the record again as the person. `roles({ userDid, group })` returns the group's role records alone, as one authorized list; use it instead of `roster` when the members are not needed.
 
-Apply `takedowns` to every list. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Only set `signedOut: true` for anonymous visitors when deliberately skipping members-Space account labels; Space labels still apply.
+Apply `takedowns` to every list. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Account labels apply even when signed out. Never expose the members records to anonymous visitors.
 
 Writes go through the client. Wrap it once so the index follows:
 
@@ -122,7 +122,7 @@ A new isolate adds two calls (one existence check by Spaces, one batch of seven 
 
 ## One release in a fixed number of calls (`read`)
 
-The calls above decide one thing each, so a page that needs standing, a policy, takedowns and two lists pays for each of them again. `read` loads what one release to one person needs together and decides once before reading and once, from a new snapshot, before returning:
+The calls above decide one thing each, so a page that needs standing, a policy, takedowns and two lists pays for each of them again. `read` loads what one release to one person needs together and decides on the same snapshot as the first pages:
 
 ```ts
 const found = await groups.read({
@@ -130,18 +130,21 @@ const found = await groups.read({
   lists: [{ collection: POST, limit: 100 }, { collection: LIKE, limit: 100 }],
   takedowns: true,
   gate: (view) => view.standing.fresh && view.standing.member,
-  upkeep: false, // no visit tracking
 });
 if (found.read) show(found.view.standing, found.lists);
 ```
 
-- **Three database calls, four with `takedowns`**, whatever the roster's size, plus one for each further wave of pages. Each call is one `spaces.snapshot`: on D1 a single batch of 3 to 8 statements, on the SQLite adapter one read transaction (`readBatch`, `@atmo-dev/contrail` 0.42.0 or later; with an older core the answer there is `unsupported`). Measured on the local workerd D1 binding in `tests/bounded-read-d1.test.ts`: a Posts page (two lists, takedowns) is 4 calls, 22 statements and 93 rows read at 10 and at 10,000 members, where the calls above take 86; a review of a group-owned store (a view, then three lists) is 5 calls where they take 49.
-- **The decision is `open`'s own.** `src/decision.ts` holds the rule as pure functions (the evidence, the acceptance, the proof and roster windows); `open` and `read` both call them, on facts loaded one by one and all at once. The person must hold the members Space and the target. The gate is the application's own rule on top, from typed facts (`view.standing`, `view.roles`, both stored policies, freshness, credential and writer health, and the rows of its own `also` statements); it is called for both admissions, the second time as the last thing before the result.
-- **Nothing read under one set of facts is released under another.** The closing admission must show the same generations, writer clocks and rewrite counts for both Spaces, the same decision evidence, the same personal grants and revocation counts, and pass the gate. Each admission is decided at the time its snapshot came back, not when it was asked for: a personal grant or credential that ran out in between is absent from the decision, the fences and the gate's `view` (`lease: null`, `credentialExpiresAt: null`). A host's own exception, which rests on that grant alone, is therefore `closed` from the moment the grant ends, in a closing admission and in a `confirmRevision` too. An ordinary member needs the live personal grant too. Every snapshot of pages carries the fences too. A writer clock that moved (someone posted, a label, a role) is read again from scratch, once; a second time the answer is `unavailable`.
-- Compare `revision` before combining continuation rounds. After asynchronous enrichment, pass the same person, Space, gate, `also` statements and `cleanMeta` setting with `confirmRevision: result.revision`, no lists and no takedowns. This checks the current authorization and the exact prior revision in one new snapshot. Discard the buffered response on any failure. A revision is server-only and grants nothing.
-- **It asks no host, writes nothing and repairs nothing.** `{ read: false, reason: "closed" }` means the read is not provable from what is stored: run `open` (which may ask the host) and call `read` again. `unavailable` means nothing can be released now. `unsupported` means the database or a Space type cannot be read this way and nothing was decided; only then are the other readers the ones to use. Never serve a `closed` or `unavailable` read some other way.
-- **No background open.** `upkeep: false` also suppresses coalesced visit tracking. After admitting the roster, `refresh({ userDid, space, delegation, renewOnly: true })` attempts just the personal exchange for an unchanged private target. `pending` requires a separately budgeted full repair. Always repeat `read` after repair. Refresh is never an answer.
-- **A store only the group reads** (`ownTypes` in `createGroupsIndex`, for example a report inbox): the person is decided for the members Space alone, must be a member with fresh standing, and the application's gate answers for the rest; the pages are then read as the group. A type not registered there is never read as the group. **`gate` is required for these reads**, a `confirmRevision` included: the index decides nothing about the target itself, so a call without one throws a `TypeError` before reading anything, instead of serving the store to every member. An application that does mean every member with fresh standing passes `gate: () => true`.
+- A warm Posts page with two lists and takedowns took **one** local D1 batch, 10 statements, 44 rows read and no writes at both 10 and 10,000 members. Each overflow wave adds a snapshot. Compare server-only revisions before combining pages. Discard changed generations, writer clocks or rebuilds; retry on a new request, not in a loop.
+- `gate` adds application rules to the same personal proof, exact acceptance, lease, roster and policy checks as `open`. The snapshot can precede a concurrent change. There is no closing authorization after enrichment. Check session, scope and application write barriers on every request.
+- `read` does not track visits, repair or contact a host. On `closed`, try `open` and read again; withhold `unavailable`. Only `unsupported` permits switching readers. To renew previously accepted channels together, first open the roster as the person, then:
+
+```ts
+await groups.renew({ userDid, group, origin, spaces: scopedChannels,
+  getGroupView: () => person.getGroupView({ did: group, origin }) });
+```
+
+The server must bind `person` to that exact signed-in DID and origin and check current roster, channel and host RPC scopes. Supply a fresh authenticated SDK response, never a cached or client-provided view. Only use this for ordinary role-based `org.atgrp.policy` Spaces on a host with v0.15.0 readable-policy semantics, not grants, app restrictions or arbitrary policies. A listed URI alone is not access. Re-read after renewal. Shared content checks can still require one writer listing or a new transport per stale Space. There is no group-wide sync credential.
+- **A store only the group reads** (`ownTypes` in `createGroupsIndex`, for example a report inbox): the person is decided for the members Space alone, must be a member with fresh standing, and the application's gate answers for the rest; the pages are then read as the group. A type not registered there is never read as the group. **`gate` is required for these reads**, the index decides nothing about the target itself, so a call without one throws a `TypeError` before reading anything, instead of serving the store to every member. An application that does mean every member with fresh standing passes `gate: () => true`.
 - Lists page by an exact seek, so a page costs what it returns however many records share a time. At most 200 role definitions are decided on and at most 10,000 labels per Space read; past either the answer is `unavailable`, never a decision on part of them. One read runs at most 100 statements in 30 seconds.
 
 ## Settings
@@ -149,7 +152,7 @@ if (found.read) show(found.view.standing, found.lists);
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `hosts` | required | Origins of the group hosts the application approved. |
-| `rosterMaxAgeMs` | 5 minutes | How old the synced roster may be for a computed grant. Also the default read grant length. |
+| `rosterMaxAgeMs` | one hour | How old the synced roster may be for a computed grant. Also the default read grant length. |
 | `membersWarmMs` | 7 days for discovery | Proof retention window for group hints, never a personal grant. Explicit settings also control roster sponsorship, otherwise one access window. |
 | `contentWarmMs` | one access window | Content sponsorship after last visit. |
 | `delegation` | none | Mints a delegation from a stored session. Without it nothing syncs while nobody is present. |
@@ -167,13 +170,15 @@ When a group Space's sync credential runs out, a sponsor's delegation buys the n
 - **Admin views of host-private state.** Join requests and invites are not records in a Space: `listJoinRequests`, `getJoinRequest`, `listInvites`, `listSentInvites`, `getInvites`.
 - **Groups a person has not opened here.** `getGroups` (at a host) and `listConfirmedGroups` (from their own PDS). `groups()` of the index only knows groups proven here.
 - **`getGroupView`.** The host's own answer about one person, for a first visit before anything is synced.
-- **The first visit and every refresh.** One exact acceptance per person and Space, again on incompatible changes, plus roster and content refreshes as needed.
+- **First visits and changed evidence.** One exact acceptance per person and Space. Compatible prior acceptances can renew together.
 
 ## How long something can be shown after access was lost
 
+`rosterMaxAgeMs: 300_000` selects five minutes instead of one hour. This is an absolute upper bound since the observation, not an idle timeout. A delegated credential can expire sooner. An authenticated group observation renews personal channel access independently of sync transport expiry. Roster and target checkpoints still expire independently. Warm reads and outages do not extend any grant. An unobserved external withdrawal can leave even **new** content visible inside this window. A known denial must close access now.
+
 - **Removed or demoted by this application:** `removeMember`, `leaveGroup` and `removed` fence old and in-flight proofs before revoking leases. `removed` rejects on invalidation failure. A wrapped write that succeeded at the host but failed its local hook throws `GroupInvalidationError` (`writeAccepted: true`): retry invalidation, not the write. If the private database cannot persist the fence, stop serving affected reads until repaired. Roster and policy writes through the wrapper mark the Space dirty. Until a certified sync started strictly after the write, the old copy cannot grant a read, even at a millisecond tie. Content-only repo nudges remain best effort.
 - **Removed or demoted elsewhere:** until the roster syncs, at most `rosterMaxAgeMs` after its last sync. A grant the host issued itself lasts as long (the group Space types' `accessLeaseMs`, capped by the credential's own expiry, 10 minutes at the reference host). The roster's age is measured by one thing only: when Spaces last knew the group's own repo in the members Space read to the end (`getSpaceState().authoritySyncedAt`). A pass that failed, ran out of time, found the repo busy or died does not move that time, however many such passes there are.
-- **A Space's policy changed elsewhere:** the target's own authority checkpoint expires on the same bound as the roster. A newer advertised revision blocks the earlier certificate. Renewal still requires a personal delegated exchange and verified policy. If the host or verification fails, withhold the affected data.
+- **A Space's policy changed elsewhere:** the target's own authority checkpoint expires on the same bound as the roster. A newer advertised revision blocks the earlier certificate. Renewal requires a new authenticated observation and verified policy. If the host or verification fails, withhold the affected data.
 - **A record taken down elsewhere:** until the Space holding the label syncs, as above.
 - **Records shown are never newer than the last sync.** A page is the stored copy.
 
@@ -185,7 +190,7 @@ The host decides reads from two things that are not records. A group that is swi
 
 See [the executable example](examples/upcoming.ts) and `tests/query.test.ts`. Configure `orders` on the Spaces worker before creating a fresh projection. Increment the order version and reproject if extraction changes. The server supplies selected group DIDs, a fixed lower bound in microseconds, and a trusted viewer whose session key changes on issuer or consent changes. `allows` must check current session, scopes and application write barriers. Confirm again after any asynchronous enrichment. No discovery, service-account impersonation, anonymous fallback or imported exceptions in `query`.
 
-SQLite and D1 only. Up to 50 targets, 20 results, 200 labels per Space and four seek rounds. Missing grants, label overflow or exhausted search budget withhold those streams and set `partial`; do not present this as a global ranking. Repair misses separately on demand. Continuations are authenticated, encrypted positions bound to the exact input and admitted writer clocks. Discard old pages on `restart`. Pages never return a hidden count.
+SQLite and D1 only. Up to 50 targets, 20 results, 1,000 labels per Space and four seek rounds. Missing grants, label overflow or exhausted search budget withhold those streams and set `partial`; do not present this as a global ranking. Repair misses separately on demand. Continuations are authenticated, encrypted positions bound to the exact input and admitted stream set, not a frozen copy of the data. Discard old pages on `restart`. Pages never return a hidden count.
 
 ## Versions and upgrading
 

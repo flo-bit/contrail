@@ -463,7 +463,7 @@ describe("opening a Space", () => {
     const { groups, stalled, grants, calls } = fixture();
     const input = { userDid: CAROL, space: MEMBERS, delegation: token(CAROL) };
     await groups.open(input);
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     stalled.add(MEMBERS);
     expect((await groups.open(input)).read).toBe(false);
     expect(grants.get(`${CAROL} ${MEMBERS}`)).toBeGreaterThan(Date.now());
@@ -512,7 +512,7 @@ describe("opening a Space", () => {
     await groups.open({ userDid: DAVE, space: FORUM, delegation: token(DAVE) });
     await settled();
     remove(MEMBERS, GROUP, "org.atgrp.membership", DAVE);
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     failing.add(MEMBERS);
     // A scheduled pass finishes without the group's repo.
     sync(MEMBERS);
@@ -749,7 +749,7 @@ describe("local views", () => {
       actions: ["eject", "mod.read", "mod.resolve"],
     });
     expect(await groups.standing({ userDid: ERIN, group: GROUP })).toMatchObject({ member: false });
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     expect(await groups.standing({ userDid: CAROL, group: GROUP })).toMatchObject({
       member: true,
       fresh: false,
@@ -811,7 +811,7 @@ describe("local views", () => {
       throw failure("Storage", "unavailable");
     };
     expect((await groups.takedowns({ space: FORUM })).hidesAccount(BOB)).toBe(true);
-    expect((await groups.takedowns({ space: FORUM, signedOut: true })).empty).toBe(true);
+    expect((await groups.takedowns({ space: FORUM, signedOut: true })).hidesAccount(BOB)).toBe(true);
   });
 
   it("reads every label, and hides everything rather than miss one", async () => {
@@ -1077,7 +1077,7 @@ describe("renewing a sync credential", () => {
 
   it("stops sponsoring inactive content and controls after one access window", async () => {
     const { renew } = await setup([ALICE]);
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     for (const space of [FORUM, MEMBERS, META]) expect(await renew(space)).toBeNull();
   });
 

@@ -50,9 +50,11 @@ it("merges normalized instants with visible-only keysets and exact payloads", as
   expect(await query(first.cursor)).toMatchObject({ restart: true, records: [] });
   expect(await query()).toMatchObject({ partial: true });
   expect((await query()).records[0].rkey).toBe("k13");
+  await w.groups.removed({ userDid: BOB, group: GROUP });
+  expect(await query(first.cursor)).toMatchObject({ restart: true, records: [] });
 });
 
-it("reschedules, cancels and deletes one projection key and rechecks at hydration", async () => {
+it("reschedules, cancels and deletes one projection key and respects removal on the next query", async () => {
   const w = await setup();
   const read = () => upcoming(w.groups, viewer, [GROUP], from);
   const put = (value: object) => w.put(target, BOB, event, "event", value);
@@ -67,13 +69,32 @@ it("reschedules, cancels and deletes one projection key and rechecks at hydratio
   expect((await read()).records).toEqual([]);
   await put(body("again"));
   w.during(/ORDER BY r.instant_us/, () => w.groups.removed({userDid: BOB, group: GROUP}));
+  expect((await read()).records).toHaveLength(1);
   expect((await read()).records).toEqual([]);
   expect(w.idle()).toBe(true);
 });
 
-it("expires through the final payload read", async () => {
+it("reads past 200 account labels without losing the account takedown", async () => {
+  const w = await setup();
+  await w.put(target, CAROL, event, "visible", body("visible"));
+  await w.put(target, ALICE, event, "hidden", body("hidden"));
+  await w.put(MEMBERS, GROUP, LABEL, "first", { uri: ALICE, val: "!takedown" });
+  for (let i = 0; i < 201; i++) {
+    await w.put(MEMBERS, GROUP, LABEL, `other${i}`, { uri: BOB, val: "other" });
+  }
+  const page = await upcoming(w.groups, viewer, [GROUP], from);
+  expect(page.partial).toBe(false);
+  expect(page.records.map(row => row.rkey)).toEqual(["visible"]);
+});
+
+it("normalizes nine fractional digits with an offset and floors sub-microsecond ties", () => {
+  expect(instantUs("2026-12-31T19:00:00.123456789-05:00")).toBe(from + 123456);
+  expect(instantUs("2027-01-01T00:00:00.1234567890Z")).toBeNull();
+});
+
+it("rejects a grant expired when the snapshot arrives", async () => {
   const w = await setup();
   await w.put(target, ALICE, event, "future", body("future"));
-  w.during(/ORDER BY r.instant_us/, async () => vi.setSystemTime(Date.now()+5*MINUTE));
+  w.during(/ORDER BY r.instant_us/, async () => vi.setSystemTime(Date.now()+60*MINUTE));
   expect((await upcoming(w.groups, viewer, [GROUP], from)).records).toEqual([]);
 });

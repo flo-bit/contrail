@@ -1,31 +1,10 @@
-// The bounded reader: everything one release to one person needs from a
-// group's stored Spaces, in a fixed number of database calls.
-//
-//   1. admit   one snapshot: what is known of the members Space and the
-//              target, this person's membership, both policies, the role
-//              definitions, and what Groups keeps about the person
-//   2. read    bounded pages of the target (and the group's labels), each
-//              snapshot carrying the same fences again
-//   3. admit   again, from a new snapshot and the current time
-//
-// The decision in 1 and 3 is the index's own (`decision.ts`): the same
-// functions `open` decides with, on the same facts, loaded together instead
-// of one by one. Nothing is returned unless 3 agrees with 1 on every fence:
-// both generations, both writer clocks, both rewrite counts, the evidence of
-// both decisions, the person's grants and revocation counts, and the
-// application's own gate. A clock that moved (someone wrote in between) is
-// worth one fresh start; anything else is not retried.
-//
-// The reader asks no host, writes nothing and repairs nothing. `closed`
-// means it could not prove the read from what is stored: the application
-// runs what it ran before (`open`, which may ask the host) and starts over.
-// It never serves a `closed` or `unavailable` read some other way.
+// One transaction admits the viewer, reads moderation and selects first pages.
+// Only overflow needs another snapshot of the same projection.
 import type {
   IntegratedSpacesRuntime,
   SnapshotCursor,
   SnapshotRecord,
   SpaceFacts,
-  SpaceSnapshot,
   SpaceSnapshotInput,
 } from "@atmo-dev/contrail-spaces";
 import {
@@ -49,7 +28,7 @@ import type { GroupsDatabase, PersonRow, SpaceRow } from "./store.js";
 export const READ_ROLES = 200;
 /** Labels read from one Space, as `takedowns` has it. */
 export const READ_LABELS = 10_000;
-/** Statements one read may run, both admissions included, and for how long. */
+/** Statements one read may run, and for how long. */
 export const READ_STATEMENTS = 100;
 export const READ_MS = 30_000;
 const PAGE = 200;
@@ -113,9 +92,6 @@ export interface GroupReadInput {
   lists?: readonly GroupReadList[];
   /** Veto a directory-based read while the group's metadata has unsynced writes. */
   cleanMeta?: boolean;
-  /** After asynchronous enrichment, check the exact prior revision in one
-   * new admission. Cannot select any records or bypass any gate. */
-  confirmRevision?: string;
   /** Leave out what the group took down: its labels in this Space and, for
    * whole accounts, in the members Space. All of them are read, or nothing
    * is returned. */
@@ -125,15 +101,14 @@ export interface GroupReadInput {
    * their rows. At most three. */
   also?: (db: GroupsDatabase) => readonly unknown[];
   /** The application's own conditions on top of the index's decision,
-   * from the facts of one admission. Pure and synchronous. Called for both
-   * admissions; the second call is the last thing before the result. */
+   * from the facts of one admission. Pure and synchronous. Called once. */
   gate?: (view: GroupReadView) => boolean;
 }
 
 export type GroupRead =
   | {
       read: true;
-      /** The facts of the closing admission. */
+      /** The facts of the admission. */
       view: GroupReadView;
       /** Compare across rounds before joining pages. Not authorization or a reusable grant. */
       revision: string;
@@ -142,12 +117,6 @@ export type GroupRead =
       /** What the group took down, with `takedowns`. Already applied to
        * `lists` by address, writer and CID. */
       taken?: TakenDown;
-      /** A writer changed something while reading and it was read again. */
-      retried: boolean;
-      /** Upkeep the reader does not do: the visit is due to be written
-       * down, or the target is past its window and due a refresh. `members`
-       * says the same of the members Space. */
-      due: { visit: boolean; refresh: boolean; members: { visit: boolean; refresh: boolean } };
       cost: { calls: number; statements: number };
     }
   | {
@@ -167,25 +136,10 @@ export interface ReaderOptions {
   ownTypes: ReadonlySet<string>;
   rosterMaxAgeMs: number;
   membersWarmMs: number;
-  visitStepMs: number;
 }
 
-type Admission =
-  | {
-      ok: true;
-      view: GroupReadView;
-      /** What a later snapshot of the same Spaces must still show. */
-      fence: string;
-      /** What a later admission must still rest on. */
-      evidence: string;
-      /** When each Space's last visit was written down; null when never. */
-      visitedAt: number | null;
-      membersVisitedAt: number | null;
-    }
-  | { ok: false; reason: "closed" | "unavailable" };
-
 class Stop extends Error {
-  constructor(readonly reason: "closed" | "unavailable" | "conflict") {
+  constructor(readonly reason: "closed" | "unavailable") {
     super(reason);
   }
 }
@@ -247,8 +201,6 @@ export function createGroupReader(
     const keys = input.cleanMeta && !targets.includes(meta) ? [...targets, meta] : targets;
     const lists = input.lists ?? [];
     if (lists.length > 6) throw new TypeError("too many lists");
-    const confirming = input.confirmRevision !== undefined;
-    if (confirming && (lists.length || input.takedowns)) throw new TypeError("confirmation cannot read pages");
     // Read as the group, the target has no decision of the index's own:
     // the application's rule is the only one, and leaving it out is not one.
     if (own && typeof input.gate !== "function")
@@ -269,7 +221,14 @@ export function createGroupReader(
       return spaces.snapshot({ ...request, authorityDid: group, spaces: targets });
     };
 
-    const admit = async (): Promise<Admission> => {
+    try {
+      const requests = [
+        ...(input.takedowns ? targets.map(space => ({ space, collection: LABEL_COLLECTION, did: group, limit: PAGE })) : []),
+        ...lists.map(list => ({
+          space: list.in === "members" ? members : space, collection: list.collection,
+          did: list.did, limit: Math.min(list.limit ?? PAGE, PAGE), after: list.after,
+        })),
+      ];
       const extra = (input.also?.(db) ?? []) as never[];
       if (extra.length > 3) throw new TypeError("too many statements");
       const found = await snapshot({
@@ -282,7 +241,7 @@ export function createGroupReader(
             rkeys: ["self"],
           })),
         ],
-        lists: [{ space: members, collection: ROLE_COLLECTION, did: group, limit: READ_ROLES }],
+        lists: [{ space: members, collection: ROLE_COLLECTION, did: group, limit: READ_ROLES }, ...requests],
         also: [kept(userDid, group, keys) as never, ...extra],
       });
       const now = Date.now();
@@ -291,26 +250,14 @@ export function createGroupReader(
         rosterMaxAgeMs: options.rosterMaxAgeMs,
         membersWarmMs: options.membersWarmMs,
       };
-      // The snapshot took time. A grant or credential that ran out while it
-      // was read is not live at `now`, whatever the snapshot said of it.
-      const seen = found.spaces.map(
-        (facts) =>
-          facts && {
-            ...facts,
-            lease: facts.lease && facts.lease.expiresAt > now ? facts.lease : null,
-            credentialExpiresAt:
-              facts.credentialExpiresAt !== null && facts.credentialExpiresAt > now
-                ? facts.credentialExpiresAt
-                : null,
-          },
-      );
+      const seen = found.spaces;
       const fence = fenceOf(seen);
       // Not served here, or never written to: nothing to decide on.
       if (!fence || seen.some((facts) => facts!.policy !== "authority"))
-        return { ok: false, reason: "closed" };
+        throw new Stop("closed");
       const roleList = found.lists[0]!;
       // More roles than are read: no decision on some of them.
-      if (roleList.after) return { ok: false, reason: "unavailable" };
+      if (roleList.after) throw new Stop("unavailable");
       const rows = found.also[0] as Record<string, unknown>[];
       const person = (target: string): PersonRow & { row: SpaceRow | null } => {
         const row = rows.find((candidate) => candidate.space_uri === target);
@@ -333,7 +280,7 @@ export function createGroupReader(
       };
       if (input.cleanMeta) {
         const row = person(meta).row;
-        if (row?.wroteAt) return { ok: false, reason: "unavailable" };
+        if (row?.wroteAt) throw new Stop("unavailable");
       }
       const membership = found.records[0]?.[0]?.value ?? null;
       const describe = (target: string, index: number): GroupReadSpace & { times: SpaceTimes } => {
@@ -349,7 +296,7 @@ export function createGroupReader(
         };
       };
       const described = targets.map(describe);
-      if (described.some((target) => !target.syncedAt)) return { ok: false, reason: "closed" };
+      if (described.some((target) => !target.syncedAt)) throw new Stop("closed");
       const decisions = targets.map((target, index) => {
         // Read as the group: the person is decided for the members Space
         // alone, and the application's gate answers for the target.
@@ -362,12 +309,12 @@ export function createGroupReader(
           members: described[0].times,
           membership,
           policy: { cid: described[index].policyCid, value: described[index].published },
-          hasLease: seen[index]!.lease !== null,
+          hasLease: (seen[index]!.lease?.expiresAt ?? 0) > now,
           windows,
         });
       });
       if (decisions.some((decision) => decision && !decision.read))
-        return { ok: false, reason: "closed" };
+        throw new Stop("closed");
       const grants = roleList.records.map((row) => roleGrant(row.rkey, row.value));
       const standing = standingOf(membership, grants);
       const about = person(members);
@@ -389,146 +336,50 @@ export function createGroupReader(
         also: found.also.slice(1),
       };
       if (own && (!view.standing.fresh || !view.standing.member || !view.target.policyCid))
-        return { ok: false, reason: "closed" };
-      if (input.gate && input.gate(view) !== true) return { ok: false, reason: "closed" };
-      return {
-        ok: true,
-        view,
-        fence,
-        visitedAt: person(space).row?.visitedAt ?? null,
-        membersVisitedAt: person(members).row?.visitedAt ?? null,
-        evidence: JSON.stringify([
-          decisions.map((decision) => decision?.evidence ?? null),
-          seen.map((facts) => [facts!.lease?.evidence ?? null, facts!.revocations]),
-          view.target.policyCid,
-        ]),
-      };
-    };
-
-    /** One snapshot of pages, which must be of the copy that was admitted. */
-    const pages = async (wanted: NonNullable<SpaceSnapshotInput["lists"]>, fence: string) => {
-      const found: SpaceSnapshot = await snapshot({ lists: wanted });
-      const now = fenceOf(found.spaces);
-      // No longer served here: for `open` to say why, not for a retry.
-      if (!now) throw new Stop("closed");
-      if (now !== fence) throw new Stop("conflict");
-      return found.lists.map((list) => {
-        if (!list) throw new Stop("closed");
-        return list;
-      });
-    };
-
-    const attempt = async (retried: boolean): Promise<GroupRead> => {
-      const opened = await admit();
-      if (!opened.ok) return { read: false, reason: opened.reason, cost };
-
-      let taken: TakenDown | undefined;
-      if (input.takedowns) {
-        const labels = targets.map(() => [] as GroupRecord[]);
-        let pending = targets.map((_, index) => index);
-        let cursors: (SnapshotCursor | undefined)[] = targets.map(() => undefined);
-        while (pending.length) {
-          const found = await pages(
-            pending.map((index) => ({
-              space: targets[index],
-              collection: LABEL_COLLECTION,
-              did: group,
-              limit: PAGE,
-              ...(cursors[index] ? { after: cursors[index] } : {}),
-            })),
-            opened.fence,
-          );
-          pending = pending.filter((index, position) => {
-            labels[index].push(...found[position].records);
-            cursors[index] = found[position].after;
-            // Past the limit nothing of the Space is shown, rather than
-            // something a label beyond it took down.
-            if (labels[index].length > READ_LABELS) throw new Stop("unavailable");
-            return Boolean(cursors[index]);
-          });
-        }
-        taken = takenDown(group, labels.at(-1)!, space === members ? [] : labels[0], opened.view.now);
-      }
-
-      const results = lists.map(() => [] as GroupRecord[]);
-      const cursors: (SnapshotCursor | undefined)[] = lists.map((list) => list.after);
-      const read = lists.map(() => 0);
-      let pending = lists.map((_, index) => index);
-      while (pending.length) {
-        const found = await pages(
-          pending.map((index) => ({
-            space: lists[index].in === "members" ? members : space,
-            collection: lists[index].collection,
-            ...(lists[index].did ? { did: lists[index].did } : {}),
-            limit: Math.min(lists[index].limit ?? PAGE, PAGE),
-            ...(cursors[index] ? { after: cursors[index] } : {}),
-          })),
-          opened.fence,
-        );
-        pending = pending.filter((index, position) => {
-          results[index].push(...found[position].records);
-          cursors[index] = found[position].after;
-          read[index]++;
-          return (
-            Boolean(cursors[index]) &&
-            read[index] < (lists[index].pages ?? 1) &&
-            (lists[index].more?.(results[index]) ?? true)
-          );
+        throw new Stop("closed");
+      if (input.gate && input.gate(view) !== true) throw new Stop("closed");
+      const labelCount = requests.length - lists.length;
+      const results = requests.map(() => [] as GroupRecord[]);
+      const cursors = requests.map((): SnapshotCursor | undefined => undefined);
+      let pending = requests.map((_, i) => i);
+      let pages = found.lists.slice(1);
+      for (let round = 1; pending.length; round++) {
+        pending = pending.filter((i, j) => {
+          const page = pages[j];
+          if (!page) throw new Stop("closed");
+          results[i].push(...page.records);
+          cursors[i] = page.after;
+          if (i < labelCount) {
+            if (results[i].length > READ_LABELS) throw new Stop("unavailable");
+            return !!page.after;
+          }
+          const list = lists[i - labelCount];
+          return !!page.after && round < (list.pages ?? 1) && (list.more?.(results[i]) ?? true);
         });
+        if (!pending.length) break;
+        const next = await snapshot({ lists: pending.map(i => ({ ...requests[i], after: cursors[i] })) });
+        if (fenceOf(next.spaces) !== fence) throw new Stop("unavailable");
+        pages = next.lists.slice();
       }
-
-      // A confirmation is itself the fresh closing snapshot of a previous
-      // read. It selects no pages and still checks every grant and app gate.
-      const closed = confirming ? opened : await admit();
-      if (Date.now() - started > READ_MS) throw new Stop("unavailable");
-      if (!closed.ok) return { read: false, reason: closed.reason, cost };
-      if (closed.fence !== opened.fence) throw new Stop("conflict");
-      if (closed.evidence !== opened.evidence) return { read: false, reason: "closed", cost };
-      const revision = JSON.stringify([userDid, closed.fence, closed.evidence]);
-      if (confirming && input.confirmRevision !== revision) throw new Stop("unavailable");
-      const { view } = closed;
-      const windows: Windows = {
-        now: view.now,
-        rosterMaxAgeMs: options.rosterMaxAgeMs,
-        membersWarmMs: options.membersWarmMs,
-      };
+      const taken = labelCount ? takenDown(group, results[labelCount - 1], labelCount === 2 ? results[0] : [], now) : undefined;
+      const revision = JSON.stringify([userDid, fence]);
       return {
         read: true,
         view,
         revision,
-        lists: results.map((records, index) => ({
+        lists: results.slice(labelCount).map((records, index) => ({
           records:
             taken && lists[index].in !== "members"
               ? records.filter((row) => !taken!.hides(row.uri, row.did, row.cid ?? ""))
               : records,
-          ...(cursors[index] ? { after: cursors[index] } : {}),
+          ...(cursors[index + labelCount] ? { after: cursors[index + labelCount] } : {}),
         })),
         ...(taken ? { taken } : {}),
-        retried,
-        due: {
-          visit: closed.visitedAt === null || view.now - closed.visitedAt >= options.visitStepMs,
-          refresh: !freshAt(view.target.syncedAt, windows),
-          members: {
-            visit:
-              closed.membersVisitedAt === null ||
-              view.now - closed.membersVisitedAt >= options.visitStepMs,
-            refresh: !freshAt(view.members.syncedAt, windows),
-          },
-        },
         cost,
       };
-    };
-
-    for (let again = 0; ; again++) {
-      try {
-        return await attempt(again > 0);
-      } catch (error) {
-        if (!(error instanceof Stop)) throw error;
-        if (error.reason !== "conflict") return { read: false, reason: error.reason, cost };
-        // A writer changed something in between. Once more from scratch;
-        // a second time the caller is told, not kept waiting.
-        if (again) return { read: false, reason: "unavailable", cost };
-      }
+    } catch (error) {
+      if (!(error instanceof Stop)) throw error;
+      return { read: false, reason: error.reason, cost };
     }
   }
 }

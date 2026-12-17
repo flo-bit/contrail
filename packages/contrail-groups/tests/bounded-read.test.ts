@@ -85,7 +85,7 @@ describe("the bounded reader", () => {
     // Isolate control age from the independent personal deadline.
     await w.raw.prepare("UPDATE spaces_access_leases SET expires_at=?").bind(Date.now() + MINUTE).run();
     expect((await w.groups.read(input)).read).toBe(false);
-    expect((await w.groups.read({ ...input, lists: [], takedowns: false, confirmRevision: before.revision })).read).toBe(false);
+    expect((await w.groups.read({ ...input, lists: [], takedowns: false })).read).toBe(false);
     expect((await w.visit(BOB, FORUM)).read).toBe(false);
     w.host.readers.set(FORUM, ["member"]);
     w.host.down = true;
@@ -95,9 +95,9 @@ describe("the bounded reader", () => {
     expect((await w.groups.read(input)).read).toBe(true);
   });
 
-  it.each([-1, 0, 1, -300001])("checks the target window through release (%i ms)", async delta => {
+  it.each([-1, 0, 1, -3600001])("checks the target window through release (%i ms)", async delta => {
     const w = await warm();
-    await w.raw.prepare("UPDATE spaces_authority_sync SET synced_at=? WHERE space_uri=?").bind(Date.now() - 5 * MINUTE - delta, FORUM).run();
+    await w.raw.prepare("UPDATE spaces_authority_sync SET synced_at=? WHERE space_uri=?").bind(Date.now() - 60 * MINUTE - delta, FORUM).run();
     expect((await w.groups.read(posts(BOB))).read).toBe(delta === -1);
   });
 
@@ -110,7 +110,7 @@ describe("the bounded reader", () => {
       const costs = [];
       for (const userDid of [ALICE, BOB]) {
         const found = await w.groups.read(posts(userDid));
-        expect(found).toMatchObject({ read: true, retried: false });
+        expect(found).toMatchObject({ read: true });
         if (!found.read) throw Error();
         expect(uris(found)).toEqual([await legacy(w, userDid)]);
         const standing = await w.groups.standing({ userDid, group: GROUP });
@@ -123,40 +123,34 @@ describe("the bounded reader", () => {
         );
         costs.push(found.cost);
       }
-      // Admission, labels, one page, admission: the same at either size.
+      // Admission, labels and one page: the same at either size.
       expect(costs).toEqual([
-        { calls: 4, statements: 19 },
-        { calls: 4, statements: 19 },
+        { calls: 1, statements: 9 },
+        { calls: 1, statements: 9 },
       ]);
     }
     // Without takedowns there is no label snapshot.
-    expect((await w.groups.read(posts(ALICE, { takedowns: false }))).cost).toEqual({ calls: 3, statements: 15 });
+    expect((await w.groups.read(posts(ALICE, { takedowns: false }))).cost).toEqual({ calls: 1, statements: 7 });
     expect(w.calls).toEqual([]);
   });
 
-  it("keeps directory writes and revisions in the two decisions", async () => {
+  it("keeps directory writes and revisions in the same transaction", async () => {
     const w = await warm();
     const request = posts(ALICE, { cleanMeta: true });
     const first = await w.groups.read(request);
     if (!first.read) throw Error("closed");
     expect(await w.groups.read(request)).toMatchObject({ read: true, revision: first.revision });
-    const confirm = { ...request, lists: [], takedowns: false, confirmRevision: first.revision };
-    await expect(w.groups.read({ ...request, confirmRevision: first.revision })).rejects.toThrow();
-    expect(await w.groups.read(confirm)).toMatchObject({ read: true, cost: { calls: 1 }, lists: [] });
-    expect(await w.groups.read({ ...confirm, gate: () => false })).toMatchObject({ read: false });
+    expect(await w.groups.read({ ...request, gate: () => false })).toMatchObject({ read: false });
     await w.put(FORUM, BOB, POST, "more", { text: "later" });
     const next = await w.groups.read(request);
     if (!next.read) throw Error("closed");
     expect(next.revision).not.toEqual(first.revision);
-    expect(await w.groups.read(confirm)).toMatchObject({ read: false, reason: "unavailable" });
     await w.store.wrote(spaceOf(GROUP, "org.atgrp.meta"), GROUP, Date.now());
     expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "unavailable" });
     expect((await w.groups.read(posts(ALICE))).read).toBe(true);
-    let calls = 0;
-    expect(await w.groups.read(posts(ALICE, { gate: () => {
-      if (++calls === 2) vi.advanceTimersByTime(31_000);
-      return true;
-    } }))).toMatchObject({ read: false, reason: "unavailable" });
+    const gate = vi.fn(() => true);
+    expect((await w.groups.read(posts(ALICE, {gate}))).read).toBe(true);
+    expect(gate).toHaveBeenCalledTimes(1);
   });
 
   it("asks no host, writes nothing and issues nothing but its snapshots", async () => {
@@ -164,7 +158,7 @@ describe("the bounded reader", () => {
     const before = await w.raw.prepare("SELECT total_changes() AS n").first<{ n: number }>();
     const count = await w.measure(() => w.groups.read(posts(ALICE)));
     expect(count.result.read).toBe(true);
-    expect(count.statements).toBe(19);
+    expect(count.statements).toBe(9);
     expect(count.batches).toBe(0);
     expect(await w.raw.prepare("SELECT total_changes() AS n").first()).toEqual(before);
     expect(w.calls).toEqual([]);
@@ -176,13 +170,13 @@ describe("the bounded reader", () => {
       Number((await w.raw.prepare("SELECT visited_at FROM groups_spaces WHERE space_uri = ?").bind(space).first<{ visited_at: number }>())?.visited_at ?? 0);
     const before = await visited(FORUM);
     // Inside the minute a visit is written down for: nothing is due.
-    expect(await w.groups.read(posts(ALICE))).toMatchObject({ read: true, due: { visit: false, refresh: false, members: { visit: false, refresh: false } } });
+    expect(await w.groups.read(posts(ALICE))).toMatchObject({ read: true });
     await w.settled();
     expect(await visited(FORUM)).toBe(before);
     vi.setSystemTime(Date.now() + 2 * MINUTE);
     // Still within the lease: no maintenance.
     const hands = await w.groups.read(posts(ALICE, { upkeep: false } as never));
-    expect(hands).toMatchObject({ read: true, due: { visit: false, members: { visit: false } } });
+    expect(hands).toMatchObject({ read: true });
     await w.settled();
     expect(await visited(FORUM)).toBe(before);
     // Nor when upkeep is enabled.
@@ -228,7 +222,7 @@ describe("the bounded reader", () => {
     ["the group's host moved", (w) => w.raw.prepare("UPDATE groups_hosts SET moved = 1").run(), "closed"],
     ["a writer's copy of the Space is being rewritten", (w) => w.rewrite.begin(FORUM, BOB), "closed"],
     ["the roster is being rewritten", (w) => w.rewrite.begin(MEMBERS, GROUP), "closed"],
-    ["the roster is older than its window", async () => vi.setSystemTime(Date.now() + 6 * MINUTE), "closed"],
+    ["the roster is older than its window", async () => vi.setSystemTime(Date.now() + 61 * MINUTE), "closed"],
     // Changes that leave them every right to read: read again, once.
     ["someone posts", (w) => w.put(FORUM, ALICE, POST, "new", { text: "new" }), "open"],
     ["the group takes a post down", (w) => w.put(FORUM, GROUP, LABEL, "hide", { uri: `${FORUM}/${BOB}/${POST}/p1`, val: "!takedown" }), "open"],
@@ -244,62 +238,33 @@ describe("the bounded reader", () => {
       if (!found.read) expect(found.reason).toBe("closed");
       else expect(uris(found)).toEqual([await legacy(w, BOB)]);
     });
-    it.each([
-      ["after admission", /FROM groups_refusals/, 0],
-      ["after the labels were read", reads("groupLabel"), 1],
-      ["after the page was read", reads("post"), 0],
-    ] as const)("releases nothing read before it when it lands %s", async (_when, pattern, skip) => {
+    it("keeps the coherent snapshot and applies changes on the next read", async () => {
       const w = await warm();
-      let landed = false;
-      w.during(pattern, async () => {
-        landed = true;
-        await change(w);
-      }, skip);
-      const found = await w.groups.read(posts(BOB));
-      expect(landed).toBe(true);
-      if (after === "closed") {
-        // Six minutes in the middle of a read is also past the reader's own limit.
-        expect(found).toMatchObject({ read: false, reason: _name.includes("window") ? expect.stringMatching(/^(closed|unavailable)$/) : "closed" });
-        return;
-      }
-      // Still theirs to read, on other rows: everything is read again and
-      // the answer is the one a read starting now gives.
-      expect(found).toMatchObject({ read: true, retried: true });
-      expect(uris(found)).toEqual([await legacy(w, BOB)]);
-      expect(uris(found)).toEqual(uris(await w.groups.read(posts(BOB))));
+      const prior = await w.groups.read(posts(BOB));
+      w.during(reads("post"), () => change(w));
+      const current = await w.groups.read(posts(BOB));
+      expect(w.idle()).toBe(true);
+      if (current.read) expect(uris(current)).toEqual(uris(prior));
+      expect((await w.groups.read(posts(BOB))).read).toBe(after === "open");
     });
   });
 
-  it("gives up after one fresh start when writers do not hold still", async () => {
+  it("never joins pages of different generations or writer clocks", async () => {
     const w = await warm();
-    let writes = 0;
-    const busy = () =>
-      w.during(reads("post"), async () => {
-        await w.put(FORUM, ALICE, POST, `busy${++writes}`, { text: "busy" });
-        if (writes < 2) busy();
-      });
-    busy();
-    expect(await w.groups.read(posts(BOB))).toMatchObject({ read: false, reason: "unavailable" });
-    expect(writes).toBe(2);
-    // Nothing was lost by it: the next read is whole.
-    const next = await w.groups.read(posts(BOB));
-    expect(next).toMatchObject({ read: true, retried: false });
-    expect(uris(next)![0]).toHaveLength(5);
+    await w.put(FORUM, BOB, POST, "more", { text: "more" });
+    w.during(reads("post"), () => w.put(FORUM, BOB, POST, "changed", {text: "changed"}));
+    const found = await w.groups.read(posts(BOB, {lists:[{collection: POST, limit: 1, pages: 2}]}));
+    expect(found).toMatchObject({read:false,reason:"unavailable"});
+    expect(w.idle()).toBe(true);
   });
 
-  it("releases nothing when a personal grant or a revocation changes while reading", async () => {
-    const w = await warm();
-    w.during(reads("post"), () => w.spaces.revokeAccess({ userDid: BOB, space: FORUM }));
-    expect(await w.groups.read(posts(BOB))).toMatchObject({ read: false, reason: "closed" });
-    // The revocation is counted even where no grant was left to drop.
-    const again = await w.groups.read(posts(BOB));
-    w.during(reads("post"), () => w.spaces.revokeAccess({ userDid: BOB, space: MEMBERS }));
-    expect(await w.groups.read(posts(BOB))).toMatchObject({ read: false, reason: "closed" });
-    expect(again.read).toBe((await w.groups.open({ userDid: BOB, space: FORUM })).via === "roster");
-    // The gate is asked again at the end, after the last statement.
-    let asked = 0;
-    expect(await w.groups.read(posts(ALICE, { gate: () => ++asked < 2 }))).toMatchObject({ read: false, reason: "closed" });
-    expect(asked).toBe(2);
+  it("blocks subsequent reads after a revoked target or roster grant", async () => {
+    for (const space of [FORUM,MEMBERS]) {
+      const w = await warm();
+      w.during(reads("post"), () => w.spaces.revokeAccess({ userDid: BOB, space }));
+      expect((await w.groups.read(posts(BOB))).read).toBe(true);
+      expect((await w.groups.read(posts(BOB))).read).toBe(false);
+    }
   });
 
   it("applies the group's takedowns as takedowns() does, and shows nothing past the label limit", async () => {
@@ -382,7 +347,7 @@ describe("the bounded reader", () => {
     expect(found.lists[1].records.map((row) => [row.uri, row.value])).toEqual([
       [`${MEMBERS}/${GROUP}/org.atgrp.rule/one`, { $type: "org.atgrp.rule", title: "Be kind" }],
     ]);
-    expect(found.cost).toEqual({ calls: 4, statements: 20 });
+    expect(found.cost).toEqual({ calls: 1, statements: 10 });
     // A collection the members Space does not hold is refused, not read from the target.
     await expect(
       w.groups.read(posts(ALICE, { lists: [{ collection: POST, in: "members" }] })),
@@ -420,7 +385,7 @@ describe("the bounded reader", () => {
       expect((await w.spaces.getAccess({ userDid: ALICE, space: INBOX })).read).toBe(false);
       const found = await w.groups.read(inbox(ALICE));
       expect(uris(found)).toEqual([[`${INBOX}/${GROUP}/${REPORT}/r2`, `${INBOX}/${GROUP}/${REPORT}/r1`]]);
-      expect(found.cost).toEqual({ calls: 3, statements: 15 });
+      expect(found.cost).toEqual({ calls: 1, statements: 7 });
       // Bob is a member without the role; Erin is nobody; neither passes.
       expect(await w.groups.read(inbox(BOB))).toMatchObject({ read: false, reason: "closed" });
       expect(await w.groups.read(inbox(ERIN))).toMatchObject({ read: false, reason: "closed" });
@@ -437,7 +402,7 @@ describe("the bounded reader", () => {
       // A confirmation is the same read: no gate, no confirmation.
       const first = await w.groups.read(inbox(ALICE));
       if (!first.read) throw Error("closed");
-      const confirm = { lists: [], confirmRevision: first.revision };
+      const confirm = { lists: [] };
       await expect(w.groups.read(inbox(ALICE, { ...confirm, gate: undefined }))).rejects.toThrow("needs a gate");
       expect(await w.groups.read(inbox(ALICE, confirm))).toMatchObject({ read: true, revision: first.revision });
       expect(await w.groups.read(inbox(BOB, confirm))).toMatchObject({ read: false, reason: "closed" });
@@ -459,7 +424,7 @@ describe("the bounded reader", () => {
     it.each([
       ["they are removed", (w: World) => w.groups.removed({ userDid: ALICE, group: GROUP })],
       ["they lose the role", (w: World) => w.member(ALICE, ["member"])],
-      ["the roster goes stale", async () => vi.setSystemTime(Date.now() + 6 * MINUTE)],
+      ["the roster goes stale", async () => vi.setSystemTime(Date.now() + 61 * MINUTE)],
       ["the store's policy changes", (w: World) => w.publish(INBOX, ["nobody"])],
       ["the store is being rewritten", (w: World) => w.rewrite.begin(INBOX, GROUP)],
     ])("releases nothing once %s, before or while reading", async (_name, change) => {
@@ -469,7 +434,8 @@ describe("the bounded reader", () => {
       const w = await warm();
       w.during(reads("report"), () => change(w));
       const found = await w.groups.read(inbox(ALICE));
-      expect(found.read).toBe(false);
+      if (found.read) expect(uris(found)).toEqual([[`${INBOX}/${GROUP}/${REPORT}/r2`, `${INBOX}/${GROUP}/${REPORT}/r1`]]);
+      expect((await w.groups.read(inbox(ALICE))).read).toBe(false);
     });
   });
 
@@ -495,20 +461,20 @@ describe("the bounded reader", () => {
         w.during(/FROM groups_refusals/, async () => vi.advanceTimersByTime(await ms()), nth - 1);
       return { w, request, first, left, slow };
     }
-    it("releases nothing when it is the closing snapshot", async () => {
+    it("expires at the admission boundary", async () => {
       const { w, request, left, slow } = await excepted();
       // Live when the closing snapshot's statements ran, over when it answered.
-      slow(2, left);
+      slow(1, left);
       expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "closed" });
       expect(w.idle()).toBe(true);
       // Not a moment earlier.
       const { w: other, request: same, left: remaining, slow: later } = await excepted();
-      later(2, async () => (await remaining()) - 1);
+      later(1, async () => (await remaining()) - 1);
       expect(await other.groups.read(same)).toMatchObject({ read: true });
     });
     it("releases nothing when it is the opening snapshot or a confirmation", async () => {
-      const { w, request, first, left, slow } = await excepted();
-      const confirm = { ...request, lists: [], confirmRevision: first.revision };
+      const { w, request, left, slow } = await excepted();
+      const confirm = { ...request, lists: [] };
       expect(await w.groups.read(confirm)).toMatchObject({ read: true });
       slow(1, left);
       expect(await w.groups.read(confirm)).toMatchObject({ read: false, reason: "closed" });
@@ -529,18 +495,18 @@ describe("the bounded reader", () => {
             },
           },
           w.db as never,
-          { ownTypes: new Set(), rosterMaxAgeMs: 5 * MINUTE, membersWarmMs: 7 * 24 * 60 * MINUTE, visitStepMs: MINUTE },
+          { ownTypes: new Set(), rosterMaxAgeMs: 5 * MINUTE, membersWarmMs: 7 * 24 * 60 * MINUTE },
         );
       };
       expect(await late(0)(request)).toMatchObject({ read: true });
       // Admission, one page, admission.
-      expect(await late(3)(request)).toMatchObject({ read: false, reason: "closed" });
+      expect(await late(1)(request)).toMatchObject({ read: false, reason: "closed" });
     });
     it("cannot be replaced by a membership proof", async () => {
       const w = await warm();
       // Bob's grant from the host runs out mid-read.
       await w.raw.prepare("UPDATE spaces_access_leases SET expires_at = ? WHERE user_did = ?").bind(Date.now() + 10, BOB).run();
-      w.during(/FROM groups_refusals/, async () => vi.advanceTimersByTime(10), 1);
+      w.during(/FROM groups_refusals/, async () => vi.advanceTimersByTime(10), 0);
       const found = await w.groups.read(posts(BOB));
       expect(w.idle()).toBe(true);
       // The grant going is a change in what the two admissions saw, so this

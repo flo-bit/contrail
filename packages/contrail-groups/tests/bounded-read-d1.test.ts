@@ -141,7 +141,7 @@ it.skipIf(!process.env.PRIVATE_BENCH || process.env.NO_WORKERD)("benchmarks whol
 }, 120000);
 
 it.skipIf(process.env.NO_WORKERD)(
-  "reads Posts in four calls and a review in five on D1, whatever the roster's size",
+  "reads Posts in one call and a review in two on D1, whatever the roster's size",
   async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const f = await setup({ ownTypes: [types[1]] });
@@ -265,8 +265,8 @@ it.skipIf(process.env.NO_WORKERD)(
       // Groups schema batch. Not part of a warm read.
       const cold = await meter.measure(() => groups.read(posts));
       expect(cold.result.read).toBe(true);
-      // The visit that is due on a first read is written down behind the
-      // answer, as `open` does it; within the next minute none is.
+      // The legacy reader alone still records visits. Warm it separately.
+      await legacyReview();
       await groups.read(panel);
       await f.w.settled();
       const table = [];
@@ -277,15 +277,15 @@ it.skipIf(process.env.NO_WORKERD)(
         expect(await d1.prepare("SELECT count(*) n FROM isolated_records_groupMembership").first("n")).toBe(size);
 
         const read = await meter.measure(() => groups.read(posts));
-        expect(read).toMatchObject({ calls: 4, batches: 4, statements: 20, rowsWritten: 0 });
-        expect(read.result).toMatchObject({ read: true, retried: false, cost: { calls: 4, statements: 20 } });
+        expect(read).toMatchObject({ calls: 1, batches: 1, statements: 10, rowsWritten: 0 });
+        expect(read.result).toMatchObject({ read: true, cost: { calls: 1, statements: 10 } });
         const old = await meter.measure(legacyPosts);
         expect(uris(read.result)).toEqual(old.result);
 
         const view = await meter.measure(() => groups.read(review([])));
         const history = await meter.measure(() => groups.read(panel));
-        expect(view).toMatchObject({ calls: 2, batches: 2, statements: 14, rowsWritten: 0 });
-        expect(history).toMatchObject({ calls: 3, batches: 3, statements: 19, rowsWritten: 0 });
+        expect(view).toMatchObject({ calls: 1, batches: 1, statements: 7, rowsWritten: 0 });
+        expect(history).toMatchObject({ calls: 1, batches: 1, statements: 10, rowsWritten: 0 });
         const oldReview = await meter.measure(legacyReview);
         expect(uris(history.result)).toEqual(oldReview.result);
         expect(uris(history.result).map((list) => list.length)).toEqual([1, 0, 1]);
@@ -330,7 +330,7 @@ it.skipIf(process.env.NO_WORKERD)(
         .bind(`${INBOX}\x001`)
         .all<{ uri: string }>();
       expect(uris(paged.result)[0]).toEqual(oracle.results.map((row) => row.uri));
-      expect(paged).toMatchObject({ calls: 5, statements: 25, rowsWritten: 0 });
+      expect(paged).toMatchObject({ calls: 3, statements: 16, rowsWritten: 0 });
       table.push({ members: 10_000, read: "Review panel, 401 reports of one time", calls: paged.calls, statements: paged.statements, rowsRead: paged.rowsRead });
       // What the pages returned, about twice over, and no more.
       expect(paged.rowsRead).toBeLessThan(1400);
@@ -348,7 +348,7 @@ it.skipIf(process.env.NO_WORKERD)(
         after = one.result.lists[0].after;
         pages.push(one.rowsRead);
       }
-      table.push({ members: 10_000, read: "One page of 200 among 10,001 reports of one time (pages 1 to 4)", calls: 3, statements: 17, rowsRead: pages.join(" / ") as never });
+      table.push({ members: 10_000, read: "One page of 200 among 10,001 reports of one time (pages 1 to 4)", calls: 1, statements: 8, rowsRead: pages.join(" / ") as never });
       expect(Math.max(...pages.slice(1)) - Math.min(...pages.slice(1))).toBeLessThan(10);
       expect(Math.max(...pages)).toBeLessThan(700);
 

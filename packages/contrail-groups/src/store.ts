@@ -98,7 +98,7 @@ export interface GroupsStore {
   /** The host said no to this account for this Space. */
   refuse(userDid: string, spaceUri: string, now: number): Promise<void>;
   /** The host said yes again. */
-  accept(userDid: string, spaceUri: string): Promise<void>;
+  accept(userDid: string, spaceUri: string, since: number): Promise<void>;
   /** Forget what a person was refused in a group's Spaces. */
   forgetRefusals(userDid: string, group: string): Promise<void>;
   /** Everyone refused for a Space, with when. */
@@ -173,6 +173,7 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
         return row?.proven_at != null ? Number(row.proven_at) : null;
       }),
     pin: (group, origin, approved) => run(async () => {
+      if (approved && (await groupsStore(db).origin(group)) === origin) return true;
       if (approved) await db.prepare(`INSERT INTO groups_hosts (group_did, origin) VALUES (?, ?)
         ON CONFLICT(group_did) DO UPDATE SET moved = 1 WHERE groups_hosts.origin <> excluded.origin`)
         .bind(group, origin).run();
@@ -334,18 +335,19 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
         await db
           .prepare(
             `INSERT INTO groups_refusals (space_uri, user_did, refused_at) VALUES (?, ?, ?)
-             ON CONFLICT (space_uri, user_did) DO UPDATE SET refused_at = excluded.refused_at`,
+             ON CONFLICT (space_uri, user_did) DO UPDATE SET refused_at = excluded.refused_at
+             WHERE groups_refusals.refused_at < excluded.refused_at`,
           )
           .bind(spaceUri, userDid, now)
           .run();
       }),
-    accept: (userDid, spaceUri) =>
+    accept: (userDid, spaceUri, since) =>
       run(async () => {
         await db
           .prepare(
-            `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ?`,
+            `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ? AND refused_at < ?`,
           )
-          .bind(spaceUri, userDid)
+          .bind(spaceUri, userDid, since)
           .run();
       }),
     forgetRefusals: (userDid, group) =>

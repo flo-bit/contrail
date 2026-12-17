@@ -341,7 +341,7 @@ describe("the group views, each one session", () => {
     );
     expect(await w.groups.standing({ userDid: ALICE, group: GROUP })).toBeNull();
     await w.raw.prepare("UPDATE spaces_watches SET generation = 1 WHERE space_uri = ?").bind(MEMBERS).run();
-    vi.setSystemTime(Date.now() + 6 * MINUTE);
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
     expect(await w.groups.standing({ userDid: ALICE, group: GROUP })).toMatchObject({ member: true, fresh: false });
     expect(await w.groups.standing({ userDid: ALICE, group: OTHER_GROUP })).toBeNull();
   });
