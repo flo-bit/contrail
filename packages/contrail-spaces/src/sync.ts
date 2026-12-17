@@ -62,6 +62,7 @@ import {
   listRepoFailures,
   markAuthoritySynced,
   certifiedAuthority,
+  renewableAuthority,
   listRepoStates,
   loadCredential,
   purgeSpaceGeneration,
@@ -1261,6 +1262,7 @@ export class SpacesSyncEngine {
       deadline?: number;
       preferredRepo?: string;
       issuedRev?: string;
+      onDemand?: boolean;
       full?: boolean;
       publicPass?: PublicPass;
       direct?: DirectPass;
@@ -1318,12 +1320,29 @@ export class SpacesSyncEngine {
         });
         const { transport } = credential;
         const boundPolicy = watch.policy === "authority" && this.config.spaceTypes[watch.spaceType]?.checkLeases;
+        // An empty incremental writer log also covers the authority's own
+        // repo. Only reuse a complete private checkpoint within the GC
+        // horizon, never a partial pass, public grant or a higher issuance.
+        if (boundPolicy && options.onDemand && !options.preferredRepo && !options.full && !direct && !verification &&
+            !watch.publicRead && !watch.lastError && !watch.rebuilding && watch.spaceRev &&
+            watch.lastFullReconcileAt && startedAt - watch.lastFullReconcileAt < WRITER_GC_WINDOW_MS &&
+            (!transport.spaceRev || !revBefore(watch.spaceRev, transport.spaceRev))) {
+          const prior = await renewableAuthority(this.db, watch);
+          if (prior) {
+            const page = await listWriters(transport, authorityPds, { space: spaceUri, cursor: watch.spaceRev, limit: 1 });
+            if (Array.isArray(page.repos) && !page.repos.length && page.cursor === undefined) {
+              await markAuthoritySynced(this.db, watch, startedAt, watch.spaceRev, prior);
+              return;
+            }
+          }
+        }
         const verified = boundPolicy ? await this.validatePolicy(watch, transport) : undefined;
         verifiedPolicy = verified?.cid;
         const decision = verified?.decision ?? await this.validateWatch(watch, transport);
         // The authority accepted the credential and its policy verified: an
         // idle or paused Space syncs again.
-        if (watch.status !== "active" || watch.publicRead !== decision.publicRead || !decision.publicRead)
+        if (watch.status !== "active" || watch.publicRead !== decision.publicRead ||
+            (!decision.publicRead && watch.publicUntil !== null))
           await updateWatch(this.db, watch.spaceUri, {
           status: "active",
           publicRead: decision.publicRead,

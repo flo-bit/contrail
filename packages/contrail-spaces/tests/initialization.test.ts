@@ -7,6 +7,7 @@ import {
   getSpaceWatch,
   hasAccessLease,
   initSpacesStorage,
+  markAuthoritySynced,
   releaseSyncLease,
   saveAccessLease,
   saveCredential,
@@ -45,6 +46,31 @@ describe("Spaces storage initialization and fencing", () => {
     await Promise.all([initSpacesStorage(db, config), initSpacesStorage(db, config)]);
     await db.prepare("SELECT edition FROM spaces_direct_grants").all();
     await db.prepare("SELECT uri FROM isolated_records_note INDEXED BY idx_exact_isolated_records_note").all();
+  });
+
+  it("never creates the first table alone and refuses a groups-only legacy store", async () => {
+    const db = createSqliteDatabase(":memory:");
+    const broken = { ...db, prepare(sql: string) {
+      if (sql.includes("CREATE INDEX IF NOT EXISTS idx_isolated_writer")) throw Error("interrupted");
+      return db.prepare(sql);
+    } };
+    await expect(initSpacesStorage(broken, config)).rejects.toThrow("interrupted");
+    expect(await db.prepare("SELECT name FROM sqlite_master WHERE name='isolated_record_versions'").first()).toBeNull();
+    await initSpacesStorage(db, config);
+    const legacy = createSqliteDatabase(":memory:");
+    await legacy.prepare("CREATE TABLE groups_spaces (checked_at INTEGER)").run();
+    await expect(initSpacesStorage(legacy, config)).rejects.toThrow("incompatible");
+  });
+
+  it("prefers newer revisions over later wall times, including ties", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, config);
+    const stamp = (at: number, rev: string) => markAuthoritySynced(db, { spaceUri: space, generation: 1 }, at, rev,
+      { rev, commitHash: new Uint8Array(32) });
+    await stamp(1000, "3kaaaaaaaaaaa");
+    await stamp(1000, "3kbbbbbbbbbbb");
+    await stamp(1005, "3kaaaaaaaaaaa");
+    expect(await db.prepare("SELECT certified_rev,synced_at FROM spaces_authority_sync").first()).toMatchObject({certified_rev:"3kbbbbbbbbbbb",synced_at:1000});
   });
 
   it("retries interrupted creation and only skips known definitions", async () => {

@@ -651,10 +651,8 @@ describe("durable public watches", () => {
     const { runtime, requests, db } = await fixture(
       { [type]: { ...eventsAndGroups(), checkLeases: true } }, { [groupSpace]: authority },
     );
-    const renew = () => runtime.authorizeSpace({ ...member(), renewOnly: true });
+    const renew = () => runtime.authorizeSpace(member());
     const credential = () => db.prepare("SELECT * FROM spaces_credentials").first();
-    await expect(renew()).rejects.toMatchObject({ code: "RefreshRequired" });
-    expect(requests).toHaveLength(0);
     await runtime.authorizeSpace(member());
     const original = await credential();
     requests.length = 0;
@@ -665,7 +663,9 @@ describe("durable public watches", () => {
     const fresh = () => runtime.getSpaceFreshness({ space: groupSpace, userDid: group });
     expect((await fresh()).authoritySyncedAt).toBeTruthy();
     authority.spaceRev = "3kbbbbbbbbbbb";
-    await expect(renew()).rejects.toMatchObject({ code: "RefreshRequired" });
+    await renew();
+    expect(requests.some(r => r.url.pathname.endsWith("listWriters"))).toBe(true);
+    // The issued revision is ahead of the actual listing: still fenced.
     expect((await fresh()).authoritySyncedAt).toBeUndefined();
     expect(await credential()).toEqual(original);
   });
@@ -2568,7 +2568,8 @@ describe("a group member losing access", () => {
       [groupSpace]: { policy: GROUP_POLICY },
     };
     const { db, runtime } = await fixture({ [type]: eventsAndGroups() }, authorities);
-    for (const userDid of [other, reader])
+    // A second viewer must not replace the first healthy transport.
+    for (const userDid of [reader, other])
       await runtime.authorizeSpace({
         userDid,
         space: groupSpace,

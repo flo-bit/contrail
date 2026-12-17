@@ -269,7 +269,31 @@ export default {
         .replace(/\+/g, "-")
         .replace(/\//g, "_");
     let offline = false;
-    const provider = (options = config) =>
+    // One fixed layout from first use: nine collections, two field indexes.
+    const extra = Array.from({ length: 8 }, (_, i) => `extra${i}`);
+    const expanded = {
+      ...config,
+      projection: {
+        ...config.projection,
+        collections: {
+          ...config.projection.collections,
+          ...Object.fromEntries(
+            extra.map((short) => [
+              short,
+              { collection: `garden.example.${short}`, validate: true },
+            ]),
+          ),
+        },
+      },
+      lexicons: [
+        ...config.lexicons,
+        ...extra.map((short) => ({
+          ...config.lexicons[0],
+          id: `garden.example.${short}`,
+        })),
+      ],
+    };
+    const provider = (options = expanded) =>
       createSpacesWorker({
         scheduledReconcileMode: "public-only",
         ...options,
@@ -386,31 +410,7 @@ export default {
     await runtime.authorizeSpace({ space, wait: true });
     offline = true;
     const read = { space, uris: [`${space}/${did}/${collection}/one`] };
-    // A larger projection sharing this DB: nine collections, two field indexes.
-    const extra = Array.from({ length: 8 }, (_, i) => `extra${i}`);
-    const expanded = {
-      ...config,
-      projection: {
-        ...config.projection,
-        collections: {
-          ...config.projection.collections,
-          ...Object.fromEntries(
-            extra.map((short) => [
-              short,
-              { collection: `garden.example.${short}`, validate: true },
-            ]),
-          ),
-        },
-      },
-      lexicons: [
-        ...config.lexicons,
-        ...extra.map((short) => ({
-          ...config.lexicons[0],
-          id: `garden.example.${short}`,
-        })),
-      ],
-    };
-    const open = () => provider(expanded).integrated(bindings, ctx);
+    const open = () => provider().integrated(bindings, ctx);
     const newest = { space, collection, limit: 1 };
     await open().listSpaceRecords(newest);
     const startup = [];

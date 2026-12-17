@@ -16,7 +16,7 @@ import type { SpaceTypeConfig } from "./sync";
 import { formatSpaceRecordUri, parseSpaceUri } from "./uri";
 
 export const SNAPSHOT_SPACES = 4;
-export const SNAPSHOT_READS = 8;
+export const SNAPSHOT_READS = 9;
 export const SNAPSHOT_KEYS = 20;
 export const SNAPSHOT_PAGE = 200;
 export const SNAPSHOT_ALSO = 4;
@@ -176,7 +176,7 @@ export function planSnapshot(
     spaces.length > (many ? 100 : SNAPSHOT_SPACES) ||
     new Set(spaces).size !== spaces.length ||
     records.length > (many ? 170 : SNAPSHOT_READS) ||
-    lists.length > (many ? 100 : SNAPSHOT_READS) ||
+    lists.length > (many ? 150 : SNAPSHOT_READS) ||
     also.length > SNAPSHOT_ALSO
   )
     throw new TypeError("snapshot out of bounds");

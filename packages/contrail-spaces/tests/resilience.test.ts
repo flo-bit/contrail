@@ -419,7 +419,7 @@ describe("writer hosts are not the Space authority", () => {
     expect(await notes()).toEqual(["from bob"]);
   });
 
-  it("retries a paused Space from cron with backoff, and resumes it when the authority agrees", async () => {
+  it("leaves a refused Space cold until explicit demand and authority agreement", async () => {
     const { db, engine, serve, connect, notes } = await setup();
     await connect();
     const bob = { rev: T1, notes: ["from bob"] };
@@ -434,19 +434,17 @@ describe("writer hosts are not the Space authority", () => {
     expect(paused.nextReconcileAt).toBeGreaterThan(Date.now() + 30_000);
     // Not due yet: cron leaves it alone.
     expect(await engine.reconcileDue()).toBe(0);
-    // Still refused when due: it stays paused and backs off further.
     await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
     expect(await engine.reconcileDue()).toBe(0);
-    const again = (await getSpaceWatch(db, SPACE))!;
-    expect(again).toMatchObject({ status: "paused", consecutiveFailures: 2 });
-    expect(again.nextReconcileAt).toBeGreaterThan(Date.now() + 90_000);
-    // The authority lets it in again: the next due pass resumes it.
+    expect(await getSpaceWatch(db, SPACE)).toMatchObject({ status: "paused", consecutiveFailures: 1 });
+    // The authority lets it in again: only explicit demand resumes it.
     serve({
       [ALICE]: authority(() => [{ did: BOB, state: bob, spaceRev: T1 }]),
       [BOB]: writerHost(BOB, bob),
     });
     await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
-    expect(await engine.reconcileDue()).toBe(1);
+    expect(await engine.reconcileDue()).toBe(0);
+    await engine.reconcileSpace(SPACE);
     expect(await getSpaceWatch(db, SPACE)).toMatchObject({
       status: "active",
       consecutiveFailures: 0,
@@ -465,10 +463,8 @@ describe("writer hosts are not the Space authority", () => {
     // Its credential runs out; no renewCredential is configured.
     await db.prepare(`UPDATE spaces_credentials SET expires_at = ?`).bind(Date.now() - 1).run();
     await updateWatch(db, SPACE, { nextReconcileAt: Date.now() - 1 });
-    expect(await engine.reconcileDue()).toBe(1);
-    expect((await getSpaceWatch(db, SPACE))!.nextReconcileAt).toBeGreaterThan(
-      Date.now() + 30 * 60_000,
-    );
+    expect(await engine.reconcileDue()).toBe(0);
+    expect((await getSpaceWatch(db, SPACE))!.status).toBe("paused");
   });
 
   it("still trusts the authority's host for its own repo", async () => {

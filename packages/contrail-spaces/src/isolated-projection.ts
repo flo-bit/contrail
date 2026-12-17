@@ -196,6 +196,11 @@ export async function initIsolatedProjection(
     }
   }
 
+  // Never run the first table alone in the diagnostic fallback. Its writer
+  // index is also the layout stamp checked before resuming initialization.
+  if (dialect.engine === "sqlite" && !exists(statements[0]) && !exists(statements[1])) {
+    await db.batch(statements.splice(0, 2).map(sql => db.prepare(sql)));
+  }
   const missing = statements.filter((sql) => !exists(sql));
   const optional = (sql: string) => /VIRTUAL TABLE|fts5/i.test(sql);
   await createTogether(db, missing.filter((sql) => !optional(sql)));

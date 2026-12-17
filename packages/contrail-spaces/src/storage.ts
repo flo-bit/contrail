@@ -122,7 +122,8 @@ async function existingCreates(db: Database, format: string) {
     .prepare(
       `SELECT name, sql FROM sqlite_master
        WHERE type IN ('table', 'index') AND sql IS NOT NULL
-         AND (tbl_name GLOB 'spaces_*' OR tbl_name GLOB 'isolated_*')`,
+         AND (tbl_name GLOB 'spaces_*' OR tbl_name GLOB 'isolated_*' OR tbl_name IN
+           ('groups_spaces','groups_hosts','groups_proofs','groups_acceptances','groups_refusals'))`,
     )
     .all<{ name: string; sql: string }>();
   // The format marker is the name of the existing writer index, not another
@@ -569,19 +570,17 @@ export async function listConnectedSpaceWatches(
   }));
 }
 
-/** Active and paused Spaces due a pass, and idle ones too when a credential
- * can be renewed without a person (`includeIdle`). */
+/** Only active watches consume cron slots. Explicit demand wakes lapsed watches. */
 export async function listDueWatches(
   db: Database,
   now: number,
   limit: number,
-  options: { includeIdle?: boolean } = {},
 ): Promise<SpaceWatch[]> {
   const rows = await db
     .prepare(
       `SELECT ${WATCH_COLUMNS}
      FROM spaces_watches
-     WHERE status IN (${options.includeIdle ? "'active', 'paused', 'idle'" : "'active', 'paused'"})
+     WHERE status = 'active'
        AND next_reconcile_at <= ?
      ORDER BY next_reconcile_at, space_uri LIMIT ?`,
     )
@@ -723,6 +722,8 @@ export async function saveCredential(
     credential: StoredSpaceCredential;
     encryptionKey: string;
     anonymous?: AnonymousFence;
+    /** A personal exchange need not replace a healthy shared transport. */
+    replaceBefore?: number;
   },
 ): Promise<void> {
   const encrypted = await encryptJson(
@@ -741,7 +742,9 @@ export async function saveCredential(
        viewer_did = excluded.viewer_did,
        encrypted_value = excluded.encrypted_value,
        expires_at = excluded.expires_at,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+       ${input.replaceBefore === undefined ? "" : `WHERE spaces_credentials.expires_at <= ?
+         AND spaces_credentials.expires_at < excluded.expires_at`}`,
     )
     .bind(
       input.spaceUri,
@@ -752,6 +755,7 @@ export async function saveCredential(
       Date.now(),
       input.spaceUri,
       input.generation,
+      ...(input.replaceBefore === undefined ? [] : [input.replaceBefore]),
     );
   if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save]);
   else await save.run();
@@ -1432,7 +1436,10 @@ export async function markAuthoritySynced(
          synced_at = excluded.synced_at
        WHERE excluded.space_generation > spaces_authority_sync.space_generation
           OR (excluded.space_generation = spaces_authority_sync.space_generation
-              AND excluded.synced_at > spaces_authority_sync.synced_at)`,
+              AND ((length(excluded.certified_rev), excluded.certified_rev) >
+                   (length(spaces_authority_sync.certified_rev), spaces_authority_sync.certified_rev)
+                OR (excluded.certified_rev = spaces_authority_sync.certified_rev
+                    AND excluded.synced_at > spaces_authority_sync.synced_at)))`,
     )
     .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash)
     .run();
@@ -1441,18 +1448,18 @@ export async function markAuthoritySynced(
 /** Refresh only the viewer grant and certificate when the verified policy,
  * listing and authority checkpoint agree. Transport expiry is independent.
  * Public watches, anonymous attempts and failed writers take the full path. */
-export async function renewableAuthority(db: Database, watch: SpaceWatch, cid: string) {
+export async function renewableAuthority(db: Database, watch: SpaceWatch, cid?: string) {
   const row = await db.prepare(`SELECT s.repo_rev, s.repo_hash, c.expires_at FROM spaces_watches w
     JOIN spaces_authority_sync s ON s.space_uri = w.space_uri AND s.space_generation = w.generation
     JOIN spaces_anonymous a ON a.space_uri = w.space_uri AND a.generation = w.generation
-      AND a.repo_rev = s.repo_rev AND a.repo_hash = s.repo_hash AND a.policy_cid = ?
+      AND a.repo_rev = s.repo_rev AND a.repo_hash = s.repo_hash AND a.policy_cid ${cid ? "= ?" : "IS NOT NULL"}
     LEFT JOIN spaces_credentials c ON c.space_uri = w.space_uri AND c.space_generation = w.generation
     WHERE w.space_uri = ? AND w.generation = ? AND w.status = 'active' AND w.public_read = 0
       AND w.space_rev = ? AND ${AUTHORITY_TIME} IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM spaces_repo_failures WHERE space_uri=w.space_uri AND space_generation=w.generation)
-      AND NOT EXISTS (SELECT 1 FROM spaces_direct_grants WHERE space_uri=w.space_uri AND generation=w.generation)
+      AND NOT EXISTS (SELECT 1 FROM spaces_direct_grants WHERE space_uri=w.space_uri AND generation=w.generation AND edition IS NOT NULL AND expires_at > ?)
       AND NOT EXISTS (SELECT 1 FROM spaces_public_watches WHERE space_uri=w.space_uri)`)
-    .bind(cid, watch.spaceUri, watch.generation, watch.spaceRev)
+    .bind(...(cid ? [cid] : []), watch.spaceUri, watch.generation, watch.spaceRev, Date.now())
     .first<{ repo_rev: string; repo_hash: unknown; expires_at: number | null }>();
   return row && { rev: row.repo_rev, commitHash: asBytes(row.repo_hash, "commit hash"), expiresAt: Number(row.expires_at) };
 }
