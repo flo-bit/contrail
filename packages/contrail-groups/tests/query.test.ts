@@ -79,12 +79,31 @@ it("reads past 200 account labels without losing the account takedown", async ()
   await w.put(target, CAROL, event, "visible", body("visible"));
   await w.put(target, ALICE, event, "hidden", body("hidden"));
   await w.put(MEMBERS, GROUP, LABEL, "first", { uri: ALICE, val: "!takedown" });
+  const deniedQuery = () => w.measure(() => upcoming(w.groups, { ...viewer, did: ALICE }, [GROUP], from));
+  const sparse = await deniedQuery();
   for (let i = 0; i < 201; i++) {
     await w.put(MEMBERS, GROUP, LABEL, `other${i}`, { uri: BOB, val: "other" });
   }
   const page = await upcoming(w.groups, viewer, [GROUP], from);
   expect(page.partial).toBe(false);
   expect(page.records.map(row => row.rkey)).toEqual(["visible"]);
+  const denied = await deniedQuery();
+  expect(denied.result).toEqual({ records: [], partial: true });
+  expect(denied.statements).toBe(sparse.statements); // admission only, no label overflow
+
+  const second = "did:plc:zzzzzzzzzzzzzzzzzzzzzzzz";
+  const other = spaceOf(second, calendar);
+  await w.store.pin(second, HOST, true);
+  await w.publish(spaceOf(second, "org.atgrp.members"), ["member"]);
+  await w.publish(other, ["member"]);
+  await w.member(BOB, ["member"], second);
+  expect((await w.visit(BOB, other)).read).toBe(true);
+  await w.put(other, CAROL, event, "stable", body("stable"));
+  w.during(/ORDER BY r.instant_us/, () => w.put(MEMBERS, GROUP, LABEL, "race", { uri: CAROL, val: "!takedown" }));
+  const changed = await upcoming(w.groups, viewer, [GROUP,second], from);
+  expect(changed.partial).toBe(true);
+  expect(changed.restart).not.toBe(true);
+  expect(changed.records.map(row => row.rkey)).toEqual(["stable"]);
 });
 
 it("normalizes nine fractional digits with an offset and floors sub-microsecond ties", () => {

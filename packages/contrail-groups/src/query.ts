@@ -90,25 +90,10 @@ export async function queryGroups(runtime: IntegratedSpacesRuntime, db: GroupsDa
     const prior = found.spaces[spaces.indexOf(uri)];
     return facts && prior && prior.generation === facts.generation && prior.clock === facts.clock && prior.rebuilds === facts.rebuilds;
   };
-  // Page dense moderation histories without advancing any stream past
-  // an unexamined label. A fifth full page with a tail is incomplete.
-  const labels = found.lists.slice(0, spaces.length);
-  for (let round = 1; round < 5; round++) {
-    const pending = spaces.filter((_, i) => labels[i]?.after);
-    if (!pending.length) break;
-    const more = await runtime.snapshot({ ...base, spaces: pending, lists: pending.map(space => {
-      const i = spaces.indexOf(space);
-      return { space, collection: LABEL_COLLECTION, did: scopes[i][1], limit: 200, after: labels[i]!.after };
-    }) });
-    for (const [j, uri] of pending.entries()) {
-      const page = more.lists[j], i = spaces.indexOf(uri);
-      if (!page || !sameCopy(uri, more.spaces[j])) return closed();
-      labels[i] = { records: [...labels[i]!.records, ...page.records], after: page.after };
-    }
-  }
+  const admitted: Source[] = [];
   const now = Date.now();
   const rows = new Map((found.also[0] as Record<string, unknown>[]).map(row => [row.uri, row]));
-  for (const [index, source] of selected.entries()) {
+  for (const source of selected) {
     const { space, members } = source;
     if (!allowed(source)) continue;
     const membership = found.records[spaces.length + rosters.indexOf(members)]?.[0]?.value;
@@ -127,9 +112,31 @@ export async function queryGroups(runtime: IntegratedSpacesRuntime, db: GroupsDa
       if (!decision.read || !decision.found?.allowed) return null;
       return true;
     });
+    if (proof.every(Boolean)) admitted.push(source);
+  }
+  // Page only admitted moderation scopes. A changed copy or a fifth page
+  // with a tail withholds its stream, not the rest of the first page.
+  const labels = found.lists.slice(0, spaces.length);
+  const authorized = new Set(admitted.flatMap(s => [s.members, s.space]));
+  for (let round = 1; round < 5; round++) {
+    const pending = spaces.filter((uri, i) => authorized.has(uri) && labels[i]?.after);
+    if (!pending.length) break;
+    const more = await runtime.snapshot({ ...base, spaces: pending, lists: pending.map(space => {
+      const i = spaces.indexOf(space);
+      return { space, collection: LABEL_COLLECTION, did: scopes[i][1], limit: 200, after: labels[i]!.after };
+    }) });
+    for (const [j, uri] of pending.entries()) {
+      const page = more.lists[j], i = spaces.indexOf(uri);
+      if (!page || !sameCopy(uri, more.spaces[j])) authorized.delete(uri);
+      else labels[i] = { records: [...labels[i]!.records, ...page.records], after: page.after };
+    }
+  }
+  for (const source of admitted) {
+    const { space, members } = source;
+    const index = selected.indexOf(source);
     const here = labels[spaces.indexOf(space)], everywhere = labels[spaces.indexOf(members)];
     const first = found.lists[spaces.length+index];
-    if (!proof.every(Boolean) || !first || !here || !everywhere || here.after || everywhere.after) continue;
+    if (!first || !here || !everywhere || here.after || everywhere.after) continue;
     const hidden = takenDown(source.group, here.records, everywhere.records, now);
     streams.push({ ...source, hidden, after: first.after, visible: first.records.filter(r => r.cid && !hidden.hides(r.uri, r.did, r.cid)) });
   }
