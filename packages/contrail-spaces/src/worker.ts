@@ -213,6 +213,8 @@ export interface IntegratedSpacesRuntime {
     space: string;
     generation: number;
     accessExpiresAt: string;
+    /** This authorization reused the certified checkpoint without scheduling a reconciliation. */
+    unchanged?: true;
     writersVerified?: boolean;
   }>;
   /** The user's current read grant for one Space, from local state only.
@@ -2054,7 +2056,7 @@ export function createSpacesWorker<
             }
             await personal(targetGeneration);
             await markAuthoritySynced(db, existingWatch, authorizedAt, transport.spaceRev, authority);
-            return { space: parsed.uri, generation: targetGeneration, accessExpiresAt: new Date(leaseExpiry).toISOString() };
+            return { space: parsed.uri, generation: targetGeneration, accessExpiresAt: new Date(leaseExpiry).toISOString(), unchanged: true };
           }
         }
         // Record verified policy loss before any fallible credential or
@@ -2152,6 +2154,7 @@ export function createSpacesWorker<
           space: parsed.uri,
           generation: watch.generation,
           accessExpiresAt: new Date(leaseExpiry).toISOString(),
+          ...(alreadyCaughtUp ? { unchanged: true as const } : {}),
           ...(verification ? { writersVerified: verification.complete } : {}),
         };
       },
