@@ -66,8 +66,9 @@ describe("a member's read of a group Space", () => {
       // Authorized, read, authorized again.
       ["exact records", () => w.spaces.getSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST, uris: [postUri] }), 23, 25],
       ["freshness", () => w.spaces.getSpaceFreshness({ userDid: ALICE, space: FORUM }), 12, 13],
-      ["open, roster", () => w.groups.open({ userDid: ALICE, space: MEMBERS }), 10, 10],
-      ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 16],
+      // One snapshot read since `open` takes a yes from `read` (was 10 and 16 through `getAccess`).
+      ["open, roster", () => w.groups.open({ userDid: ALICE, space: MEMBERS }), 10, 6],
+      ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 6],
       ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 24, 29],
       ["standing", () => w.groups.standing({ userDid: ALICE, group: GROUP }), 8, 9],
       ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 23, 23],
@@ -92,6 +93,20 @@ describe("a member's read of a group Space", () => {
       within(count, 6);
       expect(count.statements).toBeLessThanOrEqual(6);
     }
+  });
+
+  it("asks getAccess when the snapshot cannot say yes, and never turns its no into a yes", async () => {
+    const w = await warm();
+    // A Space with no writer clock (as older projections have) cannot be read as a
+    // snapshot: the open falls back to `getAccess`, which still lets the member in.
+    await w.raw.prepare("DELETE FROM spaces_writer_clock WHERE space_uri = ?").bind(FORUM).run();
+    const fallback = await w.measure(() => w.groups.open({ userDid: ALICE, space: FORUM }));
+    expect(fallback.result).toEqual({ read: true, as: ALICE, via: "grant" });
+    expect(fallback.calls).toBeGreaterThan(6);
+    // Someone who was never a member: the snapshot says no, and so does `getAccess`.
+    const stranger = await w.measure(() => w.groups.open({ userDid: ERIN, space: FORUM }));
+    expect(stranger.result).toMatchObject({ read: false });
+    expect((await w.spaces.getAccess({ userDid: ERIN, space: FORUM })).read).toBe(false);
   });
 
   it("reads as the group without a decision", async () => {

@@ -622,7 +622,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             membersWarmMs,
           })({ userDid, group, space: target });
           // A person who reads has a live grant: say so as `access` does (`via` is "grant"). Only
-          // that it is set is used here; the time is when the Space was last known current.
+          // that it is set is used here. The time is when the Space was last known current, not
+          // the lease's `grantedAt`, so don't hand it on as that.
           if (answer.read)
             return { read: true, grantedAt: new Date(answer.view.target.syncedAt || answer.view.now).toISOString() };
         } catch {
