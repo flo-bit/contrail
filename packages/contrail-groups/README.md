@@ -1,205 +1,44 @@
 # @atmo-dev/contrail-groups
 
-[Atmosphere Groups](https://atgrp.org) (`org.atgrp`) on Contrail Spaces.
-
-**The rule: a group is read from the local index. Its host is asked only to sync and to write.**
-
-A group's roster, roles, rules, Space index, each Space's policy and the group's labels are all records in the group's own Spaces. Contrail Spaces already syncs them. This package reads them where they are stored and decides access from them with the host's own rules, so a normal page makes no request to the group host.
-
-Checked against group host **0.14.0**. Install both peers: `@atmo-dev/contrail-spaces` 0.7.0 or later and `@atmo-dev/groups` ^0.6.0.
-
-## Migrating from the unpublished client
-
-The index has one entry point. Import `createGroups`, scopes, record parsers and group types directly from `@atmo-dev/groups`, repo, CID and picture helpers from `@atmo-dev/groups/space`, and browser-safe addresses from `@atmo-dev/groups/ids`. Direct-only apps need no Groups index. In indexed apps use the SDK for [live operations](#what-stays-live), not as a fallback after the index declines a read.
-
-**`@atmo-dev/contrail-groups`** is the index, on top of `@atmo-dev/contrail-spaces`:
-
-- `createGroupsIndex(options)`: the pieces to add to the application's Spaces worker, and the runtime below.
-- `open({ userDid, space, delegation })`: may this visitor read this Space now, and as whom. With `policy: true` also the Space's published policy record.
-- `standing`, `info`, `roster`, `groups`: local views.
-- `person(client)`, `group(client)`, `repo(client)`: the client's objects, with every write followed by a sync of what it changed. `changed` and `removed` do the same by hand.
-- The rules themselves as pure functions: `rolesOf`, `rulesOf`, `canRead`, `canWrite`, `roleGrant`, `actionsFor`, `standingOf`, `takenDown`.
-
-## How read access is decided
-
-1. **Prove the exact Space.** On a person's first visit, `open` asks the approved host for the members Space, then for the requested Space if different. Supply the visitor's delegation for both. Another member's successful sync proves nothing about this visitor. Use `open`, not a bare `spaces.authorizeSpace`, to establish a Groups reader.
-2. **Reuse only compatible evidence.** A warm read needs the same person's exact acceptance, the same members and target Space generations, roles and policy CID, and a fresh roster that still permits the read. A new combination needs host acceptance even when both copies are recent. A live lease cannot override a changed roster, dirty policy, refusal or removal. Only a personal, exact, live host grant can support an imported exception not explained by the roster.
-3. **Both controls must be fresh.** Require the person's live exact grant and current, verified authority checkpoints for members and target, strictly inside `rosterMaxAgeMs` (default one hour). A roster never substitutes for the target grant. Renew on demand or withhold the result.
-4. **Content is served as stored.** Within the authorized window an unseen external edit may lag. An expired checkpoint needs recovery before release.
-5. **Everyone else goes to the host.** Someone the roster does not explain (never a member, removed, or holding access the host keeps privately) gets no computed grant. The host is asked with their own delegation, or without one for a public Space.
-
-Only origins in `hosts` take part. The first approved origin resolved for a group is pinned in the private database. Observing another origin during sync or authorization quarantines the entire group, including owner and anonymous reads, across restarts. Revalidate the group and provision a fresh projection to move it. This is not a migration mechanism. Keep the known group Space types on the hooks supplied by `extend` and `contentType`; the app's own `localAccess` cannot override those decisions.
-
-## Wiring
-
-```ts
-import { createSpacesWorker } from '@atmo-dev/contrail-spaces/worker';
-import { getDelegationToken } from '@atmo-dev/contrail-spaces/consumer';
-import { createGroupsIndex } from '@atmo-dev/contrail-groups';
-
-const groups = createGroupsIndex({
-  hosts: ['https://groups.example'],
-});
-
-const spaces = createSpacesWorker(
-  groups.extend({
-    projection: { namespace: 'app.example', collections: { post: { collection: POST, validate: true } } },
-    lexicons: [postLexicon],
-    // The application's own kind of group Space: its collections, plus the
-    // policy and labels every group Space carries.
-    spaceTypes: { 'app.example.forum': groups.contentType([POST]) },
-  }),
-);
-groups.attach(spaces);
-```
-
-`extend` adds the group collections and schemas, the `org.atgrp.meta` and `org.atgrp.members` Space types, computed read access (`localAccess`), and on-demand reconciliation. The group Space types, `contentType(...)` included, carry their own `accessLeaseMs` equal to the roster window; the application's `accessLeaseMs` is not touched and keeps applying to its other Spaces. An application's own `localAccess` and `renewCredential` still run for Spaces that are not a group's.
-
-On a page:
-
-```ts
-const index = groups.integrated(env, ctx);
-const opened = await index.open({
-  userDid: session.did,
-  space,
-  delegation: (target) => getDelegationToken(session, target),
-});
-if (!opened.read) return notAllowed(opened.reason); // refused, reauthorize, unavailable
-
-const page = await index.read({ userDid: session.did, group, space, takedowns: true,
-  lists: [{ collection: POST, limit: 50 }] });
-if (!page.read) return notAllowed(page.reason);
-const shown = page.lists[0].records;
-```
-
-`opened.as` is the person, or undefined for a public read, which names nobody. Pass it to the Spaces runtime and to `info` and `roster`.
-
-`open` does not throw when `delegation` does. A public Space is still served, and a private one comes back with a reason: `reauthorize` when what was thrown carries a 4xx `status` (a missing scope, an expired session), `unavailable` for anything else.
-
-A page that reads the Space more than once should do it in one `runtime.readSpace({ userDid: opened.as, space }, async (reader) => ...)`: the person is authorized once before the reads and once after them, instead of once per list, and nothing is returned if the answer changed in between. `roster` and `info` are each one such session.
-
-`open({ ..., policy: true })` also returns `opened.policy`, the Space's stored `com.atproto.space.policy` record, read between the two authorizations of one session. An application that checks the policy itself (which role reads, which writes) should take it from there rather than read the record again as the person. `roles({ userDid, group })` returns the group's role records alone, as one authorized list; use it instead of `roster` when the members are not needed.
-
-Request `takedowns: true` on every content read. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Account labels apply even when signed out. Never expose the members records to anonymous visitors.
-
-Writes go through the client. Wrap it once so the index follows:
-
-```ts
-import { createGroups } from '@atmo-dev/groups';
-
-const client = createGroups();
-const asGroup = index.group(client.group(groupSession));
-await asGroup.setMemberRoles(did, ['moderator']); // the roster is synced before this returns
-```
-
-## What a read costs the database
-
-Counted over the real Spaces runtime in `tests/call-ceilings.test.ts`, as executed calls (statements are the same number: reads are not batched). "Copy unused" is a Space whose freshness copy in `groups_spaces` is absent or stale.
-
-| Call, for a member | Copy current | Copy unused |
-| --- | ---: | ---: |
-| `spaces.getAccess`, `open` of the members Space | 9, 10 | 9, 10 |
-| `spaces.getAccess`, `open` of a content Space | 11, 12 | 12, 16 |
-| `spaces.listSpaceRecords`, one page | 13 | 14 |
-| `spaces.getSpaceRecords` (authorized twice) | 23 | 25 |
-| `spaces.readSpace` with n reads | 22 + n | 24 + n |
-| `open` with `policy: true` | 24 | 29 |
-| `standing` | 8 | 9 |
-| `roster`, `info` | 23, 25 | 23, 27 |
-| The same reads as the group itself | 3 to 6 | 3 to 6 |
-| Without a person, a public Space: `getAccess`, one list page, a session of n reads | 3, 7, 6 + n | 3, 7, 6 + n |
-
-A new isolate adds two calls (one existence check by Spaces, one batch of seven `IF NOT EXISTS` statements here). The numbers are ceilings in that test, with the checks they pay for in `tests/read-sessions.test.ts`; lower them only with a measurement, never by dropping a check. Each decision made from stored records includes one statement that no Space it read from was rewritten meanwhile (two for a read that authorizes twice).
-
-## One release in a fixed number of calls (`read`)
-
-The calls above decide one thing each, so a page that needs standing, a policy, takedowns and two lists pays for each of them again. `read` loads what one release to one person needs together and decides on the same snapshot as the first pages:
-
-```ts
-const found = await groups.read({
-  userDid, group, space,
-  lists: [{ collection: POST, limit: 100 }, { collection: LIKE, limit: 100 }],
-  takedowns: true,
-  gate: (view) => view.standing.fresh && view.standing.member,
-});
-if (found.read) show(found.view.standing, found.lists);
-```
-
-- A warm Posts page with two lists and takedowns took **one** local D1 batch, 10 statements, 44 rows read and no writes at both 10 and 10,000 members. Each overflow wave adds a snapshot. Compare server-only revisions before combining pages. Discard changed generations, writer clocks or rebuilds; retry on a new request, not in a loop.
-- `gate` adds application rules to the same personal proof, exact acceptance, lease, roster and policy checks as `open`. The snapshot can precede a concurrent change. There is no closing authorization after enrichment. Check session, scope and application write barriers on every request.
-- `read` does not track visits, repair or contact a host. On `closed`, try `open` and read again; withhold `unavailable`. Withhold unsupported plans rather than switching readers. To renew previously accepted channels together, first open the roster as the person, then:
-
-```ts
-await groups.renew({ userDid, group, origin, spaces: scopedChannels,
-  getGroupView: () => person.getGroupView({ did: group, origin }) });
-```
-
-The server must bind `person` to that exact signed-in DID and origin and check current roster, channel and host RPC scopes. Supply a complete, fresh authenticated SDK response, never a filtered, cached or client-provided view. The SDK cannot distinguish a filtered list from omitted unlisted Spaces. `renew` returns `{ renewed, refused }`: discard even warm answers for refused Spaces, including those outside the requested set. Withhold the listing on error because standing may have changed. A readable policy edit skips renewal without recording a refusal. `refresh` returns `{ reason?, unchanged? }`; only `unchanged: true` confirms no reconciliation was needed. Neither result authorizes serving records without `read`. Only use this for ordinary role-based `org.atgrp.policy` Spaces on a host with v0.15.0 readable-policy semantics, not grants, app restrictions or arbitrary policies. A listed URI alone is not access. Re-read after renewal. Shared content checks can still require one writer listing or a new transport per stale Space. There is no group-wide sync credential.
-- Filter a list by exact URI with `filterIn: { values }` or by indexed JSON field with `filterIn: { field, values }` (1 to 80 strings). A follow-up read must match the first revision before joining records.
-- Lists page by an exact seek, so a page costs what it returns however many records share a time. At most 200 role definitions are decided on and at most 10,000 labels per Space read; past either the answer is `unavailable`, never a decision on part of them. One read runs at most 100 statements in 30 seconds.
-
-## Settings
-
-| Setting | Default | What it does |
-| --- | --- | --- |
-| `hosts` | required | Origins of the group hosts the application approved. |
-| `rosterMaxAgeMs` | one hour | How old the synced roster may be for a computed grant. Also the default read grant length. |
-| `membersWarmMs` | 7 days for discovery | Proof retention window for group hints, never a personal grant. |
-| `database` | `DB` | The shared private binding. Groups adds `groups_proofs`, `groups_acceptances`, `groups_hosts`, `groups_spaces`, `groups_refusals`. |
-
-## On-demand synchronization
-
-Groups does not schedule maintenance, record visits or restore another person's session. A live display grant can outlast the transport. For an explicit refresh use the current person's exact delegation if the transport is missing. For an accepted personal write, `changed({ group, space, repo, delegation })` can use that writer for read-back. Never repeat the write to repair a read. Keep application fences until verification succeeds. Optional authenticated notifications and `onInvalidate` remain available.
-
-## What stays live
-
-- **Writes.** All of them, through the client.
-- **Blobs.** `getSpaceBlob` of the Spaces runtime fetches a file from its writer's host on each call. Nothing is stored. It knows nothing of takedowns: check `takedowns({ space })` for the record a blob belongs to (`hides(uri, repo, cid)`) before serving it, as the host does.
-- **Admin views of host-private state.** Join requests and invites are not records in a Space: `listJoinRequests`, `getJoinRequest`, `listInvites`, `listSentInvites`, `getInvites`.
-- **Groups a person has not opened here.** `getGroups` (at a host) and `listConfirmedGroups` (from their own PDS). `groups()` of the index only knows groups proven here.
-- **`getGroupView`.** The host's own answer about one person, for a first visit before anything is synced.
-- **First visits and changed evidence.** One exact acceptance per person and Space. Compatible prior acceptances can renew together.
-
-## How long something can be shown after access was lost
-
-`rosterMaxAgeMs: 300_000` selects five minutes instead of one hour. This is an absolute upper bound since the observation, not an idle timeout. A delegated credential can expire sooner. An authenticated group observation renews personal channel access independently of sync transport expiry. Roster and target checkpoints still expire independently. Warm reads and outages do not extend any grant. An unobserved external withdrawal can leave even **new** content visible inside this window. A known denial must close access now.
-
-- **Removed or demoted by this application:** `removeMember`, `leaveGroup` and `removed` fence old and in-flight proofs before revoking leases. `removed` rejects on invalidation failure. A wrapped write that succeeded at the host but failed its local hook throws `GroupInvalidationError` (`writeAccepted: true`): retry invalidation, not the write. If the private database cannot persist the fence, stop serving affected reads until repaired. Roster and policy writes through the wrapper mark the Space dirty. Until a certified sync started strictly after the write, the old copy cannot grant a read, even at a millisecond tie. Content-only repo nudges remain best effort.
-- **Removed or demoted elsewhere:** until the roster syncs, at most `rosterMaxAgeMs` after its last sync. A grant the host issued itself lasts as long (the group Space types' `accessLeaseMs`, capped by the credential's own expiry, 10 minutes at the reference host). The roster's age is measured by one thing only: when Spaces last knew the group's own repo in the members Space read to the end (`getSpaceState().authoritySyncedAt`). A pass that failed, ran out of time, found the repo busy or died does not move that time, however many such passes there are.
-- **A Space's policy changed elsewhere:** the target's own authority checkpoint expires on the same bound as the roster. A newer advertised revision blocks the earlier certificate. Renewal requires a new authenticated observation and verified policy. If the host or verification fails, withhold the affected data.
-- **A record taken down elsewhere:** until the Space holding the label syncs, as above.
-- **Records shown are never newer than the last sync.** A page is the stored copy.
-
-## What is not mirrored
-
-The host decides reads from two things that are not records. A group that is switched off serves nothing; here its Spaces are refused at the next sync. And the host keeps read access for single accounts of a Space that was moved to it with its members; those people get no computed grant and are served by the host's own grant instead. In both cases the mirror never says yes where the host says no for longer than a sync.
-
-## Next ten events
-
-See [the executable example](examples/upcoming.ts) and `tests/query.test.ts`. Configure `orders` on the Spaces worker before creating a fresh projection. Increment the order version and reproject if extraction changes. The server supplies selected group DIDs, a fixed lower bound in microseconds, and a trusted viewer whose session key changes on issuer or consent changes. `allows` must check current session, scopes and application write barriers. Confirm again after any asynchronous enrichment. No discovery, service-account impersonation, anonymous fallback or imported exceptions in `query`.
-
-SQLite and D1 only. Up to 50 targets, 20 results, 1,000 labels per Space and four seek rounds. Missing grants, label overflow or exhausted search budget withhold those streams and set `partial`; do not present this as a global ranking. Repair misses separately on demand. Continuations are authenticated, encrypted positions bound to the exact input and admitted stream set, not a frozen copy of the data. Discard old pages on `restart`. Pages never return a hidden count.
-
-## Versions and upgrading
-
-Use the matching candidate builds together, not the previously packed versions with the same package numbers. Spaces 0.6.0 and earlier lack the hooks this package uses and keep a different storage layout; never combine them with it. On D1, `@atmo-dev/contrail` 0.40.1 or later is enough. On the SQLite adapter (Node, tests) `read` needs core 0.42.0 for `readBatch`; with an older core it answers `unsupported` and decides nothing.
-
-Use a new private projection database for Spaces and Groups together. Old timestamps, proofs, leases and cursors are not convertible to positive evidence. Reconnect and verify cold access before serving. Keep login/session storage, keys and delivery ledgers separate and intact. Retention and deletion of old copies, proofs and denials remain application responsibilities. There is no new inactivity purge or 30-day scheduler cutoff here.
-
-To try a build before it is released, pack the three packages together from the Contrail root, core first, into an empty folder:
+Read `org.atgrp` groups from a private [Contrail Spaces](https://www.npmjs.com/package/@atmo-dev/contrail-spaces) index. Use `@atmo-dev/groups` directly for writes, invitations and join requests.
 
 ```sh
-out=$(mktemp -d)
-for pkg in contrail contrail-spaces contrail-groups; do
-  pnpm --dir "packages/$pkg" build && pnpm --dir "packages/$pkg" pack --pack-destination "$out" || exit 1
-done
-ls "$out"
+pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.8 @atmo-dev/contrail-groups@^0.2 @atmo-dev/groups@^0.6
 ```
 
-In the consumer replace all three archives together, regenerate the lockfile with its own pinned pnpm and existing lexicon constraints, and verify a frozen install resolves to these exact builds. Recheck the index and standalone SDK, a cold denial, a warm read with the network blocked and removal before rollout. Select such builds by hash, never by version string: a local pack can carry a version number that is also on the registry with different code.
+Use the Spaces `DB` and `SPACES_CREDENTIAL_ENCRYPTION_KEY` bindings. Replace the host with an approved origin. Pass the group DID and the current visitor's server-side OAuth session with members read permission.
 
-## Evidence
+```js
+import { createGroupsIndex } from '@atmo-dev/contrail-groups';
+import { createSpacesWorker } from '@atmo-dev/contrail-spaces/worker';
+import { getDelegationToken } from '@atmo-dev/contrail-spaces/consumer';
+import { membersSpaceUri } from '@atmo-dev/groups';
 
-- Unit tests: mirrored rules and index against a stand-in runtime. Direct client tests live in the standalone SDK. `tests/read-sessions.test.ts` and `tests/call-ceilings.test.ts` run the index over the real Spaces runtime and a real SQLite database, with only the host stood in: changes landing in the middle of a read, and what each read executes.
-- `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
-- Not shown: more than one PDS, a production host, a deployed Worker, Postgres, load, rosters past a few members.
+const groups = createGroupsIndex({ hosts: ['https://groups.example'] });
+const worker = createSpacesWorker(groups.extend({
+  projection: { namespace: 'com.example', profiles: [], collections: {} },
+  spaceTypes: {},
+}));
+groups.attach(worker);
+
+export async function membership(env, ctx, session, group) {
+  const index = groups.integrated(env, ctx);
+  const userDid = session.did;
+  const opened = await index.open({ userDid, space: membersSpaceUri(group),
+    delegation: target => getDelegationToken(session, target) });
+  if (!opened.read) return null;
+  const status = await index.standing({ userDid, group });
+  return status?.fresh ? status : null;
+}
+```
+
+## Content and recovery
+
+- Membership alone never authorizes content. Add your Lexicons, collections and `groups.contentType([collection])` under the Space type. Open the exact Space, then call `index.read({ userDid, group, space, takedowns: true, lists: [{ collection, limit: 20 }] })`. Serve records only if `read` is true. Match revisions before joining pages and check visible citations before serving blobs. [Calendar example](https://github.com/flo-bit/contrail/blob/main/packages/contrail-groups/examples/upcoming.ts).
+- The index stores host pins, membership proofs, exact acceptances and refusals. `rosterMaxAgeMs` defaults to one hour from observation, not last use. Access can expire earlier. A sync credential may lapse independently. External removals and moderation changes can lag, even for new content. Known denials take effect immediately.
+- Recover on demand with the active visitor only. No session pool or scheduled group renewal. Withhold on outage, stale evidence, host change or `unsupported`. Never fall back to anonymous access on a failed member read.
+- After a personal write, `index.changed({ group, space, repo: userDid, delegation })` attempts read-back. Call `index.removed({ userDid, group })` on removal. Block affected reads until invalidation succeeds. `GroupInvalidationError.writeAccepted` means repair local state, **never replay the write**.
+
+## Upgrade
+
+Use Groups 0.2 with Spaces 0.8 and a new private v4 database. Follow the [Spaces cutover and retention rules](https://github.com/flo-bit/contrail/tree/main/packages/contrail-spaces#upgrade-to-08). Replace the old `/client` import with `@atmo-dev/groups`, use `roster()` for roles and `takedowns: true` on `read()` for moderation.
