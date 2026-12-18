@@ -2023,7 +2023,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     // Version lookup, row lookup, one transaction of five statements.
     expect(costs[0]).toEqual({ reads: 2, runs: 0, transactions: 1, statements: 5 });
     expect(costs[1]).toEqual(costs[0]);
-  });
+  }, 20_000); // Includes building and recovering the 300-record fixture on workerd.
 
   it("writes only what differs, with the checkpoint, in one transaction", async () => {
     const { db, engine, batches } = await setup(50);
