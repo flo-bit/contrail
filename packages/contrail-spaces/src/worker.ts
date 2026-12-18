@@ -800,6 +800,18 @@ export function createSpacesWorker<
 >(options: SpacesWorkerOptions<Env>): SpacesWorkerHandler<Env> {
   const projection = resolveConfig(options.projection);
   validateConfig(projection);
+  const registration = (mode: NotificationRegistrationMode) => {
+    if (mode === "enabled" && !options.notificationEndpoint)
+      throw new TypeError("notificationEndpoint required for notification registration");
+    return mode;
+  };
+  const { notificationEndpoint, notificationRegistration } = options;
+  if (notificationEndpoint !== undefined &&
+      (!URL.canParse(notificationEndpoint) || !/^https?:\/\//i.test(notificationEndpoint)))
+    throw new TypeError("notificationEndpoint must be an HTTP or HTTPS URL");
+  const staticMode = registration(typeof notificationRegistration === "string" ? notificationRegistration : "disabled");
+  const registrationModeFor = (env: Env) => typeof notificationRegistration === "function"
+    ? registration(notificationRegistration(env)) : staticMode;
   if (
     options.accessLeaseMs !== undefined &&
     (!Number.isSafeInteger(options.accessLeaseMs) || options.accessLeaseMs < 1)
@@ -940,14 +952,6 @@ export function createSpacesWorker<
   // minutes, refreshed after a failed request). Everything the resolver is
   // made with comes from these options, never from an env or a request.
   const identities = new SpaceIdentityResolver(options.protocol);
-
-  const registrationModeFor = (env: Env): NotificationRegistrationMode => {
-    const mode = typeof options.notificationRegistration === "function"
-      ? options.notificationRegistration(env) : options.notificationRegistration ?? "disabled";
-    if (mode === "enabled" && !options.notificationEndpoint)
-      throw new TypeError("notificationEndpoint required for notification registration");
-    return mode;
-  };
 
   const runtime = (env: Env) => {
     const db = databaseFrom(env, dbBinding);

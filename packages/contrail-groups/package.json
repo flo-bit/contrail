@@ -39,7 +39,7 @@
     "test:integration": "cd integration && node run.mjs"
   },
   "peerDependencies": {
-    "@atmo-dev/contrail-spaces": ">=0.7.0",
+    "@atmo-dev/contrail-spaces": "^0.8.0",
     "@atmo-dev/groups": "^0.6.0"
   },
   "devDependencies": {

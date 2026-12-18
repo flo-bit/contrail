@@ -258,6 +258,12 @@ describe("Spaces Worker private query boundary", () => {
     }
   });
 
+  it.each([undefined, "not a URL", "file:///tmp"])("rejects an invalid static notification endpoint: %s", (notificationEndpoint) => {
+    expect(() => createSpacesWorker({
+      projection, lexicons, spaceTypes: {}, notificationRegistration: "enabled", notificationEndpoint,
+    })).toThrow(/notificationEndpoint/);
+  });
+
   it("confirms webhook registrations and dispatches notifySpaceUpdate variants with token auth", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, projection);

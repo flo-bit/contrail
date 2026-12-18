@@ -273,7 +273,7 @@ export function planSnapshot(
       const { field, values } = filterIn;
       const config = projection.collections[shortNameForNsid(projection, collection)!];
       if (fromUs !== undefined || !Array.isArray(values) || !values.length || values.length > 80 ||
-          values.some(value => typeof value !== "string") ||
+          values.some(value => typeof value !== "string" || value.length > 8192) ||
           (field !== undefined && (typeof field !== "string" || !/^[a-zA-Z0-9_.]+$/.test(field) ||
             !Object.hasOwn(config.queryable ?? {}, field)))) throw new TypeError("invalid snapshot filter");
       const expr = field ? getDialect(db).jsonExtract("r.record", field) : "r.uri";

@@ -144,7 +144,29 @@ function network() {
       sync(space);
       return { queued: false };
     },
-    async getSpaceState({ userDid, space }: { userDid: string; space: string }) {
+    async snapshot({ spaces, records, userDid }: Parameters<IntegratedSpacesRuntime["snapshot"]>[0]) {
+      return {
+        spaces: spaces.map(space => stored.has(space) ? {
+          generation: 1, policy: "authority", authoritySyncedAt: completedAt.get(space) ?? null,
+          lease: (grants.get(`${userDid} ${space}`) ?? 0) > Date.now(),
+        } : null),
+        records: records?.map(({ space, collection, rkeys }) => rkeys.map(key =>
+          stored.get(space)?.find(row => row.uri === `${space}/${GROUP}/${collection}/${key}`) ?? null)),
+      };
+    },
+    async readSpace({ userDid, space }: { userDid?: string; space: string }, work: (reader: unknown) => Promise<unknown>) {
+      await must(userDid, space);
+      const principal = { userDid, space };
+      const result = await work({
+        grantedAt: (await spaces.getAccess(principal)).grantedAt,
+        freshness: () => spaces.getSpaceFreshness({ userDid: userDid!, space }),
+        getRecords: (input: { collection: string; uris: string[] }) => spaces.getSpaceRecords({ ...principal, ...input }),
+        listRecords: (input: { collection: string }) => spaces.listSpaceRecords({ ...principal, ...input }),
+      });
+      await must(userDid, space);
+      return result;
+    },
+    async getSpaceFreshness({ userDid, space }: { userDid: string; space: string }) {
       await must(userDid, space);
       return {
         generation: 1,
@@ -192,6 +214,7 @@ function network() {
     grants,
     exceptions,
     source,
+    stored,
     failing,
     stalled,
     put,
@@ -255,11 +278,32 @@ describe("opening a Space", () => {
     sync.mockRejectedValueOnce(failure("CredentialMissing", "reauthorize"));
     await groups.changed({ group: GROUP, space: FORUM, repo: CAROL, delegation });
     expect(delegation.mock.calls).toEqual([[FORUM]]);
-    expect(sync).toHaveBeenLastCalledWith({ userDid: CAROL, space: FORUM, repo: CAROL, wait: true });
+    expect(sync).toHaveBeenLastCalledWith({ userDid: GROUP, space: FORUM, repo: CAROL, wait: true });
     expect(calls.filter(call => call.startsWith("authorize"))).toEqual([`authorize ${CAROL} com.example.forum/self`]);
     sync.mockRejectedValueOnce(failure("UpstreamFailure", "unavailable"));
     await groups.changed({ group: GROUP, space: FORUM, repo: CAROL, delegation });
     expect(delegation).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["cold", "stale", "failed read-back"])("recovers a writer without a personal roster read: %s", async mode => {
+    const { groups, spaces, stored } = fixture();
+    const input = { userDid: CAROL, space: FORUM };
+    await groups.open({ ...input, delegation: token(CAROL) });
+    const roster = stored.get(MEMBERS)!;
+    if (mode === "cold") stored.delete(MEMBERS);
+    if (mode === "stale") later(61 * MINUTE);
+    const sync = vi.spyOn(spaces, "syncSpace").mockRejectedValueOnce(failure("CredentialRevoked", "refused"));
+    if (mode === "failed read-back") sync.mockRejectedValueOnce(failure("Forbidden", "refused"));
+    const delegation = vi.fn(token(CAROL));
+    await groups.changed({ group: GROUP, space: FORUM, repo: CAROL, delegation });
+    expect(delegation.mock.calls).toEqual([[FORUM]]);
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(sync).toHaveBeenLastCalledWith({ userDid: GROUP, space: FORUM, repo: CAROL, wait: true });
+    if (mode === "cold") {
+      expect((await groups.open(input)).read).toBe(false);
+      stored.set(MEMBERS, roster);
+      expect((await groups.open(input)).read).toBe(true);
+    }
   });
 
   it("asks the host for membership and the exact Space, then reads locally", async () => {

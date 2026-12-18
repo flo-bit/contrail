@@ -183,7 +183,7 @@ describe("snapshot", () => {
       expect(page.after).toBeDefined();
       expect((await select(filter,page.after)).records.map(r=>r.uri)).toEqual([uri(space,"old",guest)]);
     }
-    for(const filter of [{field:"constructor",values:["x"]},{field:"other",values:["x"]},{values:[]},{values:Array(81).fill("x")}])
+    for(const filter of [{field:"constructor",values:["x"]},{field:"other",values:["x"]},{values:[]},{values:Array(81).fill("x")},{values:["x".repeat(8193)]}])
       await expect(select(filter)).rejects.toThrow("invalid snapshot filter");
   });
 

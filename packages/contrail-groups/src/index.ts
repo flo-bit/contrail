@@ -421,30 +421,16 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       } while (cursor && rows.length < max);
       return { rows: rows.slice(0, max), cutOff: Boolean(cursor) || rows.length > max };
     };
-    /** The lean read where Spaces has it; the whole state otherwise. */
-    const freshness = (input: { userDid: string; space: string }) => {
-      const spaces = made();
-      return spaces.getSpaceFreshness
-        ? spaces.getSpaceFreshness(input)
-        : spaces.getSpaceState(input);
-    };
+    const freshness = (input: { userDid: string; space: string }) =>
+      made().getSpaceFreshness(input);
 
     /** Several reads of one Space under one authorization, checked again
-     * before anything is returned. With a Spaces that has no sessions each
-     * read is authorized on its own, as before. */
+     * before anything is returned. */
     const reading = <T>(
       userDid: string | undefined,
       space: string,
       work: (reader: Reads) => Promise<T>,
-    ): Promise<T> => {
-      const spaces = made();
-      if (spaces.readSpace) return spaces.readSpace({ userDid, space }, work);
-      return work({
-        freshness: () => freshness({ userDid: userDid!, space }),
-        listRecords: (input) => spaces.listSpaceRecords({ userDid, space, ...input }),
-        getRecords: (input) => spaces.getSpaceRecords({ userDid, space, ...input }),
-      });
-    };
+    ): Promise<T> => made().readSpace({ userDid, space }, work);
 
     /** The group's own reads for one decision: through what Spaces handed
      * the decision (`stored`), or through the runtime as the group. Each
@@ -496,14 +482,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       group: string,
       space: string,
       reader: GroupReader = groupReader(group),
-      known?: SpaceRow | null,
     ) => {
       const members = membersSpaceUri(group);
       let rows: Promise<Map<string, SpaceRow>> | undefined;
       const row = async (target: string) =>
-        target === space && known !== undefined
-          ? known
-          : ((await (rows ??= store.rows([...new Set([space, members])]))).get(target) ?? null);
+        (await (rows ??= store.rows([...new Set([space, members])]))).get(target) ?? null;
       const times = new Map<string, Promise<number | null>>();
       const at = (target: string) => {
         let found = times.get(target);
@@ -607,7 +590,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       facts,
       mark,
       computed,
-      evidence,
     };
   };
 
@@ -619,7 +601,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       reading,
       facts,
       mark,
-      evidence,
     } = core(env, ctx);
 
     type Access = { read: boolean; grantedAt?: string };
@@ -647,27 +628,22 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         return { reason: outcome === "request" ? "unavailable" : outcome } as const;
       }
       const row = await store.space(target);
-      let snapshot;
-      let at: number | null;
-      if (spaces.snapshot) {
-        const result = await spaces.snapshot({ authorityDid: group, userDid,
-          spaces: target === members ? [members] : [members, target],
-          records: [
-            { space: members, collection: MEMBERSHIP_COLLECTION, rkeys: [membershipRkey(userDid)] },
-            { space: target, collection: SPACE_POLICY_COLLECTION, rkeys: ["self"] },
-          ],
-        });
-        const current = result.spaces.at(-1);
-        if (!current?.lease || current.policy !== "authority") return { reason: "unavailable" } as const;
-        at = current.authoritySyncedAt;
-        snapshot = evidenceOf({ roster: result.spaces[0]?.generation ?? null, target: current.generation,
-          times: { row, at }, membership: result.records[0]?.[0]?.value, policy: result.records[1]?.[0],
-          windows: { now: Date.now(), rosterMaxAgeMs, membersWarmMs } });
-      } else {
-        const known = facts(group, target, undefined, row);
-        at = await known.at(target);
-        snapshot = await evidence(userDid, group, target, known);
-      }
+      const result = await spaces.snapshot({ authorityDid: group, userDid,
+        spaces: target === members ? [members] : [members, target],
+        records: [
+          { space: members, collection: MEMBERSHIP_COLLECTION, rkeys: [membershipRkey(userDid)] },
+          { space: target, collection: SPACE_POLICY_COLLECTION, rkeys: ["self"] },
+        ],
+      });
+      const current = result.spaces.at(-1);
+      if (!current?.lease || current.policy !== "authority") return { reason: "unavailable" } as const;
+      // A transport can be ready for read-back without evidence for personal access.
+      const roster = result.spaces[0];
+      if (!roster) return { reason: "unavailable", transportReady: true } as const;
+      const at = current.authoritySyncedAt;
+      const snapshot = evidenceOf({ roster: roster.generation, target: current.generation,
+        times: { row, at }, membership: result.records[0]?.[0]?.value, policy: result.records[1]?.[0],
+        windows: { now: Date.now(), rosterMaxAgeMs, membersWarmMs } });
       if (!snapshot || !at || at < since) return { reason: "unavailable" } as const;
       if (row?.wroteAt) await store.settled(target, at);
       if (target === members) await store.prove(userDid, group, since, epoch);
@@ -716,9 +692,12 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           const code = (error as { code?: string }).code;
           if (repo && delegation && space && parseSpaceUri(space)?.authority === group &&
               (code === "CredentialMissing" || code === "CredentialRevoked" || code === "CredentialExpired" || code === "SpaceUnavailable")) {
-            const result = await exchange(repo, group, space, await store.epoch(repo, group), delegation);
-            // An unchanged listing may not include a just-accepted write yet.
-            if (!result.reason) await spaces.syncSpace({ userDid: repo, space, repo, wait: true });
+            await local(async () => {
+              const result = await exchange(repo, group, space, await store.epoch(repo, group), delegation);
+              // An unchanged listing may not include a just-accepted write yet.
+              if (!result.reason || result.transportReady)
+                await spaces.syncSpace({ userDid: group, space, repo, wait: true });
+            });
           }
         }
       }
@@ -938,8 +917,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       },
 
       async read(input) {
-        if (!spaces.snapshot)
-          return { read: false, reason: "unsupported", cost: { calls: 0, statements: 0 } };
         await store.ready();
         return createGroupReader(spaces, env[binding] as GroupsDatabase, {
           rosterMaxAgeMs,
