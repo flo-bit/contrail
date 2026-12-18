@@ -92,7 +92,7 @@ try {
     policy: true,
     signature: true,
     privateD1: true,
-    publicWatch: true,
+    directRead: true,
     blob: true,
   });
   console.log(

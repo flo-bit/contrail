@@ -20,8 +20,6 @@ const SCHEMA = [
      epoch BIGINT NOT NULL DEFAULT 0,
      PRIMARY KEY (user_did, group_did)
    )`,
-  `CREATE INDEX IF NOT EXISTS groups_proofs_by_group
-     ON groups_proofs (group_did, proven_at)`,
   `CREATE TABLE IF NOT EXISTS groups_hosts (
      group_did TEXT PRIMARY KEY, origin TEXT NOT NULL, moved INTEGER NOT NULL DEFAULT 0
    )`,
@@ -32,8 +30,6 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS groups_spaces (
      space_uri TEXT PRIMARY KEY,
      group_did TEXT NOT NULL,
-     visited_at BIGINT NOT NULL,
-     checked_at BIGINT NOT NULL DEFAULT 0,
      wrote_at BIGINT NOT NULL DEFAULT 0
    )`,
   `CREATE INDEX IF NOT EXISTS groups_spaces_by_group
@@ -49,11 +45,6 @@ const SCHEMA = [
 const ready = new WeakMap<object, Promise<void>>();
 
 export interface SpaceRow {
-  /** When someone last opened it here. */
-  visitedAt: number;
-  /** A copy of when Spaces last knew the group's own repo in it read to the
-   * end, taken after an exchange with its host that brought it there. */
-  checkedAt: number;
   /** When the application last wrote to it through here: nothing read
    * before then is current. */
   wroteAt: number;
@@ -88,32 +79,28 @@ export interface GroupsStore {
   unprove(userDid: string, group: string): Promise<void>;
   /** Groups a person proved themselves in since `since`, newest first. */
   provenGroups(userDid: string, since: number): Promise<string[]>;
-  /** People who proved themselves in a group since `since`, newest first. */
-  provenPeople(group: string, since: number, limit: number): Promise<string[]>;
   space(spaceUri: string): Promise<SpaceRow | null>;
-  /** The rows of several Spaces in one statement; none for one not visited. */
+  /** The rows of several Spaces in one statement; none for one not registered. */
   rows(spaces: readonly string[]): Promise<Map<string, SpaceRow>>;
-  visit(spaces: readonly string[], group: string, now: number): Promise<void>;
-  /** Only for a Space already visited: this never adds one. Only forward:
-   * an older time never replaces a newer one. */
-  checked(spaceUri: string, now: number): Promise<void>;
+  register(space: string, group: string): Promise<void>;
+  /** Clear only writes strictly before the verified pass began. */
+  settled(spaceUri: string, at: number): Promise<void>;
   wrote(spaceUri: string, group: string, now: number): Promise<void>;
   spacesOf(group: string): Promise<string[]>;
   forgetSpace(spaceUri: string): Promise<void>;
   /** The host said no to this account for this Space. */
   refuse(userDid: string, spaceUri: string, now: number): Promise<void>;
   /** The host said yes again. */
-  accept(userDid: string, spaceUri: string): Promise<void>;
+  accept(userDid: string, spaceUri: string, since: number): Promise<void>;
   /** Forget what a person was refused in a group's Spaces. */
   forgetRefusals(userDid: string, group: string): Promise<void>;
-  /** Everyone refused for a Space, with when. */
-  refusals(spaceUri: string): Promise<Map<string, number>>;
 }
 
-export function groupsStore(db: GroupsDatabase): GroupsStore {
+export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<void> | undefined): GroupsStore {
   let init = ready.get(db);
   if (!init) {
     init = (async () => {
+      await beforeCreate?.();
       // One call for a new isolate. A batch that fails is run again one
       // statement at a time, so the statement that failed is the error.
       try {
@@ -130,10 +117,8 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     return work();
   };
   const spaceRow = (
-    row: Record<"visited_at" | "checked_at" | "wrote_at", number | string>,
+    row: Record<"wrote_at", number | string>,
   ): SpaceRow => ({
-    visitedAt: Number(row.visited_at),
-    checkedAt: Number(row.checked_at),
     wroteAt: Number(row.wrote_at),
   });
   return {
@@ -178,6 +163,7 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
         return row?.proven_at != null ? Number(row.proven_at) : null;
       }),
     pin: (group, origin, approved) => run(async () => {
+      if (approved && (await groupsStore(db).origin(group)) === origin) return true;
       if (approved) await db.prepare(`INSERT INTO groups_hosts (group_did, origin) VALUES (?, ?)
         ON CONFLICT(group_did) DO UPDATE SET moved = 1 WHERE groups_hosts.origin <> excluded.origin`)
         .bind(group, origin).run();
@@ -190,25 +176,16 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           .prepare(
             `SELECT
                (SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0) AS origin,
-               (SELECT visited_at FROM groups_spaces WHERE space_uri = ?) AS visited_at,
-               (SELECT checked_at FROM groups_spaces WHERE space_uri = ?) AS checked_at,
                (SELECT wrote_at FROM groups_spaces WHERE space_uri = ?) AS wrote_at`,
           )
-          .bind(group, spaceUri, spaceUri, spaceUri)
+          .bind(group, spaceUri)
           .first<
             { origin: string | null } &
-              Record<"visited_at" | "checked_at" | "wrote_at", number | string | null>
+              Record<"wrote_at", number | string | null>
           >();
         return {
           origin: row?.origin ?? null,
-          space:
-            row?.visited_at != null
-              ? spaceRow({
-                  visited_at: row.visited_at,
-                  checked_at: row.checked_at ?? 0,
-                  wrote_at: row.wrote_at ?? 0,
-                })
-              : null,
+          space: row?.wrote_at != null ? { wroteAt: Number(row.wrote_at) } : null,
         };
       }),
     origin: group => run(async () => (await db.prepare(
@@ -220,7 +197,8 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
     remember: (userDid, space, epoch, evidence) => run(async () => {
       await db.prepare(`INSERT INTO groups_acceptances (user_did, space_uri, epoch, evidence) VALUES (?, ?, ?, ?)
         ON CONFLICT(user_did, space_uri) DO UPDATE SET epoch = excluded.epoch, evidence = excluded.evidence
-        WHERE groups_acceptances.epoch <= excluded.epoch`).bind(userDid, space, epoch, evidence).run();
+        WHERE groups_acceptances.epoch < excluded.epoch OR
+          (groups_acceptances.epoch = excluded.epoch AND groups_acceptances.evidence <> excluded.evidence)`).bind(userDid, space, epoch, evidence).run();
     }),
     prove: (userDid, group, now, epoch) =>
       run(async () => {
@@ -254,68 +232,48 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           .all<{ group_did: string }>();
         return results.map((row) => row.group_did);
       }),
-    provenPeople: (group, since, limit) =>
-      run(async () => {
-        const { results } = await db
-          .prepare(
-            `SELECT user_did FROM groups_proofs
-             WHERE group_did = ? AND proven_at > ? ORDER BY proven_at DESC LIMIT ?`,
-          )
-          .bind(group, since, limit)
-          .all<{ user_did: string }>();
-        return results.map((row) => row.user_did);
-      }),
     space: (spaceUri) =>
       run(async () => {
         const row = await db
           .prepare(
-            `SELECT visited_at, checked_at, wrote_at FROM groups_spaces WHERE space_uri = ?`,
+            `SELECT wrote_at FROM groups_spaces WHERE space_uri = ?`,
           )
           .bind(spaceUri)
-          .first<Record<"visited_at" | "checked_at" | "wrote_at", number | string>>();
+          .first<Record<"wrote_at", number | string>>();
         return row ? spaceRow(row) : null;
       }),
     rows: (spaces) =>
       run(async () => {
         const { results } = await db
           .prepare(
-            `SELECT space_uri, visited_at, checked_at, wrote_at FROM groups_spaces
+            `SELECT space_uri, wrote_at FROM groups_spaces
              WHERE space_uri IN (${spaces.map(() => "?").join(", ")})`,
           )
           .bind(...spaces)
           .all<
             { space_uri: string } &
-              Record<"visited_at" | "checked_at" | "wrote_at", number | string>
+              Record<"wrote_at", number | string>
           >();
         return new Map(results.map((row) => [row.space_uri, spaceRow(row)]));
       }),
-    visit: (spaces, group, now) =>
-      run(async () => {
-        await db.batch(
-          spaces.map((spaceUri) =>
-            db
-              .prepare(
-                `INSERT INTO groups_spaces (space_uri, group_did, visited_at) VALUES (?, ?, ?)
-                 ON CONFLICT (space_uri) DO UPDATE SET visited_at = excluded.visited_at`,
-              )
-              .bind(spaceUri, group, now),
-          ),
-        );
-      }),
-    checked: (spaceUri, now) =>
+    register: (space, group) => run(async () => {
+      await db.prepare(`INSERT INTO groups_spaces (space_uri, group_did) VALUES (?, ?)
+        ON CONFLICT(space_uri) DO NOTHING`).bind(space, group).run();
+    }),
+    settled: (spaceUri, now) =>
       run(async () => {
         await db
           .prepare(
-            `UPDATE groups_spaces SET checked_at = ? WHERE space_uri = ? AND checked_at < ?`,
+            `UPDATE groups_spaces SET wrote_at = 0 WHERE space_uri = ? AND wrote_at > 0 AND wrote_at < ?`,
           )
-          .bind(now, spaceUri, now)
+          .bind(spaceUri, now)
           .run();
       }),
     wrote: (spaceUri, group, now) =>
       run(async () => {
         await db
-          .prepare(`INSERT INTO groups_spaces (space_uri, group_did, visited_at, wrote_at) VALUES (?, ?, 0, ?)
-             ON CONFLICT(space_uri) DO UPDATE SET wrote_at = excluded.wrote_at, checked_at = 0`)
+          .prepare(`INSERT INTO groups_spaces (space_uri, group_did, wrote_at) VALUES (?, ?, ?)
+             ON CONFLICT(space_uri) DO UPDATE SET wrote_at = excluded.wrote_at WHERE groups_spaces.wrote_at < excluded.wrote_at`)
           .bind(spaceUri, group, now)
           .run();
       }),
@@ -340,18 +298,19 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
         await db
           .prepare(
             `INSERT INTO groups_refusals (space_uri, user_did, refused_at) VALUES (?, ?, ?)
-             ON CONFLICT (space_uri, user_did) DO UPDATE SET refused_at = excluded.refused_at`,
+             ON CONFLICT (space_uri, user_did) DO UPDATE SET refused_at = excluded.refused_at
+             WHERE groups_refusals.refused_at < excluded.refused_at`,
           )
           .bind(spaceUri, userDid, now)
           .run();
       }),
-    accept: (userDid, spaceUri) =>
+    accept: (userDid, spaceUri, since) =>
       run(async () => {
         await db
           .prepare(
-            `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ?`,
+            `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ? AND refused_at < ?`,
           )
-          .bind(spaceUri, userDid)
+          .bind(spaceUri, userDid, since)
           .run();
       }),
     forgetRefusals: (userDid, group) =>
@@ -364,18 +323,6 @@ export function groupsStore(db: GroupsDatabase): GroupsStore {
           )
           .bind(userDid, prefix.length, prefix)
           .run();
-      }),
-    refusals: (spaceUri) =>
-      run(async () => {
-        const { results } = await db
-          .prepare(
-            `SELECT user_did, refused_at FROM groups_refusals WHERE space_uri = ?`,
-          )
-          .bind(spaceUri)
-          .all<{ user_did: string; refused_at: number | string }>();
-        return new Map(
-          results.map((row) => [row.user_did, Number(row.refused_at)]),
-        );
       }),
   };
 }

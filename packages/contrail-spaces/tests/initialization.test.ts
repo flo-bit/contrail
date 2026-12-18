@@ -7,6 +7,7 @@ import {
   getSpaceWatch,
   hasAccessLease,
   initSpacesStorage,
+  markAuthoritySynced,
   releaseSyncLease,
   saveAccessLease,
   saveCredential,
@@ -23,7 +24,7 @@ const config = resolveConfig({
 });
 
 describe("Spaces storage initialization and fencing", () => {
-  it("repairs missing objects across configurations and concurrent initializers", async () => {
+  it("repairs missing indexes concurrently but refuses different projection formats before DDL", async () => {
     const db = createSqliteDatabase(":memory:");
     await initSpacesStorage(db, config);
     await db.prepare("DROP INDEX idx_exact_isolated_records_note").run();
@@ -39,27 +40,50 @@ describe("Spaces storage initialization and fencing", () => {
         reply: { collection: "garden.example.reply" },
       },
     });
-    await Promise.all([
-      initSpacesStorage(db, config),
-      initSpacesStorage(db, expanded),
-      initSpacesStorage(db, expanded),
-    ]);
+    await expect(initSpacesStorage(db, expanded)).rejects.toThrow("incompatible");
+    await expect(initSpacesStorage(db, config, { "garden.example.note": { version: 1, instant: () => 1 } })).rejects.toThrow("incompatible");
+    expect(await db.prepare("SELECT sql FROM sqlite_master WHERE name='spaces_direct_grants'").first()).toBeNull();
+    await Promise.all([initSpacesStorage(db, config), initSpacesStorage(db, config)]);
     await db.prepare("SELECT edition FROM spaces_direct_grants").all();
-    for (const index of [
-      "idx_exact_isolated_records_note",
-      "idx_isolated_records_note_text",
-    ]) {
-      await db
-        .prepare(
-          `SELECT count_reply FROM isolated_records_note INDEXED BY ${index}`,
-        )
-        .all();
-    }
-    await db
-      .prepare(
-        "SELECT uri FROM isolated_records_reply INDEXED BY idx_isolated_records_reply_parent",
-      )
-      .all();
+    await db.prepare("SELECT uri FROM isolated_records_note INDEXED BY idx_exact_isolated_records_note").all();
+  });
+
+  it("leaves a v3 writer projection and unresolved operations untouched before DDL", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await db.prepare("CREATE TABLE spaces_writer_clock (token TEXT, observed_at INTEGER NOT NULL)").run();
+    await db.prepare("CREATE INDEX idx_isolated_writer_v3_prior ON spaces_writer_clock(token)").run();
+    await db.prepare("CREATE TABLE garden_group_fences (operation TEXT)").run();
+    await db.prepare("INSERT INTO garden_group_fences VALUES ('pending')").run();
+    const catalog = () => db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
+    const before = await catalog();
+    await expect(initSpacesStorage(db, config)).rejects.toThrow("incompatible");
+    expect(await catalog()).toEqual(before);
+    expect(await db.prepare("SELECT operation FROM garden_group_fences").first()).toEqual({ operation: "pending" });
+  });
+
+  it("never creates the first table alone and refuses a groups-only legacy store", async () => {
+    const db = createSqliteDatabase(":memory:");
+    const broken = { ...db, prepare(sql: string) {
+      if (sql.includes("CREATE INDEX IF NOT EXISTS idx_isolated_writer")) throw Error("interrupted");
+      return db.prepare(sql);
+    } };
+    await expect(initSpacesStorage(broken, config)).rejects.toThrow("interrupted");
+    expect(await db.prepare("SELECT name FROM sqlite_master WHERE name='isolated_record_versions'").first()).toBeNull();
+    await initSpacesStorage(db, config);
+    const legacy = createSqliteDatabase(":memory:");
+    await legacy.prepare("CREATE TABLE groups_spaces (checked_at INTEGER)").run();
+    await expect(initSpacesStorage(legacy, config)).rejects.toThrow("incompatible");
+  });
+
+  it("prefers newer revisions over later wall times, including ties", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSpacesStorage(db, config);
+    const stamp = (at: number, rev: string) => markAuthoritySynced(db, { spaceUri: space, generation: 1 }, at, rev,
+      { rev, commitHash: new Uint8Array(32) });
+    await stamp(1000, "3kaaaaaaaaaaa");
+    await stamp(1000, "3kbbbbbbbbbbb");
+    await stamp(1005, "3kaaaaaaaaaaa");
+    expect(await db.prepare("SELECT certified_rev,synced_at FROM spaces_authority_sync").first()).toMatchObject({certified_rev:"3kbbbbbbbbbbb",synced_at:1000});
   });
 
   it("retries interrupted creation and only skips known definitions", async () => {
@@ -99,7 +123,7 @@ describe("Spaces storage initialization and fencing", () => {
           },
         },
       }),
-    ).rejects.toThrow("invalid isolated query field");
+    ).rejects.toThrow("incompatible");
   });
 
   it("keeps canonical tables and retries missing optional FTS on restart", async () => {

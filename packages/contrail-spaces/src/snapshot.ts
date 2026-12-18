@@ -6,17 +6,18 @@
 // the type's veto on stored copies, the type's collections, and no rewrite
 // under way.
 import {
+  getDialect,
   shortNameForNsid,
   type ContrailConfig,
   type Database,
   type Statement,
 } from "@atmo-dev/contrail";
-import { isolatedRecordsTableName } from "./isolated-projection";
+import { isolatedRecordsTableName, safeSuffix } from "./isolated-projection";
 import type { SpaceTypeConfig } from "./sync";
 import { formatSpaceRecordUri, parseSpaceUri } from "./uri";
 
 export const SNAPSHOT_SPACES = 4;
-export const SNAPSHOT_READS = 8;
+export const SNAPSHOT_READS = 9;
 export const SNAPSHOT_KEYS = 20;
 export const SNAPSHOT_PAGE = 200;
 export const SNAPSHOT_ALSO = 4;
@@ -27,15 +28,16 @@ export interface SnapshotCursor {
 }
 
 export interface SpaceSnapshotInput {
-  /** Whose Spaces these are, and who is reading: the authority itself. */
-  authorityDid: string;
+  /** Trusted authority-side reads. Null batches several authorities, each
+   * reading only its own Spaces, subject to its own stored-copy veto. */
+  authorityDid: string | null;
   /** Report this person's live grant and revocation count for each Space.
    * It decides nothing here. */
   userDid?: string;
   /** Up to four Spaces of that authority. */
   spaces: readonly string[];
   /** The authority's own records, by key. */
-  records?: readonly { space: string; collection: string; rkeys: readonly string[] }[];
+  records?: readonly { space: string; collection: string; rkeys: readonly string[]; writer?: string }[];
   /** Pages, newest first, each of at most 200 records. */
   lists?: readonly {
     space: string;
@@ -45,6 +47,10 @@ export interface SpaceSnapshotInput {
     limit: number;
     /** Continue after the last record of the previous page. */
     after?: SnapshotCursor;
+    /** Match up to 80 addresses, or values of an indexed field. */
+    filterIn?: { field?: string; values: readonly string[] };
+    /** Seek normalized instant keys only, no payload. */
+    fromUs?: number;
   }[];
   /** The caller's own statements on the same database, read in the same
    * transaction. Their rows come back as they are. */
@@ -150,6 +156,8 @@ function record(row: Record<string, unknown>): SnapshotRecord {
   };
 }
 
+import { AUTHORITY_TIME } from "./storage.js";
+
 /** The statements of one snapshot and how to read their rows. Pure apart
  * from preparing statements. Throws `TypeError` for a request it cannot
  * take; the caller turns that into its own error. */
@@ -159,28 +167,30 @@ export function planSnapshot(
   spaceTypes: Record<string, SpaceTypeConfig>,
   input: SpaceSnapshotInput,
   now: number,
+  orders: import("./isolated-projection").SpaceOrders = {},
 ) {
+  const many = input.authorityDid === null;
   const spaces = [...input.spaces];
   const records = input.records ?? [];
   const lists = input.lists ?? [];
   const also = input.also ?? [];
   if (
     !spaces.length ||
-    spaces.length > SNAPSHOT_SPACES ||
+    spaces.length > (many ? 100 : SNAPSHOT_SPACES) ||
     new Set(spaces).size !== spaces.length ||
-    records.length > SNAPSHOT_READS ||
-    lists.length > SNAPSHOT_READS ||
+    records.length > (many ? 170 : SNAPSHOT_READS) ||
+    lists.length > (many ? 150 : SNAPSHOT_READS) ||
     also.length > SNAPSHOT_ALSO
   )
     throw new TypeError("snapshot out of bounds");
   const types = spaces.map((space) => {
     const parsed = parseSpaceUri(space);
     const type = spaceTypes[parsed.type];
-    if (parsed.authorityDid !== input.authorityDid || parsed.uri !== space)
+    if ((!many && parsed.authorityDid !== input.authorityDid) || parsed.uri !== space)
       throw new TypeError("not a Space of this authority");
     if (!type?.storedInSnapshot)
       throw new SnapshotUnsupportedError("Space type has no snapshot rule");
-    return { name: parsed.type, type, rule: type.storedInSnapshot };
+    return { owner: parsed.authorityDid, name: parsed.type, type, rule: type.storedInSnapshot };
   });
   const table = (space: string, collection: string) => {
     const index = spaces.indexOf(space);
@@ -201,8 +211,7 @@ export function planSnapshot(
              AND i.space_generation = w.generation AND i.incomplete = 1) AS rebuilding,
            (SELECT c.token FROM spaces_writer_clock c
              WHERE c.space_uri = w.space_uri AND c.generation = w.generation) AS clock,
-           (SELECT s.synced_at FROM spaces_authority_sync s
-             WHERE s.space_uri = w.space_uri AND s.space_generation = w.generation) AS synced_at,
+           ${AUTHORITY_TIME} AS synced_at,
            (SELECT d.expires_at FROM spaces_credentials d WHERE d.space_uri = w.space_uri
              AND d.space_generation = w.generation AND d.expires_at > ?) AS credential_expires_at,
            EXISTS (SELECT 1 FROM spaces_repo_state a WHERE a.space_uri = w.space_uri
@@ -218,38 +227,77 @@ export function planSnapshot(
              AND l.expires_at > ?) AS lease_expires_at,
            (SELECT b.counter FROM spaces_access_revocations b
              WHERE b.user_did = ? AND b.space_uri = w.space_uri) AS revocations
-         FROM spaces_watches w WHERE w.space_uri IN (${spaces.map(() => "?").join(", ")})`,
+         FROM spaces_watches w WHERE w.space_uri IN (${many ? "SELECT value FROM json_each(?)" : spaces.map(() => "?").join(", ")})`,
       )
-      .bind(now, person, now, person, now, person, ...spaces),
+      .bind(now, person, now, person, now, person, ...(many ? [JSON.stringify(spaces)] : spaces)),
   );
   // What `allowStored` answers, once per distinct rule.
   const rules = [...new Set(types.map(({ rule }) => rule))];
-  for (const rule of rules) statements.push(rule.statement(input.authorityDid, db));
+  const owners = [...new Set(types.map(t => t.owner))];
+  for (const rule of rules) {
+    if (!many) statements.push(rule.statement(input.authorityDid!, db));
+    else if (rule.many) statements.push(rule.many(owners, db));
+    else throw new SnapshotUnsupportedError("no set read for this authority rule");
+  }
 
-  for (const { space, collection, rkeys } of records) {
+  // One indexed lookup per exact address, one statement per collection.
+  const lookups = new Map<string, [string, string, string][]>();
+  const requested = records.map(({ space, collection, rkeys, writer }) => {
+    const name = table(space, collection);
+    const did = writer ?? types[spaces.indexOf(space)].owner;
+    if (writer && !many) throw new TypeError("writer lookup needs a set read");
     if (!rkeys.length || rkeys.length > SNAPSHOT_KEYS)
       throw new TypeError("snapshot out of bounds");
-    const uris = rkeys.map((rkey) =>
-      formatSpaceRecordUri({ spaceUri: space, writerDid: input.authorityDid, collection, rkey }),
-    );
-    statements.push(
-      db
-        .prepare(
-          `SELECT ${FIELDS} FROM spaces_watches w JOIN ${table(space, collection)} r
-             ON r.scope_key = ${SCOPE} AND r.uri IN (${uris.map(() => "?").join(", ")})
-           WHERE w.space_uri = ? AND r.did = w.authority_did`,
-        )
-        .bind(...uris, space),
-    );
+    const entries = lookups.get(name) ?? [];
+    lookups.set(name, entries);
+    return rkeys.map(rkey => {
+      const uri = formatSpaceRecordUri({ spaceUri: space, writerDid: did, collection, rkey });
+      entries.push([space, did, uri]);
+      return uri;
+    });
+  });
+  for (const [name, entries] of lookups) {
+    statements.push(db.prepare(`SELECT ${FIELDS} FROM json_each(?) x
+      CROSS JOIN spaces_watches w ON w.space_uri = json_extract(x.value,'$[0]')
+      CROSS JOIN ${name} r ON r.scope_key = ${SCOPE}
+        AND r.uri = json_extract(x.value,'$[2]') AND r.did = json_extract(x.value,'$[1]')`)
+      .bind(JSON.stringify(entries)));
   }
-  for (const { space, collection, did, limit, after } of lists) {
+  for (const { space, collection, did, limit, after, fromUs, filterIn } of lists) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SNAPSHOT_PAGE)
       throw new TypeError("snapshot out of bounds");
-    const from = `SELECT ${FIELDS} FROM spaces_watches w JOIN ${table(space, collection)} r
-      ON r.scope_key = ${SCOPE}${did ? " AND r.did = ?" : ""} WHERE w.space_uri = ?`;
+    const name = table(space, collection);
     const scope = [...(did ? [did] : []), space];
+    let hint = "", match = "";
+    if (filterIn !== undefined) {
+      const { field, values } = filterIn;
+      const config = projection.collections[shortNameForNsid(projection, collection)!];
+      if (fromUs !== undefined || !Array.isArray(values) || !values.length || values.length > 80 ||
+          values.some(value => typeof value !== "string" || value.length > 8192) ||
+          (field !== undefined && (typeof field !== "string" || !/^[a-zA-Z0-9_.]+$/.test(field) ||
+            !Object.hasOwn(config.queryable ?? {}, field)))) throw new TypeError("invalid snapshot filter");
+      const expr = field ? getDialect(db).jsonExtract("r.record", field) : "r.uri";
+      hint = ` INDEXED BY ${field ? `idx_${name}_${safeSuffix(field)}` : `idx_exact_${name}`}`;
+      // The seek repeats this predicate twice. Bind the set once per arm, not once per value.
+      match = ` AND ${expr} IN (SELECT value FROM json_each(?))`;
+      scope.push(JSON.stringify(values));
+    }
+    const from = `SELECT ${FIELDS} FROM spaces_watches w JOIN ${name} r${hint}
+      ON r.scope_key = ${SCOPE}${did ? " AND r.did = ?" : ""} WHERE w.space_uri = ?${match}`;
     // One more than asked: whether there is a next page, without a count.
     const most = limit + 1;
+    if (fromUs !== undefined) {
+      if (!orders[collection] || !Number.isSafeInteger(fromUs) || did ||
+          (after && (!Number.isSafeInteger(after.timeUs) || typeof after.uri !== "string")))
+        throw new TypeError("invalid instant seek");
+      statements.push(db.prepare(`SELECT r.uri,r.did,r.rkey,r.cid,r.instant_us AS time_us
+        FROM spaces_watches w CROSS JOIN ${table(space, collection)} r ON r.scope_key = ${SCOPE}
+        WHERE w.space_uri = ? AND r.instant_us >= ?
+          ${after ? "AND (r.instant_us,r.uri) > (?,?)" : ""}
+        ORDER BY r.instant_us, r.uri LIMIT ?`)
+        .bind(space, fromUs, ...(after ? [after.timeUs, after.uri] : []), most));
+      continue;
+    }
     if (!after) {
       statements.push(
         db.prepare(`${from} ORDER BY r.time_us DESC, r.uri ASC LIMIT ?`).bind(...scope, most),
@@ -285,15 +333,16 @@ export function planSnapshot(
       const verdicts = new Map(rules.map((rule) => [rule, rows[at++]]));
       const facts = spaces.map((space, index): SpaceFacts | null => {
         const row = header.find((candidate) => candidate.space_uri === space);
-        const { name, rule } = types[index];
+        const { name, rule, owner } = types[index];
+        const answers = verdicts.get(rule) ?? [];
         if (
           !row ||
-          row.authority_did !== input.authorityDid ||
+          row.authority_did !== owner ||
           row.space_type !== name ||
           (row.status !== "active" && row.status !== "idle") ||
           Number(row.rebuilding) === 1 ||
           row.rebuilding === true ||
-          rule.allow(input.authorityDid, space, verdicts.get(rule) ?? []) !== true
+          rule.allow(owner, space, many ? answers.filter(r => (r as { authority: string }).authority === owner) : answers) !== true
         )
           return null;
         const lease =
@@ -323,19 +372,12 @@ export function planSnapshot(
         };
       });
       const served = (space: string) => facts[spaces.indexOf(space)] !== null;
-      const exact = records.map(({ space, collection, rkeys }) => {
-        const found = (rows[at++] as Record<string, unknown>[]).map(record);
-        if (!served(space)) return null;
-        return rkeys.map((rkey) => {
-          const uri = formatSpaceRecordUri({
-            spaceUri: space,
-            writerDid: input.authorityDid,
-            collection,
-            rkey,
-          });
-          return found.find((row) => row.uri === uri) ?? null;
-        });
-      });
+      const exactRows = new Map<string, SnapshotRecord>();
+      for (let i = 0; i < lookups.size; i++) {
+        for (const row of rows[at++] as Record<string, unknown>[]) exactRows.set(String(row.uri), record(row));
+      }
+      const exact = records.map(({ space }, i) => served(space)
+        ? requested[i].map(uri => exactRows.get(uri) ?? null) : null);
       const pages = lists.map(({ space, limit }) => {
         const found = (rows[at++] as Record<string, unknown>[]).map(record);
         if (!served(space)) return null;

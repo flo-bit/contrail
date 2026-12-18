@@ -114,10 +114,7 @@ async function fixture(response: () => Response | Promise<Response>) {
   const worker = createSpacesWorker({
     projection,
     lexicons,
-    service: {
-      endpoint: "https://provider.example",
-      audience: "did:web:provider.example#spaces",
-    },
+    notificationEndpoint: "https://provider.example",
     spaceTypes: {
       "garden.atmo.circle": {
         collections: [collection],
@@ -346,10 +343,7 @@ describe("Space reauthorization failures", () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
-      service: {
-        endpoint: "https://provider.example",
-        audience: "did:web:provider.example#spaces",
-      },
+      notificationEndpoint: "https://provider.example",
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
@@ -392,10 +386,7 @@ describe("Space reauthorization failures", () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
-      service: {
-        endpoint: "https://provider.example",
-        audience: "did:web:provider.example#spaces",
-      },
+      notificationEndpoint: "https://provider.example",
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
@@ -490,10 +481,7 @@ describe("Space reauthorization failures", () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
-      service: {
-        endpoint: "https://provider.example",
-        audience: "did:web:provider.example#spaces",
-      },
+      notificationEndpoint: "https://provider.example",
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],

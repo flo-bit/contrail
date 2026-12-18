@@ -22,10 +22,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./client": {
-      "types": "./dist/client.d.ts",
-      "import": "./dist/client.js"
     }
   },
   "files": [
@@ -42,21 +38,14 @@
     "test:built": "node tests/built-entries.mjs",
     "test:integration": "cd integration && node run.mjs"
   },
-  "dependencies": {
-    "@atcute/cbor": "^2.3.8",
-    "@atcute/cid": "^2.5.0"
-  },
   "peerDependencies": {
-    "@atmo-dev/contrail-spaces": ">=0.7.0"
-  },
-  "peerDependenciesMeta": {
-    "@atmo-dev/contrail-spaces": {
-      "optional": true
-    }
+    "@atmo-dev/contrail-spaces": "^0.8.0",
+    "@atmo-dev/groups": "^0.6.0"
   },
   "devDependencies": {
     "@atmo-dev/contrail": "workspace:*",
     "@atmo-dev/contrail-spaces": "workspace:*",
+    "@atmo-dev/groups": "0.6.0",
     "@cloudflare/workers-types": "^5.20260804.1",
     "@types/node": "^26.1.2",
     "tsup": "^8.5.1",

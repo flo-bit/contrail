@@ -32,7 +32,7 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
             b.onResolve(
               {
                 filter:
-                  /^(#lib\/atproto\/index\.js|@svelte-atproto\/oauth\/bsky|(\.\/|#lib\/server\/)(config|group-session|groups-client|listing|local-about|group-access|public-index|public-events|chat|forum)\.js)$/,
+                  /^(#lib\/atproto\/index\.js|@svelte-atproto\/oauth\/bsky|(\.\/|#lib\/server\/)(config|group-session|groups-client|listing|group-access|public-index|public-events|chat|forum)\.js)$/,
               },
               () => ({ path: entry }),
             );
@@ -81,7 +81,6 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
             actor: ALICE,
             group: { did: GROUP },
             tabs: ["posts"],
-            bounded: [],
             grant: [
               "atproto",
               ...["org.atgrp.members", "garden.atmo.posts"].map(
@@ -108,8 +107,9 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
         expect(result.shell.standing.state).toBe("member");
         expect(result.view.state).toBe("ok");
         expect(result.view.posts.some((p: { text: string }) => p.text === "a post")).toBe(true);
-        expect(result.stats.GROUPS_DB).toMatchObject({ calls: 7, statements: 35, written: 0 });
-        expect(result.stats.GROUPS_DB.read).toBeLessThan(150);
+        // Two directory fence checks plus the shared Posts snapshot.
+        expect(result.stats.GROUPS_DB).toMatchObject({ calls: 3, statements: 14, written: 0 });
+        expect(result.stats.GROUPS_DB.read).toBeLessThan(160);
         expect(result.counts).toMatchObject({ profiles: 0, membership: 0, policy: 0, lists: 0 });
       }
       const restarted = await read("fresh");

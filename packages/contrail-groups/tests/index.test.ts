@@ -9,13 +9,11 @@ import type {
   SpacesWorkerOptions,
 } from "@atmo-dev/contrail-spaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GroupClient } from "../src/client/group.js";
-import type { PersonClient } from "../src/client/person.js";
+import type { GroupClient, PersonClient } from "@atmo-dev/groups";
 import {
   createGroupsIndex,
   groupCollections,
   groupLexicons,
-  withoutTakenDown,
 } from "../src/index.js";
 import { canRead, rolesOf, rulesOf } from "../src/rules.js";
 
@@ -31,7 +29,6 @@ const FORUM = `at:space/${GROUP}/com.example.forum/self`;
 const STAFF = `at:space/${GROUP}/com.example.forum/staff`;
 const HOST = "https://groups.example";
 const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
 
 type Row = { uri: string; did: string; cid: string; value: Record<string, unknown> };
 const failure = (code: string, outcome: string) =>
@@ -147,7 +144,29 @@ function network() {
       sync(space);
       return { queued: false };
     },
-    async getSpaceState({ userDid, space }: { userDid: string; space: string }) {
+    async snapshot({ spaces, records, userDid }: Parameters<IntegratedSpacesRuntime["snapshot"]>[0]) {
+      return {
+        spaces: spaces.map(space => stored.has(space) ? {
+          generation: 1, policy: "authority", authoritySyncedAt: completedAt.get(space) ?? null,
+          lease: (grants.get(`${userDid} ${space}`) ?? 0) > Date.now(),
+        } : null),
+        records: records?.map(({ space, collection, rkeys }) => rkeys.map(key =>
+          stored.get(space)?.find(row => row.uri === `${space}/${GROUP}/${collection}/${key}`) ?? null)),
+      };
+    },
+    async readSpace({ userDid, space }: { userDid?: string; space: string }, work: (reader: unknown) => Promise<unknown>) {
+      await must(userDid, space);
+      const principal = { userDid, space };
+      const result = await work({
+        grantedAt: (await spaces.getAccess(principal)).grantedAt,
+        freshness: () => spaces.getSpaceFreshness({ userDid: userDid!, space }),
+        getRecords: (input: { collection: string; uris: string[] }) => spaces.getSpaceRecords({ ...principal, ...input }),
+        listRecords: (input: { collection: string }) => spaces.listSpaceRecords({ ...principal, ...input }),
+      });
+      await must(userDid, space);
+      return result;
+    },
+    async getSpaceFreshness({ userDid, space }: { userDid: string; space: string }) {
       await must(userDid, space);
       return {
         generation: 1,
@@ -195,6 +214,7 @@ function network() {
     grants,
     exceptions,
     source,
+    stored,
     failing,
     stalled,
     put,
@@ -234,7 +254,6 @@ function fixture(options: Partial<Parameters<typeof createGroupsIndex>[0]> = {})
   const extended = index.extend({
     projection: { namespace: "com.example", collections: {} },
     spaceTypes: { [FORUM.split("/")[2]]: index.contentType([]), [STAFF.split("/")[2]]: index.contentType([]) },
-    service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
   } as unknown as SpacesWorkerOptions);
   net.setHooks(extended);
   index.attach({ integrated: () => net.spaces });
@@ -249,6 +268,44 @@ afterEach(() => vi.useRealTimers());
 const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
 describe("opening a Space", () => {
+  it("reconnects a missing transport only with the active writer's exact delegation", async () => {
+    const { groups, spaces, calls } = fixture();
+    const delegation = vi.fn(token(CAROL));
+    await groups.open({ userDid: CAROL, space: FORUM, delegation });
+    calls.length = 0;
+    delegation.mockClear();
+    const sync = vi.spyOn(spaces, "syncSpace");
+    sync.mockRejectedValueOnce(failure("CredentialMissing", "reauthorize"));
+    await groups.changed({ group: GROUP, space: FORUM, repo: CAROL, delegation });
+    expect(delegation.mock.calls).toEqual([[FORUM]]);
+    expect(sync).toHaveBeenLastCalledWith({ userDid: GROUP, space: FORUM, repo: CAROL, wait: true });
+    expect(calls.filter(call => call.startsWith("authorize"))).toEqual([`authorize ${CAROL} com.example.forum/self`]);
+    sync.mockRejectedValueOnce(failure("UpstreamFailure", "unavailable"));
+    await groups.changed({ group: GROUP, space: FORUM, repo: CAROL, delegation });
+    expect(delegation).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["cold", "stale", "failed read-back"])("recovers a writer without a personal roster read: %s", async mode => {
+    const { groups, spaces, stored } = fixture();
+    const input = { userDid: CAROL, space: FORUM };
+    await groups.open({ ...input, delegation: token(CAROL) });
+    const roster = stored.get(MEMBERS)!;
+    if (mode === "cold") stored.delete(MEMBERS);
+    if (mode === "stale") later(61 * MINUTE);
+    const sync = vi.spyOn(spaces, "syncSpace").mockRejectedValueOnce(failure("CredentialRevoked", "refused"));
+    if (mode === "failed read-back") sync.mockRejectedValueOnce(failure("Forbidden", "refused"));
+    const delegation = vi.fn(token(CAROL));
+    await groups.changed({ group: GROUP, space: FORUM, repo: CAROL, delegation });
+    expect(delegation.mock.calls).toEqual([[FORUM]]);
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(sync).toHaveBeenLastCalledWith({ userDid: GROUP, space: FORUM, repo: CAROL, wait: true });
+    if (mode === "cold") {
+      expect((await groups.open(input)).read).toBe(false);
+      stored.set(MEMBERS, roster);
+      expect((await groups.open(input)).read).toBe(true);
+    }
+  });
+
   it("asks the host for membership and the exact Space, then reads locally", async () => {
     const { groups, calls, settled } = fixture();
     // First visit: the roster with the visitor's own delegation, then the
@@ -279,7 +336,7 @@ describe("opening a Space", () => {
     expect(calls).toEqual([]);
   });
 
-  it("serves from the roster alone once the host's own grant has lapsed", async () => {
+  it("requires both personal grants again even with a freshly synced roster and target", async () => {
     const { groups, calls, grants, sync, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
     await settled();
@@ -291,10 +348,10 @@ describe("opening a Space", () => {
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
       read: true,
       as: CAROL,
-      via: "roster",
+      via: "host",
     });
     await settled();
-    expect(calls).toEqual([]);
+    expect(calls).toEqual([`authorize ${CAROL} org.atgrp.members/self`, `authorize ${CAROL} com.example.forum/self`]);
   });
 
   it("refreshes a roster older than the window with the visitor's delegation before serving", async () => {
@@ -305,10 +362,10 @@ describe("opening a Space", () => {
     calls.length = 0;
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toMatchObject({
       read: true,
-      via: "roster",
+      via: "host",
     });
     expect(calls[0]).toBe(`authorize ${CAROL} org.atgrp.members/self`);
-    // The stored forum is served and brought up to date behind the page.
+    // Both checks complete before release.
     await settled();
     expect(calls).toEqual([
       `authorize ${CAROL} org.atgrp.members/self`,
@@ -320,9 +377,9 @@ describe("opening a Space", () => {
     const { groups, calls, settled } = fixture({ rosterMaxAgeMs: 30 * MINUTE });
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
     await settled();
-    later(20 * MINUTE);
+    later(2 * MINUTE);
     calls.length = 0;
-    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("roster");
+    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("grant");
     await settled();
     expect(calls).toEqual([]);
   });
@@ -376,10 +433,10 @@ describe("opening a Space", () => {
     });
     // Each visit asks again: nothing local stands in for the host's no.
     expect(calls).toContain(`authorize ${ERIN} org.atgrp.members/self`);
-    // Without a delegation only the public path is tried.
+    // No implicit anonymous fallback.
     calls.length = 0;
     expect((await groups.open({ userDid: ERIN, space: FORUM })).read).toBe(false);
-    expect(calls).toEqual(["authorize anyone com.example.forum/self"]);
+    expect(calls).toEqual([]);
   });
 
   it("follows a role change at the next roster sync", async () => {
@@ -451,6 +508,7 @@ describe("opening a Space", () => {
 
   it("retains imported exceptions only for their own exact live lease", async () => {
     const { groups, exceptions, grants } = fixture();
+    await groups.open({ userDid: ALICE, space: MEMBERS, delegation: token(ALICE) });
     exceptions.add(`${ERIN} ${STAFF}`);
     const input = { userDid: ERIN, space: STAFF };
     expect((await groups.open({ ...input, delegation: token(ERIN) })).read).toBe(true);
@@ -463,7 +521,7 @@ describe("opening a Space", () => {
     const { groups, stalled, grants, calls } = fixture();
     const input = { userDid: CAROL, space: MEMBERS, delegation: token(CAROL) };
     await groups.open(input);
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     stalled.add(MEMBERS);
     expect((await groups.open(input)).read).toBe(false);
     expect(grants.get(`${CAROL} ${MEMBERS}`)).toBeGreaterThan(Date.now());
@@ -512,7 +570,7 @@ describe("opening a Space", () => {
     await groups.open({ userDid: DAVE, space: FORUM, delegation: token(DAVE) });
     await settled();
     remove(MEMBERS, GROUP, "org.atgrp.membership", DAVE);
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     failing.add(MEMBERS);
     // A scheduled pass finishes without the group's repo.
     sync(MEMBERS);
@@ -607,7 +665,7 @@ describe("opening a Space", () => {
     expect((await groups.open({ userDid: CAROL, space: MEMBERS })).read).toBe(true);
   });
 
-  it("refreshes a stale Space as the group when the visitor's delegation cannot be minted", async () => {
+  it("withholds a stale Space when the visitor's delegation cannot be minted", async () => {
     const { groups, sync, grants, calls, settled } = fixture();
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
     await settled();
@@ -623,9 +681,9 @@ describe("opening a Space", () => {
           throw Object.assign(new Error("expired"), { status: 401 });
         },
       }),
-    ).toMatchObject({ read: true, via: "roster" });
+    ).toMatchObject({ read: false, reason: "reauthorize" });
     await settled();
-    expect(calls).toEqual(["sync com.example.forum/self"]);
+    expect(calls).toEqual([]);
   });
 
   it("stops serving a Space to someone its host refused, and keeps them in the group", async () => {
@@ -637,9 +695,9 @@ describe("opening a Space", () => {
     put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "moderator", read: true }]));
     later(6 * MINUTE);
     failing.add(FORUM); // and the forum cannot be synced for now
-    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).read).toBe(true);
+    expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).read).toBe(false);
     await settled();
-    // The host refused her behind that page: the group tries to sync it.
+    // The host refused her before release: the group tries to sync it.
     expect(calls).toContain("sync com.example.forum/self");
     for (let visit = 0; visit < 2; visit++)
       expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).toEqual({
@@ -652,14 +710,14 @@ describe("opening a Space", () => {
     calls.length = 0;
     expect((await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) })).read).toBe(true);
     expect(calls).toEqual([]);
-    // Loosened again: the host's yes lifts it.
+    // Loosened again: a verified refresh and the host's yes lift it.
+    failing.clear();
     put(FORUM, GROUP, "com.atproto.space.policy", "self", policy([{ role: "member", read: true }]));
     expect((await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) })).via).toBe("host");
     await settled();
     later(6 * MINUTE);
-    failing.clear();
     await groups.changed({ group: GROUP });
-    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(true);
+    expect((await groups.open({ userDid: CAROL, space: FORUM })).read).toBe(false);
   });
 
   it("syncs a tightened Space as soon as its host refuses someone", async () => {
@@ -677,7 +735,7 @@ describe("opening a Space", () => {
     expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
   });
 
-  it("serves a public Space and gives a reason for a private one when no delegation can be minted", async () => {
+  it("never substitutes a public grant for missing personal consent", async () => {
     const { groups, settled } = fixture();
     await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) });
     await groups.open({ space: META });
@@ -687,8 +745,8 @@ describe("opening a Space", () => {
     };
     const expired = Object.assign(new Error("ScopeMissing"), { status: 403 });
     expect(await groups.open({ userDid: CAROL, space: META, delegation: broken(expired) })).toEqual({
-      read: true,
-      via: "public",
+      read: false,
+      reason: "reauthorize",
     });
     expect(await groups.open({ userDid: CAROL, space: FORUM, delegation: broken(expired) })).toEqual({
       read: false,
@@ -703,34 +761,6 @@ describe("opening a Space", () => {
     ).toEqual({ read: false, reason: "unavailable" });
   });
 
-  it("writes a visit down only once access is granted, and only for a group's Space", async () => {
-    const made = fixture({ delegation: async ({ did, space }) => `token ${did} ${space}` });
-    const own = vi.fn(async () => ({ userDid: ERIN, delegation: "own" }));
-    const renew = (space: string) =>
-      made.extended.renewCredential!({ space, authorityDid: GROUP }, { env: made.env as never });
-    await made.groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
-    await made.settled();
-    later(23 * HOUR);
-    // Someone the host refuses, and nobody at all, do not keep it warm.
-    expect((await made.groups.open({ userDid: ERIN, space: FORUM, delegation: token(ERIN) })).read).toBe(false);
-    expect((await made.groups.open({ space: FORUM })).read).toBe(false);
-    later(2 * HOUR);
-    expect(await renew(FORUM)).toBeNull();
-    // A Space that is no group's stays the application's own to renew.
-    const circle = "at:space/did:plc:erin/com.example.circle/self";
-    const index = createGroupsIndex({ hosts: [HOST], delegation: async () => "token" });
-    const extended = index.extend({
-      projection: { namespace: "com.example", collections: {} },
-      spaceTypes: {},
-      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
-      renewCredential: own,
-    } as unknown as SpacesWorkerOptions);
-    index.attach({ integrated: () => made.spaces });
-    expect((await index.integrated(made.env as never, made.ctx).open({ userDid: ERIN, space: circle })).read).toBe(false);
-    expect(
-      await extended.renewCredential!({ space: circle, authorityDid: ERIN }, { env: made.env as never }),
-    ).toEqual({ userDid: ERIN, delegation: "own" });
-  });
 });
 
 describe("local views", () => {
@@ -749,7 +779,7 @@ describe("local views", () => {
       actions: ["eject", "mod.read", "mod.resolve"],
     });
     expect(await groups.standing({ userDid: ERIN, group: GROUP })).toMatchObject({ member: false });
-    later(6 * MINUTE);
+    later(61 * MINUTE);
     expect(await groups.standing({ userDid: CAROL, group: GROUP })).toMatchObject({
       member: true,
       fresh: false,
@@ -757,7 +787,11 @@ describe("local views", () => {
   });
 
   it("reads info and the roster as the visitor, and not for a stranger", async () => {
-    const { groups } = fixture();
+    const { groups, put, source } = fixture();
+    put(MEMBERS, BOB, "org.atgrp.confirmation", "self", { createdAt: "2026-01-01T00:00:00Z" });
+    // Even a row returned by the group filter must name the group as writer in its URI.
+    put(MEMBERS, BOB, "org.atgrp.membership", ERIN, { roles: ["admin"], createdAt: "2026-01-01T00:00:00Z" });
+    source.get(MEMBERS)!.at(-1)!.did = GROUP;
     await groups.open({ userDid: ALICE, space: MEMBERS, delegation: token(ALICE) });
     await groups.open({ userDid: ALICE, space: META, delegation: token(ALICE) });
     expect(await groups.info({ userDid: ALICE, group: GROUP })).toMatchObject({
@@ -767,6 +801,7 @@ describe("local views", () => {
     });
     const roster = await groups.roster({ userDid: ALICE, group: GROUP });
     expect(roster?.members.map((member) => member.did).sort()).toEqual([ALICE, BOB, CAROL]);
+    expect(roster?.members.filter((member) => member.confirmed).map((member) => member.did)).toEqual([BOB]);
     expect(roster?.roles.map((role) => role.id).sort()).toEqual(["admin", "member", "moderator"]);
     expect(await groups.roster({ userDid: ERIN, group: GROUP })).toBeNull();
     expect(await groups.info({ userDid: ERIN, group: GROUP })).toBeNull();
@@ -775,65 +810,6 @@ describe("local views", () => {
     expect((await groups.info({ group: GROUP }))?.name).toBe("Riders");
   });
 
-  it("hides what the group took down, and shows it again when the label goes", async () => {
-    const { groups, put, remove, settled } = fixture();
-    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
-    await settled();
-    const post = { uri: `${FORUM}/${CAROL}/com.example.post/one`, did: CAROL, cid: "cid-1" };
-    const other = { uri: `${FORUM}/${BOB}/com.example.post/two`, did: BOB, cid: "cid-2" };
-    expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toHaveLength(2);
-    put(FORUM, GROUP, "com.atproto.label.record", "l1", { uri: post.uri, val: "!takedown", cts: "2026-12-14T00:00:00Z" });
-    await groups.changed({ group: GROUP, space: FORUM });
-    expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toEqual([other]);
-    // An account taken down in the members Space is gone from every Space.
-    put(MEMBERS, GROUP, "com.atproto.label.record", "l2", { uri: BOB, val: "!takedown", cts: "2026-12-14T00:00:00Z" });
-    await groups.changed({ group: GROUP });
-    expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toEqual([]);
-    remove(FORUM, GROUP, "com.atproto.label.record", "l1");
-    remove(MEMBERS, GROUP, "com.atproto.label.record", "l2");
-    await groups.changed({ group: GROUP });
-    await groups.changed({ group: GROUP, space: FORUM });
-    expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toHaveLength(2);
-  });
-
-  it.each([false, true])("hides everything on a label failure (later page: %s)", async laterPage => {
-    const { groups, spaces } = fixture();
-    await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) });
-    const list = spaces.listSpaceRecords;
-    spaces.listSpaceRecords = async input => {
-      if (input.space !== MEMBERS) return list(input);
-      if (laterPage && !input.cursor) return { records: [], references: {}, cursor: "next" };
-      throw failure("Storage", "unavailable");
-    };
-    expect((await groups.takedowns({ space: FORUM })).hidesAccount(BOB)).toBe(true);
-    expect((await groups.takedowns({ space: FORUM, signedOut: true })).empty).toBe(true);
-  });
-
-  it("reads every label, and hides everything rather than miss one", async () => {
-    const { groups, put, source, settled } = fixture();
-    await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
-    await settled();
-    const post = { uri: `${FORUM}/${CAROL}/com.example.post/one`, did: CAROL, cid: "cid-1" };
-    const other = { uri: `${FORUM}/${BOB}/com.example.post/two`, did: BOB, cid: "cid-2" };
-    const label = (rkey: string, value: object): Row => ({
-      uri: `${FORUM}/${GROUP}/com.atproto.label.record/${rkey}`,
-      did: GROUP,
-      cid: rkey,
-      value: { $type: "com.atproto.label.record", cts: "2026-12-14T00:00:00Z", ...value },
-    });
-    const rows = source.get(FORUM)!;
-    for (let i = 0; i < 1200; i++) rows.push(label(`h${i}`, { uri: other.uri, val: "!hide" }));
-    put(FORUM, GROUP, "com.atproto.label.record", "last", { uri: post.uri, val: "!takedown", cts: "2026-12-14T00:00:00Z" });
-    await groups.changed({ group: GROUP, space: FORUM });
-    expect(withoutTakenDown([post, other], await groups.takedowns({ space: FORUM }))).toEqual([other]);
-    // More labels than are ever read: nothing is shown.
-    for (let i = 0; i < 9000; i++) source.get(FORUM)!.push(label(`x${i}`, { uri: other.uri, val: "!hide" }));
-    await groups.changed({ group: GROUP, space: FORUM });
-    const taken = await groups.takedowns({ space: FORUM });
-    expect(taken.empty).toBe(false);
-    expect(taken.hidesAccount(BOB)).toBe(true);
-    expect(withoutTakenDown([post, other], taken)).toEqual([]);
-  });
 });
 
 describe("writes nudge the index", () => {
@@ -946,7 +922,7 @@ describe("writes nudge the index", () => {
     expect((await groups.open({ userDid: BOB, space: STAFF })).read).toBe(false);
   });
 
-  it("syncs again when the credential was the removed member's", async () => {
+  it("leaves a pending fence on credential loss, with no sponsor retry", async () => {
     const { groups, remove, revokeCredential, calls, settled } = fixture();
     await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) });
     await groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
@@ -960,9 +936,10 @@ describe("writes nudge the index", () => {
     } as unknown as GroupClient);
     calls.length = 0;
     await client.removeMember(CAROL);
-    expect(calls).toEqual(["sync org.atgrp.members/self", "sync org.atgrp.members/self"]);
-    expect(await groups.standing({ userDid: CAROL, group: GROUP })).toMatchObject({ member: false, fresh: true });
-    expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(true);
+    expect(calls).toEqual(["sync org.atgrp.members/self"]);
+    expect(await groups.standing({ userDid: CAROL, group: GROUP })).toMatchObject({ fresh: false });
+    expect((await groups.open({ userDid: BOB, space: FORUM })).read).toBe(false);
+    expect((await groups.open({ userDid: BOB, space: FORUM, delegation: token(BOB) })).read).toBe(true);
   });
 
   it("does the same for a person leaving, and never fails the write", async () => {
@@ -983,146 +960,10 @@ describe("writes nudge the index", () => {
   });
 });
 
-describe("renewing a sync credential", () => {
-  const setup = async (sessions: string[]) => {
-    const made = fixture({
-      delegation: async ({ did, space }) => {
-        if (did === "did:plc:broken") throw new Error("session store down");
-        return sessions.includes(did) ? `token ${did} ${space}` : null;
-      },
-    });
-    for (const userDid of [CAROL, BOB, ALICE])
-      await made.groups.open({ userDid, space: FORUM, delegation: token(userDid) });
-    await made.groups.open({ userDid: BOB, space: STAFF, delegation: token(BOB) });
-    await made.settled();
-    const renew = (space: string, refused?: string[]) =>
-      made.extended.renewCredential!(
-        { space, authorityDid: GROUP, ...(refused ? { refused } : {}) },
-        { env: made.env as never },
-      );
-    return { ...made, renew };
-  };
-
-  it("prefers the group's own session, then admins, then anyone whose role reads the Space", async () => {
-    let { renew } = await setup([GROUP, ALICE, BOB, CAROL]);
-    expect(await renew(FORUM)).toEqual({ userDid: GROUP, delegation: `token ${GROUP} ${FORUM}` });
-    ({ renew } = await setup([ALICE, BOB, CAROL]));
-    expect((await renew(FORUM))?.userDid).toBe(ALICE);
-    ({ renew } = await setup([BOB, CAROL]));
-    // Carol opened the forum first and Bob last: an admin would come first,
-    // members after that in the order they were last proven.
-    expect([BOB, CAROL]).toContain((await renew(FORUM))?.userDid);
-    // Only a role that reads the staff Space is asked to pay for it.
-    expect((await renew(STAFF))?.userDid).toBe(BOB);
-    ({ renew } = await setup([CAROL]));
-    expect(await renew(STAFF)).toBeNull();
-    expect((await renew(FORUM))?.userDid).toBe(CAROL);
-  });
-
-  it("skips sessions that cannot be restored and returns null when none can", async () => {
-    const { renew } = await setup([]);
-    expect(await renew(FORUM)).toBeNull();
-  });
-
-  it("stops computing a Space for a sponsor its host refused, and tries the next", async () => {
-    const { renew, groups, grants, sync } = await setup([ALICE, BOB, CAROL]);
-    expect((await renew(FORUM))?.userDid).toBe(ALICE);
-    const next = await renew(FORUM, [ALICE]);
-    expect([BOB, CAROL]).toContain(next?.userDid);
-    // With the host's grant gone too (Spaces drops it), the roster alone no
-    // longer serves her that Space. The rest of the group it still does.
-    grants.clear();
-    sync(MEMBERS);
-    expect((await groups.open({ userDid: ALICE, space: FORUM })).read).toBe(false);
-    expect((await groups.open({ userDid: ALICE, space: MEMBERS })).read).toBe(true);
-    expect(await groups.groups({ userDid: ALICE })).toEqual([GROUP]);
-    // Nor is she asked to pay for it again.
-    expect([BOB, CAROL]).toContain((await renew(FORUM))?.userDid);
-    expect(await renew(FORUM, [ALICE, BOB, CAROL, DAVE])).toBeNull();
-    // Refused for the roster itself: no longer known here at all.
-    await renew(MEMBERS, [BOB]);
-    expect(await groups.groups({ userDid: BOB })).toEqual([]);
-  });
-
-  it("forgets what someone was refused when they are removed, and a Space only once it is gone", async () => {
-    const { renew, groups, setGone } = await setup([CAROL]);
-    expect(await renew(FORUM, [CAROL])).toBeNull();
-    expect(await renew(FORUM)).toBeNull();
-    await groups.removed({ userDid: CAROL, group: GROUP });
-    await groups.open({ userDid: CAROL, space: MEMBERS, delegation: token(CAROL) });
-    expect((await renew(FORUM))?.userDid).toBe(CAROL);
-    const client = groups.group({ did: GROUP, async deleteSpace() {} } as unknown as GroupClient);
-    setGone(false);
-    await client.deleteSpace(FORUM);
-    expect((await renew(FORUM))?.userDid).toBe(CAROL);
-    setGone(true);
-    await client.deleteSpace(FORUM);
-    expect(await renew(FORUM)).toBeNull(); // no application hook: not a Space known here
-  });
-
-  it("leaves a refused group session alone for a day", async () => {
-    const { renew } = await setup([GROUP, ALICE]);
-    expect((await renew(MEMBERS))?.userDid).toBe(GROUP);
-    expect((await renew(MEMBERS, [GROUP]))?.userDid).toBe(ALICE);
-    expect((await renew(MEMBERS))?.userDid).toBe(ALICE);
-    expect((await renew(META))?.userDid).toBe(GROUP);
-    later(25 * HOUR);
-    expect((await renew(MEMBERS))?.userDid).toBe(GROUP);
-  });
-
-  it("lets a content Space go idle a day after it was last opened, the roster after a week", async () => {
-    const { renew } = await setup([ALICE]);
-    later(23 * HOUR);
-    expect((await renew(FORUM))?.userDid).toBe(ALICE);
-    later(2 * HOUR);
-    expect(await renew(FORUM)).toBeNull();
-    expect((await renew(MEMBERS))?.userDid).toBe(ALICE);
-    expect((await renew(META))?.userDid).toBe(ALICE);
-    later(7 * 24 * HOUR);
-    expect(await renew(MEMBERS)).toBeNull();
-  });
-
-  it("takes the warm limits from settings and wakes a Space when it is opened again", async () => {
-    const made = fixture({
-      contentWarmMs: HOUR,
-      membersWarmMs: 2 * HOUR,
-      delegation: async ({ did, space }) => `token ${did} ${space}`,
-    });
-    const renew = (space: string) =>
-      made.extended.renewCredential!({ space, authorityDid: GROUP }, { env: made.env as never });
-    await made.groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
-    later(90 * MINUTE);
-    expect(await renew(FORUM)).toBeNull();
-    expect(await renew(MEMBERS)).not.toBeNull();
-    await made.groups.open({ userDid: CAROL, space: FORUM, delegation: token(CAROL) });
-    expect(await renew(FORUM)).not.toBeNull();
-  });
-
-  it("leaves a Space it never opened to the application's own hook", async () => {
-    const net = network();
-    const own = vi.fn(async () => ({ userDid: ERIN, delegation: "own" }));
-    const index = createGroupsIndex({ hosts: [HOST] });
-    const extended = index.extend({
-      projection: { namespace: "com.example", collections: {} },
-      spaceTypes: {},
-      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
-      renewCredential: own,
-    } as unknown as SpacesWorkerOptions);
-    index.attach({ integrated: () => net.spaces });
-    expect(
-      await extended.renewCredential!(
-        { space: "at:space/did:plc:erin/com.example.circle/self", authorityDid: ERIN },
-        { env: net.env as never },
-      ),
-    ).toEqual({ userDid: ERIN, delegation: "own" });
-  });
-});
-
 describe("what is added to the application's Spaces options", () => {
   it("merges collections, schemas and Space types, and bounds the read grant of group Spaces only", () => {
     const { extended, index } = fixture({
       rosterMaxAgeMs: 2 * MINUTE,
-      delegation: async () => null,
     });
     expect(Object.keys(extended.projection.collections)).toContain("groupMembership");
     expect(Object.keys(extended.spaceTypes).sort()).toEqual(["com.example.forum", "org.atgrp.members", "org.atgrp.meta"]);
@@ -1130,7 +971,6 @@ describe("what is added to the application's Spaces options", () => {
     expect(extended.accessLeaseMs).toBeUndefined();
     for (const type of [...Object.values(extended.spaceTypes), index.contentType(["com.example.post"])])
       expect(type.accessLeaseMs).toBe(2 * MINUTE);
-    expect(extended.renewCredentialAttempts).toBe(5);
     expect(index.contentType(["com.example.post"]).collections).toEqual([
       "com.example.post",
       "com.atproto.space.policy",
@@ -1139,7 +979,6 @@ describe("what is added to the application's Spaces options", () => {
     const base = {
       projection: { namespace: "com.example", collections: {} },
       spaceTypes: {},
-      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
     } as unknown as SpacesWorkerOptions;
     expect(index.extend({ ...base, accessLeaseMs: 15 * MINUTE }).accessLeaseMs).toBe(15 * MINUTE);
   });
@@ -1147,16 +986,6 @@ describe("what is added to the application's Spaces options", () => {
   it("adds no renewal when the application can restore no session", () => {
     const { extended } = fixture();
     expect(extended.renewCredential).toBeUndefined();
-    expect(extended.renewCredentialAttempts).toBeUndefined();
-  });
-
-  it("takes no more sponsors than Spaces lets one renewal try", () => {
-    expect(() => createGroupsIndex({ hosts: [HOST], maxSponsors: 20 })).toThrow("maxSponsors");
-    expect(createGroupsIndex({ hosts: [HOST], maxSponsors: 19, delegation: async () => null }).extend({
-      projection: { namespace: "com.example", collections: {} },
-      spaceTypes: {},
-      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
-    } as unknown as SpacesWorkerOptions).renewCredentialAttempts).toBe(20);
   });
 
   it("ships every schema its records refer to", () => {

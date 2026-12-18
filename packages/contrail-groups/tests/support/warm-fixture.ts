@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parsePublishedPolicy } from "../../src/client/index.js";
+import { parsePublishedPolicy } from "@atmo-dev/groups";
 import { ALICE, BOB, GROUP, MEMBERS, POLICY, world } from "./runtime.js";
 import { collections, digest, INBOX, POSTS, selection, types, type Batch, type Gate } from "./warm-plan.js";
 
@@ -62,6 +62,8 @@ export async function setup(options: Parameters<typeof world>[0] = {}) {
   await w.publish(POSTS, ["member"]);
   await w.visit(ALICE, MEMBERS);
   await w.visit(ALICE, POSTS);
+  w.host.readers.set(INBOX, ["admin"]);
+  await w.visit(ALICE, INBOX);
   const createdAt = new Date().toISOString();
   const post = { text: "a post", createdAt };
   const cid = await w.put(POSTS, BOB, collections.gardenPost, "one", post);

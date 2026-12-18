@@ -7,21 +7,15 @@ import type {
   MutationSelection,
   RecordRow,
   RecordVersionInfo,
-  RelationConfig,
-  ResolvedContrailConfig,
-  SortOption,
   Statement,
 } from "@atmo-dev/contrail";
 import {
   buildFtsContent,
   buildFtsSchema,
   compareRecordVersions,
-  countColumnName,
   getDialect,
   getNestedValue,
-  getRelationField,
   getSearchableFields,
-  groupedCountColumnName,
   nsidForShortName,
   recordsTableName,
   resolveCollectionKey,
@@ -40,6 +34,22 @@ export type ProjectionScope =
  * scope until the last one commits. */
 export type IsolatedScope = { kind: "isolated"; key: string };
 
+/** One deterministic, nullable order key per configured collection NSID.
+ * Bump version when the selector changes. Never modify the verified body. */
+export type SpaceOrders = Record<string, {
+  version: number;
+  instant: (record: Readonly<Record<string, unknown>>) => number | null;
+}>;
+
+function instantOf(orders: SpaceOrders, config: ContrailConfig, event: IngestEvent): number | null {
+  const order = orders[nsidForShortName(config, event.collection) ?? event.collection];
+  if (!order || !event.record) return null;
+  const instant = order.instant(JSON.parse(event.record));
+  if (instant !== null && !Number.isSafeInteger(instant))
+    throw new TypeError("Space order must return integer microseconds or null");
+  return instant;
+}
+
 export interface IsolatedQueryOptions {
   scope: { kind: "isolated"; key: string };
   collection: string;
@@ -51,13 +61,11 @@ export interface IsolatedQueryOptions {
   cursor?: string;
   filters?: Record<string, string>;
   rangeFilters?: Record<string, { min?: string; max?: string }>;
-  countFilters?: Record<string, number>;
-  sort?: SortOption;
   search?: string;
 }
 
 export interface IsolatedQueryResult {
-  records: Array<RecordRow & { counts?: Record<string, number> }>;
+  records: Array<RecordRow>;
   cursor?: string;
   /** Exact-Space forward-reference targets keyed by URI. */
   references?: Record<string, RecordRow>;
@@ -66,7 +74,7 @@ export interface IsolatedQueryResult {
 const MAX_BINDINGS = 100;
 const SAFE_KEY = /^[a-zA-Z0-9_.]+$/;
 
-function safeSuffix(short: string): string {
+export function safeSuffix(short: string): string {
   return short.replace(/[^a-zA-Z0-9]/g, "_");
 }
 
@@ -84,91 +92,6 @@ export function isolatedFtsRowsTableName(short: string): string {
 
 function assertScope(scope: IsolatedScope): void {
   if (!scope.key) throw new TypeError("isolated scope key must not be empty");
-}
-
-function countColumns(
-  config: ContrailConfig,
-  short: string,
-): Array<{
-  type: string;
-  column: string;
-}> {
-  const result = new Map<string, string>();
-  const collection = config.collections[short];
-  if (!collection) return [];
-  const mappings =
-    (config as ResolvedContrailConfig)._resolved?.relations[short] ?? {};
-  for (const [name, relation] of Object.entries(collection.relations ?? {})) {
-    if (relation.count === false) continue;
-    result.set(countColumnName(relation.collection), relation.collection);
-    for (const [group, token] of Object.entries(mappings[name]?.groups ?? {})) {
-      result.set(groupedCountColumnName(relation.collection, group), token);
-    }
-  }
-  return [...result].map(([column, type]) => ({ type, column }));
-}
-
-async function isolatedTableColumns(
-  db: Database,
-  table: string,
-): Promise<Set<string>> {
-  if (!/^[a-zA-Z0-9_]+$/.test(table))
-    throw new TypeError(`invalid table name: ${table}`);
-  const dialect = getDialect(db);
-  if (dialect.ftsStrategy === "virtual-table") {
-    const rows = await db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all<{ name: string }>();
-    return new Set((rows.results ?? []).map((row) => String(row.name)));
-  }
-  const rows = await db
-    .prepare(
-      `SELECT column_name FROM information_schema.columns
-     WHERE table_schema = current_schema() AND table_name = ?`,
-    )
-    .bind(table)
-    .all<{ column_name: string }>();
-  return new Set((rows.results ?? []).map((row) => String(row.column_name)));
-}
-
-async function ensureIsolatedCountColumns(
-  db: Database,
-  table: string,
-  columns: readonly string[],
-): Promise<void> {
-  if (columns.length === 0) return;
-  let existing = await isolatedTableColumns(db, table);
-  for (const column of columns) {
-    if (!/^[a-zA-Z0-9_]+$/.test(column)) {
-      throw new TypeError(`invalid isolated count column: ${column}`);
-    }
-    if (existing.has(column)) continue;
-    try {
-      await db
-        .prepare(
-          `ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`,
-        )
-        .run();
-    } catch (error) {
-      // Concurrent Worker initialization can race the same additive migration.
-      // Suppress only when a fresh schema read proves the column now exists.
-      existing = await isolatedTableColumns(db, table);
-      if (!existing.has(column)) throw error;
-      continue;
-    }
-    existing.add(column);
-  }
-}
-
-function countColumnForType(
-  config: ContrailConfig,
-  short: string,
-  type: string,
-): string | null {
-  return (
-    countColumns(config, short).find((item) => item.type === type)?.column ??
-    null
-  );
 }
 
 /** Run schema statements that must all succeed in as few calls as the
@@ -196,6 +119,8 @@ export async function initIsolatedProjection(
   db: Database,
   config: ContrailConfig,
   exists: (sql: string) => boolean = () => false,
+  orders: SpaceOrders = {},
+  format = "idx_isolated_versions_writer",
 ): Promise<void> {
   const dialect = getDialect(db);
   const statements: string[] = [
@@ -215,21 +140,11 @@ export async function initIsolatedProjection(
       indexed_at ${dialect.bigintType} NOT NULL,
       PRIMARY KEY (scope_key, uri)
     )`,
-    `CREATE INDEX IF NOT EXISTS idx_isolated_versions_writer
-      ON isolated_record_versions(scope_key, did, uri)`,
+    `CREATE INDEX IF NOT EXISTS ${format} ON isolated_record_versions(scope_key, did, uri)`,
   ];
 
-  const relationIndexes: string[] = [];
-  const countMigrations: Array<{ table: string; columns: string[] }> = [];
   for (const [short, collection] of Object.entries(config.collections)) {
     const table = isolatedRecordsTableName(short);
-    const requiredCountColumns = countColumns(config, short).map(
-      ({ column }) => column,
-    );
-    countMigrations.push({ table, columns: requiredCountColumns });
-    const extraColumns = requiredCountColumns
-      .map((column) => `${column} INTEGER NOT NULL DEFAULT 0`)
-      .join(",\n      ");
     statements.push(
       `CREATE TABLE IF NOT EXISTS ${table} (
         scope_key TEXT NOT NULL,
@@ -239,7 +154,8 @@ export async function initIsolatedProjection(
         cid TEXT,
         record ${dialect.recordColumnType} NOT NULL,
         time_us ${dialect.bigintType} NOT NULL,
-        indexed_at ${dialect.bigintType} NOT NULL${extraColumns ? `,\n        ${extraColumns}` : ""}
+        indexed_at ${dialect.bigintType} NOT NULL,
+        instant_us ${dialect.bigintType}
       )`,
       // The one copy of a record. Named, so an exact read can ask for it.
       `CREATE UNIQUE INDEX IF NOT EXISTS idx_exact_${table} ON ${table}(scope_key, uri)`,
@@ -249,6 +165,9 @@ export async function initIsolatedProjection(
         ON ${table}(scope_key, did, time_us DESC, uri)`,
     );
 
+    if (orders[collection.collection ?? short]) statements.push(
+      `CREATE INDEX IF NOT EXISTS idx_${table}_instant ON ${table}(scope_key, instant_us, uri) WHERE instant_us IS NOT NULL`,
+    );
     for (const field of Object.keys(collection.queryable ?? {})) {
       if (!SAFE_KEY.test(field))
         throw new TypeError(`invalid isolated query field: ${field}`);
@@ -257,15 +176,6 @@ export async function initIsolatedProjection(
           ON ${table}(scope_key, ${dialect.indexExpression(dialect.jsonExtract("record", field))})`,
       );
     }
-    for (const relation of Object.values(collection.relations ?? {})) {
-      const child = isolatedRecordsTableName(relation.collection);
-      const field = getRelationField(relation);
-      relationIndexes.push(
-        `CREATE INDEX IF NOT EXISTS idx_${child}_${safeSuffix(field)}
-          ON ${child}(scope_key, ${dialect.indexExpression(dialect.jsonExtract("record", field))})`,
-      );
-    }
-
     const fields = getSearchableFields(short, collection);
     if (fields?.length) {
       if (dialect.ftsStrategy === "virtual-table") {
@@ -286,7 +196,11 @@ export async function initIsolatedProjection(
     }
   }
 
-  statements.push(...relationIndexes);
+  // Never run the first table alone in the diagnostic fallback. Its writer
+  // index is also the layout stamp checked before resuming initialization.
+  if (dialect.engine === "sqlite" && !exists(statements[0]) && !exists(statements[1])) {
+    await db.batch(statements.splice(0, 2).map(sql => db.prepare(sql)));
+  }
   const missing = statements.filter((sql) => !exists(sql));
   const optional = (sql: string) => /VIRTUAL TABLE|fts5/i.test(sql);
   await createTogether(db, missing.filter((sql) => !optional(sql)));
@@ -297,9 +211,6 @@ export async function initIsolatedProjection(
       // SQLite builds without FTS5 keep canonical isolated records available,
       // matching Contrail's existing public-schema behavior.
     }
-  }
-  for (const migration of countMigrations) {
-    await ensureIsolatedCountColumns(db, migration.table, migration.columns);
   }
 }
 
@@ -387,7 +298,6 @@ function mutationWinners(
 
 interface Existing {
   cid: string | null;
-  record: string | null;
 }
 
 async function existingRecords(
@@ -412,11 +322,11 @@ async function existingRecords(
       const placeholders = chunk.map(() => "?").join(",");
       const rows = await db
         .prepare(
-          `SELECT uri, cid, record FROM ${table}
+          `SELECT uri, cid FROM ${table}
            WHERE scope_key = ? AND uri IN (${placeholders})`,
         )
         .bind(scope.key, ...chunk)
-        .all<{ uri: string; cid: string | null; record: string | null }>();
+        .all<{ uri: string; cid: string | null }>();
       for (const row of rows.results ?? []) result.set(row.uri, row);
     }
   }
@@ -428,6 +338,7 @@ function recordStatements(
   scope: IsolatedScope,
   events: IngestEvent[],
   config: ContrailConfig,
+  orders: SpaceOrders,
 ): Statement[] {
   const result: Statement[] = [];
   const grouped = new Map<
@@ -442,7 +353,7 @@ function recordStatements(
     (event.operation === "delete" ? group.deletes : group.upserts).push(event);
     grouped.set(table, group);
   }
-  const upsertRows = Math.floor(MAX_BINDINGS / 8);
+  const upsertRows = Math.floor(MAX_BINDINGS / 9);
   for (const [table, group] of grouped) {
     for (let offset = 0; offset < group.upserts.length; offset += upsertRows) {
       const chunk = group.upserts.slice(offset, offset + upsertRows);
@@ -450,12 +361,12 @@ function recordStatements(
         db
           .prepare(
             `INSERT INTO ${table}
-             (scope_key, uri, did, rkey, cid, record, time_us, indexed_at)
-           VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?)").join(",")}
+             (scope_key, uri, did, rkey, cid, record, time_us, indexed_at, instant_us)
+           VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(",")}
            ON CONFLICT(scope_key, uri)
            DO UPDATE SET did = excluded.did, rkey = excluded.rkey, cid = excluded.cid,
              record = excluded.record, time_us = excluded.time_us,
-             indexed_at = excluded.indexed_at`,
+             indexed_at = excluded.indexed_at, instant_us = excluded.instant_us`,
           )
           .bind(
             ...chunk.flatMap((event) => [
@@ -467,6 +378,7 @@ function recordStatements(
               event.record,
               event.time_us,
               event.indexed_at,
+              instantOf(orders, config, event),
             ]),
           ),
       );
@@ -597,192 +509,8 @@ function ftsStatements(
   ];
 }
 
-type CountTarget = {
-  parent: string;
-  relationName: string;
-  relation: RelationConfig;
-  value: string;
-};
-
-function countTargetKey(target: CountTarget): string {
-  return `${target.parent}\0${target.relationName}\0${target.value}`;
-}
-
-function collectCountTargets(
-  targetMap: Map<string, CountTarget>,
-  event: IngestEvent,
-  existing: Existing | undefined,
-  config: ContrailConfig,
-): void {
-  const child = resolveCollectionKey(config, event.collection);
-  if (!child) return;
-  const current = event.record ? JSON.parse(event.record) : null;
-  const previous = existing?.record ? JSON.parse(existing.record) : null;
-  for (const [parent, parentConfig] of Object.entries(config.collections)) {
-    for (const [relationName, relation] of Object.entries(
-      parentConfig.relations ?? {},
-    )) {
-      if (relation.collection !== child || relation.count === false) continue;
-      const values = new Set<string>();
-      for (const record of [current, previous]) {
-        const value = record
-          ? getNestedValue(record, getRelationField(relation))
-          : null;
-        if (typeof value === "string") values.add(value);
-      }
-      for (const value of values) {
-        const target = { parent, relationName, relation, value };
-        targetMap.set(countTargetKey(target), target);
-      }
-    }
-  }
-  if (event.operation !== "delete") {
-    const parent = child;
-    for (const [relationName, relation] of Object.entries(
-      config.collections[parent]?.relations ?? {},
-    )) {
-      if (relation.count === false) continue;
-      const value = relation.match === "did" ? event.did : event.uri;
-      const target = { parent, relationName, relation, value };
-      targetMap.set(countTargetKey(target), target);
-    }
-  }
-}
-
-function countStatementsForTargets(
-  db: Database,
-  scopeKey: string,
-  config: ContrailConfig,
-  targets: Iterable<CountTarget>,
-): Statement[] {
-  const dialect = getDialect(db);
-  const statements: Statement[] = [];
-  for (const { parent, relationName, relation, value } of targets) {
-    const parentTable = isolatedRecordsTableName(parent);
-    const childTable = isolatedRecordsTableName(relation.collection);
-    const childTarget = dialect.jsonExtract(
-      "child.record",
-      getRelationField(relation),
-    );
-    const parentColumn = relation.match === "did" ? "did" : "uri";
-    const distinct = relation.countDistinct;
-    const distinctExpression = distinct
-      ? ["uri", "did", "rkey"].includes(distinct)
-        ? `child.${distinct}`
-        : dialect.jsonExtract("child.record", distinct)
-      : null;
-    const aggregate = distinctExpression
-      ? `COUNT(DISTINCT ${distinctExpression})`
-      : "COUNT(*)";
-    const sets: string[] = [
-      `${countColumnName(relation.collection)} = (
-        SELECT ${aggregate} FROM ${childTable} child
-        WHERE child.scope_key = ? AND ${childTarget} = ?
-      )`,
-    ];
-    const bindings: Array<string | number> = [scopeKey, value];
-    const mapping = (config as ResolvedContrailConfig)._resolved?.relations[
-      parent
-    ]?.[relationName];
-    if (relation.groupBy && mapping?.groups) {
-      const groupExpression = dialect.jsonExtract(
-        "child.record",
-        relation.groupBy,
-      );
-      for (const [group, token] of Object.entries(mapping.groups)) {
-        sets.push(
-          `${groupedCountColumnName(relation.collection, group)} = (
-            SELECT ${aggregate} FROM ${childTable} child
-            WHERE child.scope_key = ? AND ${childTarget} = ? AND ${groupExpression} = ?
-          )`,
-        );
-        bindings.push(scopeKey, value, token);
-      }
-    }
-    statements.push(
-      db
-        .prepare(
-          `UPDATE ${parentTable} AS parent SET ${sets.join(", ")}
-         WHERE parent.scope_key = ? AND parent.${parentColumn} = ?`,
-        )
-        .bind(...bindings, scopeKey, value),
-    );
-  }
-  return statements;
-}
-
-/** Recompute every materialized relation count in one isolated scope, for the
- * transaction that removes a whole writer. */
-export function rebuildIsolatedCountsStatements(
-  db: Database,
-  config: ContrailConfig,
-  scope: { kind: "isolated"; key: string },
-): Statement[] {
-  const dialect = getDialect(db);
-  const statements: Statement[] = [];
-  for (const [parentShort, parentConfig] of Object.entries(
-    config.collections,
-  )) {
-    const parentTable = isolatedRecordsTableName(parentShort);
-    for (const [relationName, relation] of Object.entries(
-      parentConfig.relations ?? {},
-    )) {
-      if (relation.count === false) continue;
-      const childTable = isolatedRecordsTableName(relation.collection);
-      const childTarget = dialect.jsonExtract(
-        "child.record",
-        getRelationField(relation),
-      );
-      const parentTarget =
-        relation.match === "did" ? "parent.did" : "parent.uri";
-      const distinct = relation.countDistinct;
-      const distinctExpression = distinct
-        ? ["uri", "did", "rkey"].includes(distinct)
-          ? `child.${distinct}`
-          : dialect.jsonExtract("child.record", distinct)
-        : null;
-      const aggregate = distinctExpression
-        ? `COUNT(DISTINCT ${distinctExpression})`
-        : "COUNT(*)";
-      const sets = [
-        `${countColumnName(relation.collection)} = (
-          SELECT ${aggregate} FROM ${childTable} child
-          WHERE child.scope_key = parent.scope_key AND ${childTarget} = ${parentTarget}
-        )`,
-      ];
-      const bindings: string[] = [];
-      const mapping = (config as ResolvedContrailConfig)._resolved?.relations[
-        parentShort
-      ]?.[relationName];
-      if (relation.groupBy && mapping?.groups) {
-        const groupExpression = dialect.jsonExtract(
-          "child.record",
-          relation.groupBy,
-        );
-        for (const [group, token] of Object.entries(mapping.groups)) {
-          sets.push(
-            `${groupedCountColumnName(relation.collection, group)} = (
-              SELECT ${aggregate} FROM ${childTable} child
-              WHERE child.scope_key = parent.scope_key
-                AND ${childTarget} = ${parentTarget}
-                AND ${groupExpression} = ?
-            )`,
-          );
-          bindings.push(token);
-        }
-      }
-      const statement = db.prepare(
-        `UPDATE ${parentTable} AS parent SET ${sets.join(", ")}
-         WHERE parent.scope_key = ?`,
-      );
-      statements.push(statement.bind(...bindings, scope.key));
-    }
-  }
-  return statements;
-}
-
 class IsolatedProjector implements IngestProjection {
-  constructor(readonly scope: IsolatedScope) {
+  constructor(readonly scope: IsolatedScope, readonly orders: SpaceOrders) {
     assertScope(scope);
   }
 
@@ -816,25 +544,13 @@ class IsolatedProjector implements IngestProjection {
     }
     const existing = await existingRecords(db, this.scope, events, config);
     const batch: Statement[] = [
-      ...recordStatements(db, this.scope, events, config),
+      ...recordStatements(db, this.scope, events, config, this.orders),
       ...versionStatements(db, this.scope, events, existing),
     ];
     if (!options.skipDerivedProjections) {
       for (const event of events) {
         batch.push(...ftsStatements(db, this.scope, event, config));
       }
-      const targets = new Map<string, CountTarget>();
-      for (const event of events) {
-        collectCountTargets(targets, event, existing.get(event.uri), config);
-      }
-      batch.push(
-        ...countStatementsForTargets(
-          db,
-          this.scope.key,
-          config,
-          targets.values(),
-        ),
-      );
     }
     if (options.trailingStatements?.length)
       batch.push(...options.trailingStatements);
@@ -845,8 +561,9 @@ class IsolatedProjector implements IngestProjection {
 
 export function createIsolatedProjection(
   scope: IsolatedScope,
+  orders: SpaceOrders = {},
 ): IngestProjection {
-  return new IsolatedProjector(scope);
+  return new IsolatedProjector(scope, orders);
 }
 
 interface CursorPayload {
@@ -892,12 +609,6 @@ function decodeCursor(value: string): CursorPayload | null {
   } catch {
     return null;
   }
-}
-
-function sortKind(sort?: SortOption): string {
-  if (sort?.recordField) return `field:${sort.recordField}`;
-  if (sort?.countType) return `count:${sort.countType}`;
-  return "time";
 }
 
 function escapeFts5Query(raw: string): string | null {
@@ -1008,12 +719,6 @@ export async function queryIsolatedRecords(
       bindings.push(range.max);
     }
   }
-  for (const [type, minimum] of Object.entries(options.countFilters ?? {})) {
-    const column = countColumnForType(config, short, type);
-    if (!column) continue;
-    conditions.push(`r.${column} >= ?`);
-    bindings.push(minimum);
-  }
 
   let searchClause: ReturnType<typeof isolatedSearchClause> | null = null;
   let searchQuery: string | null = null;
@@ -1028,43 +733,12 @@ export async function queryIsolatedRecords(
       bindings.push(searchQuery);
     }
   }
-  const kind = options.sort
-    ? sortKind(options.sort)
-    : searchClause
-      ? "search"
-      : "time";
+  const kind = searchClause ? "search" : "time";
   if (options.cursor) {
     const cursor = decodeCursor(options.cursor);
     if (cursor?.k === kind) {
       const tail = "(r.time_us < ? OR (r.time_us = ? AND r.uri > ?))";
-      if (options.sort?.recordField && cursor.v !== undefined) {
-        const expression = dialect.jsonExtract(
-          "r.record",
-          options.sort.recordField,
-        );
-        const comparator = options.sort.direction === "desc" ? "<" : ">";
-        conditions.push(
-          cursor.v === null
-            ? `(${expression} IS NULL AND ${tail})`
-            : `(${expression} ${comparator} ? OR (${expression} = ? AND ${tail}) OR ${expression} IS NULL)`,
-        );
-        if (cursor.v !== null) bindings.push(cursor.v, cursor.v);
-        bindings.push(cursor.t, cursor.t, cursor.u);
-      } else if (options.sort?.countType) {
-        const column = countColumnForType(
-          config,
-          short,
-          options.sort.countType,
-        );
-        if (!column)
-          throw new TypeError(`unknown count type: ${options.sort.countType}`);
-        const comparator = options.sort.direction === "desc" ? "<" : ">";
-        const value = Number(cursor.v ?? 0);
-        conditions.push(
-          `(r.${column} ${comparator} ? OR (r.${column} = ? AND ${tail}))`,
-        );
-        bindings.push(value, value, cursor.t, cursor.t, cursor.u);
-      } else if (searchClause && typeof cursor.v === "number") {
+      if (searchClause && typeof cursor.v === "number") {
         const comparator = searchClause.direction === "desc" ? "<" : ">";
         conditions.push(
           `(${searchClause.order} ${comparator} ? OR (${searchClause.order} = ? AND ${tail}))`,
@@ -1089,14 +763,7 @@ export async function queryIsolatedRecords(
     }
   }
 
-  const counts = countColumns(config, short);
-  const countSelect = counts.length
-    ? `, ${counts.map(({ column }) => `r.${column}`).join(", ")}`
-    : "";
   const selectBindings: Array<string | number> = [];
-  const fieldSelect = options.sort?.recordField
-    ? `, ${dialect.jsonExtract("r.record", options.sort.recordField)} AS __sort_value`
-    : "";
   const rankSelect = searchClause
     ? `, ${searchClause.order} AS __search_rank`
     : "";
@@ -1106,23 +773,14 @@ export async function queryIsolatedRecords(
 
   let orderBy = "r.time_us DESC, r.uri ASC";
   const orderBindings: Array<string | number> = [];
-  if (options.sort?.recordField) {
-    const direction = options.sort.direction === "desc" ? "DESC" : "ASC";
-    orderBy = `${dialect.jsonExtract("r.record", options.sort.recordField)} ${direction} NULLS LAST, r.time_us DESC, r.uri ASC`;
-  } else if (options.sort?.countType) {
-    const column = countColumnForType(config, short, options.sort.countType);
-    if (!column)
-      throw new TypeError(`unknown count type: ${options.sort.countType}`);
-    const direction = options.sort.direction === "desc" ? "DESC" : "ASC";
-    orderBy = `r.${column} ${direction}, r.time_us DESC, r.uri ASC`;
-  } else if (searchClause) {
+  if (searchClause) {
     orderBy = `${searchClause.order} ${searchClause.direction.toUpperCase()}, r.time_us DESC, r.uri ASC`;
     if (dialect.ftsStrategy === "generated-column")
       orderBindings.push(searchQuery!);
   }
 
   const sql = `SELECT r.uri, r.did, r.rkey, r.cid, r.record, r.time_us, r.indexed_at
-      ${countSelect}${fieldSelect}${rankSelect}
+      ${rankSelect}
     FROM ${table} r${indexHint}
     ${searchClause?.join ?? ""}
     WHERE ${conditions.join(" AND ")}
@@ -1135,7 +793,7 @@ export async function queryIsolatedRecords(
   const nsid = nsidForShortName(config, short) ?? short;
   const rawRows = response.results ?? [];
   const records = rawRows.map((row) => {
-    const record: RecordRow & { counts?: Record<string, number> } = {
+    const record: RecordRow = {
       uri: String(row.uri),
       did: String(row.did),
       collection: nsid,
@@ -1150,12 +808,6 @@ export async function queryIsolatedRecords(
       time_us: Number(row.time_us),
       indexed_at: Number(row.indexed_at),
     };
-    const values: Record<string, number> = {};
-    for (const { type, column } of counts) {
-      const value = Number(row[column] ?? 0);
-      if (value) values[type] = value;
-    }
-    if (Object.keys(values).length) record.counts = values;
     return record;
   });
 
@@ -1167,15 +819,7 @@ export async function queryIsolatedRecords(
     const record = records[records.length - 1];
     const raw = rawRows[rawRows.length - 1];
     let value: string | number | null | undefined;
-    if (options.sort?.recordField) {
-      const candidate = raw.__sort_value;
-      value =
-        typeof candidate === "string" || typeof candidate === "number"
-          ? candidate
-          : null;
-    } else if (options.sort?.countType) {
-      value = record.counts?.[options.sort.countType] ?? 0;
-    } else if (searchClause) {
+    if (searchClause) {
       value = Number(raw.__search_rank);
     }
     nextCursor = encodeCursor({
@@ -1301,8 +945,7 @@ export async function listIsolatedWriterRecords(
 }
 
 /** Statements that remove everything one writer holds in a scope. A fixed
- * number of statements, for the caller's own transaction; follow them with
- * `rebuildIsolatedCountsStatements` when other writers' counts must agree. */
+ * number of statements for the caller's transaction. */
 export function deleteIsolatedWriterStatements(
   db: Database,
   config: ContrailConfig,

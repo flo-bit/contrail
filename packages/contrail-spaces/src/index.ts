@@ -2,14 +2,11 @@
 // Storage, the sync engine and the isolated projection are internal. They
 // write grants and purge data without any access check, so they are not
 // exported. Reads for a person go through `createSpacesWorker(...).integrated`.
-export { SpaceSubscriptionHub, SpacesRuntimeError, createSpacesWorker } from "./worker";
+export { SpacesRuntimeError, createSpacesWorker } from "./worker";
 export type {
   IntegratedSpacesRuntime,
   LocalAccessAnswer,
-  PublicFollow,
-  PublicSnapshot,
   SpacesErrorOutcome,
-  SpaceAuthorizationInput,
   SpaceListInput,
   SpaceReader,
   SpacesLogger,
@@ -28,7 +25,6 @@ export type {
 export type { SpacePeopleOptions, SpacePerson } from "./people";
 export type {
   AuthorityPolicyInput,
-  ManagedspacePolicy,
   MemberspacePolicy,
   SpacePolicy,
   SpacePolicyKind,

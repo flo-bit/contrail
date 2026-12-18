@@ -20,12 +20,12 @@ import {
 	GROUP_SPACES_UPDATE_SCOPE,
 	LABEL_COLLECTION,
 	createGroups,
-	createSpaceRepo,
 	groupSpaceReadScope,
 	groupSpaceWriteScope,
 	membersSpaceUri,
 	metaSpaceUri
-} from '../dist/client.js';
+} from '@atmo-dev/groups';
+import { createSpaceRepo } from '@atmo-dev/groups/space';
 import { account, hostUrl, plcUrl, random, routed, signIn, signInAsGroup } from './network.mjs';
 
 const root = fileURLToPath(new URL('./', import.meta.url));
@@ -331,7 +331,7 @@ describe('a group read from the local index', { concurrency: false }, () => {
 		assert.equal((await sql('SELECT 1 FROM spaces_access_leases WHERE user_did = ? AND space_uri = ?', [people.dave.did, forum])).length, 1);
 		assert.equal((await index('access', { userDid: people.dave.did, space: forum })).result.read, false);
 		await index('removed', { userDid: people.dave.did, group });
-		// Only the computed grant may answer below: no grant the host issued earlier is left.
+		// Prior acceptance alone cannot confer access after grant expiry.
 		await sql('DELETE FROM spaces_access_leases');
 		const table = [];
 		for (const name of ['alice', 'bob', 'carol', 'dave', 'erin']) {
@@ -349,18 +349,8 @@ describe('a group read from the local index', { concurrency: false }, () => {
 				const opened = await open(name, space);
 				table.push({ who: name, space: label, host: hosts, computed, index: opened.result.read, via: opened.result.via ?? '' });
 				assert.equal(opened.result.read, hosts, `${name} ${label}`);
-				if (theirs.member) {
-					// For a member the computed answer is the host's, and it costs no request.
-					assert.equal(computed, hosts, `${name} ${label} computed`);
-					if (hosts) {
-						assert.equal(opened.result.via, 'roster', `${name} ${label}`);
-						assert.deepEqual(toNetwork(opened.foreground), [], `${name} ${label}`);
-					}
-				} else {
-					// Nobody else is ever given a computed grant.
-					assert.equal(computed, false, `${name} ${label} computed`);
-				}
-				// A grant the host just issued must not answer for the next row.
+				assert.equal(computed, false, `${name} ${label} missing grant`);
+				if (hosts) assert.equal(opened.result.via, 'host');
 				await sql('DELETE FROM spaces_access_leases');
 			}
 		}
@@ -379,13 +369,14 @@ describe('a group read from the local index', { concurrency: false }, () => {
 	});
 
 	test('a warm read in a fresh isolate asks nobody anything', async () => {
+		assert.equal((await open('carol', forum)).result.read, true);
 		await index('changed', { group });
 		await index('changed', { group, space: forum });
 		await stopWorker();
 		await startWorker();
 		assert.deepEqual(await outbound(), []);
 		const opened = await open('carol', forum);
-		assert.deepEqual(opened.result, { read: true, as: people.carol.did, via: 'roster' });
+		assert.deepEqual(opened.result, { read: true, as: people.carol.did, via: 'grant' });
 		const read = await index('read', { as: people.carol.did, space: forum });
 		assert.deepEqual(read.result.uris, [post.uri]);
 		const standing = await index('standing', { userDid: people.carol.did, group });
@@ -398,7 +389,6 @@ describe('a group read from the local index', { concurrency: false }, () => {
 	});
 
 	test('a roster past the window is refreshed with the visitor own delegation first', async () => {
-		await sql('UPDATE groups_spaces SET checked_at = 0 WHERE space_uri = ?', [members]);
 		await sql('UPDATE spaces_watches SET last_reconciled_at = 1 WHERE space_uri = ?', [members]);
 		await sql('UPDATE spaces_authority_sync SET synced_at = 1 WHERE space_uri = ?', [members]);
 		minted.length = 0;
@@ -407,7 +397,6 @@ describe('a group read from the local index', { concurrency: false }, () => {
 		assert.deepEqual(minted, ['carol org.atgrp.members/self']);
 		assert.ok(opened.foreground.includes('gh com.atproto.space.authorizeSpaceSync'));
 		// And without a way to ask (no delegation), nothing private is served from a stale roster.
-		await sql('UPDATE groups_spaces SET checked_at = 0 WHERE space_uri = ?', [members]);
 		await sql('UPDATE spaces_watches SET last_reconciled_at = 1 WHERE space_uri = ?', [members]);
 		await sql('UPDATE spaces_authority_sync SET synced_at = 1 WHERE space_uri = ?', [members]);
 		await sql('DELETE FROM spaces_access_leases');
@@ -454,11 +443,10 @@ describe('a group read from the local index', { concurrency: false }, () => {
 		await assert.rejects(index('read', { space: forum }), { code: 'Forbidden' });
 		assert.equal((await open('erin', forum)).result.read, false);
 		assert.equal(await hostLetsRead(people.erin, forum), false);
-		// Restoring the same policy CID and roles can reuse Carol's original
-		// acceptance. A different CID must be accepted before local reuse.
+		// Even the same CID and roles require a live lease.
 		assert.equal((await open('carol', forum)).result.read, true);
 		await sql('DELETE FROM spaces_access_leases');
-		assert.equal((await open('carol', forum)).result.via, 'roster');
+		assert.equal((await open('carol', forum)).result.via, 'host');
 	});
 
 	test('a takedown hides a record here as at the host, and its removal shows it again', async () => {
@@ -496,15 +484,13 @@ describe('a group read from the local index', { concurrency: false }, () => {
 	});
 
 	test('a Space nobody opened goes idle, is still served, and wakes on the next visit', async () => {
-		// A day passes without a visit to the forum, and its sync credential runs out.
-		await sql('UPDATE groups_spaces SET visited_at = 0 WHERE space_uri = ?', [forum]);
 		await sql('DELETE FROM spaces_credentials WHERE space_uri = ?', [forum]);
 		minted.length = 0;
 		assert.deepEqual((await index('sync', { space: forum })).result, {
 			synced: false,
 			code: 'CredentialMissing'
 		});
-		// Past the warm limit nobody is asked to pay for it.
+		// Nobody else is asked to renew it.
 		assert.deepEqual(minted, []);
 		const status = async () =>
 			(await sql('SELECT status FROM spaces_watches WHERE space_uri = ?', [forum]))[0].status;
@@ -515,73 +501,19 @@ describe('a group read from the local index', { concurrency: false }, () => {
 			createdAt: now()
 		});
 		// Age a clean copy, not a local write newer than its last sync.
-		await sql('UPDATE groups_spaces SET checked_at = 0, wrote_at = 0 WHERE space_uri = ?', [forum]);
 		await sql('UPDATE spaces_watches SET last_reconciled_at = 1 WHERE space_uri = ?', [forum]);
 		await sql('UPDATE spaces_authority_sync SET synced_at = 1 WHERE space_uri = ?', [forum]);
 		await sql('DELETE FROM spaces_access_leases');
-		// The visit is answered from what is stored, with no request; the refresh runs behind it,
-		// with the visitor's own delegation, and wakes the Space.
+		// Reconnect in the foreground with the visiting account only.
 		const opened = await open('carol', forum);
-		assert.deepEqual(opened.result, { read: true, as: people.carol.did, via: 'roster' });
-		assert.deepEqual(opened.foreground, []);
-		assert.ok(opened.background.includes('gh com.atproto.space.authorizeSpaceSync'));
+		assert.deepEqual(opened.result, { read: true, as: people.carol.did, via: 'host' });
+		assert.deepEqual(opened.background, []);
+		assert.ok(opened.foreground.includes('gh com.atproto.space.authorizeSpaceSync'));
 		assert.equal(await status(), 'active');
 		assert.deepEqual(
 			(await index('read', { as: people.carol.did, space: forum })).result.uris,
 			[post.uri, second.uri].sort()
 		);
-	});
-
-	test('a sponsor the host refuses is dropped and the next one pays', async () => {
-		// Only bob and carol have sessions the application can restore; bob proved himself last.
-		restorable.clear();
-		for (const name of ['bob', 'carol']) restorable.add(people[name].did);
-		await open('bob', forum);
-		await sql('UPDATE groups_proofs SET proven_at = proven_at + 60000 WHERE user_did = ?', [people.bob.did]);
-		assert.deepEqual((await index('groups', { userDid: people.bob.did })).result, [group]);
-		// Another application removes bob. The roster here still names him, for now.
-		await asGroup.removeMember(people.bob.did);
-		await sql('DELETE FROM spaces_credentials WHERE space_uri = ?', [forum]);
-		minted.length = 0;
-		assert.deepEqual((await index('sync', { space: forum })).result, { synced: true });
-		assert.deepEqual(minted, [
-			// The group's own session and the admin come first; the application holds neither.
-			`group ${CALENDAR}/self (none)`,
-			`alice ${CALENDAR}/self (none)`,
-			`bob ${CALENDAR}/self`,
-			// The host refused bob: asked again, with him left out.
-			`group ${CALENDAR}/self (none)`,
-			`alice ${CALENDAR}/self (none)`,
-			`carol ${CALENDAR}/self`
-		]);
-		const [credential] = await sql('SELECT viewer_did FROM spaces_credentials WHERE space_uri = ?', [forum]);
-		assert.equal(credential.viewer_did, people.carol.did);
-		// Bob lost what let him read the forum here: any grant for it, and the roster no
-		// longer counts for him there. One Space's refusal does not put him out of the group.
-		assert.equal((await index('access', { userDid: people.bob.did, space: forum })).result.read, false);
-		assert.deepEqual((await index('groups', { userDid: people.bob.did })).result, [group]);
-		assert.deepEqual(await sql('SELECT user_did FROM groups_refusals WHERE space_uri = ?', [forum]), [
-			{ user_did: people.bob.did }
-		]);
-		// The roster does: synced, it no longer names him, and the host says the same.
-		await index('changed', { group });
-		assert.equal((await open('bob', forum, { delegate: false })).result.read, false);
-		assert.deepEqual((await open('bob', forum)).result, { read: false, reason: 'refused' });
-		assert.deepEqual((await index('groups', { userDid: people.bob.did })).result, []);
-	});
-
-	test('the group own session pays first when the application holds one', async () => {
-		restorable.clear();
-		restorable.add(group);
-		restorable.add(people.carol.did);
-		await sql('DELETE FROM spaces_credentials WHERE space_uri = ?', [members]);
-		minted.length = 0;
-		const { result } = await index('sync', { space: members });
-		const [credential] = await sql('SELECT viewer_did FROM spaces_credentials WHERE space_uri = ?', [members]);
-		// The host mints a delegation for the group's own session, and accepts it.
-		assert.deepEqual(minted, ['group org.atgrp.members/self']);
-		assert.equal(result.synced, true);
-		assert.equal(credential.viewer_did, group);
 	});
 
 	test('a move to another approved origin quarantines every Space across restarts', async () => {

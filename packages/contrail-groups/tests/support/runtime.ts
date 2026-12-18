@@ -12,7 +12,7 @@ import type {
 import { vi } from "vitest";
 import { createGroupsIndex, type GroupsIndexOptions } from "../../src/index.js";
 import { groupsStore } from "../../src/store.js";
-import { recordCid } from "../../src/client/space/cid.js";
+import { recordCid } from "@atmo-dev/groups/space";
 
 // The sibling package's sources, not its build: its storage is internal, and
 // a test of the pair must not depend on a stale `dist`. Loaded by path so
@@ -140,6 +140,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
   path: string;
   collections: Record<string, string>;
   types: Record<string, string[]>;
+  orders?: SpacesWorkerOptions["orders"];
 }) {
   const raw = createSqliteDatabase(fixture?.path ?? ":memory:");
   const extra = Object.fromEntries(Object.entries(fixture?.collections ?? {}).map(
@@ -173,6 +174,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
   const make = (database: Database) => {
     const index = createGroupsIndex({ hosts: [HOST], ...options });
     const extended = index.extend({
+      orders: fixture?.orders,
       projection: {
         namespace: "com.example.private",
         profiles: [],
@@ -195,7 +197,6 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           },
         },
       ],
-      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
       protocol: {
         async fetch() {
           throw new Error("the network is not part of this test");
@@ -215,6 +216,13 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
       const began = Date.now() + 1;
       vi.setSystemTime(began + 1);
       const watch = await storage.ensureSpaceWatch(raw, { spaceUri: space, policy: "authority" });
+      await raw.batch([
+        raw.prepare("UPDATE spaces_watches SET space_rev = '3kaaaaaaaaaaa' WHERE space_uri = ?").bind(space),
+        raw.prepare(`INSERT INTO spaces_repo_state(space_uri,space_generation,repo_did,pds_url,rev,lt_hash,commit_hash,incomplete,updated_at)
+          VALUES (?,?,?,'https://host.example','3kaaaaaaaaaaa',?,?,0,?)
+          ON CONFLICT(space_uri,space_generation,repo_did) DO UPDATE SET rev=excluded.rev,commit_hash=excluded.commit_hash`)
+          .bind(space, watch.generation, watch.authorityDid, new Uint8Array(4), new Uint8Array(4), began),
+      ]);
       await storage.markAuthoritySynced(raw, watch, began, "3kaaaaaaaaaaa", {
         rev: "3kaaaaaaaaaaa",
         commitHash: new Uint8Array(4),
@@ -243,10 +251,10 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           .bind(space, watch.generation, crypto.randomUUID(), Date.now() + (options.rosterMaxAgeMs ?? 5 * MINUTE)),
         raw
           .prepare(
-            `INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at) VALUES (?, ?, 'clock', ?)
+            `INSERT INTO spaces_writer_clock (space_uri, generation, token) VALUES (?, ?, 'clock')
              ON CONFLICT(space_uri, generation) DO NOTHING`,
           )
-          .bind(space, watch.generation, Date.now()),
+          .bind(space, watch.generation),
       ]);
       return watch;
     };
@@ -335,7 +343,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
       ],
       loose,
       {
-        projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, generation) }),
+        projection: createIsolatedProjection({ kind: "isolated", key: spaceProjectionKey(space, generation) }, fixture?.orders),
         ...(fixture ? { trailingStatements: [writerChanged(raw, space, generation)] } : {}),
         skipDiagnostics: true,
       } as never,

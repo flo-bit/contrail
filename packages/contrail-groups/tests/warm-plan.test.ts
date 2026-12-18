@@ -1,6 +1,4 @@
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
-import { parsePublishedPolicy } from "../src/client/index.js";
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import { ALICE, BOB, ERIN, GROUP, LABEL, MEMBERS, META, MINUTE, ROLE } from "./support/runtime.js";
 import { setup, sqlite, grow, history, type Fixture } from "./support/warm-fixture.js";
@@ -50,58 +48,6 @@ it("matches real Groups standing and Spaces collection pages at both scales", as
     expect(f.w.calls).toEqual([]);
   }
 });
-
-// Optional: run the installed applications' actual pure checks without
-// mounting routes, opening sessions or depending on sibling paths in CI.
-it.skipIf(!process.env.MOD_ROOT || !process.env.GARDEN_ROOT)(
-  "compares consumer admission and record shaping on the same fixtures",
-  async () => {
-    const load = (root: string, file: string) =>
-      import(/* @vite-ignore */ pathToFileURL(`${root}/src/lib/server/${file}.ts`).href);
-    const { permitsInbox } = await load(process.env.MOD_ROOT!, "public/grants");
-    const { reduceCases } = await load(process.env.MOD_ROOT!, "public/records");
-    const { validRecords, readFairly } = await load(process.env.GARDEN_ROOT!, "space-records");
-    const { w, gate, read } = f;
-    const view = await release(read, gate, "view");
-    const roles = await w.groups.roles({ group: GROUP, userDid: ALICE });
-    const policy = await w.spaces.listSpaceRecords<{ value: unknown }>({
-      userDid: GROUP,
-      space: INBOX,
-      collection: "com.atproto.space.policy",
-    });
-    const hostView = {
-      did: GROUP,
-      viewer: view.standing,
-      roles,
-      spaces: [{ uri: INBOX, type: types[1], policy: parsePublishedPolicy(policy.records[0].value) }],
-    };
-    const inbox = { group: GROUP, host: "https://groups.example", skey: "self", policyDigest: gate.digest };
-    expect(permitsInbox(inbox, hostView, "reader")).toBe(true);
-    expect(permitsInbox({ ...inbox, policyDigest: "wrong" }, hostView, "reader")).toBe(false);
-    const panel = await release(read, gate, "mod");
-    expect(reduceCases(panel.records.flat())).toMatchObject([
-      { subject: ALICE, status: "open", history: [{}, {}] },
-    ]);
-    const posts = await release(read, gate, "posts");
-    for (const [i, short] of selection[types[0]].entries()) {
-      const collection = collections[short];
-      const rows = posts.records[i].map(({ did, ...row }) => ({ ...row, repo: did }));
-      const legacy = await readFairly(async (cursor?: string) => {
-        const page = await w.spaces.listSpaceRecords<{
-          uri: string;
-          did: string;
-          cid: string;
-          value: unknown;
-        }>({ userDid: ALICE, space: POSTS, collection, limit: 100, cursor });
-        return {
-          cursor: page.cursor,
-          records: page.records.map(({ did, uri, cid, value }) => ({ repo: did, uri, cid, value })),
-        };
-      });
-      expect(validRecords(POSTS, collection, rows)).toEqual(legacy);
-    }
-  },
-);
 
 it("one WAL snapshot per context, fresh close after concurrent revocation", async () => {
   const writer = new DatabaseSync(f.path);
@@ -178,7 +124,7 @@ it.each([
       case "dirty":
         return w.store.wrote(POSTS, GROUP, Date.now());
       case "freshness":
-        return db.exec("UPDATE groups_spaces SET checked_at=0; UPDATE spaces_authority_sync SET synced_at=1");
+        return db.exec("UPDATE spaces_authority_sync SET synced_at=1");
       case "generation":
         return db.exec("UPDATE spaces_watches SET generation=2");
       case "quarantine":

@@ -186,10 +186,7 @@ async function setup(
   const worker = createSpacesWorker({
     projection,
     lexicons,
-    service: {
-      endpoint: "https://provider.test",
-      audience: "did:web:provider.test#spaces",
-    },
+    notificationEndpoint: "https://provider.test",
     spaceTypes: {
       "garden.atmo.circle": {
         collections: [COLLECTION],

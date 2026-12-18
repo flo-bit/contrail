@@ -34,14 +34,12 @@ const owner = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
 const guest = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb";
 const outsider = "did:plc:cccccccccccccccccccccccc";
 const type = "garden.atmo.circle";
-const managedType = "garden.atmo.managed";
 /** A memberspace: a live grant is the authorization. */
 const space = `at:space/${owner}/${type}/one`;
 /** Authority-decided: `localAccess` is. */
 const groupSpace = `at:space/${owner}/${type}/group`;
 /** Its roster, as an application's `localAccess` would read it. */
 const rosterSpace = `at:space/${owner}/${type}/roster`;
-const managedSpace = `at:space/${owner}/${managedType}/one`;
 const collection = "garden.atmo.circle.note";
 const other = "garden.atmo.circle.other";
 const lexicons = [collection, other].map((id) => ({
@@ -74,10 +72,9 @@ async function fixture(extra: Partial<Parameters<typeof createSpacesWorker>[0]> 
   await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" });
   await ensureSpaceWatch(db, { spaceUri: groupSpace, policy: "authority" });
   await ensureSpaceWatch(db, { spaceUri: rosterSpace, policy: "authority" });
-  await ensureSpaceWatch(db, { spaceUri: managedSpace, policy: "com.atproto.managedspace.policy" });
   await saveAccessLease(db, { userDid: guest, spaceUri: space, generation: 1, expiresAt: Date.now() + 60_000 });
   let n = 0;
-  for (const target of [space, groupSpace, rosterSpace, managedSpace])
+  for (const target of [space, groupSpace, rosterSpace])
     for (const rkey of ["one", "two", "three"])
       await ingestRecords(
         db,
@@ -102,22 +99,13 @@ async function fixture(extra: Partial<Parameters<typeof createSpacesWorker>[0]> 
   const worker = createSpacesWorker({
     projection,
     lexicons,
-    service: { endpoint: "https://provider.example", audience: "did:web:provider.example#spaces" },
     spaceTypes: {
       [type]: {
         collections: [collection],
         policy: { $type: "com.atproto.memberspace.policy" },
         authority: () => true,
       },
-      [managedType]: {
-        collections: [collection],
-        policy: {
-          $type: "com.atproto.managedspace.policy",
-          managingApp: "did:web:provider.example#spaces",
-        },
-      },
     },
-    authorization: { authorize: () => false },
     protocol: {
       async fetch() {
         throw new Error("a read session asked a host");
@@ -163,7 +151,8 @@ describe("readSpace", () => {
     const tables = sqls.map((sql) => /FROM (spaces_watches|spaces_access_leases)/.exec(sql)?.[1] ?? "read");
     expect(tables.slice(0, 2)).toEqual(["spaces_watches", "spaces_access_leases"]);
     expect(tables.slice(-2)).toEqual(["spaces_watches", "spaces_access_leases"]);
-    expect(tables.filter((table) => table === "spaces_watches")).toHaveLength(2);
+    // The requested authority time also checks the watch cursor.
+    expect(tables.filter((table) => table === "spaces_watches")).toHaveLength(3);
   });
 
   it("refuses a person without access before the callback runs", async () => {
@@ -417,10 +406,11 @@ describe("readSpace", () => {
       expect(await reader.authoritySyncedAt(groupSpace)).toBeNull();
       // Another Space of the same authority: its watch once, however often asked.
       expect(await reader.generation(rosterSpace)).toBe(1);
-      expect(await reader.authoritySyncedAt(rosterSpace)).toBe(1234);
+      // The synthetic timestamp has no corresponding checkpoint.
+      expect(await reader.authoritySyncedAt(rosterSpace)).toBeNull();
       const found = await reader.records(rosterSpace, collection, [noteUri(rosterSpace, "two"), noteUri(rosterSpace, "none")]);
       expect(found?.map((row) => (row as { uri: string } | null)?.uri ?? null)).toEqual([noteUri(rosterSpace, "two"), null]);
-      expect(sqls.filter((sql) => sql.includes("FROM spaces_watches"))).toHaveLength(1);
+      expect(sqls.filter((sql) => sql.includes("FROM spaces_watches") && !sql.includes("spaces_authority_sync"))).toHaveLength(1);
       // Nothing outside the type's collections, of another authority, unsynced or paused.
       expect(await reader.records(rosterSpace, other, [])).toBeNull();
       expect(await reader.generation(`at:space/${guest}/${type}/one`)).toBeNull();
@@ -535,47 +525,6 @@ describe("readSpace", () => {
     expect(read).toEqual([null]);
   });
 
-  it("asks a managing app about the session and about every read in it", async () => {
-    let allow = true;
-    let denied = ".denied";
-    const authorize = vi.fn((input: { method: string }) => allow && !input.method.endsWith(denied));
-    const { runtime } = await fixture({ authorization: { authorize } } as never);
-    await expect(
-      runtime.readSpace({ userDid: guest, space: managedSpace }, (reader) =>
-        reader.listRecords({ collection }).then((page) => page.records.length),
-      ),
-    ).resolves.toBe(3);
-    expect(authorize.mock.calls.map(([input]) => input.method)).toEqual([
-      `${type}.readSpace`,
-      `${type}.note.listSpaceRecords`,
-      `${type}.note.listSpaceRecords`,
-      `${type}.readSpace`,
-    ]);
-    await expect(
-      runtime.readSpace({ userDid: guest, space: managedSpace }, async (reader) => {
-        const page = await reader.listRecords({ collection });
-        denied = ".note.listSpaceRecords";
-        return page;
-      }),
-    ).rejects.toMatchObject(forbidden);
-    denied = ".denied";
-    await expect(
-      runtime.readSpace({ userDid: guest, space: managedSpace }, async (reader) => {
-        const page = await reader.listRecords({ collection });
-        allow = false;
-        return page;
-      }),
-    ).rejects.toMatchObject(forbidden);
-    await expect(
-      runtime.readSpace({ userDid: guest, space: managedSpace }, async (reader) => {
-        allow = false;
-        return reader.listRecords({ collection });
-      }),
-    ).rejects.toMatchObject(forbidden);
-    allow = true;
-    await expect(runtime.readSpace({ space: managedSpace }, everything)).rejects.toMatchObject(forbidden);
-  });
-
   it("releases a public read only while the approved edition is the one it began with", async () => {
     const { db, runtime } = await fixture();
     const hash = new Uint8Array([1, 2, 3, 4]);
@@ -603,8 +552,8 @@ describe("readSpace", () => {
         )
         .bind(space, Date.now() + 60_000),
       db
-        .prepare(`INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at) VALUES (?, 1, 'clock', ?)`)
-        .bind(space, Date.now()),
+        .prepare(`INSERT INTO spaces_writer_clock (space_uri, generation, token) VALUES (?, 1, 'clock')`)
+        .bind(space),
     ]);
     expect(await runtime.getAccess({ space })).toMatchObject({ read: true });
     const anyone = (change?: string) =>
@@ -658,7 +607,6 @@ describe("readSpace", () => {
       await expect(runtime.readSpace({ space }, read)).rejects.toMatchObject(forbidden);
       expect(read).not.toHaveBeenCalled();
       // Another Space of the same authority is untouched.
-      await expect(runtime.readSpace({ userDid: owner, space: managedSpace }, everything)).resolves.toBeTruthy();
 
       await finish(db, space);
       const whole = await runtime.readSpace({ userDid: guest, space }, everything);
@@ -733,8 +681,8 @@ describe("readSpace", () => {
               )
               .bind(space, Date.now() + 60_000),
             db
-              .prepare(`INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at) VALUES (?, 1, 'clock', ?)`)
-              .bind(space, Date.now()),
+              .prepare(`INSERT INTO spaces_writer_clock (space_uri, generation, token) VALUES (?, 1, 'clock')`)
+              .bind(space),
           ]);
         }
         await made.runtime.getAccess({ space }); // the runtime's own schema check
@@ -796,8 +744,7 @@ describe("readSpace", () => {
         arm(async () => {});
         expect(await read(runtime)).toEqual(expected);
         const undisturbed = executed.length;
-        expect(executed.at(-1)).toMatch(/FROM spaces_watches w WHERE w\.space_uri = \? AND w\.generation = \?/);
-        expect(executed.filter((sql) => /incomplete = 1\) AS rebuilding\s+FROM spaces_watches w/.test(sql))).toHaveLength(1);
+        expect(executed.at(-1)).toMatch(userDid ? /FROM spaces_access_leases/ : /FROM spaces_watches w WHERE w\.space_uri = \? AND w\.generation = \?/);
 
         // Begun after admission and still under way: the rows just read are
         // half of the new copy.
@@ -828,7 +775,7 @@ describe("readSpace", () => {
         await expect(read(runtime)).rejects.toMatchObject(forbidden);
       });
 
-      it("costs one statement more than the read itself", async () => {
+      it("checks a person's grant again and closes anonymous reads on the same edition", async () => {
         const { runtime, executed, arm } = await open();
         const cost = async (read: () => Promise<unknown>) => {
           arm(async () => {});
@@ -841,15 +788,11 @@ describe("readSpace", () => {
         };
         const record = await cost(() => one(runtime));
         const list = await cost(() => page(runtime));
-        expect(record.filter((kind) => kind === "whole")).toHaveLength(1);
-        expect(list.filter((kind) => kind === "whole")).toHaveLength(1);
-        expect(record.at(-1)).toBe("whole");
-        expect(list.at(-1)).toBe("whole");
         expect({ record, list }).toEqual(
           userDid
             ? {
-                record: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "whole"],
-                list: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "whole"],
+                record: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "spaces_watches", "spaces_access_leases"],
+                list: ["spaces_watches", "spaces_access_leases", "isolated_records_note", "spaces_watches", "spaces_access_leases"],
               }
             : {
                 record: ["spaces_watches", "spaces_anonymous", "isolated_records_note", "spaces_anonymous", "whole"],

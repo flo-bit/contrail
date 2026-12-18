@@ -6,7 +6,6 @@
 // unnecessary on a normal read: reuse an exact host acceptance only while
 // its roster and policy evidence still agrees.
 import type {
-  CredentialRenewal,
   IntegratedSpacesRuntime,
   LocalAccessAnswer,
   SpaceListInput,
@@ -16,14 +15,21 @@ import type {
   SpacesWorkerOptions,
   StoredSpaces,
 } from "@atmo-dev/contrail-spaces";
-import type { GroupClient } from "./client/group.js";
-import type { GroupRef } from "./client/hosts.js";
 import {
+  type GroupClient,
+  type GroupMeta,
+  type GroupRef,
+  type GroupRoster,
+  type PersonClient,
+  metaOf,
+  rosterOf,
   ABOUT_COLLECTION,
   CONFIG_COLLECTION,
   CONFIRMATION_COLLECTION,
-  LABEL_COLLECTION,
+  GROUP_POLICY_TYPE,
   MEMBERSHIP_COLLECTION,
+  MEMBERS_SPACE_TYPE,
+  META_SPACE_TYPE,
   ROLE_COLLECTION,
   RULE_COLLECTION,
   SPACE_INDEX_COLLECTION,
@@ -34,36 +40,23 @@ import {
   parseSpaceRecordUri,
   parseSpaceUri,
   spaceRecordUri,
-} from "./client/ids.js";
-import { metaOf, type GroupMeta } from "./client/meta.js";
-import type { PersonClient } from "./client/person.js";
-import { parseRole, type GroupRole } from "./client/records.js";
-import { rosterOf, type GroupRoster } from "./client/roster.js";
-import type { SpaceRepo } from "./client/space/repo.js";
+} from "@atmo-dev/groups";
+import type { SpaceRepo } from "@atmo-dev/groups/space";
 import {
-  GROUP_POLICY,
-  actionsFor,
-  canRead,
   roleGrant,
-  rolesOf,
-  rulesOf,
   standingOf,
-  takenDown,
   type Standing,
   type TakenDown,
 } from "./rules.js";
 import {
   EVERY_SPACE,
   MEMBERS_COLLECTIONS,
-  MEMBERS_SPACE_TYPE,
   META_COLLECTIONS,
-  META_SPACE_TYPE,
   groupCollections,
   groupLexicons,
 } from "./schema.js";
 import {
   accepted,
-  currentRow,
   decisionEvidence,
   evidenceOf,
   freshAt,
@@ -95,59 +88,24 @@ export {
   groupCollections,
   groupLexicons,
 } from "./schema.js";
-export type { GroupMeta } from "./client/meta.js";
-export type { GroupRole } from "./client/records.js";
-export type { GroupRoster, RosterMember } from "./client/roster.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-/** A visit is written down at most this often. */
-const VISIT_STEP = MINUTE;
-/** People asked to sponsor one renewal, beyond the group's own session. */
-const SPONSOR_POOL = 50;
-/** A group session its host refused for a Space is left alone this long. */
-const GROUP_RETRY = 24 * HOUR;
-/** Labels read from one Space for its takedowns. Past this nothing of the
- * Space is shown, rather than something a label beyond it took down. */
-const LABEL_LIMIT = 10_000;
-/** Spaces lets one renewal try at most 20 sponsors, the last call included. */
-const MAX_SPONSORS = 19;
 
-export interface GroupsIndexOptions<Env extends SpacesWorkerEnv = SpacesWorkerEnv> {
+export interface GroupsIndexOptions {
   /** Origins of the group hosts this application lets decide access to
    * their groups' Spaces. A Space of any other host is never served from
    * here. */
   hosts: readonly string[];
   /** How old the synced roster may be for read access to be computed from
-   * it (default 5 minutes). Past that the members Space is refreshed with
+   * it (default one hour). Past that the members Space is refreshed with
    * the visitor's own delegation before anything private is served. It is
    * also how long a removed member can still be shown what is stored. */
   rosterMaxAgeMs?: number;
-  /** How long after the last visit to a group its members and meta Spaces
-   * are kept in sync without anyone present (default 7 days). */
+  /** Discovery hint retention (default seven days), not a grant. */
   membersWarmMs?: number;
-  /** How long after it was last opened a content Space is kept in sync
-   * without anyone present (default 24 hours). */
-  contentWarmMs?: number;
-  /** A delegation token for `space`, minted from a session the application
-   * can restore for `did`: a member, or the group itself (`did === group`).
-   * Null when it holds no such session. Without this nothing is kept in
-   * sync while nobody is present. */
-  delegation?: (
-    input: { did: string; space: string; group: string },
-    context: { env: Env },
-  ) => Promise<string | null>;
-  /** How many sponsors one renewal may try before giving up (default 4, at
-   * most 19). */
-  maxSponsors?: number;
   /** The binding of the database Spaces uses (default `DB`). */
   database?: string;
-  /** Space types of a group that the application itself reads as the group
-   * (`read`), once the person it reads for holds the members Space, their
-   * standing is fresh and the application's own gate passes: a store only
-   * the group reads, such as a report inbox. Never a type people are
-   * granted read access to. */
-  ownTypes?: readonly string[];
 }
 
 /** How a Space was opened for a visitor. */
@@ -170,15 +128,22 @@ export interface Opened {
   policy?: unknown;
 }
 
+import { renewGroup, type GroupRenewal } from "./renew.js";
+import { queryGroups, type GroupQuery, type GroupPage } from "./query.js";
+export type { GroupQuery, GroupPage } from "./query.js";
+
 export interface GroupsRuntime {
+  /** Local authorized membership feed over exactly the selected targets. */
+  query(input: GroupQuery): Promise<GroupPage>;
+  /** Repair one exact target after admitting its roster. This does not
+   * release a policy or data: call `read` again, even after success. */
+  refresh(input: { userDid: string; space: string; delegation: (space: string) => Promise<string>; }): Promise<{ reason?: Opened["reason"]; unchanged?: true }>;
   /** Decide whether a visitor may read a Space of a group now, and say who
-   * to read it as. Local when the roster is fresh; otherwise the members
-   * Space is refreshed with the visitor's own delegation first. A stale
-   * content Space is served as stored and refreshed in the background.
+   * to read it as. Repair expired personal or control evidence before release.
    * `delegation` mints the visitor's token for a Space and is called only
    * when the host has to be asked. When it throws, that is a reason, not an
    * error: `reauthorize` for a 4xx `status` on what it threw, `unavailable`
-   * for anything else. A public Space is still served. */
+   * for anything else. Omit the viewer to request public access separately. */
   open(input: {
     userDid?: string;
     space: string;
@@ -206,31 +171,10 @@ export interface GroupsRuntime {
     /** Most memberships read (default 1000). */
     max?: number;
   }): Promise<GroupRoster | null>;
-  /** The group's roles alone, from the members Space: one list, where
-   * `roster` reads five. At most 1000. Null when `userDid` cannot read it
-   * here. */
-  roles(input: { userDid?: string; group: string }): Promise<GroupRole[] | null>;
-  /** What the group's takedowns hide in one of its Spaces. Apply it to
-   * every list of that Space's records before showing them. */
-  takedowns(input: { space: string; now?: number; signedOut?: boolean }): Promise<TakenDown>;
-  /** Everything one release to one person needs from a group's stored
-   * Spaces, in a fixed number of database calls: who they are in the group,
-   * both policies, and bounded pages of one Space with the group's
-   * takedowns applied. Decided as `open` decides from what is stored, once
-   * before reading and again, from a new snapshot, before returning; a
-   * write in between is read again once. Asks no host and writes nothing:
-   * on `closed`, run `open` (which may ask the host) and call this again.
-   * Never serve a read it did not return some other way. With
-   * `delegation`, a visit or refresh of the Space read that is due is done
-   * behind the answer, as `open` does it. `upkeep: false` leaves that to
-   * the application (`due` in the answer says what is): for a read that
-   * must not count as a visit to the Space. */
-  read(
-    input: GroupReadInput & {
-      delegation?: (space: string) => Promise<string>;
-      upkeep?: boolean;
-    },
-  ): Promise<GroupRead>;
+  /** Local authorized snapshot. No implicit upkeep, retries or network. */
+  read(input: GroupReadInput): Promise<GroupRead>;
+  /** Renew previously accepted targets from one authenticated personal host view. */
+  renew(input: GroupRenewal): Promise<{ renewed: string[]; refused: string[] }>;
   /** Groups this person proved membership of here, newest first. */
   groups(input: { userDid: string }): Promise<string[]>;
   /** The application just removed this person, or they left: drop
@@ -239,7 +183,9 @@ export interface GroupsRuntime {
   /** The application just wrote to the group: sync again before the next
    * read. Without `space`, the members and meta Spaces. Failures are
    * swallowed; the next visit past the roster window asks the host. */
-  changed(input: { group: string; space?: string; repo?: string }): Promise<void>;
+  changed(input: { group: string; space?: string; repo?: string;
+    /** Active writer only. Used for read-back if the sync credential is missing. */
+    delegation?: (space: string) => Promise<string> }): Promise<void>;
   /** A person's client whose writes do that by themselves. */
   person(client: PersonClient): PersonClient;
   /** A group's client whose writes do that by themselves. */
@@ -260,8 +206,7 @@ export interface GroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv> {
    * its collections plus the policy and labels every group Space carries. */
   contentType(collections: readonly string[]): SpaceTypeConfig;
   /** The application's Spaces options with groups added: collections,
-   * schemas, Space types, computed read access and, when `delegation` is
-   * set, credential renewal. The group Space types carry their own
+   * schemas, Space types and computed read access. Group Space types carry their own
    * `accessLeaseMs`, the roster window; the application's is left alone. */
   extend<Options extends SpacesWorkerOptions<Env>>(options: Options): Options;
   /** Give it the worker made from `extend(...)`. */
@@ -308,13 +253,6 @@ function unminted(error: unknown): Error {
     { outcome },
   );
 }
-
-/** Hides everything: the answer when not every label could be read. */
-const EVERYTHING: TakenDown = {
-  empty: false,
-  hides: () => true,
-  hidesAccount: () => true,
-};
 
 /** Null when Spaces refuses or does not have it; other errors pass. */
 async function local<T>(work: () => Promise<T>): Promise<T | null> {
@@ -368,32 +306,24 @@ const noContext = {
 } as unknown as ExecutionContext;
 
 export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>(
-  options: GroupsIndexOptions<Env>,
+  options: GroupsIndexOptions,
 ): GroupsIndex<Env> {
   const hosts = new Set(options.hosts.map((host) => new URL(host).origin));
-  const rosterMaxAgeMs = options.rosterMaxAgeMs ?? 5 * MINUTE;
+  const rosterMaxAgeMs = options.rosterMaxAgeMs ?? HOUR;
   const membersWarmMs = options.membersWarmMs ?? 7 * 24 * HOUR;
-  const contentWarmMs = options.contentWarmMs ?? 24 * HOUR;
-  const maxSponsors = options.maxSponsors ?? 4;
   for (const [name, value] of Object.entries({
     rosterMaxAgeMs,
     membersWarmMs,
-    contentWarmMs,
-    maxSponsors,
   })) {
     if (!Number.isSafeInteger(value) || value < 1)
       throw new TypeError(`${name} must be a positive integer`);
   }
-  if (maxSponsors > MAX_SPONSORS)
-    throw new TypeError(`maxSponsors must be at most ${MAX_SPONSORS}`);
   const binding = options.database ?? "DB";
-  const ownTypes = new Set(options.ownTypes ?? []);
-  /** Content Spaces being refreshed behind a page, one pass each. */
-  const refreshing = new Map<string, Promise<void>>();
   let attached: Spaces<Env> | undefined;
+  let cursorBinding = "SPACES_CREDENTIAL_ENCRYPTION_KEY";
 
   const authority: NonNullable<SpaceTypeConfig["authority"]> = ({ host, published }) =>
-    hosts.has(host) && published?.$type === GROUP_POLICY;
+    hosts.has(host) && published?.$type === GROUP_POLICY_TYPE;
 
   const trust = {
     authority,
@@ -403,6 +333,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     storedInSnapshot: {
       statement: (group, db) =>
         db.prepare(`SELECT origin FROM groups_hosts WHERE group_did = ? AND moved = 0`).bind(group),
+      many: (groups, db) => db.prepare(`SELECT group_did AS authority, origin FROM groups_hosts
+        WHERE moved = 0 AND group_did IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(groups)),
       allow: (_group, _space, rows) => {
         const origin = (rows[0] as { origin?: unknown } | undefined)?.origin;
         return typeof origin === "string" && hosts.has(origin);
@@ -418,7 +350,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       // the copy was last brought up to date. One statement for both.
       const { origin, space: row } = await store.pinned(group, space);
       if (!origin || !hosts.has(origin)) return false;
-      return !row?.wroteAt || row.checkedAt > row.wroteAt;
+      return !row?.wroteAt;
     },
   } satisfies Partial<SpaceTypeConfig>;
 
@@ -447,7 +379,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     let runtime: IntegratedSpacesRuntime | undefined;
     // A decision handed `stored` by Spaces never needs a runtime of its own.
     const made = () => (runtime ??= from.integrated(env, ctx));
-    const store: GroupsStore = groupsStore(env[binding] as GroupsDatabase);
+    const store: GroupsStore = groupsStore(env[binding] as GroupsDatabase, () => made().ready?.());
     const windows = (): Windows => ({ now: Date.now(), rosterMaxAgeMs, membersWarmMs });
     const fresh = (at: number | null | undefined) => freshAt(at, windows());
 
@@ -467,7 +399,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       );
       return found?.records[0] ?? null;
     };
-    const one = async (...args: Parameters<typeof record>) => (await record(...args))?.value ?? null;
 
     /** Every page of one list, up to `max` rows. */
     const pages = async (
@@ -490,44 +421,16 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       } while (cursor && rows.length < max);
       return { rows: rows.slice(0, max), cutOff: Boolean(cursor) || rows.length > max };
     };
-    const all = (
-      userDid: string | undefined,
-      space: string,
-      collection: string,
-      did?: string,
-      max?: number,
-    ) =>
-      pages(
-        (input) => made().listSpaceRecords<Row>({ userDid, space, ...input }),
-        collection,
-        did,
-        max,
-      );
-
-    /** The lean read where Spaces has it; the whole state otherwise. */
-    const freshness = (input: { userDid: string; space: string }) => {
-      const spaces = made();
-      return spaces.getSpaceFreshness
-        ? spaces.getSpaceFreshness(input)
-        : spaces.getSpaceState(input);
-    };
+    const freshness = (input: { userDid: string; space: string }) =>
+      made().getSpaceFreshness(input);
 
     /** Several reads of one Space under one authorization, checked again
-     * before anything is returned. With a Spaces that has no sessions each
-     * read is authorized on its own, as before. */
+     * before anything is returned. */
     const reading = <T>(
       userDid: string | undefined,
       space: string,
       work: (reader: Reads) => Promise<T>,
-    ): Promise<T> => {
-      const spaces = made();
-      if (spaces.readSpace) return spaces.readSpace({ userDid, space }, work);
-      return work({
-        freshness: () => freshness({ userDid: userDid!, space }),
-        listRecords: (input) => spaces.listSpaceRecords({ userDid, space, ...input }),
-        getRecords: (input) => spaces.getSpaceRecords({ userDid, space, ...input }),
-      });
-    };
+    ): Promise<T> => made().readSpace({ userDid, space }, work);
 
     /** The group's own reads for one decision: through what Spaces handed
      * the decision (`stored`), or through the runtime as the group. Each
@@ -569,10 +472,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       };
     };
 
-    /** Whether the copy of that time kept here settles it: still fresh,
-     * and from after the application's last write to the Space. */
-    const current = (row: SpaceRow | null | undefined) => currentRow(row, windows());
-
     /** What one decision about `space` knows of freshness, each fact loaded
      * once: the rows kept here for the Space and the roster, and when the
      * group's own repo in each was last read to the end
@@ -583,14 +482,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       group: string,
       space: string,
       reader: GroupReader = groupReader(group),
-      known?: SpaceRow | null,
     ) => {
       const members = membersSpaceUri(group);
       let rows: Promise<Map<string, SpaceRow>> | undefined;
       const row = async (target: string) =>
-        target === space && known !== undefined
-          ? known
-          : ((await (rows ??= store.rows([...new Set([space, members])]))).get(target) ?? null);
+        (await (rows ??= store.rows([...new Set([space, members])]))).get(target) ?? null;
       const times = new Map<string, Promise<number | null>>();
       const at = (target: string) => {
         let found = times.get(target);
@@ -601,10 +497,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
        * to the Space: what was read before a write is not the Space now. */
       const syncedAt = async (target: string) => {
         const kept = await row(target);
-        // The time Spaces has is read only when the copy kept here does not
-        // settle it; the rule is `syncedAtOf` either way.
         return syncedAtOf(
-          { row: kept, at: kept && current(kept) ? null : await at(target) },
+          { row: kept, at: await at(target) },
           windows(),
         );
       };
@@ -616,9 +510,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         rosterFresh: async () => fresh(await syncedAt(members)),
       };
     };
-    const syncedAt = (space: string, group: string, known?: SpaceRow | null) =>
-      facts(group, space, undefined, known).syncedAt(space);
-
     /** An exchange with the host that began at `since` just returned. The
      * time the group's own repo was read to the end, only if by something
      * that started no earlier; then the copy here is brought up to it. A
@@ -628,7 +519,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     const mark = async (space: string, group: string, since: number): Promise<number | null> => {
       const at = await groupReader(group).syncedAt(space);
       if (at === null || at < since) return null;
-      await store.checked(space, at);
+      await store.settled(space, at);
       return at;
     };
 
@@ -671,31 +562,22 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       stored?: StoredSpaces,
     ): Promise<boolean | LocalAccessAnswer> => {
       const group = parseSpaceUri(space)?.authority;
-      if (!group) return false;
+      if (!group || !hasLease) return false;
       const person = await store.person(userDid, group, space);
       if (person.refused) return false;
       const known = facts(group, space, groupReader(group, stored));
       const snapshot = await evidence(userDid, group, space, known);
       if (!accepted(person, snapshot)) return false;
-      // The roster's age is read only where the rule (`reads`) asks for it.
-      const needsRoster = snapshot.allowed
-        ? person.provenAt !== null && Date.now() - person.provenAt < membersWarmMs
-        : hasLease && snapshot.member;
       const read = readsOn({
         person,
         evidence: snapshot,
         hasLease,
-        rosterFresh: needsRoster ? await known.rosterFresh() : false,
+        rosterFresh: await known.rosterFresh() && fresh(await known.syncedAt(space)),
         windows: windows(),
       });
       if (!read || !stored) return read;
       return { read, evidence: decisionEvidence(person, snapshot) };
     };
-
-    const roleGrants = async (group: string) =>
-      (await all(group, membersSpaceUri(group), ROLE_COLLECTION, group)).rows.map(
-        (row) => roleGrant(parseSpaceRecordUri(row.uri)?.rkey ?? "", row.value),
-      );
 
     return {
       get spaces() {
@@ -703,176 +585,84 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       },
       store,
       fresh,
-      one,
-      all,
       pages,
       reading,
       facts,
-      syncedAt,
       mark,
-      current,
       computed,
-      evidence,
-      roleGrants,
     };
-  };
-
-  /** Pick who pays for the next sync credential of a group Space: the
-   * group's own session, then admins, then anyone whose role reads it.
-   * Null (the Space goes idle and keeps its data) once nobody has visited
-   * within the warm limit, or nobody can. */
-  const renew = async (
-    input: { space: string; refused?: readonly string[] },
-    env: Env,
-  ): Promise<CredentialRenewal | null | undefined> => {
-    const ref = parseSpaceUri(input.space);
-    if (!ref) return undefined;
-    const { spaces, store, one, roleGrants } = core(env, noContext);
-    const row = await store.space(input.space);
-    // Never opened through here: not a group Space, the application's own.
-    if (!row) return undefined;
-    const group = ref.authority;
-    const refused = new Set(input.refused ?? []);
-    const now = Date.now();
-    // The host turned them down for a Space the roster said they read: for
-    // the roster itself they are no longer known here, for any other Space
-    // only that Space is closed to them.
-    for (const did of refused) {
-      if (did !== group && ref.type === MEMBERS_SPACE_TYPE)
-        await store.unprove(did, group);
-      else await store.refuse(did, input.space, now);
-    }
-    const turnedDown = await store.refusals(input.space);
-    const mint = options.delegation;
-    const warm =
-      ref.type === MEMBERS_SPACE_TYPE || ref.type === META_SPACE_TYPE
-        ? membersWarmMs
-        : contentWarmMs;
-    if (!mint || now - row.visitedAt >= warm) return null;
-    if (refused.size >= maxSponsors) return null;
-    const sponsor = async (did: string): Promise<CredentialRenewal | null> => {
-      // A session that cannot be restored is skipped, not an error.
-      const delegation = await mint({ did, space: input.space, group }, { env }).catch(
-        () => null,
-      );
-      return delegation ? { userDid: did, delegation } : null;
-    };
-    // A group session the host refused is not asked again on every renewal.
-    if (now - (turnedDown.get(group) ?? -GROUP_RETRY) >= GROUP_RETRY) {
-      const own = await sponsor(group);
-      if (own) return own;
-    }
-    const people = (
-      await store.provenPeople(group, now - membersWarmMs, SPONSOR_POOL)
-    ).filter((did) => !turnedDown.has(did));
-    if (!people.length) return null;
-    const members = membersSpaceUri(group);
-    const memberships = await local(() =>
-      spaces.getSpaceRecords<Row>({
-        userDid: group,
-        space: members,
-        collection: MEMBERSHIP_COLLECTION,
-        uris: people.map((did) =>
-          spaceRecordUri(members, group, MEMBERSHIP_COLLECTION, membershipRkey(did)),
-        ),
-      }),
-    );
-    if (!memberships) return null;
-    const grants = (await local(() => roleGrants(group))) ?? [];
-    const rules = rulesOf(await one(input.space, group, SPACE_POLICY_COLLECTION, "self"));
-    const candidates = people
-      .map((did, index) => {
-        const roles = rolesOf(memberships.records[index]?.value);
-        return {
-          did,
-          admin: actionsFor(grants, roles).includes("group.configure"),
-          reads: rules ? canRead(rules, roles) : false,
-          member: roles.length > 0,
-        };
-      })
-      // Before the Space's policy is here, only admins are tried.
-      .filter((person) => person.member && (rules ? person.reads : person.admin))
-      .sort((a, b) => Number(b.admin) - Number(a.admin));
-    for (const person of candidates) {
-      const found = await sponsor(person.did);
-      if (found) return found;
-    }
-    return null;
   };
 
   const integrated = (env: Env, ctx: ExecutionContext): GroupsRuntime => {
     const {
       spaces,
       store,
-      current,
-      one,
-      all,
       pages,
       reading,
       facts,
-      syncedAt,
       mark,
-      evidence,
     } = core(env, ctx);
 
     type Access = { read: boolean; grantedAt?: string };
     const access = async (userDid: string | undefined, space: string): Promise<Access> =>
       (await local(() => spaces.getAccess({ userDid, space }))) ?? { read: false };
 
-    /** Bring a stored content Space up to date without holding the page. */
-    const refresh = (
-      userDid: string,
-      space: string,
-      group: string,
-      row: SpaceRow | null,
-      delegation: ((space: string) => Promise<string>) | undefined,
-    ) => {
-      if (space === membersSpaceUri(group) || current(row)) return;
-      if (refreshing.has(space)) return;
-      const work = (async () => {
-        if (Date.now() - (await syncedAt(space, group, row)) < rosterMaxAgeMs) return;
-        // Nobody's delegation to ask with: whatever sync credential the
-        // Space still has, or its next sponsor, brings it up to date.
-        const token =
-          delegation && userDid !== group
-            ? await delegation(space).catch(() => undefined)
-            : undefined;
-        if (token === undefined) {
-          await spaces.syncSpace({ userDid: group, space });
-          return;
+    const exchange = async (userDid: string, group: string, target: string, epoch: number,
+      delegation: (space: string) => Promise<string>) => {
+      const members = membersSpaceUri(group);
+      const since = Date.now();
+      let authorization;
+      try {
+        const token = await delegation(target).catch(error => { throw unminted(error); });
+        authorization = await spaces.authorizeSpace({ userDid, space: target, delegation: token, wait: true });
+      } catch (error) {
+        const outcome = failure(error);
+        if (!outcome) throw error;
+        if (outcome === "refused") {
+          if (target === members) await store.unprove(userDid, group);
+          else if ((await store.proof(userDid, group)) !== null) {
+            await store.refuse(userDid, target, Date.now());
+            await local(() => spaces.syncSpace({ userDid: group, space: target }));
+          }
         }
-        const since = Date.now();
-        try {
-          await spaces.authorizeSpace({ userDid, space, delegation: token, wait: true });
-          await store.accept(userDid, space);
-          await mark(space, group, since);
-        } catch (error) {
-          if (failure(error) !== "refused") return;
-          // What is stored said yes and the host says no, for this Space:
-          // it is closed to this person until the host says yes again, and
-          // it is synced now so nobody else is served the old policy.
-          await store.refuse(userDid, space, Date.now());
-          await local(() => spaces.syncSpace({ userDid: group, space, wait: true }));
-        }
-      })()
-        .catch(() => {})
-        .finally(() => refreshing.delete(space));
-      refreshing.set(space, work);
-      ctx.waitUntil(work);
+        return { reason: outcome === "request" ? "unavailable" : outcome } as const;
+      }
+      const row = await store.space(target);
+      const result = await spaces.snapshot({ authorityDid: group, userDid,
+        spaces: target === members ? [members] : [members, target],
+        records: [
+          { space: members, collection: MEMBERSHIP_COLLECTION, rkeys: [membershipRkey(userDid)] },
+          { space: target, collection: SPACE_POLICY_COLLECTION, rkeys: ["self"] },
+        ],
+      });
+      const current = result.spaces.at(-1);
+      if (!current?.lease || current.policy !== "authority") return { reason: "unavailable" } as const;
+      // A transport can be ready for read-back without evidence for personal access.
+      const roster = result.spaces[0];
+      if (!roster) return { reason: "unavailable", transportReady: true } as const;
+      const at = current.authoritySyncedAt;
+      const snapshot = evidenceOf({ roster: roster.generation, target: current.generation,
+        times: { row, at }, membership: result.records[0]?.[0]?.value, policy: result.records[1]?.[0],
+        windows: { now: Date.now(), rosterMaxAgeMs, membersWarmMs } });
+      if (!snapshot || !at || at < since) return { reason: "unavailable" } as const;
+      if (row?.wroteAt) await store.settled(target, at);
+      if (target === members) await store.prove(userDid, group, since, epoch);
+      await store.remember(userDid, target, epoch, snapshot.key);
+      await store.accept(userDid, target, since);
+      if (!row) await store.register(target, group);
+      return { unchanged: authorization?.unchanged };
     };
 
     const anonymous = async (
       space: string,
       reason: Opened["reason"],
       reads: (userDid: undefined, space: string) => Promise<Access>,
-      marks: Map<string, number>,
     ): Promise<Opened> => {
       if ((await reads(undefined, space)).read) return { read: true, via: "public" };
       try {
         await spaces.authorizeSpace({ space, wait: true });
         const group = parseSpaceUri(space)!.authority;
-        const at = await mark(space, group, 0);
-        if (at !== null) marks.set(space, at);
+        await mark(space, group, 0);
         if ((await reads(undefined, space)).read) return { read: true, via: "public" };
       } catch (error) {
         const outcome = failure(error);
@@ -882,28 +672,32 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       return { read: false, ...(reason ? { reason } : {}) };
     };
 
-    const changed: GroupsRuntime["changed"] = async ({ group, space, repo }) => {
+    const changed: GroupsRuntime["changed"] = async ({ group, space, repo, delegation }) => {
       const targets = space ? [space] : [membersSpaceUri(group), metaSpaceUri(group)];
       for (const target of targets) {
         const since = Date.now();
         // Until a sync that starts now reads the group's repo to the end,
         // nothing stored for this Space counts as current.
         if (!repo) await store.wrote(target, group, since);
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            await spaces.syncSpace({
-              userDid: group,
-              space: target,
-              ...(repo ? { repo } : {}),
-              wait: true,
+        try {
+          await spaces.syncSpace({
+            userDid: group,
+            space: target,
+            ...(repo ? { repo } : {}),
+            wait: true,
+          });
+          if (!repo) await mark(target, group, since);
+        } catch (error) {
+          if (!failure(error)) throw error;
+          const code = (error as { code?: string }).code;
+          if (repo && delegation && space && parseSpaceUri(space)?.authority === group &&
+              (code === "CredentialMissing" || code === "CredentialRevoked" || code === "CredentialExpired" || code === "SpaceUnavailable")) {
+            await local(async () => {
+              const result = await exchange(repo, group, space, await store.epoch(repo, group), delegation);
+              // An unchanged listing may not include a just-accepted write yet.
+              if (!result.reason || result.transportReady)
+                await spaces.syncSpace({ userDid: group, space, repo, wait: true });
             });
-            if (!repo) await mark(target, group, since);
-            break;
-          } catch (error) {
-            if (!failure(error)) throw error;
-            // The sync credential was someone's the host just removed: the
-            // second try renews it with another sponsor, if there is one.
-            if ((error as { code?: unknown }).code !== "CredentialRevoked") break;
           }
         }
       }
@@ -953,23 +747,17 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       typeof ref === "string" ? ref : (ref as Exclude<GroupRef, string>).did;
 
     return {
+      async refresh({userDid, space, delegation}) {
+        const group = parseSpaceUri(space)?.authority;
+        if (!group || userDid === group || space === membersSpaceUri(group)) throw new TypeError("expected a personal target");
+        return exchange(userDid, group, space, await store.epoch(userDid, group), delegation);
+      },
       async open(input) {
         const ref = parseSpaceUri(input.space);
         if (!ref) throw new TypeError("not a Space URI");
         const { space, userDid } = input;
         const group = ref.authority;
         const members = membersSpaceUri(group);
-        const row = await store.space(space);
-        /** Times an exchange with the host left for a Space that had no row
-         * yet: a visit makes the row, and then they are written down. */
-        const marks = new Map<string, number>();
-        const visit = async (targets: string[]) => {
-          await store.visit(targets, group, Date.now());
-          for (const target of targets) {
-            const at = marks.get(target);
-            if (at !== undefined) await store.checked(target, at);
-          }
-        };
         /** The policy read under the authorization that last let them in. */
         let policy: unknown;
         const policyUri = spaceRecordUri(space, group, SPACE_POLICY_COLLECTION, "self");
@@ -994,80 +782,28 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           policy = found.policy;
           return { read: true, ...(found.grantedAt ? { grantedAt: found.grantedAt } : {}) };
         };
-        const mint = input.delegation;
-        const delegation = mint
-          ? async (target: string) => {
-              try {
-                return await mint(target);
-              } catch (error) {
-                throw unminted(error);
-              }
-            }
-          : undefined;
-        /** Write the visit down, which keeps the group's Spaces in sync for
-         * a while: only once someone was let in, and only where the stored
-         * policy is a group's. Anything else is the application's own. */
-        const visited = async (opened: Opened): Promise<Opened> => {
-          const answer: Opened =
-            opened.read && policy !== undefined ? { ...opened, policy } : opened;
-          const now = Date.now();
-          if (!opened.read || (row && now - row.visitedAt < VISIT_STEP)) return answer;
-          const published =
-            policy !== undefined ? policy : await one(space, group, SPACE_POLICY_COLLECTION, "self");
-          if (rulesOf(published) === null) return answer;
-          await visit([...new Set([space, members, metaSpaceUri(group)])]);
-          return answer;
-        };
-        if (!userDid) return visited(await anonymous(space, undefined, reads, marks));
+        const delegation = input.delegation;
+        const withPolicy = (opened: Opened): Opened =>
+          opened.read && policy !== undefined ? { ...opened, policy } : opened;
+        if (!userDid) return withPolicy(await anonymous(space, undefined, reads));
 
         const allowed = await reads(userDid, space);
         if (allowed.read) {
-          const opened = await visited({
+          return withPolicy({
             read: true,
             as: userDid,
             via: allowed.grantedAt ? "grant" : "roster",
           });
-          // Last, so nothing of it runs before the answer is on its way.
-          refresh(userDid, space, group, row, delegation);
-          return opened;
         }
-        if (!delegation) return visited(await anonymous(space, undefined, reads, marks));
+        if (!delegation) return { read: false, reason: "reauthorize" };
 
         // Capture the epoch before minting. A concurrent removal makes both
         // the proof and every acceptance from this visit unusable.
         let epoch = await store.epoch(userDid, group);
         const ask = async (target: string): Promise<Opened["reason"]> => {
-          const since = Date.now();
-          try {
-            await spaces.authorizeSpace({ userDid, space: target, delegation: await delegation(target), wait: true });
-          } catch (error) {
-            const outcome = failure(error);
-            if (!outcome) throw error;
-            if (outcome === "refused") {
-              if (target === members) {
-                await store.unprove(userDid, group);
-                epoch = await store.epoch(userDid, group);
-              } else if ((await store.proof(userDid, group)) !== null) {
-                // A membership refusal already fenced every prior grant. An
-                // outsider's failed probe should not schedule a group sync.
-                await store.refuse(userDid, target, Date.now());
-                await local(() => spaces.syncSpace({ userDid: group, space: target }));
-              }
-            }
-            return outcome === "request" ? "unavailable" : outcome;
-          }
-          const at = await mark(target, group, since);
-          if (at !== null) marks.set(target, at);
-          const known = facts(group, target);
-          const snapshot = await evidence(userDid, group, target, known);
-          if (!snapshot) return "unavailable";
-          if (target === members) {
-            if (!(await known.rosterFresh())) return "unavailable";
-            await store.prove(userDid, group, since, epoch);
-            await visit([members, metaSpaceUri(group)]);
-          }
-          await store.remember(userDid, target, epoch, snapshot.key);
-          await store.accept(userDid, target);
+          const { reason } = await exchange(userDid, group, target, epoch, delegation);
+          if (reason === "refused" && target === members) epoch = await store.epoch(userDid, group);
+          if (reason) return reason;
           return (await reads(userDid, target)).read ? undefined : "unavailable";
         };
 
@@ -1075,16 +811,14 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           ? undefined : await ask(members);
         if (space !== members && (!reason || reason === "refused")) {
           if (!reason && (await reads(userDid, space)).read) {
-            const opened = await visited({ read: true, as: userDid, via: "roster" });
-            refresh(userDid, space, group, row, delegation);
-            return opened;
+            return withPolicy({ read: true, as: userDid, via: "roster" });
           }
           // A person refused membership may have an imported exact exception.
           reason = await ask(space);
         }
-        return visited(
+        return withPolicy(
           reason
-            ? await anonymous(space, reason, reads, marks)
+            ? { read: false, reason }
             : { read: true, as: userDid, via: "host" },
         );
       },
@@ -1159,9 +893,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
               lists.flatMap((found) =>
                 found.rows.flatMap((row) => {
                   const ref = parseSpaceRecordUri(row.uri);
-                  return ref
-                    ? [{ collection: ref.collection, rkey: ref.rkey, value: row.value }]
-                    : [];
+                  if (!ref || ref.repo !== group || ref.space !== membersSpaceUri(group)) return [];
+                  const { value, cid, uri } = row;
+                  if (!value || typeof value !== "object" || Array.isArray(value) || typeof cid !== "string")
+                    return [];
+                  return [{ uri, cid, collection: ref.collection, rkey: ref.rkey, value: value as Record<string, unknown> }];
                 }),
               ),
               confirmations.rows.map((row) => ({ did: row.did, empty: false })),
@@ -1170,57 +906,22 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           }),
         ),
 
-      roles: ({ userDid, group }) =>
-        local(async () =>
-          (await all(userDid, membersSpaceUri(group), ROLE_COLLECTION, group)).rows.flatMap(
-            (row) => {
-              const ref = parseSpaceRecordUri(row.uri);
-              const role = ref ? parseRole(ref.rkey, row.value) : null;
-              return role ? [role] : [];
-            },
-          ),
-        ),
+      async renew(input) {
+        if (!hosts.has(input.origin)) throw new TypeError("unapproved group host");
+        return renewGroup(spaces, env[binding] as GroupsDatabase, store, rosterMaxAgeMs, input);
+      },
 
-      async takedowns({ space, now, signedOut }) {
-        const group = parseSpaceUri(space)?.authority;
-        if (!group) throw new TypeError("not a Space URI");
-        const members = membersSpaceUri(group);
-        const labels = async (from: string) =>
-          (await local(() => all(group, from, LABEL_COLLECTION, group, LABEL_LIMIT))) ?? {
-            rows: [],
-            cutOff: true,
-          };
-        const [here, everywhere] = await Promise.all([
-          labels(space),
-          space === members || signedOut ? { rows: [], cutOff: false } : labels(members),
-        ]);
-        if (here.cutOff || everywhere.cutOff) return EVERYTHING;
-        return takenDown(group, here.rows, everywhere.rows, now);
+      async query(input) {
+        await store.ready();
+        return queryGroups(spaces, env[binding] as GroupsDatabase, { rosterMaxAgeMs, membersWarmMs }, env[cursorBinding], input);
       },
 
       async read(input) {
-        if (!spaces.snapshot)
-          return { read: false, reason: "unsupported", cost: { calls: 0, statements: 0 } };
         await store.ready();
-        const found = await createGroupReader(spaces, env[binding] as GroupsDatabase, {
-          ownTypes,
+        return createGroupReader(spaces, env[binding] as GroupsDatabase, {
           rosterMaxAgeMs,
           membersWarmMs,
-          visitStepMs: VISIT_STEP,
         })(input);
-        // Upkeep stays what `open` does, behind the answer: the visit that
-        // keeps the group's Spaces in sync, and a refresh past the window.
-        if (found.read && input.upkeep !== false && (found.due.visit || found.due.refresh)) {
-          const own = ownTypes.has(parseSpaceUri(input.space)?.type ?? "");
-          ctx.waitUntil(
-            this.open(
-              own
-                ? { userDid: input.group, space: input.space }
-                : { userDid: input.userDid, space: input.space, delegation: input.delegation },
-            ).catch(() => {}),
-          );
-        }
-        return found;
       },
 
       groups: ({ userDid }) => store.provenGroups(userDid, Date.now() - membersWarmMs),
@@ -1303,11 +1004,13 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       accessLeaseMs: rosterMaxAgeMs,
     }),
     extend(base) {
+      cursorBinding = base.bindings?.credentialEncryptionKey ?? "SPACES_CREDENTIAL_ENCRYPTION_KEY";
       const seen = new Set(
         (base.lexicons ?? []).map((lexicon) => (lexicon as { id?: string }).id),
       );
       const types = { ...spaceTypes, ...base.spaceTypes };
       return {
+        onDemand: true,
         ...base,
         projection: {
           ...base.projection,
@@ -1327,22 +1030,6 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
                 context.stored,
               )
             : ((await base.localAccess?.(input, context)) ?? false),
-        // Without a way to restore a session there is nothing to renew
-        // with: Spaces is not told to keep idle group Spaces due.
-        ...(options.delegation
-          ? {
-              renewCredential: async (input, context) => {
-                const found = await renew(input, context.env);
-                if (found !== undefined) return found;
-                return (await base.renewCredential?.(input, context)) ?? null;
-              },
-              // One more call than sponsors, so the last refusal is noted.
-              renewCredentialAttempts: Math.max(
-                base.renewCredentialAttempts ?? 1,
-                maxSponsors + 1,
-              ),
-            }
-          : {}),
       };
     },
     attach(spaces) {

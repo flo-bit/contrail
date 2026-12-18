@@ -5,7 +5,7 @@
 //
 // A test fixture, never a deployable app: `/sql` runs whatever it is given.
 import { createSpacesWorker } from '../../../contrail-spaces/dist/worker.js';
-import { createGroupsIndex, withoutTakenDown } from '../../dist/index.js';
+import { createGroupsIndex, takenDown, withoutTakenDown } from '../../dist/index.js';
 
 const CALENDAR = 'community.lexicon.calendar.collection';
 const EVENT = 'community.lexicon.calendar.event';
@@ -79,8 +79,6 @@ function build(env) {
 		hosts: [env.GROUPS_HOST_URL, otherHost],
 		rosterMaxAgeMs: number('ROSTER_MAX_AGE_MS'),
 		membersWarmMs: number('MEMBERS_WARM_MS'),
-		contentWarmMs: number('CONTENT_WARM_MS'),
-		delegation: ({ did, space }) => mint(did, space)
 	});
 	const spaces = createSpacesWorker(
 		groups.extend({
@@ -92,10 +90,6 @@ function build(env) {
 				validation: { verifyCid: true, strict: true }
 			},
 			lexicons: [eventLexicon],
-			service: {
-				endpoint: 'https://index.invalid',
-				audience: 'did:web:index.invalid#spaces'
-			},
 			spaceTypes: { [CALENDAR]: groups.contentType([EVENT]) },
 			protocol: {
 				plcUrl: env.GROUPS_PLC_URL,
@@ -135,10 +129,26 @@ const routes = {
 	/** A Space's records as a page shows them: read as `as`, takedowns left out. */
 	async read({ groups, spaces }, { as, space, collection = EVENT }) {
 		const { records } = await spaces.listSpaceRecords({ userDid: as, space, collection });
-		const shown = withoutTakenDown(records, await groups.takedowns({ space }));
+		const group = space.split('/')[1];
+		let shown;
+		if (as) {
+			const found = await groups.read({ userDid: as, group, space, takedowns: true, lists: [{ collection }] });
+			if (!found.read) throw Error(found.reason);
+			shown = found.lists[0].records;
+		} else {
+			const labels = async (reader) => {
+				const page = await reader.listRecords({ collection: 'com.atproto.label.record', did: group });
+				if (page.cursor) throw Error('Fixture label limit');
+				return page.records;
+			};
+			const accounts = await spaces.readSpace({ userDid: group, space: `at:space/${group}/org.atgrp.members/self` }, labels);
+			shown = await spaces.readSpace({ space }, async (reader) => withoutTakenDown(
+				(await reader.listRecords({ collection })).records, takenDown(group, await labels(reader), accounts)
+			));
+		}
 		return { all: records.length, uris: shown.map((record) => record.uri).sort() };
 	},
-	/** A full sync pass now, as the group: what the cron trigger does when the Space is due. */
+	/** A full sync pass now, as the group: an explicit maintenance request. */
 	async sync({ spaces }, { space }) {
 		const group = space.split('/')[1];
 		try {

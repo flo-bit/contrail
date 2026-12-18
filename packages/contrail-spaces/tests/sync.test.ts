@@ -94,7 +94,6 @@ function watch(): SpaceWatch {
     lastFullReconcileAt: null,
     policy: "com.atproto.memberspace.policy",
     publicRead: false,
-    publicUntil: null,
     rebuilding: false,
     rebuilds: 0,
   };
@@ -276,7 +275,6 @@ async function engineFor(
         policy: { $type: "com.atproto.memberspace.policy" },
       },
     },
-    serviceAudience: "did:web:provider.test#spaces",
     serviceEndpoint: "https://provider.test",
     credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     syncBudget,
@@ -1460,7 +1458,7 @@ describe("Space policy and authorization checks", () => {
     });
     expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
   });
-  it("rejects unsupported policies and app allowlists, and binds managedspace to this app", async () => {
+  it("rejects unsupported policies and app allowlists, including managed Spaces", async () => {
     const { engine } = await engineFor();
     for (const policy of [
       { $type: "unknown.policy", publishPolicy: true },
@@ -1471,23 +1469,6 @@ describe("Space policy and authorization checks", () => {
         engine.validateWatch(watch(), policyTransport(policy)),
       ).rejects.toMatchObject({ code: "PolicyMismatch" });
     }
-    engine.config.spaceTypes["garden.atmo.circle"].policy = {
-      $type: "com.atproto.managedspace.policy",
-      managingApp: engine.config.serviceAudience,
-    };
-    await expect(
-      engine.validateWatch(
-        { ...watch(), policy: null },
-        policyTransport({
-          $type: "com.atproto.managedspace.policy",
-          managingApp: engine.config.serviceAudience,
-          publishPolicy: true,
-        }),
-      ),
-    ).resolves.toEqual({
-      policy: "com.atproto.managedspace.policy",
-      publicRead: false,
-    });
     await expect(
       engine.validateWatch(
         watch(),
@@ -2235,7 +2216,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     expect((await checkpointPolicy(db, whole))?.policy_cid).toBe(policy.cid.toString());
     // The earlier read-to-the-end still happened; the new revision is
     // certified only by a pass that establishes it.
-    expect(await getAuthoritySyncedAt(db, watch())).toBe(1234);
+    expect(await getAuthoritySyncedAt(db, watch())).toBeNull();
     expect(await certified()).toBeNull();
   });
 
@@ -2262,7 +2243,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     expect(await stored(db, CAROL)).toEqual({ x: "x1" });
   });
 
-  it("keeps counts and search in step through a chunked rewrite and a removal", async () => {
+  it("keeps records and search in step through a chunked rewrite and a removal", async () => {
     let hasFts5 = true;
     try {
       if (store === "SQLite")
@@ -2295,7 +2276,7 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("i
     const reactions = (rkeys: string[]) =>
       Promise.all(rkeys.map((rkey) => serializeRecord(REACTION, rkey, { subject })));
     const count = async () =>
-      (await queryIsolatedRecords(db, config, { scope, collection: "note" })).records[0]?.counts?.reaction ?? 0;
+      (await queryIsolatedRecords(db, config, { scope, collection: "reaction" })).records.length;
     const search = async (term: string) =>
       hasFts5
         ? (await queryIsolatedRecords(db, config, { scope, collection: "note", search: term })).records.length

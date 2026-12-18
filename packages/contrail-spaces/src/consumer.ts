@@ -155,20 +155,6 @@ export function deleteSpace(
   return pdsProcedure(session, "com.atproto.space.deleteSpace", { space });
 }
 
-/** Remove an account from a space's writer set (needed for managed spaces when
- * revoking write access; memberspace member changes update the writer set automatically). */
-export function removeSpaceWriter(
-  session: AuthenticatedPdsSession,
-  space: string,
-  repo: string,
-): Promise<Record<string, never>> {
-  parseSpaceUri(space);
-  return pdsProcedure(session, "com.atproto.space.removeWriter", {
-    space,
-    repo,
-  });
-}
-
 export interface SpaceMember {
   did: string;
   read: boolean;

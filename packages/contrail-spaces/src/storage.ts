@@ -44,8 +44,6 @@ export interface SpaceWatch {
   policy: SpacePolicyKind | null;
   /** The verified published policy lets anyone read. */
   publicRead: boolean;
-  /** Legacy field. Never authorizes a read; directEdition checks the approved grant. */
-  publicUntil: number | null;
   /** A writer's copy is being rewritten over several transactions and is not
    * yet whole. Nothing in this Space may be served until it is. */
   rebuilding: boolean;
@@ -73,7 +71,6 @@ function watchColumns(alias = "spaces_watches"): string {
     "last_full_reconcile_at",
     "policy",
     "public_read",
-    "public_until",
     "rebuilds",
   ]
     .map((column) => prefix + column)
@@ -115,16 +112,21 @@ export interface SpaceRepoFailure {
  * without IF NOT EXISTS. Require an exact match otherwise: missing objects,
  * older definitions and even formatting differences take the usual idempotent
  * DDL path. Never infer anything about grants or data from this snapshot. */
-async function existingCreates(db: Database) {
+async function existingCreates(db: Database, format: string) {
   if (getDialect(db).engine !== "sqlite")
-    return Object.assign(() => false, { staged: await stagedLayout(db) });
+    return Object.assign(() => false, { staged: await incompatibleLayout(db, format) });
   const { results } = await db
     .prepare(
-      `SELECT sql FROM sqlite_master
+      `SELECT name, sql FROM sqlite_master
        WHERE type IN ('table', 'index') AND sql IS NOT NULL
-         AND (tbl_name GLOB 'spaces_*' OR tbl_name GLOB 'isolated_*')`,
+         AND (tbl_name GLOB 'spaces_*' OR tbl_name GLOB 'isolated_*' OR tbl_name IN
+           ('groups_spaces','groups_hosts','groups_proofs','groups_acceptances','groups_refusals'))`,
     )
-    .all<{ sql: string }>();
+    .all<{ name: string; sql: string }>();
+  // The format marker is the name of the existing writer index, not another
+  // table or a migration. Check before any DDL, even if the old DB is empty.
+  if (results.length && !results.some(({ name }) => name === format))
+    throw new SpacesStorageLayoutError();
   const definitions = new Set(results.map(({ sql }) => sql));
   return Object.assign(
     (sql: string) => definitions.has(sql.replace(" IF NOT EXISTS", "")),
@@ -141,7 +143,7 @@ async function existingCreates(db: Database) {
 export class SpacesStorageLayoutError extends Error {
   constructor() {
     super(
-      "This database holds the staged-generation Spaces layout of an older " +
+      "This database holds an incompatible or staged-generation Spaces layout of an older " +
         "@atmo-dev/contrail-spaces. This version keeps one copy per writer and " +
         "does not convert or modify it. Point this version at a new, empty " +
         "database and authorize the Spaces again; keep the old database " +
@@ -151,12 +153,15 @@ export class SpacesStorageLayoutError extends Error {
   }
 }
 
-async function stagedLayout(db: Database): Promise<boolean> {
+async function incompatibleLayout(db: Database, format: string): Promise<boolean> {
   const rows = await db
     .prepare(
       `SELECT column_name FROM information_schema.columns
-       WHERE table_schema = current_schema() AND table_name = 'spaces_repo_state'
-         AND column_name = 'visible_writer_generation'`,
+       WHERE table_schema = current_schema() AND (
+         (table_name = 'spaces_repo_state' AND column_name = 'visible_writer_generation') OR
+         (table_name ~ '^(spaces|isolated)_' AND NOT EXISTS (
+           SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = '${format}'
+         ))) LIMIT 1`,
     )
     .all<{ column_name: string }>();
   return (rows.results ?? []).length > 0;
@@ -165,10 +170,20 @@ async function stagedLayout(db: Database): Promise<boolean> {
 export async function initSpacesStorage(
   db: Database,
   projection: ContrailConfig,
+  orders: import("./isolated-projection").SpaceOrders = {},
 ): Promise<void> {
-  const exists = await existingCreates(db);
+  const config = Object.entries(projection.collections).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([short, { collection }]) => [short, collection ?? short, orders[collection ?? short]?.version ?? null]);
+  for (const [nsid, order] of Object.entries(orders)) {
+    if (!config.some(([, name]) => name === nsid) || !Number.isSafeInteger(order.version) || order.version < 1)
+      throw new TypeError("invalid Space order configuration");
+  }
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(config)));
+  // Stay within PostgreSQL's 63-byte identifier limit as well as SQLite's.
+  const format = "idx_isolated_writer_v4_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
+  const exists = await existingCreates(db, format);
   if (exists.staged) throw new SpacesStorageLayoutError();
-  await initIsolatedProjection(db, projection, exists);
+  await initIsolatedProjection(db, projection, exists, orders, format);
   const bigint = db.dialect?.bigintType ?? "INTEGER";
   const statements = [
     `CREATE TABLE IF NOT EXISTS spaces_transaction_guard (
@@ -190,15 +205,12 @@ export async function initSpacesStorage(
       last_full_reconcile_at ${bigint},
       policy TEXT,
       public_read INTEGER NOT NULL DEFAULT 0,
-      public_until ${bigint},
       rebuilds INTEGER NOT NULL DEFAULT 0,
       created_at ${bigint} NOT NULL,
       updated_at ${bigint} NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
-    // A pending direct authorization is not a grant. Older databases have
-    // no approved edition here, regardless of any legacy public_until value.
     `CREATE TABLE IF NOT EXISTS spaces_direct_grants (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL, attempt TEXT NOT NULL,
       edition TEXT, expires_at ${bigint}, writer_token TEXT, epoch INTEGER, policy_cid TEXT,
@@ -206,34 +218,15 @@ export async function initSpacesStorage(
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_writer_clock (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
-      token TEXT NOT NULL, approved_epoch INTEGER, observed_at ${bigint} NOT NULL,
+      token TEXT NOT NULL,
       PRIMARY KEY (space_uri, generation)
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_anonymous (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
       epoch INTEGER NOT NULL DEFAULT 0,
-      direct_cid TEXT, snapshot_cid TEXT,
       repo_rev TEXT, repo_hash BLOB, policy_cid TEXT,
       PRIMARY KEY (space_uri, generation)
     )`,
-    // Desired state exists before any authority has answered. Its lease is
-    // deliberately usable only through the complete-snapshot reader.
-    `CREATE TABLE IF NOT EXISTS spaces_public_watches (
-      space_uri TEXT PRIMARY KEY,
-      refresh_ms ${bigint} NOT NULL,
-      max_age_ms ${bigint} NOT NULL,
-      due_at ${bigint} NOT NULL,
-      failures INTEGER NOT NULL DEFAULT 0,
-      attempt TEXT NOT NULL,
-      edition TEXT,
-      generation INTEGER,
-      checked_at ${bigint},
-      expires_at ${bigint},
-      authority_rev TEXT,
-      authority_hash BLOB
-    )`,
-    `CREATE INDEX IF NOT EXISTS idx_spaces_public_due
-      ON spaces_public_watches(due_at, space_uri)`,
     `CREATE TABLE IF NOT EXISTS spaces_repo_state (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -263,6 +256,7 @@ export async function initSpacesStorage(
       space_generation INTEGER NOT NULL,
       synced_at ${bigint} NOT NULL,
       certified_rev TEXT NOT NULL,
+      required_rev TEXT,
       repo_rev TEXT NOT NULL,
       repo_hash BLOB NOT NULL
     )`,
@@ -364,7 +358,6 @@ function rowToWatch(row: Record<string, unknown>): SpaceWatch {
         : Number(row.last_full_reconcile_at),
     policy: isSpacePolicyKind(row.policy) ? row.policy : null,
     publicRead: Number(row.public_read ?? 0) === 1,
-    publicUntil: row.public_until == null ? null : Number(row.public_until),
     rebuilding: Number(row.rebuilding ?? 0) === 1 || row.rebuilding === true,
     rebuilds: Number(row.rebuilds ?? 0),
   };
@@ -466,7 +459,7 @@ export async function rediscoverSpace(
        registration_expires_at = NULL, registration_pds_url = NULL, next_reconcile_at = ?,
        last_reconciled_at = NULL, last_error = NULL, space_rev = NULL,
        consecutive_failures = 0, last_full_reconcile_at = NULL,
-       policy = ?, public_read = ?, public_until = NULL, updated_at = ?
+       policy = ?, public_read = ?, updated_at = ?
      WHERE space_uri = ? AND generation = ? AND status = 'hidden'`,
     )
     .bind(
@@ -551,19 +544,17 @@ export async function listConnectedSpaceWatches(
   }));
 }
 
-/** Active and paused Spaces due a pass, and idle ones too when a credential
- * can be renewed without a person (`includeIdle`). */
+/** Only active watches consume cron slots. Explicit demand wakes lapsed watches. */
 export async function listDueWatches(
   db: Database,
   now: number,
   limit: number,
-  options: { includeIdle?: boolean } = {},
 ): Promise<SpaceWatch[]> {
   const rows = await db
     .prepare(
       `SELECT ${WATCH_COLUMNS}
      FROM spaces_watches
-     WHERE status IN (${options.includeIdle ? "'active', 'paused', 'idle'" : "'active', 'paused'"})
+     WHERE status = 'active'
        AND next_reconcile_at <= ?
      ORDER BY next_reconcile_at, space_uri LIMIT ?`,
     )
@@ -587,7 +578,6 @@ export async function updateWatch(
     consecutiveFailures?: number;
     fullReconciledAt?: number | null;
     publicRead?: boolean;
-    publicUntil?: number | null;
     anonymous?: AnonymousFence;
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
@@ -632,10 +622,6 @@ export async function updateWatch(
     sets.push("public_read = ?");
     bindings.push(input.publicRead ? 1 : 0);
   }
-  if (input.publicUntil !== undefined) {
-    sets.push("public_until = ?");
-    bindings.push(input.publicUntil);
-  }
   sets.push("updated_at = ?");
   bindings.push(Date.now());
   const guards = ["space_uri = ?"];
@@ -658,7 +644,7 @@ export async function updateWatch(
       ...anonymousGuard(db, spaceUri, input.anonymous),
       update,
     ]);
-  } else if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
+  } else if (input.status === "paused" || input.publicRead === false) {
     const generation = input.expectedGeneration ?? (await getSpaceWatch(db, spaceUri))?.generation;
     if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), update]);
   } else await update.run();
@@ -705,6 +691,8 @@ export async function saveCredential(
     credential: StoredSpaceCredential;
     encryptionKey: string;
     anonymous?: AnonymousFence;
+    /** A personal exchange need not replace a healthy shared transport. */
+    replaceBefore?: number;
   },
 ): Promise<void> {
   const encrypted = await encryptJson(
@@ -723,7 +711,9 @@ export async function saveCredential(
        viewer_did = excluded.viewer_did,
        encrypted_value = excluded.encrypted_value,
        expires_at = excluded.expires_at,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+       ${input.replaceBefore === undefined ? "" : `WHERE spaces_credentials.expires_at <= ?
+         AND spaces_credentials.expires_at < excluded.expires_at`}`,
     )
     .bind(
       input.spaceUri,
@@ -734,6 +724,7 @@ export async function saveCredential(
       Date.now(),
       input.spaceUri,
       input.generation,
+      ...(input.replaceBefore === undefined ? [] : [input.replaceBefore]),
     );
   if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), save]);
   else await save.run();
@@ -842,7 +833,7 @@ export async function saveAccessLease(
   const evidence = input.evidence ?? crypto.randomUUID();
   // One statement: a revocation committed before it wins, one after it
   // deletes the grant it wrote.
-  await db
+  const saved = await db
     .prepare(
       `INSERT INTO spaces_access_leases
        (user_did, space_uri, space_generation, expires_at, evidence, created_at)
@@ -856,7 +847,7 @@ export async function saveAccessLease(
      )
      ON CONFLICT(user_did, space_uri, space_generation) DO UPDATE SET
        expires_at = excluded.expires_at, evidence = excluded.evidence,
-       created_at = excluded.created_at`,
+       created_at = excluded.created_at RETURNING evidence`,
     )
     .bind(
       input.userDid,
@@ -871,15 +862,8 @@ export async function saveAccessLease(
       input.spaceUri,
       input.revocationsSeen ?? Number.MAX_SAFE_INTEGER,
     )
-    .run();
-  const saved = await db
-    .prepare(
-      `SELECT 1 AS found FROM spaces_access_leases
-     WHERE user_did = ? AND space_uri = ? AND space_generation = ? AND evidence = ?`,
-    )
-    .bind(input.userDid, input.spaceUri, input.generation, evidence)
-    .first<{ found: number }>();
-  return Boolean(saved);
+    .first<{ evidence: string }>();
+  return saved?.evidence === evidence;
 }
 
 /** How many times the application revoked this person's access to the
@@ -1387,6 +1371,16 @@ export async function listRepoFailures(
   }));
 }
 
+/** A newly issued higher revision is known uncertainty, even when the
+ * subsequent listing fails or an older concurrent pass completes later.
+ * Do not advance the all-writers cursor or destroy its incremental base. */
+export async function requireAuthorityRev(db: Database, watch: SpaceWatch, rev: string) {
+  await db.prepare(`UPDATE spaces_authority_sync SET required_rev = ?
+    WHERE space_uri = ? AND space_generation = ? AND certified_rev < ?
+    AND (required_rev IS NULL OR required_rev < ?)`)
+    .bind(rev, watch.spaceUri, watch.generation, rev, rev).run();
+}
+
 /** Record that the authority's own repo in a Space was known read to the
  * end as of `at`. Written only where that was just established; nothing
  * else moves it, so a pass that failed, stalled or died leaves the old time. */
@@ -1403,29 +1397,66 @@ export async function markAuthoritySynced(
        VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(space_uri) DO UPDATE SET
          certified_rev = excluded.certified_rev,
+         required_rev = CASE WHEN excluded.space_generation <> spaces_authority_sync.space_generation
+           OR excluded.certified_rev >= spaces_authority_sync.required_rev THEN NULL ELSE spaces_authority_sync.required_rev END,
          repo_rev = excluded.repo_rev,
          repo_hash = excluded.repo_hash,
          space_generation = excluded.space_generation,
          synced_at = excluded.synced_at
        WHERE excluded.space_generation > spaces_authority_sync.space_generation
           OR (excluded.space_generation = spaces_authority_sync.space_generation
-              AND excluded.synced_at > spaces_authority_sync.synced_at)`,
+              AND ((length(excluded.certified_rev), excluded.certified_rev) >
+                   (length(spaces_authority_sync.certified_rev), spaces_authority_sync.certified_rev)
+                OR (excluded.certified_rev = spaces_authority_sync.certified_rev
+                    AND excluded.synced_at > spaces_authority_sync.synced_at)))`,
     )
     .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash)
     .run();
 }
 
+/** Refresh only the viewer grant and certificate when the verified policy,
+ * listing and authority checkpoint agree. Transport expiry is independent.
+ * Public watches, anonymous attempts and failed writers take the full path. */
+export async function renewableAuthority(db: Database, watch: SpaceWatch, cid?: string) {
+  const row = await db.prepare(`SELECT s.repo_rev, s.repo_hash, c.expires_at FROM spaces_watches w
+    JOIN spaces_authority_sync s ON s.space_uri = w.space_uri AND s.space_generation = w.generation
+    JOIN spaces_anonymous a ON a.space_uri = w.space_uri AND a.generation = w.generation
+      AND a.repo_rev = s.repo_rev AND a.repo_hash = s.repo_hash AND a.policy_cid ${cid ? "= ?" : "IS NOT NULL"}
+    LEFT JOIN spaces_credentials c ON c.space_uri = w.space_uri AND c.space_generation = w.generation
+    WHERE w.space_uri = ? AND w.generation = ? AND w.status = 'active' AND w.public_read = 0
+      AND w.space_rev = ? AND ${AUTHORITY_TIME} IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM spaces_repo_failures WHERE space_uri=w.space_uri AND space_generation=w.generation)
+      AND NOT EXISTS (SELECT 1 FROM spaces_direct_grants WHERE space_uri=w.space_uri AND generation=w.generation AND edition IS NOT NULL AND expires_at > ?)
+    `)
+    .bind(...(cid ? [cid] : []), watch.spaceUri, watch.generation, watch.spaceRev, Date.now())
+    .first<{ repo_rev: string; repo_hash: unknown; expires_at: number | null }>();
+  return row && { rev: row.repo_rev, commitHash: asBytes(row.repo_hash, "commit hash"), expiresAt: Number(row.expires_at) };
+}
+
 /** A processing cursor alone may include retries, notifications or partial pages. */
-export async function certifiedAuthority(db: Database, watch: SpaceWatch) {
+export async function certifiedAuthority(db: Database, watch: SpaceWatch, policyCid?: string) {
   const row = await db.prepare(
     `SELECT s.repo_rev, s.repo_hash FROM spaces_authority_sync s
      JOIN spaces_repo_state r ON r.space_uri = s.space_uri AND r.space_generation = s.space_generation
        AND r.repo_did = ? AND r.rev = s.repo_rev AND r.commit_hash = s.repo_hash
-     WHERE s.space_uri = ? AND s.space_generation = ? AND s.certified_rev = ?`,
-  ).bind(watch.authorityDid, watch.spaceUri, watch.generation, watch.spaceRev)
+     WHERE s.space_uri = ? AND s.space_generation = ? AND s.certified_rev = ? AND r.incomplete = 0
+       ${policyCid ? `AND EXISTS (SELECT 1 FROM spaces_anonymous a WHERE a.space_uri=s.space_uri
+          AND a.generation=s.space_generation AND a.repo_rev=s.repo_rev AND a.repo_hash=s.repo_hash AND a.policy_cid=?)` : ""}`,
+  ).bind(watch.authorityDid, watch.spaceUri, watch.generation, watch.spaceRev, ...(policyCid ? [policyCid] : []))
     .first<{ repo_rev: string; repo_hash: unknown }>();
   return row && { rev: row.repo_rev, commitHash: asBytes(row.repo_hash, "commit hash") };
 }
+
+/** A timestamp is not a certificate. Bind it to the currently served watch,
+ * processed listing and exact verified authority checkpoint, in one statement. */
+export const AUTHORITY_TIME = `(SELECT s.synced_at FROM spaces_authority_sync s
+  JOIN spaces_repo_state r ON r.space_uri = s.space_uri AND r.space_generation = s.space_generation
+    AND r.repo_did = w.authority_did AND r.rev = s.repo_rev AND r.commit_hash = s.repo_hash
+    AND r.incomplete = 0
+  WHERE s.space_uri = w.space_uri AND s.space_generation = w.generation
+    AND s.certified_rev = w.space_rev AND (s.required_rev IS NULL OR s.required_rev <= s.certified_rev) AND NOT EXISTS (
+      SELECT 1 FROM spaces_repo_failures f WHERE f.space_uri = w.space_uri
+      AND f.space_generation = w.generation AND f.repo_did = w.authority_did))`;
 
 export async function getAuthoritySyncedAt(
   db: Database,
@@ -1433,12 +1464,12 @@ export async function getAuthoritySyncedAt(
 ): Promise<number | null> {
   const row = await db
     .prepare(
-      `SELECT synced_at FROM spaces_authority_sync
-       WHERE space_uri = ? AND space_generation = ?`,
+      `SELECT ${AUTHORITY_TIME} AS synced_at FROM spaces_watches w
+       WHERE w.space_uri = ? AND w.generation = ?`,
     )
     .bind(watch.spaceUri, watch.generation)
     .first<{ synced_at: number | string }>();
-  return row ? Number(row.synced_at) : null;
+  return row?.synced_at == null ? null : Number(row.synced_at);
 }
 
 export const REPO_FAILURE_MAX_BACKOFF_MS = 60 * 60_000;
@@ -1691,7 +1722,6 @@ export async function renewSyncLease(
 export function syncLeaseFenceStatements(
   db: Database,
   input: {
-    publicAttempt?: string;
     spaceUri: string;
     generation: number;
     repoDid: string;
@@ -1704,9 +1734,7 @@ export function syncLeaseFenceStatements(
         `INSERT INTO spaces_transaction_guard (ok) SELECT CASE WHEN EXISTS (
       SELECT 1 FROM spaces_sync_leases l JOIN spaces_watches w ON w.space_uri = l.space_uri
       WHERE l.space_uri = ? AND l.space_generation = ? AND l.repo_did = ? AND l.owner = ?
-        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status IN (${input.publicAttempt ? "'active', 'idle'" : "'active'"})
-        ${input.publicAttempt ? `AND EXISTS (SELECT 1 FROM spaces_public_watches p
-          WHERE p.space_uri = l.space_uri AND p.attempt = ?)` : ""}
+        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status = 'active'
     ) THEN 1 ELSE 0 END`,
       )
       .bind(
@@ -1715,7 +1743,6 @@ export function syncLeaseFenceStatements(
         input.repoDid,
         input.owner,
         Date.now(),
-        ...(input.publicAttempt ? [input.publicAttempt] : []),
       ),
     db.prepare("DELETE FROM spaces_transaction_guard"),
   ];
@@ -1752,14 +1779,11 @@ export async function hideDeletedSpace(
       .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`)
       .bind(watch.spaceUri, watch.generation),
-    db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND EXISTS
-      (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)`)
-      .bind(watch.spaceUri, watch.spaceUri, watch.generation),
     db
       .prepare(
         `UPDATE spaces_watches SET status = 'hidden', generation = ?,
        registration_expires_at = NULL, registration_pds_url = NULL, last_error = NULL,
-       public_until = NULL, updated_at = ?
+       updated_at = ?
        WHERE space_uri = ? AND generation = ?`,
       )
       .bind(nextGeneration, Date.now(), watch.spaceUri, watch.generation),

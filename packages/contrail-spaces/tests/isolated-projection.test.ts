@@ -14,7 +14,6 @@ import {
   initIsolatedProjection,
   listIsolatedWriterRecords,
   queryIsolatedRecords,
-  rebuildIsolatedCountsStatements,
 } from "../src/isolated-projection";
 
 const createTestDb = () => createSqliteDatabase(":memory:");
@@ -150,7 +149,7 @@ describe("isolated projection", () => {
     ).toEqual({ n: 0 });
   });
 
-  it("searches when available, resolves references, and counts across writers", async () => {
+  it("searches when available and resolves references across writers without exposing counts", async () => {
     const db = createTestDb();
     await initIsolatedProjection(db, config);
     const space = "at:space/did:plc:alice/garden.atmo.circle/self";
@@ -181,7 +180,7 @@ describe("isolated projection", () => {
       collection: "note",
       ...(hasFts5 ? { search: "hello" } : {}),
     });
-    expect(notes.records[0].counts).toEqual({ reaction: 1 });
+    expect(notes.records[0]).not.toHaveProperty("counts");
 
     const reactions = await queryIsolatedRecords(db, config, {
       scope: scope(space),
@@ -191,7 +190,6 @@ describe("isolated projection", () => {
 
     await db.batch([
       ...deleteIsolatedWriterStatements(db, config, scope(space), "did:plc:bob"),
-      ...rebuildIsolatedCountsStatements(db, config, scope(space)),
     ]);
     expect(
       await listIsolatedWriterRecords(db, scope(space), "did:plc:bob"),
@@ -208,10 +206,10 @@ describe("isolated projection", () => {
       scope: scope(space),
       collection: "note",
     });
-    expect(afterRemoval.records[0].counts).toBeUndefined();
+    expect(afterRemoval.records[0]).not.toHaveProperty("counts");
   });
 
-  it("additively migrates relation-count columns on an existing schema", async () => {
+  it("does not materialize relation counts when given a public relation config", async () => {
     const db = createTestDb();
     const initial = resolveConfig({
       namespace: "garden.atmo.circle",
@@ -251,7 +249,7 @@ describe("isolated projection", () => {
       scope: scope(space),
       collection: "note",
     });
-    expect(result.records[0].counts).toEqual({ reaction: 1 });
+    expect(result.records[0]).not.toHaveProperty("counts");
   });
 
   it("keeps one copy: an update replaces it and a removal leaves nothing behind", async () => {

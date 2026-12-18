@@ -29,4 +29,6 @@ Edit `contrail.config.ts` to pick the collections, queryable fields, relations, 
 
 **Examples:** [Cloudflare Workers + D1](apps/cloudflare-workers/README.md) · [Node + SQLite](apps/sqlite/README.md) · [Node + PostgreSQL](apps/postgres/README.md)
 
-**Contributing:** [Development guide](development.md) · [Spaces](packages/contrail-spaces/README.md)
+**Private data:** [Spaces](packages/contrail-spaces/README.md) · [Groups](packages/contrail-groups/README.md)
+
+**Contributing:** [Development guide](development.md)

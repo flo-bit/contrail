@@ -32,14 +32,7 @@ export const spaces = createSpacesWorker({
 		validation: { verifyCid: true, strict: true }
 	},
 	lexicons: [statusLexicon],
-	service: {
-		endpoint: appOrigin,
-		// Names this service to a space host. Unused by member-list circles; a loopback
-		// address is not a valid name, so local runs use a placeholder.
-		audience: appOrigin.startsWith('https://')
-			? `did:web:${new URL(appOrigin).hostname}#private_status`
-			: 'did:web:localhost#private_status'
-	},
+	notificationEndpoint: appOrigin,
 	spaceTypes: {
 		[CIRCLE]: { collections: [STATUS], policy: { $type: 'com.atproto.memberspace.policy' } }
 	},

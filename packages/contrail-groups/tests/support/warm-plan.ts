@@ -7,7 +7,7 @@ import {
   parsePublishedPolicy,
   parseRole,
   spaceRecordUri,
-} from "../../src/client/index.js";
+} from "@atmo-dev/groups";
 import { canRead, roleGrant, rulesOf, standingOf, takenDown } from "../../src/rules.js";
 import { GROUP, HOST, MEMBERS, META, MEMBERSHIP, POLICY, ROLE, spaceOf } from "./runtime.js";
 
@@ -43,7 +43,6 @@ interface Header {
   generation: number;
   token: string;
   synced_at: number;
-  checked_at: number;
   wrote_at: number;
   proven_at: number | null;
   epoch: number;
@@ -82,7 +81,7 @@ function context(human: string, mod: boolean): Query[] {
   return [
     {
       sql: `WITH wanted(pos,uri,kind) AS (VALUES (0,?,?), (1,?,?))
-      SELECT x.pos,w.generation,c.token,s.synced_at,g.checked_at,g.wrote_at,
+      SELECT x.pos,w.generation,c.token,s.synced_at,g.wrote_at,
         p.proven_at,p.epoch,a.epoch accepted_epoch,a.evidence,f.refused_at,
         l.evidence lease,l.expires_at,coalesce(b.counter,0) counter,
         ${
@@ -111,7 +110,7 @@ function context(human: string, mod: boolean): Query[] {
           : `LEFT JOIN groups_spaces meta ON meta.space_uri=?`
       }
       WHERE w.status IN ('active','idle') AND w.policy='authority' AND w.authority_did=? AND ${whole}
-      ${mod ? "" : "AND (coalesce(meta.wrote_at,0)=0 OR meta.checked_at>meta.wrote_at)"} ORDER BY x.pos`,
+      ${mod ? "" : "AND (coalesce(meta.wrote_at,0)=0)"} ORDER BY x.pos`,
       args: [MEMBERS, "org.atgrp.members", target, types[+mod], HOST, human, ...(mod ? [] : [META]), GROUP],
     },
     {
@@ -193,7 +192,7 @@ async function snapshot(read: Batch, gate: Gate, mod: boolean) {
       return [r.generation, policies[i].cid, verified.activation, verified.digest];
     }
     const wrote = r.wrote_at ?? 0;
-    const at = r.checked_at > wrote && fresh(r.checked_at) ? r.checked_at : r.synced_at;
+    const at = r.synced_at;
     const lease = r.expires_at > now ? r.lease : null;
     const allowed = canRead(rules, standing.roles);
     // Same exact combination as Groups.computed, even for an active lease.

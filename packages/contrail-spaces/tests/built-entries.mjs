@@ -9,8 +9,13 @@ const entries = {
   ".": await import(pkg),
   "/worker": await import(`${pkg}/worker`),
   "/consumer": await import(`${pkg}/consumer`),
-  "/invitations": await import(`${pkg}/invitations`),
 };
+
+await assert.rejects(import(`${pkg}/invitations`), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+for (const entry of Object.values(entries)) {
+  for (const removed of ["SpaceSubscriptionHub", "subscribeSpace", "removeSpaceWriter", "createSpaceInvitations"])
+    assert.ok(!(removed in entry));
+}
 
 let shared = 0;
 const names = new Set(Object.values(entries).flatMap((m) => Object.keys(m)));

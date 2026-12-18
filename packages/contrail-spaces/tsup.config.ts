@@ -5,7 +5,6 @@ export default defineConfig({
     "src/index.ts",
     "src/worker.ts",
     "src/consumer.ts",
-    "src/invitations.ts",
   ],
   format: ["esm"],
   dts: true,

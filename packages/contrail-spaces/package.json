@@ -28,10 +28,6 @@
       "types": "./dist/worker.d.ts",
       "import": "./dist/worker.js"
     },
-    "./invitations": {
-      "types": "./dist/invitations.d.ts",
-      "import": "./dist/invitations.js"
-    },
     "./consumer": {
       "types": "./dist/consumer.d.ts",
       "import": "./dist/consumer.js"
@@ -66,8 +62,6 @@
     "@atmo-dev/contrail": ">=0.40.1"
   },
   "devDependencies": {
-    "@atcute/crypto": "3.0.0",
-    "@atcute/xrpc-server": "^3.0.0",
     "@atmo-dev/contrail": "workspace:*",
     "@cloudflare/workers-types": "^5.20260804.1",
     "@types/node": "^26.1.2",

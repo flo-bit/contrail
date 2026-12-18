@@ -1,5 +1,3 @@
-import { Secp256k1PrivateKeyExportable } from "@atcute/crypto";
-import { createServiceJwt } from "@atcute/xrpc-server/auth";
 import {
   bindRecordValidationLexicons,
   createIngestEvent,
@@ -7,28 +5,21 @@ import {
   resolveConfig,
 } from "@atmo-dev/contrail";
 import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import { createSpacesWorker } from "../src/worker";
 import {
   ensureSpaceWatch,
   initSpacesStorage,
-  saveAccessLease,
   spaceNotifyToken,
 } from "../src/storage";
 import { spaceProjectionKey } from "../src/uri";
 
 const issuer = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-const audience = "did:web:spaces.atmo.garden#spaces";
 const space = `at:space/${issuer}/garden.atmo.circle/self`;
 const collection = "garden.atmo.circle.note";
 const otherCollection = "garden.atmo.circle.other";
 const encryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-let keypair: Secp256k1PrivateKeyExportable;
-
-beforeAll(async () => {
-  keypair = await Secp256k1PrivateKeyExportable.createKeypair();
-});
 
 const projection = resolveConfig({
   namespace: "garden.atmo.circle",
@@ -60,15 +51,6 @@ const lexicons = [
   },
 ] as const;
 
-async function token(method: string) {
-  return createServiceJwt({
-    keypair,
-    issuer: issuer as never,
-    audience: audience as never,
-    lxm: method as never,
-  });
-}
-
 function context(): ExecutionContext {
   return {
     waitUntil() {},
@@ -78,100 +60,6 @@ function context(): ExecutionContext {
 }
 
 describe("Spaces Worker private query boundary", () => {
-  it.each([false, true])(
-    "reauthorizes indexed Spaces and paginates past denied leases (custom lookup=%s)",
-    async (customLookup) => {
-      const db = createSqliteDatabase(":memory:");
-      await initSpacesStorage(db, projection);
-      const userDid = "did:plc:bob";
-      const uri = (key: string) => space.replace(/self$/, key);
-      const denied = ["00", "01", "02", "03"].map(uri);
-      const allowed = ["A", "Z", "a", "z"].map(uri);
-      const custom = uri("B");
-      for (const spaceUri of [...denied, ...allowed, custom]) {
-        await ensureSpaceWatch(db, { spaceUri, policy: "com.atproto.managedspace.policy" as const });
-        if (spaceUri !== custom) {
-          await saveAccessLease(db, {
-            userDid,
-            spaceUri,
-            generation: 1,
-            expiresAt: Date.now() + 60_000,
-          });
-        }
-      }
-      let permit = true;
-      const authorize = vi.fn(
-        (input: {
-          userDid?: string;
-          spaceUri: string;
-          action: string;
-          method: string;
-        }) => permit && [...allowed, custom].includes(input.spaceUri),
-      );
-      const worker = createSpacesWorker({
-        projection,
-        lexicons,
-        service: { endpoint: "https://spaces.atmo.garden", audience },
-        spaceTypes: {
-          "garden.atmo.circle": {
-            collections: [collection],
-            policy: {
-              $type: "com.atproto.managedspace.policy",
-              managingApp: audience,
-            },
-          },
-        },
-        authorization: {
-          authorize,
-          ...(customLookup
-            ? { listSpaces: () => [denied[0], allowed[0], custom] }
-            : {}),
-        },
-      });
-      const runtime = worker.integrated(
-        {
-          DB: db,
-          SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey,
-        },
-        context(),
-      );
-      const expected = [...allowed, ...(customLookup ? [custom] : [])].sort();
-      const seen: string[] = [];
-      let cursor: string | undefined;
-      do {
-        const page = await runtime.listSpaces({ userDid, limit: 2, cursor });
-        expect(page.spaces.length).toBeGreaterThan(0);
-        expect(page.spaces.length).toBeLessThanOrEqual(2);
-        if (page.cursor) expect(expected).toContain(page.cursor);
-        seen.push(...page.spaces.map((entry) => entry.uri));
-        expect(seen.length).toBeLessThanOrEqual(expected.length);
-        cursor = page.cursor;
-        expect(page.truncated).toBe(Boolean(cursor));
-      } while (cursor);
-      expect(seen).toEqual(expected);
-      for (const spaceUri of [...denied, ...allowed]) {
-        expect(authorize).toHaveBeenCalledWith(
-          {
-            userDid,
-            spaceUri,
-            action: "read",
-            method: "garden.atmo.circle.listSpaces",
-          },
-          expect.anything(),
-        );
-      }
-      // Existing leases cannot override a newly denied managing-app decision.
-      permit = false;
-      expect(await runtime.listSpaces({ userDid, limit: 2 })).toEqual({
-        spaces: [],
-        truncated: false,
-      });
-      await expect(
-        runtime.listSpaceRecords({ userDid, space: allowed[0], collection }),
-      ).rejects.toMatchObject({ code: "Forbidden" });
-    },
-  );
-
   it("enforces per-Space-type collection allowlists on private queries", async () => {
     const multiProjection = resolveConfig({
       namespace: "garden.atmo.circle",
@@ -206,7 +94,6 @@ describe("Spaces Worker private query boundary", () => {
     const worker = createSpacesWorker({
       projection: multiProjection,
       lexicons: multiLexicons,
-      service: { endpoint: "https://spaces.atmo.garden", audience },
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
@@ -277,37 +164,15 @@ describe("Spaces Worker private query boundary", () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
-      service: {
-        endpoint: "https://spaces.atmo.garden",
-        audience,
-        resolver: {
-          async resolve(did) {
-            return {
-              "@context": [],
-              id: did,
-              verificationMethod: [
-                {
-                  id: `${did}#atproto`,
-                  type: "Multikey",
-                  controller: did,
-                  publicKeyMultibase: await keypair.exportPublicKey("multikey"),
-                },
-              ],
-            };
-          },
-        },
-      },
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
           policy: {
-            $type: "com.atproto.managedspace.policy",
-            managingApp: audience,
+            $type: "com.atproto.memberspace.policy",
           },
           skey: "self",
         },
       },
-      authorization: { authorize: () => true },
     });
     const queued: unknown[] = [];
     const env = {
@@ -325,7 +190,7 @@ describe("Spaces Worker private query boundary", () => {
     const url = `https://spaces.atmo.garden/xrpc/${method}?space=${encodeURIComponent(space)}`;
     const attempts: Array<Record<string, string>> = [
       {},
-      { authorization: `Bearer ${await token(method)}` },
+      { authorization: "Bearer unused" },
     ];
     for (const headers of attempts) {
       const response = await worker.fetch!(
@@ -380,10 +245,6 @@ describe("Spaces Worker private query boundary", () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
-      service: {
-        endpoint: "https://spaces.atmo.garden",
-        audience,
-      },
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
@@ -391,139 +252,16 @@ describe("Spaces Worker private query boundary", () => {
         },
       },
     });
-    const discovery = await worker.fetch!(
-      new Request(
-        "https://spaces.atmo.garden/.well-known/contrail-spaces",
-      ) as never,
-      {} as never,
-      context(),
-    );
-    expect(await discovery.json()).toMatchObject({
-      methods: [],
-      notificationMethods: [
-        "com.atproto.space.confirmRegistration",
-        "com.atproto.space.notifySpaceUpdate",
-      ],
-      spaces: "0.1.0",
-    });
-    const removed = await worker.fetch!(
-      new Request(
-        "https://spaces.atmo.garden/xrpc/garden.atmo.circle.listSpaces",
-      ) as never,
-      {} as never,
-      context(),
-    );
-    expect(removed.status).toBe(404);
+    for (const path of ["/.well-known/contrail-spaces", "/.well-known/did.json", "/subscribe", "/xrpc/com.atproto.managedspace.checkAccess", "/xrpc/garden.atmo.circle.listSpaces"]) {
+      const response = await worker.fetch!(new Request(`https://spaces.atmo.garden${path}`) as never, {} as never, context());
+      expect(response.status).toBe(404);
+    }
   });
 
-  it("serves managedspace checkAccess with exact lxm, optional repo, and { read, write } output", async () => {
-    const db = createSqliteDatabase(":memory:");
-    await initSpacesStorage(db, projection);
-    await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.managedspace.policy" as const });
-    const authorize = vi.fn(
-      (input: { userDid?: string; action: "read" | "write" }) =>
-        input.userDid ? input.action === "read" : false,
-    );
-    const worker = createSpacesWorker({
-      projection,
-      lexicons,
-      service: {
-        endpoint: "https://spaces.atmo.garden",
-        audience,
-        resolver: {
-          async resolve(did) {
-            return {
-              "@context": [],
-              id: did,
-              verificationMethod: [
-                {
-                  id: `${did}#atproto`,
-                  type: "Multikey",
-                  controller: did,
-                  publicKeyMultibase: await keypair.exportPublicKey("multikey"),
-                },
-              ],
-            };
-          },
-        },
-      },
-      spaceTypes: {
-        "garden.atmo.circle": {
-          collections: [collection],
-          policy: {
-            $type: "com.atproto.managedspace.policy",
-            managingApp: audience,
-          },
-        },
-      },
-      authorization: { authorize },
-    });
-    const env = {
-      DB: db,
-      SPACES_CREDENTIAL_ENCRYPTION_KEY: encryptionKey,
-    };
-    const method = "com.atproto.managedspace.checkAccess";
-    const call = async (params: Record<string, string>, jwt?: string) => {
-      const url = new URL(`/xrpc/${method}`, "https://spaces.atmo.garden");
-      url.search = new URLSearchParams(params).toString();
-      return worker.fetch!(
-        new Request(url, {
-          headers: { authorization: `Bearer ${jwt ?? (await token(method))}` },
-        }) as never,
-        env,
-        context(),
-      );
-    };
-    expect(
-      (
-        await call(
-          { space, repo: "did:plc:bob" },
-          await token("com.atproto.managedspace.checkUserAccess"),
-        )
-      ).status,
-    ).toBe(401);
-
-    const memberRes = await call({
-      space,
-      repo: "did:plc:bob",
-      clientId: "https://client.example/meta.json",
-    });
-    expect(memberRes.status).toBe(200);
-    expect(await memberRes.json()).toEqual({ read: true, write: false });
-    expect(authorize).toHaveBeenCalledWith(
-      {
-        userDid: "did:plc:bob",
-        spaceUri: space,
-        action: "read",
-        method,
-        clientId: "https://client.example/meta.json",
-      },
-      expect.anything(),
-    );
-    expect(authorize).toHaveBeenCalledWith(
-      {
-        userDid: "did:plc:bob",
-        spaceUri: space,
-        action: "write",
-        method,
-        clientId: "https://client.example/meta.json",
-      },
-      expect.anything(),
-    );
-
-    // Without a delegation token, repo is omitted: check public read only.
-    const anonRes = await call({ space });
-    expect(anonRes.status).toBe(200);
-    expect(await anonRes.json()).toEqual({ read: false, write: false });
-
-    // Authority always has read + write.
-    const authorityRes = await call({ space, repo: issuer });
-    expect(await authorityRes.json()).toEqual({ read: true, write: true });
-
-    authorize.mockImplementation(() => {
-      throw new Error("offline");
-    });
-    expect((await call({ space, repo: "did:plc:bob" })).status).toBe(500);
+  it.each([undefined, "not a URL", "file:///tmp"])("rejects an invalid static notification endpoint: %s", (notificationEndpoint) => {
+    expect(() => createSpacesWorker({
+      projection, lexicons, spaceTypes: {}, notificationRegistration: "enabled", notificationEndpoint,
+    })).toThrow(/notificationEndpoint/);
   });
 
   it("confirms webhook registrations and dispatches notifySpaceUpdate variants with token auth", async () => {
@@ -538,10 +276,7 @@ describe("Spaces Worker private query boundary", () => {
     const worker = createSpacesWorker({
       projection,
       lexicons,
-      service: {
-        endpoint: "https://spaces.atmo.garden",
-        audience,
-      },
+      notificationEndpoint: "https://spaces.atmo.garden",
       notificationRegistration: "enabled",
       spaceTypes: {
         "garden.atmo.circle": {
@@ -590,7 +325,6 @@ describe("Spaces Worker private query boundary", () => {
     const disabledWorker = createSpacesWorker({
       projection,
       lexicons,
-      service: { endpoint: "https://spaces.atmo.garden", audience },
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
@@ -746,56 +480,10 @@ describe("Spaces Worker private query boundary", () => {
     }
   });
 
-  it("requires an application authorizer only for managing-app policies", () => {
-    const base = {
-      projection,
-      lexicons,
-      service: {
-        endpoint: "https://spaces.atmo.garden",
-        audience,
-      },
-    };
-    expect(() =>
-      createSpacesWorker({
-        ...base,
-        spaceTypes: {
-          // Neither a policy nor an authority hook.
-          "garden.atmo.circle": { collections: [collection] },
-        },
-      }),
-    ).toThrow(/explicit supported policy/);
-    expect(() =>
-      createSpacesWorker({
-        ...base,
-        spaceTypes: {
-          "garden.atmo.circle": {
-            collections: [collection],
-            policy: {
-              $type: "com.atproto.managedspace.policy",
-              managingApp: audience,
-            },
-          },
-        },
-      }),
-    ).toThrow(/Managing-app/);
-    expect(() =>
-      createSpacesWorker({
-        ...base,
-        spaceTypes: {
-          "garden.atmo.circle": {
-            collections: [collection],
-            policy: { $type: "com.atproto.memberspace.policy" },
-          },
-        },
-      }),
-    ).not.toThrow();
-  });
-
   it("refuses a prepareRecord hook that is no function or names no Space collection", () => {
     const base = {
       projection,
       lexicons,
-      service: { endpoint: "https://spaces.atmo.garden", audience },
       spaceTypes: {
         "garden.atmo.circle": {
           collections: [collection],
