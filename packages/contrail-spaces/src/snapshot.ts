@@ -6,12 +6,13 @@
 // the type's veto on stored copies, the type's collections, and no rewrite
 // under way.
 import {
+  getDialect,
   shortNameForNsid,
   type ContrailConfig,
   type Database,
   type Statement,
 } from "@atmo-dev/contrail";
-import { isolatedRecordsTableName } from "./isolated-projection";
+import { isolatedRecordsTableName, safeSuffix } from "./isolated-projection";
 import type { SpaceTypeConfig } from "./sync";
 import { formatSpaceRecordUri, parseSpaceUri } from "./uri";
 
@@ -46,6 +47,8 @@ export interface SpaceSnapshotInput {
     limit: number;
     /** Continue after the last record of the previous page. */
     after?: SnapshotCursor;
+    /** Match up to 80 addresses, or values of an indexed field. */
+    filterIn?: { field?: string; values: readonly string[] };
     /** Seek normalized instant keys only, no payload. */
     fromUs?: number;
   }[];
@@ -260,12 +263,27 @@ export function planSnapshot(
         AND r.uri = json_extract(x.value,'$[2]') AND r.did = json_extract(x.value,'$[1]')`)
       .bind(JSON.stringify(entries)));
   }
-  for (const { space, collection, did, limit, after, fromUs } of lists) {
+  for (const { space, collection, did, limit, after, fromUs, filterIn } of lists) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SNAPSHOT_PAGE)
       throw new TypeError("snapshot out of bounds");
-    const from = `SELECT ${FIELDS} FROM spaces_watches w JOIN ${table(space, collection)} r
-      ON r.scope_key = ${SCOPE}${did ? " AND r.did = ?" : ""} WHERE w.space_uri = ?`;
+    const name = table(space, collection);
     const scope = [...(did ? [did] : []), space];
+    let hint = "", match = "";
+    if (filterIn !== undefined) {
+      const { field, values } = filterIn;
+      const config = projection.collections[shortNameForNsid(projection, collection)!];
+      if (fromUs !== undefined || !Array.isArray(values) || !values.length || values.length > 80 ||
+          values.some(value => typeof value !== "string") ||
+          (field !== undefined && (typeof field !== "string" || !/^[a-zA-Z0-9_.]+$/.test(field) ||
+            !Object.hasOwn(config.queryable ?? {}, field)))) throw new TypeError("invalid snapshot filter");
+      const expr = field ? getDialect(db).jsonExtract("r.record", field) : "r.uri";
+      hint = ` INDEXED BY ${field ? `idx_${name}_${safeSuffix(field)}` : `idx_exact_${name}`}`;
+      // The seek repeats this predicate twice. Bind the set once per arm, not once per value.
+      match = ` AND ${expr} IN (SELECT value FROM json_each(?))`;
+      scope.push(JSON.stringify(values));
+    }
+    const from = `SELECT ${FIELDS} FROM spaces_watches w JOIN ${name} r${hint}
+      ON r.scope_key = ${SCOPE}${did ? " AND r.did = ?" : ""} WHERE w.space_uri = ?${match}`;
     // One more than asked: whether there is a next page, without a count.
     const most = limit + 1;
     if (fromUs !== undefined) {

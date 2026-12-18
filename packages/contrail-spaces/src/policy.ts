@@ -10,13 +10,7 @@ export interface MemberspacePolicy {
   publishMembers?: boolean;
 }
 
-export interface ManagedspacePolicy {
-  $type: "com.atproto.managedspace.policy";
-  managingApp: string;
-  publishPolicy?: boolean;
-}
-
-export type SyncedSpacePolicy = MemberspacePolicy | ManagedspacePolicy;
+export type SyncedSpacePolicy = MemberspacePolicy;
 
 /** How one Space's access is decided, chosen when it is first connected from
  * what its authority publishes, and stored with it.
@@ -28,13 +22,11 @@ export type SyncedSpacePolicy = MemberspacePolicy | ManagedspacePolicy;
  *   access assertion, and this service is never asked `checkAccess`. */
 export type SpacePolicyKind =
   | "com.atproto.memberspace.policy"
-  | "com.atproto.managedspace.policy"
   | "authority";
 
 export function isSpacePolicyKind(value: unknown): value is SpacePolicyKind {
   return (
     value === "com.atproto.memberspace.policy" ||
-    value === "com.atproto.managedspace.policy" ||
     value === "authority"
   );
 }
@@ -66,14 +58,6 @@ export function isSyncedSpacePolicy(
   const boolean = (key: string) =>
     policy[key] === undefined || typeof policy[key] === "boolean";
   if (!boolean("publishPolicy")) return false;
-  if (policy.$type === "com.atproto.managedspace.policy") {
-    return (
-      typeof policy.managingApp === "string" &&
-      /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+#[A-Za-z0-9._~!$&'()*+,;=:@/?%-]+$/.test(
-        policy.managingApp,
-      )
-    );
-  }
   return (
     policy.$type === "com.atproto.memberspace.policy" &&
     boolean("publicRead") &&

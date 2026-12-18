@@ -12,7 +12,6 @@ import {
   putSpaceRecord,
   removeSpaceMember,
   removeSpaceMembers,
-  removeSpaceWriter,
   spacesIntegratedOAuthScopes,
   updateSpacePolicy,
   type AuthenticatedPdsSession,
@@ -47,11 +46,6 @@ describe("owner OAuth helpers", () => {
       $type: "com.atproto.memberspace.policy",
       publicRead: false,
       publicWrite: true,
-      publishPolicy: true,
-    },
-    {
-      $type: "com.atproto.managedspace.policy",
-      managingApp: "did:web:app.example#spaces",
       publishPolicy: true,
     },
   ])(
@@ -112,7 +106,6 @@ describe("owner OAuth helpers", () => {
         "did:plc:bob",
         "did:plc:carol",
       ]);
-      await removeSpaceWriter(session, space, "did:plc:bob");
       await deleteSpace(session, space);
       expect(calls.map((call) => call.path)).toEqual([
         "/xrpc/com.atproto.space.createSpace",
@@ -123,7 +116,6 @@ describe("owner OAuth helpers", () => {
         "/xrpc/com.atproto.memberspace.removeMembers",
         "/xrpc/com.atproto.memberspace.putMembers",
         "/xrpc/com.atproto.memberspace.removeMembers",
-        "/xrpc/com.atproto.space.removeWriter",
         "/xrpc/com.atproto.space.deleteSpace",
       ]);
       expect(calls[3].body).toEqual({
@@ -131,8 +123,7 @@ describe("owner OAuth helpers", () => {
         members: [{ did: "did:plc:bob", read: true, write: false }],
       });
       expect(calls[5].body).toEqual({ space, dids: ["did:plc:bob"] });
-      expect(calls[8].body).toEqual({ space, repo: "did:plc:bob" });
-      expect(calls[9].body).toEqual({ space });
+      expect(calls[8].body).toEqual({ space });
     },
   );
 

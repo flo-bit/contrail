@@ -44,8 +44,6 @@ export interface SpaceWatch {
   policy: SpacePolicyKind | null;
   /** The verified published policy lets anyone read. */
   publicRead: boolean;
-  /** Legacy field. Never authorizes a read; directEdition checks the approved grant. */
-  publicUntil: number | null;
   /** A writer's copy is being rewritten over several transactions and is not
    * yet whole. Nothing in this Space may be served until it is. */
   rebuilding: boolean;
@@ -73,7 +71,6 @@ function watchColumns(alias = "spaces_watches"): string {
     "last_full_reconcile_at",
     "policy",
     "public_read",
-    "public_until",
     "rebuilds",
   ]
     .map((column) => prefix + column)
@@ -183,7 +180,7 @@ export async function initSpacesStorage(
   }
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(config)));
   // Stay within PostgreSQL's 63-byte identifier limit as well as SQLite's.
-  const format = "idx_isolated_writer_v3_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
+  const format = "idx_isolated_writer_v4_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
   const exists = await existingCreates(db, format);
   if (exists.staged) throw new SpacesStorageLayoutError();
   await initIsolatedProjection(db, projection, exists, orders, format);
@@ -208,15 +205,12 @@ export async function initSpacesStorage(
       last_full_reconcile_at ${bigint},
       policy TEXT,
       public_read INTEGER NOT NULL DEFAULT 0,
-      public_until ${bigint},
       rebuilds INTEGER NOT NULL DEFAULT 0,
       created_at ${bigint} NOT NULL,
       updated_at ${bigint} NOT NULL
     )`,
     `CREATE INDEX IF NOT EXISTS idx_spaces_watches_due
       ON spaces_watches(status, next_reconcile_at)`,
-    // A pending direct authorization is not a grant. Older databases have
-    // no approved edition here, regardless of any legacy public_until value.
     `CREATE TABLE IF NOT EXISTS spaces_direct_grants (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL, attempt TEXT NOT NULL,
       edition TEXT, expires_at ${bigint}, writer_token TEXT, epoch INTEGER, policy_cid TEXT,
@@ -224,34 +218,15 @@ export async function initSpacesStorage(
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_writer_clock (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
-      token TEXT NOT NULL, approved_epoch INTEGER, observed_at ${bigint} NOT NULL,
+      token TEXT NOT NULL,
       PRIMARY KEY (space_uri, generation)
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_anonymous (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
       epoch INTEGER NOT NULL DEFAULT 0,
-      direct_cid TEXT, snapshot_cid TEXT,
       repo_rev TEXT, repo_hash BLOB, policy_cid TEXT,
       PRIMARY KEY (space_uri, generation)
     )`,
-    // Desired state exists before any authority has answered. Its lease is
-    // deliberately usable only through the complete-snapshot reader.
-    `CREATE TABLE IF NOT EXISTS spaces_public_watches (
-      space_uri TEXT PRIMARY KEY,
-      refresh_ms ${bigint} NOT NULL,
-      max_age_ms ${bigint} NOT NULL,
-      due_at ${bigint} NOT NULL,
-      failures INTEGER NOT NULL DEFAULT 0,
-      attempt TEXT NOT NULL,
-      edition TEXT,
-      generation INTEGER,
-      checked_at ${bigint},
-      expires_at ${bigint},
-      authority_rev TEXT,
-      authority_hash BLOB
-    )`,
-    `CREATE INDEX IF NOT EXISTS idx_spaces_public_due
-      ON spaces_public_watches(due_at, space_uri)`,
     `CREATE TABLE IF NOT EXISTS spaces_repo_state (
       space_uri TEXT NOT NULL,
       space_generation INTEGER NOT NULL,
@@ -383,7 +358,6 @@ function rowToWatch(row: Record<string, unknown>): SpaceWatch {
         : Number(row.last_full_reconcile_at),
     policy: isSpacePolicyKind(row.policy) ? row.policy : null,
     publicRead: Number(row.public_read ?? 0) === 1,
-    publicUntil: row.public_until == null ? null : Number(row.public_until),
     rebuilding: Number(row.rebuilding ?? 0) === 1 || row.rebuilding === true,
     rebuilds: Number(row.rebuilds ?? 0),
   };
@@ -485,7 +459,7 @@ export async function rediscoverSpace(
        registration_expires_at = NULL, registration_pds_url = NULL, next_reconcile_at = ?,
        last_reconciled_at = NULL, last_error = NULL, space_rev = NULL,
        consecutive_failures = 0, last_full_reconcile_at = NULL,
-       policy = ?, public_read = ?, public_until = NULL, updated_at = ?
+       policy = ?, public_read = ?, updated_at = ?
      WHERE space_uri = ? AND generation = ? AND status = 'hidden'`,
     )
     .bind(
@@ -604,7 +578,6 @@ export async function updateWatch(
     consecutiveFailures?: number;
     fullReconciledAt?: number | null;
     publicRead?: boolean;
-    publicUntil?: number | null;
     anonymous?: AnonymousFence;
     /** Ignore stale work from a prior deletion/rediscovery generation. */
     expectedGeneration?: number;
@@ -649,10 +622,6 @@ export async function updateWatch(
     sets.push("public_read = ?");
     bindings.push(input.publicRead ? 1 : 0);
   }
-  if (input.publicUntil !== undefined) {
-    sets.push("public_until = ?");
-    bindings.push(input.publicUntil);
-  }
   sets.push("updated_at = ?");
   bindings.push(Date.now());
   const guards = ["space_uri = ?"];
@@ -675,7 +644,7 @@ export async function updateWatch(
       ...anonymousGuard(db, spaceUri, input.anonymous),
       update,
     ]);
-  } else if (input.status === "paused" || input.publicUntil === null || input.publicRead === false) {
+  } else if (input.status === "paused" || input.publicRead === false) {
     const generation = input.expectedGeneration ?? (await getSpaceWatch(db, spaceUri))?.generation;
     if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), update]);
   } else await update.run();
@@ -1458,7 +1427,7 @@ export async function renewableAuthority(db: Database, watch: SpaceWatch, cid?: 
       AND w.space_rev = ? AND ${AUTHORITY_TIME} IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM spaces_repo_failures WHERE space_uri=w.space_uri AND space_generation=w.generation)
       AND NOT EXISTS (SELECT 1 FROM spaces_direct_grants WHERE space_uri=w.space_uri AND generation=w.generation AND edition IS NOT NULL AND expires_at > ?)
-      AND NOT EXISTS (SELECT 1 FROM spaces_public_watches WHERE space_uri=w.space_uri)`)
+    `)
     .bind(...(cid ? [cid] : []), watch.spaceUri, watch.generation, watch.spaceRev, Date.now())
     .first<{ repo_rev: string; repo_hash: unknown; expires_at: number | null }>();
   return row && { rev: row.repo_rev, commitHash: asBytes(row.repo_hash, "commit hash"), expiresAt: Number(row.expires_at) };
@@ -1753,7 +1722,6 @@ export async function renewSyncLease(
 export function syncLeaseFenceStatements(
   db: Database,
   input: {
-    publicAttempt?: string;
     spaceUri: string;
     generation: number;
     repoDid: string;
@@ -1766,9 +1734,7 @@ export function syncLeaseFenceStatements(
         `INSERT INTO spaces_transaction_guard (ok) SELECT CASE WHEN EXISTS (
       SELECT 1 FROM spaces_sync_leases l JOIN spaces_watches w ON w.space_uri = l.space_uri
       WHERE l.space_uri = ? AND l.space_generation = ? AND l.repo_did = ? AND l.owner = ?
-        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status IN (${input.publicAttempt ? "'active', 'idle'" : "'active'"})
-        ${input.publicAttempt ? `AND EXISTS (SELECT 1 FROM spaces_public_watches p
-          WHERE p.space_uri = l.space_uri AND p.attempt = ?)` : ""}
+        AND l.expires_at > ? AND w.generation = l.space_generation AND w.status = 'active'
     ) THEN 1 ELSE 0 END`,
       )
       .bind(
@@ -1777,7 +1743,6 @@ export function syncLeaseFenceStatements(
         input.repoDid,
         input.owner,
         Date.now(),
-        ...(input.publicAttempt ? [input.publicAttempt] : []),
       ),
     db.prepare("DELETE FROM spaces_transaction_guard"),
   ];
@@ -1814,14 +1779,11 @@ export async function hideDeletedSpace(
       .bind(watch.spaceUri, watch.generation),
     db.prepare(`DELETE FROM spaces_anonymous WHERE space_uri = ? AND generation = ?`)
       .bind(watch.spaceUri, watch.generation),
-    db.prepare(`DELETE FROM spaces_public_watches WHERE space_uri = ? AND EXISTS
-      (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)`)
-      .bind(watch.spaceUri, watch.spaceUri, watch.generation),
     db
       .prepare(
         `UPDATE spaces_watches SET status = 'hidden', generation = ?,
        registration_expires_at = NULL, registration_pds_url = NULL, last_error = NULL,
-       public_until = NULL, updated_at = ?
+       updated_at = ?
        WHERE space_uri = ? AND generation = ?`,
       )
       .bind(nextGeneration, Date.now(), watch.spaceUri, watch.generation),

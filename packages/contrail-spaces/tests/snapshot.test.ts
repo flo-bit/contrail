@@ -43,7 +43,7 @@ async function fixture(path = ":memory:") {
   const projection = resolveConfig({
     namespace: type,
     profiles: [],
-    collections: { note: { collection, validate: true }, other: { collection: other, validate: true } },
+    collections: { note: { collection, validate: true, queryable: { text: {} } }, other: { collection: other, validate: true } },
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
@@ -77,7 +77,7 @@ async function fixture(path = ":memory:") {
   const worker = createSpacesWorker({
     projection,
     lexicons,
-    service: { endpoint: "https://provider.example", audience: "did:web:provider.example#spaces" },
+    notificationEndpoint: "https://provider.example",
     spaceTypes: {
       [type]: { collections: [collection], authority: () => true, allowStored, storedInSnapshot: rule },
       [plain]: { collections: [collection], authority: () => true },
@@ -168,6 +168,23 @@ describe("snapshot", () => {
       } while (after);
       expect(seen).toEqual(everything.filter((found) => !did || found.split("/")[4] === did));
     }
+  });
+
+  it("seeks filtered snapshots across writers without crossing the Space or accepting unindexed fields", async () => {
+    const {runtime, put} = await fixture();
+    await put(space,owner,"new",4000,"pick");
+    await put(space,guest,"old",3000,"pick");
+    await put(second,guest,"old",3000,"pick");
+    const select = async (filterIn: {field?:string;values:string[]}, after?: {timeUs:number;uri:string}) =>
+      (await runtime.snapshot({...basic,lists:[{space,collection,limit:1,filterIn,after}]})).lists[0]!;
+    for (const filter of [{field:"text",values:["pick"]},{values:[uri(space,"new"),uri(space,"old",guest),uri(second,"old",guest)]}]) {
+      const page = await select(filter);
+      expect(page.records.map(r=>r.uri)).toEqual([uri(space,"new")]);
+      expect(page.after).toBeDefined();
+      expect((await select(filter,page.after)).records.map(r=>r.uri)).toEqual([uri(space,"old",guest)]);
+    }
+    for(const filter of [{field:"constructor",values:["x"]},{field:"other",values:["x"]},{values:[]},{values:Array(81).fill("x")}])
+      await expect(select(filter)).rejects.toThrow("invalid snapshot filter");
   });
 
   it.each([

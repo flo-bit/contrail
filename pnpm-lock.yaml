@@ -309,12 +309,6 @@ importers:
         specifier: 0.8.0
         version: 0.8.0
     devDependencies:
-      '@atcute/crypto':
-        specifier: 3.0.0
-        version: 3.0.0
-      '@atcute/xrpc-server':
-        specifier: ^3.0.0
-        version: 3.0.0(@atcute/cid@2.5.0)(@atcute/lexicons@3.0.0)(typescript@6.0.3)
       '@atmo-dev/contrail':
         specifier: workspace:*
         version: link:../contrail

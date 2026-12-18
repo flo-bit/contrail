@@ -74,7 +74,7 @@ export interface IsolatedQueryResult {
 const MAX_BINDINGS = 100;
 const SAFE_KEY = /^[a-zA-Z0-9_.]+$/;
 
-function safeSuffix(short: string): string {
+export function safeSuffix(short: string): string {
   return short.replace(/[^a-zA-Z0-9]/g, "_");
 }
 

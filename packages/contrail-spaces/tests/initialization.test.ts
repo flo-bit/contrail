@@ -48,6 +48,19 @@ describe("Spaces storage initialization and fencing", () => {
     await db.prepare("SELECT uri FROM isolated_records_note INDEXED BY idx_exact_isolated_records_note").all();
   });
 
+  it("leaves a v3 writer projection and unresolved operations untouched before DDL", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await db.prepare("CREATE TABLE spaces_writer_clock (token TEXT, observed_at INTEGER NOT NULL)").run();
+    await db.prepare("CREATE INDEX idx_isolated_writer_v3_prior ON spaces_writer_clock(token)").run();
+    await db.prepare("CREATE TABLE garden_group_fences (operation TEXT)").run();
+    await db.prepare("INSERT INTO garden_group_fences VALUES ('pending')").run();
+    const catalog = () => db.prepare("SELECT name, sql FROM sqlite_master ORDER BY name").all();
+    const before = await catalog();
+    await expect(initSpacesStorage(db, config)).rejects.toThrow("incompatible");
+    expect(await catalog()).toEqual(before);
+    expect(await db.prepare("SELECT operation FROM garden_group_fences").first()).toEqual({ operation: "pending" });
+  });
+
   it("never creates the first table alone and refuses a groups-only legacy store", async () => {
     const db = createSqliteDatabase(":memory:");
     const broken = { ...db, prepare(sql: string) {

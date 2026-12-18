@@ -69,20 +69,7 @@ export function denialStatements(
     db
       .prepare(
         `INSERT INTO spaces_anonymous (space_uri, generation, epoch) SELECT ?, ?, 1 WHERE ${applies}
-      ON CONFLICT(space_uri, generation) DO UPDATE SET epoch = spaces_anonymous.epoch + 1,
-      direct_cid = NULL, snapshot_cid = NULL`,
-      )
-      .bind(space, generation, ...args),
-    db
-      .prepare(
-        `UPDATE spaces_public_watches SET edition = NULL, attempt = ?
-      WHERE space_uri = ? AND NOT EXISTS (SELECT 1 FROM spaces_watches
-        WHERE space_uri = ? AND generation <> ?) AND ${applies}`,
-      )
-      .bind(crypto.randomUUID(), space, space, generation, ...args),
-    db
-      .prepare(
-        `UPDATE spaces_watches SET public_until = NULL WHERE space_uri = ? AND generation = ? AND ${applies}`,
+      ON CONFLICT(space_uri, generation) DO UPDATE SET epoch = spaces_anonymous.epoch + 1`,
       )
       .bind(space, generation, ...args),
   ];
@@ -92,18 +79,8 @@ export async function denyPublic(
   db: Database,
   space: string,
   generation: number,
-  deleted = false,
 ) {
   const statements = denialStatements(db, space, generation);
-  if (deleted)
-    statements.push(
-      db
-        .prepare(
-          `DELETE FROM spaces_public_watches WHERE space_uri = ?
-    AND NOT EXISTS (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation <> ?)`,
-        )
-        .bind(space, space, generation),
-    );
   await db.batch(statements);
 }
 
@@ -133,21 +110,6 @@ export function anonymousGuard(
       ),
     db.prepare("DELETE FROM spaces_transaction_guard"),
   ];
-}
-
-export function policyGrant(
-  db: Database,
-  space: string,
-  generation: number,
-  kind: "direct_cid" | "snapshot_cid",
-  cid: string,
-) {
-  return db
-    .prepare(
-      `INSERT INTO spaces_anonymous (space_uri, generation, ${kind}) VALUES (?, ?, ?)
-    ON CONFLICT(space_uri, generation) DO UPDATE SET ${kind} = excluded.${kind}`,
-    )
-    .bind(space, generation, cid);
 }
 
 /** Only verified authority commits supply this CID. Policy need not be an
@@ -181,18 +143,18 @@ export async function checkpointPolicy(db: Database, state: SpaceRepoState) {
 
 /** Commit alongside every checkpoint change, including the marker that
  * begins a recovery too large for one transaction, never with its chunks. A private/notification sync cannot bless its new rows
- * with a previous public lease. Keep the GC baseline across changes. */
+ * with a previous public lease. */
 export function writerChanged(db: Database, space: string, generation: number) {
   return db
     .prepare(
-      `INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at)
-    VALUES (?, ?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET
-    token = excluded.token, approved_epoch = NULL`,
+      `INSERT INTO spaces_writer_clock (space_uri, generation, token)
+    VALUES (?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET
+    token = excluded.token`,
     )
-    .bind(space, generation, crypto.randomUUID(), Date.now());
+    .bind(space, generation, crypto.randomUUID());
 }
 
-/** Old projections may have no clock yet. Never reset it on a retry/refollow. */
+/** Old projections may have no clock yet. Never reset it on a retry. */
 export async function writerClock(
   db: Database,
   space: string,
@@ -200,18 +162,18 @@ export async function writerClock(
 ) {
   await db
     .prepare(
-      `INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at)
-    SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)
+      `INSERT INTO spaces_writer_clock (space_uri, generation, token)
+    SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM spaces_watches WHERE space_uri = ? AND generation = ?)
     ON CONFLICT(space_uri, generation) DO NOTHING`,
     )
-    .bind(space, generation, crypto.randomUUID(), Date.now(), space, generation)
+    .bind(space, generation, crypto.randomUUID(), space, generation)
     .run();
   return db
     .prepare(
-      `SELECT token, observed_at FROM spaces_writer_clock WHERE space_uri = ? AND generation = ?`,
+      `SELECT token FROM spaces_writer_clock WHERE space_uri = ? AND generation = ?`,
     )
     .bind(space, generation)
-    .first<{ token: string; observed_at: number }>();
+    .first<{ token: string }>();
 }
 
 export async function approveDirect(

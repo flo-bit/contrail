@@ -94,7 +94,6 @@ function watch(): SpaceWatch {
     lastFullReconcileAt: null,
     policy: "com.atproto.memberspace.policy",
     publicRead: false,
-    publicUntil: null,
     rebuilding: false,
     rebuilds: 0,
   };
@@ -276,7 +275,6 @@ async function engineFor(
         policy: { $type: "com.atproto.memberspace.policy" },
       },
     },
-    serviceAudience: "did:web:provider.test#spaces",
     serviceEndpoint: "https://provider.test",
     credentialEncryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     syncBudget,
@@ -1460,7 +1458,7 @@ describe("Space policy and authorization checks", () => {
     });
     expect((await getSpaceWatch(db, SPACE))?.status).toBe("paused");
   });
-  it("rejects unsupported policies and app allowlists, and binds managedspace to this app", async () => {
+  it("rejects unsupported policies and app allowlists, including managed Spaces", async () => {
     const { engine } = await engineFor();
     for (const policy of [
       { $type: "unknown.policy", publishPolicy: true },
@@ -1471,23 +1469,6 @@ describe("Space policy and authorization checks", () => {
         engine.validateWatch(watch(), policyTransport(policy)),
       ).rejects.toMatchObject({ code: "PolicyMismatch" });
     }
-    engine.config.spaceTypes["garden.atmo.circle"].policy = {
-      $type: "com.atproto.managedspace.policy",
-      managingApp: engine.config.serviceAudience,
-    };
-    await expect(
-      engine.validateWatch(
-        { ...watch(), policy: null },
-        policyTransport({
-          $type: "com.atproto.managedspace.policy",
-          managingApp: engine.config.serviceAudience,
-          publishPolicy: true,
-        }),
-      ),
-    ).resolves.toEqual({
-      policy: "com.atproto.managedspace.policy",
-      publicRead: false,
-    });
     await expect(
       engine.validateWatch(
         watch(),

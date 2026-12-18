@@ -57,10 +57,6 @@ const config = {
       policy: { $type: "com.atproto.memberspace.policy", publicRead: true },
     },
   },
-  service: {
-    endpoint: "https://spaces.example",
-    audience: "did:web:spaces.example#spaces",
-  },
 };
 const picture = new TextEncoder().encode("not really a picture");
 /** CIDv1, raw codec, sha-256, base32: what a PDS gives an uploaded blob. */
@@ -295,7 +291,6 @@ export default {
     };
     const provider = (options = expanded) =>
       createSpacesWorker({
-        scheduledReconcileMode: "public-only",
         ...options,
         protocol: {
           async fetch(input, init) {
@@ -394,22 +389,8 @@ export default {
       });
     const runtime = provider().integrated(bindings, ctx);
     const listed = await runtime.listSpaces({ userDid: did });
-    await runtime.follow({
-      space,
-      mode: "public",
-      refreshMs: 300_000,
-      maxAgeMs: 600_000,
-    });
-    const tasks = [];
-    await provider().scheduled({}, bindings, {
-      waitUntil(task) {
-        tasks.push(task);
-      },
-    });
-    await Promise.all(tasks);
     await runtime.authorizeSpace({ space, wait: true });
     offline = true;
-    const read = { space, uris: [`${space}/${did}/${collection}/one`] };
     const open = () => provider().integrated(bindings, ctx);
     const newest = { space, collection, limit: 1 };
     await open().listSpaceRecords(newest);
@@ -429,7 +410,6 @@ export default {
       }
     }
     const freshRuntime = provider().integrated(bindings, ctx);
-    const snapshot = await freshRuntime.getPublicSnapshot(read);
     const member = await freshRuntime.getSpaceRecord({
       space,
       collection,
@@ -437,7 +417,7 @@ export default {
     });
     const start = Date.now();
     prepared = 0;
-    const full = await freshRuntime.getPublicSnapshot({
+    const full = await freshRuntime.getSpaceRecords({ collection,
       space,
       uris: keys
         .slice(0, 20)
@@ -498,8 +478,6 @@ export default {
         (error) => error.code === "Forbidden",
       );
     measurement = undefined;
-    await runtime.unfollow({ space });
-    const stopped = await runtime.getPublicSnapshot(read);
     return Response.json({
       localRead,
       startup,
@@ -523,10 +501,8 @@ export default {
       policy: policy.publishPolicy === true,
       signature: (await signed.json()).signed,
       privateD1: listed.spaces.length === 0,
-      publicWatch:
+      directRead:
         member.record.value.text === "private" &&
-        snapshot?.records[0]?.value.text === "private" &&
-        stopped === null &&
         full?.records.length === 20 &&
         full.records.every(Boolean),
       blob: blob?.byteLength === picture.byteLength && tampered,

@@ -154,10 +154,7 @@ async function fixture(
   const worker = createSpacesWorker({
     projection,
     lexicons,
-    service: {
-      endpoint: "https://provider.example",
-      audience: "did:web:provider.example#spaces",
-    },
+    notificationEndpoint: "https://provider.example",
     spaceTypes: {
       [type]: {
         collections: [collection],

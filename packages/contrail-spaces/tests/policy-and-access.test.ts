@@ -35,7 +35,6 @@ import {
   updateWatch,
 } from "../src/storage";
 import * as storage from "../src/storage";
-import { claimPublic, duePublic } from "../src/public-watch";
 import { spaceProjectionKey } from "../src/uri";
 import { createSpacesWorker } from "../src/worker";
 import type { SpaceTypeConfig } from "../src/sync";
@@ -207,7 +206,6 @@ async function fixture(
   const restart = () => createSpacesWorker({
     projection,
     lexicons,
-    service: { endpoint: "https://events.example", audience },
     spaceTypes: types,
     protocol: {
       async fetch(input: RequestInfo | URL, init?: RequestInit) {
@@ -548,7 +546,6 @@ describe("the policy is decided per Space", () => {
           collections: { event: { collection, validate: true } },
         }),
         lexicons,
-        service: { endpoint: "https://events.example", audience },
         spaceTypes: { [type]: { collections: [collection] } },
       }),
     ).toThrow("requires an explicit supported policy or an authority hook");
@@ -562,7 +559,6 @@ describe("the policy is decided per Space", () => {
           collections: { event: { collection, validate: true } },
         }),
         lexicons,
-        service: { endpoint: "https://events.example", audience },
         spaceTypes: {
           [type]: { collections: [collection], policy: { $type: "authority" } as never },
         },
@@ -570,7 +566,7 @@ describe("the policy is decided per Space", () => {
     ).toThrow("requires an explicit supported policy");
   });
 
-  it("still requires managed Spaces to be managed by this service", () => {
+  it("rejects managed Space configuration", () => {
     expect(() =>
       createSpacesWorker({
         projection: resolveConfig({
@@ -579,10 +575,10 @@ describe("the policy is decided per Space", () => {
           collections: { event: { collection, validate: true } },
         }),
         lexicons,
-        service: { endpoint: "https://events.example", audience },
         spaceTypes: {
           [type]: {
             collections: [collection],
+            // @ts-expect-error unsupported even for untyped callers
             policy: {
               $type: "com.atproto.managedspace.policy",
               managingApp: "did:web:host.example#group_host",
@@ -590,17 +586,11 @@ describe("the policy is decided per Space", () => {
           },
         },
       }),
-    ).toThrow("must be managed by this service");
+    ).toThrow("supported policy");
   });
 });
 
-describe("durable public watches", () => {
-  const follow = {
-    space: groupSpace,
-    mode: "public",
-    refreshMs: 300_000,
-    maxAgeMs: 600_000,
-  } as const;
+describe("direct grants and verified checkpoints", () => {
   const uri = `${groupSpace}/${group}/${collection}/one`;
   const read = {
     space: groupSpace,
@@ -617,23 +607,7 @@ describe("durable public watches", () => {
       { ...others, [groupSpace]: authority },
       extra,
     );
-    const tick = async () => {
-      const tasks: Promise<unknown>[] = [];
-      await f.restart().scheduled!({} as ScheduledController, f.env, {
-        waitUntil(task: Promise<unknown>) {
-          tasks.push(task);
-        },
-      } as ExecutionContext);
-      await Promise.all(tasks);
-    };
-    const snapshot = () =>
-      f
-        .restart()
-        .integrated(f.env, {} as ExecutionContext)
-        .getPublicSnapshot(read);
-    const due = () =>
-      f.db.prepare("UPDATE spaces_public_watches SET due_at = 0").run();
-    return { ...f, tick, authority, snapshot, due };
+    return { ...f, authority };
   };
 
   const member = () => ({
@@ -670,43 +644,6 @@ describe("durable public watches", () => {
     expect(await credential()).toEqual(original);
   });
 
-  it("only reports writer verification for authenticated, waiting opt-ins", async () => {
-    const { runtime, authority, requests } = await setup();
-    authority.spaceRev = "3kaaaaaaaaaaa";
-    const listings = () => requests.filter(({ url }) => url.pathname.endsWith("listWriters"));
-    const ordinary = await runtime.authorizeSpace(member());
-    expect(ordinary).not.toHaveProperty("writersVerified");
-    expect(listings()).toHaveLength(1);
-    expect(await runtime.authorizeSpace(member())).not.toHaveProperty("writersVerified");
-    expect(await runtime.authorizeSpace({ ...member(), wait: false, verifyWriters: true }))
-      .not.toHaveProperty("writersVerified");
-    expect(listings()).toHaveLength(1);
-    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(true);
-    expect(listings()).toHaveLength(2);
-    expect(listings()[1].url.searchParams.has("cursor")).toBe(false);
-    expect(await runtime.authorizeSpace({ space: groupSpace, wait: true, verifyWriters: true }))
-      .not.toHaveProperty("writersVerified");
-  });
-
-  it.each([undefined, "2222222222221"])("requires a valid issued revision (%s) only for verification", async spaceRev => {
-    const { runtime, authority } = await setup();
-    authority.spaceRev = spaceRev;
-    expect(await runtime.authorizeSpace(member())).not.toHaveProperty("writersVerified");
-    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
-  });
-
-  it.each([
-    { spaceRev: "zaaaaaaaaaaaa" },
-    { spaceRev: 123 },
-    { repoRev: "not-a-tid" },
-  ])("rejects malformed listing revisions even before a valid entry (%j)", async invalid => {
-    const { runtime, authority, db } = await setup();
-    authority.spaceRev = "3kaaaaaaaaaaa";
-    authority.listing = entry => Response.json({ repos: [{ ...entry, ...invalid }, entry] });
-    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
-    expect((await getSpaceWatch(db, groupSpace))?.spaceRev).toBeNull();
-  });
-
   it("cannot bind an in-flight authorization to a rediscovered generation", async () => {
     const { db, runtime, authority } = await setup();
     authority.spaceRev = "3kaaaaaaaaaaa";
@@ -718,7 +655,7 @@ describe("durable public watches", () => {
         ...member(), rediscover: true, userDid: host, delegation: delegationFor(host, groupSpace),
       });
     };
-    await expect(runtime.authorizeSpace({ ...member(), verifyWriters: true })).rejects.toMatchObject({
+    await expect(runtime.authorizeSpace({ ...member() })).rejects.toMatchObject({
       outcome: "unavailable",
     });
     const current = { spaceUri: groupSpace, generation: 2 };
@@ -740,24 +677,14 @@ describe("durable public watches", () => {
         : { ...entry, repo: host };
       return Response.json({ repos: [delayed] });
     };
-    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    authority.spaceRev = "3kbbbbbbbbbbb";
+    await runtime.authorizeSpace(member());
+    expect(authority.listing).toBeUndefined();
     expect(requests.some(({ url }) => url.pathname.endsWith("getRepo"))).toBe(false);
     expect(await runtime.getSpaceState(member())).toMatchObject({ writers: [group], failedWriters: [] });
   });
 
-  it("does not certify an empty listing or one behind the issued revision", async () => {
-    const { runtime, authority } = await setup();
-    const verify = () => runtime.authorizeSpace({ ...member(), verifyWriters: true });
-    authority.spaceRev = "3kaaaaaaaaaaa";
-    expect((await verify()).writersVerified).toBe(true);
-    authority.listing = () => Response.json({ repos: [] });
-    expect((await verify()).writersVerified).toBe(false);
-    delete authority.listing;
-    authority.spaceRev = "3kbbbbbbbbbbb";
-    expect((await verify()).writersVerified).toBe(false);
-  });
-
-  it.each(["empty full", "old full", "empty ordinary", "behind target"])(
+  it.each(["empty ordinary", "behind target"])(
     "does not refresh old authority evidence or shortcut the next visit: %s", async mode => {
       const { runtime, authority, requests } = await setup();
       authority.spaceRev = "3kaaaaaaaaaaa";
@@ -771,9 +698,7 @@ describe("durable public watches", () => {
       if (mode === "behind target") authority.listing = entry => Response.json({
         repos: [{ ...entry, spaceRev: authority.spaceRev, repoRev: authority.spaceRev }],
       });
-      const checked = mode.endsWith("full");
-      const result = await runtime.authorizeSpace({ ...member(), verifyWriters: checked });
-      if (checked) expect(result.writersVerified).toBe(false);
+      await runtime.authorizeSpace(member());
       expect(await state()).toMatchObject({ authoritySyncedAt: before.authoritySyncedAt, spaceRev: before.spaceRev });
       requests.length = 0;
       await runtime.authorizeSpace(member());
@@ -794,32 +719,6 @@ describe("durable public watches", () => {
     await new Promise(resolve => setTimeout(resolve, 5));
     await runtime.syncSpace({ userDid: reader, space: groupSpace, wait: true });
     expect((await runtime.getSpaceState(member())).authoritySyncedAt! > before.authoritySyncedAt!).toBe(true);
-  });
-
-  it.each(["busy", "deadline"])("does not certify previously synced writers on an incomplete %s pass", async mode => {
-    const { db, runtime, authority } = await setup();
-    authority.policy = GROUP_POLICY;
-    authority.spaceRev = "3kaaaaaaaaaaa";
-    const verify = () => runtime.authorizeSpace({ ...member(), verifyWriters: true });
-    const first = await verify();
-    expect(first.writersVerified).toBe(true);
-    // The local checkpoint alone looks current, but the listing now names a
-    // different commit. Neither a busy lease nor the budget is a writer error.
-    authority.records = { one: { $type: collection, name: "Changed" } };
-    const lease = { spaceUri: groupSpace, generation: first.generation, repoDid: group, owner: "other" };
-    const clock = vi.spyOn(Date, "now");
-    try {
-      if (mode === "busy") expect(await storage.acquireSyncLease(db, lease)).toBe(true);
-      else authority.listing = entry => {
-        clock.mockReturnValue(Date.now() + 26_000);
-        return Response.json({ repos: [entry] });
-      };
-      expect((await verify()).writersVerified).toBe(false);
-      expect(await runtime.getSpaceState(member())).toMatchObject({ writers: [group], failedWriters: [] });
-    } finally {
-      clock.mockRestore();
-      if (mode === "busy") await storage.releaseSyncLease(db, lease);
-    }
   });
 
   it.each(["busy", "deadline", "backed off"])(
@@ -873,7 +772,7 @@ describe("durable public watches", () => {
     await storage.recordRepoFailure(db, { spaceUri: groupSpace, generation: before.generation }, reader,
       { error: "unavailable", retryInMs: 60_000 });
     await new Promise(resolve => setTimeout(resolve, 5));
-    expect((await runtime.authorizeSpace({ ...member(), verifyWriters: true })).writersVerified).toBe(false);
+    await runtime.authorizeSpace(member());
     const after = await runtime.getSpaceState(member());
     expect(after.failedWriters).toEqual([reader]);
     expect(after.authoritySyncedAt! > before.authoritySyncedAt!).toBe(true);
@@ -905,30 +804,6 @@ describe("durable public watches", () => {
     expect(requests.some(({ url }) => url.pathname.endsWith("listWriters"))).toBe(false);
     expect(Date.parse((await runtime.getSpaceState(member())).authoritySyncedAt!)).toBeGreaterThan(Date.parse(before));
   });
-
-  it.each(["private", "missing", "ordinary"])(
-    "requires the exact published policy in the authority commit (%s)",
-    async (mode) => {
-      const { runtime, authority, tick, snapshot, requests, db } =
-        await setup();
-      // getRecord still returns the earlier public edition. The STAR now
-      // contains a newer private record and private (or absent) policy.
-      authority.repoPolicy = mode === "missing" ? null : GROUP_POLICY;
-      authority.records = { one: { $type: collection, name: "Private B" } };
-      if (mode === "ordinary") await runtime.authorizeSpace(member());
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).toBeNull();
-      expect(
-        await db.prepare("SELECT rev FROM spaces_repo_state").first(),
-      ).not.toBeNull();
-      expect(
-        requests.filter((r) => r.url.pathname.endsWith("getRepo")),
-      ).toHaveLength(1);
-      if (mode === "ordinary")
-        expect((await runtime.getAccess(member())).read).toBe(true);
-    },
-  );
 
   it("matches only rows in the selected Space, generation, collection and writer", async () => {
     const { db, runtime, authority, projection } = await setup();
@@ -1134,33 +1009,25 @@ describe("durable public watches", () => {
     ).rejects.toMatchObject({ code: "Forbidden" });
   });
 
-  it("a scheduled refusal fences a direct anonymous authorization already in flight", async () => {
-    const { runtime, authority, tick, snapshot, due } = await setup();
-    await runtime.follow(follow);
-    await tick();
-    await due();
+  it("a direct refusal fences an anonymous authorization already in flight", async () => {
+    const { runtime, authority } = await setup();
     authority.deciding = async () => {
       delete authority.deciding;
       authority.anonymous = false;
-      await tick();
+      await expect(runtime.authorizeSpace({ space: groupSpace })).rejects.toMatchObject({code: "Forbidden"});
       authority.anonymous = true;
     };
     await expect(
       runtime.authorizeSpace({ space: groupSpace, wait: true }),
     ).rejects.toMatchObject({ code: "Forbidden" });
-    expect(await snapshot()).toBeNull();
     expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
   });
 
   it.each(["private", "mismatch", "revoked"])(
-    "a delegated policy decision fences both paths even on failed authorization (%s)",
+    "a delegated policy decision fences direct grants even on failed authorization (%s)",
     async (mode) => {
-      const { runtime, authority, tick, snapshot, due } = await setup();
+      const { runtime, authority } = await setup();
       await runtime.authorizeSpace({ space: groupSpace, wait: true });
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).not.toBeNull();
-      await due();
       let answer: unknown;
       authority.deciding = async () => {
         delete authority.deciding;
@@ -1176,20 +1043,18 @@ describe("durable public watches", () => {
         answer = await runtime.authorizeSpace(member()).catch((e) => e);
         authority.policy = previous;
       };
-      await tick();
+      await expect(runtime.authorizeSpace({ space: groupSpace })).rejects.toMatchObject({code: "Forbidden"});
       if (mode === "private") expect(answer).toMatchObject({ generation: 1 });
       else
         expect(answer).toMatchObject({
           code: mode === "mismatch" ? "PolicyMismatch" : "Forbidden",
         });
       expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
-      expect(await snapshot()).toBeNull();
     },
   );
 
   it("a confirmed deletion before first connection fences a concurrent public connect", async () => {
-    const { runtime, authority, tick, snapshot, db } = await setup();
-    await runtime.follow(follow);
+    const { runtime, authority, db } = await setup();
     authority.deciding = async () => {
       delete authority.deciding;
       authority.refuse = () =>
@@ -1199,29 +1064,21 @@ describe("durable public watches", () => {
         .catch(() => undefined);
       delete authority.refuse;
     };
-    await tick();
-    expect(await snapshot()).toBeNull();
+    await expect(runtime.authorizeSpace({ space: groupSpace })).rejects.toMatchObject({code: "Forbidden"});
     expect(await getSpaceWatch(db, groupSpace)).toBeNull();
-    expect(
-      await db.prepare("SELECT 1 FROM spaces_public_watches").first(),
-    ).toBeNull();
   });
 
   it.each(["anonymous", "person"])(
     "only revocation of the current anonymous credential fences anonymous grants (%s)",
     async (mode) => {
-      const { runtime, authority, tick, snapshot } = await setup();
+      const { runtime, authority } = await setup();
       await runtime.authorizeSpace({ space: groupSpace, wait: true });
       if (mode === "person") await runtime.authorizeSpace(member());
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).not.toBeNull();
       authority.refuse = () =>
         Response.json({ error: "CredentialRevoked" }, { status: 403 });
       await runtime
         .syncSpace({ space: groupSpace, userDid: group, wait: true })
         .catch(() => undefined);
-      expect(Boolean(await snapshot())).toBe(mode === "person");
       expect((await runtime.getAccess({ space: groupSpace })).read).toBe(
         mode === "person",
       );
@@ -1231,23 +1088,16 @@ describe("durable public watches", () => {
   it.each(["SpaceDeleted", "CredentialRevoked", "RecordNotFound"])(
     "503 %s cannot withdraw access or purge mixed-sponsor data",
     async (code) => {
-      const { runtime, authority, tick, snapshot, due, db } = await setup();
+      const { runtime, authority, db } = await setup();
       await runtime.authorizeSpace(member());
       await runtime.authorizeSpace({ space: groupSpace, wait: true });
-      await runtime.follow(follow);
-      await tick();
-      const edition = await snapshot();
-      expect(edition).not.toBeNull();
       authority.refuse = () => Response.json({ error: code }, { status: 503 });
-      await due();
-      await tick();
       await expect(
         runtime.authorizeSpace({ space: groupSpace }),
       ).rejects.toMatchObject({ outcome: "unavailable" });
       await runtime
         .syncSpace({ space: groupSpace, userDid: reader, wait: true })
         .catch(() => undefined);
-      expect(await snapshot()).toEqual(edition);
       expect((await runtime.getAccess(member())).read).toBe(true);
       expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
       expect(
@@ -1259,12 +1109,9 @@ describe("durable public watches", () => {
   it.each([400, 503])(
     "a deletion probe distinguishes anonymous refusal from outage (%i)",
     async (status) => {
-      const { runtime, authority, tick, snapshot, db } = await setup();
+      const { runtime, authority, db } = await setup();
       await runtime.authorizeSpace(member());
       await runtime.authorizeSpace({ space: groupSpace, wait: true });
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).not.toBeNull();
       authority.refuse = () =>
         Response.json({ error: "SpaceNotFound" }, { status });
       expect(await runtime.confirmSpaceDeleted({ space: groupSpace })).toEqual({
@@ -1273,115 +1120,8 @@ describe("durable public watches", () => {
       expect((await runtime.getAccess({ space: groupSpace })).read).toBe(
         status === 503,
       );
-      expect(Boolean(await snapshot())).toBe(status === 503);
       expect((await runtime.getAccess(member())).read).toBe(true);
       expect((await getSpaceWatch(db, groupSpace))?.status).toBe("active");
-    },
-  );
-
-  it.each(["unfollow", "reconfigure"])(
-    "a late refusal outlives the scheduled attempt (%s)",
-    async (action) => {
-      const { runtime, authority, tick, snapshot, db } = await setup();
-      await runtime.authorizeSpace(member());
-      await runtime.authorizeSpace({ space: groupSpace, wait: true });
-      await runtime.follow(follow);
-      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(true);
-      authority.deciding = async () => {
-        if (action === "unfollow")
-          await runtime.unfollow({ space: groupSpace });
-        else await runtime.follow({ ...follow, refreshMs: 120_000 });
-        authority.anonymous = false;
-      };
-      await tick();
-      expect((await runtime.getAccess({ space: groupSpace })).read).toBe(false);
-      expect(await snapshot()).toBeNull();
-      expect((await runtime.getAccess(member())).read).toBe(true);
-      const desired = await db
-        .prepare("SELECT failures FROM spaces_public_watches")
-        .first();
-      expect(desired).toEqual(action === "unfollow" ? null : { failures: 0 });
-    },
-  );
-
-  it.each(["advancing", "repeated"])(
-    "does not complete or prune at an empty page with a %s cursor",
-    async (mode) => {
-      const { runtime, authority, tick, snapshot, due, db } = await setup();
-      authority.writer = reader;
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).not.toBeNull();
-      await db.prepare("UPDATE spaces_public_watches SET checked_at = 1").run();
-      const extra = await authorityRepo(
-        groupSpace,
-        authority.records!,
-        null,
-        reader,
-      );
-      const visited: Array<string | null> = [];
-      authority.listing = (entry, cursor) => {
-        visited.push(cursor);
-        if (!cursor) return Response.json({ repos: [entry], cursor: "next" });
-        if (cursor === "last") return Response.json({ repos: [extra.entry] });
-        return Response.json({
-          repos: [],
-          cursor: mode === "advancing" ? "last" : "next",
-        });
-      };
-      await due();
-      await tick();
-      expect(visited).toEqual(
-        mode === "advancing" ? [null, "next", "last"] : [null, "next"],
-      );
-      expect(Boolean(await snapshot())).toBe(mode === "advancing");
-      expect(
-        (await db.prepare("SELECT 1 FROM spaces_repo_state").all()).results,
-      ).toHaveLength(2);
-    },
-  );
-
-  it.each([false, true])(
-    "repairs orphan writers after an interrupted first pass, refollow=%s",
-    async (refollow) => {
-      const { runtime, authority, tick, snapshot, due, db } = await setup();
-      authority.writer = reader;
-      const extra = await authorityRepo(
-        groupSpace,
-        authority.records!,
-        null,
-        reader,
-      );
-      authority.listing = (entry, cursor) => {
-        if (cursor) throw new TypeError("interrupted");
-        return Response.json({ repos: [entry, extra.entry], cursor: "next" });
-      };
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).toBeNull();
-      const states = async () =>
-        (await db.prepare("SELECT repo_did FROM spaces_repo_state").all())
-          .results;
-      expect(await states()).toHaveLength(2);
-      expect(
-        (await getSpaceWatch(db, groupSpace))?.lastReconciledAt,
-      ).toBeNull();
-      delete authority.listing;
-      delete authority.writer;
-      const now = Date.now();
-      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 73 * 3_600_000);
-      try {
-        if (refollow) {
-          await runtime.unfollow({ space: groupSpace });
-          await runtime.follow(follow);
-        }
-        await due();
-        await tick();
-        expect(await snapshot()).not.toBeNull();
-        expect(await states()).toEqual([{ repo_did: group }]);
-      } finally {
-        clock.mockRestore();
-      }
     },
   );
 
@@ -1489,7 +1229,7 @@ describe("durable public watches", () => {
   }
 
   it("never extends an old direct edition during blocked and failed renewals at a newer space revision", async () => {
-    const { runtime, authority, snapshot, tick } = await setup({
+    const { runtime, authority } = await setup({
       accessLeaseMs: 120_000,
     });
     const space = groupSpace;
@@ -1527,10 +1267,6 @@ describe("durable public watches", () => {
       });
       clock.mockReturnValue(start + 60_000);
       await runtime.authorizeSpace(member());
-      await runtime.follow(follow);
-      await tick();
-      const edition = await snapshot();
-      expect(edition).not.toBeNull();
       delete authority.writer;
       authority.spaceRev = "3kbbbbbbbbbbb";
       authority.listing = async () => {
@@ -1553,7 +1289,6 @@ describe("durable public watches", () => {
         ).rejects.toMatchObject({ outcome: "unavailable" });
         await assertClosed();
       }
-      expect(await snapshot()).toEqual(edition);
       expect((await runtime.getAccess(member())).read).toBe(true);
       authority.listing = (entry) =>
         Response.json({
@@ -1650,16 +1385,11 @@ describe("durable public watches", () => {
     },
   );
 
-  it("ignores legacy approval rows and publishes a wait:false renewal only after its own successful check", async () => {
+  it("publishes a wait:false renewal only after its own successful check", async () => {
     const { runtime, authority, db, env, restart } = await setup();
     const space = groupSpace;
     await runtime.authorizeSpace({ space, wait: true });
     await db.batch([
-      db
-        .prepare("UPDATE spaces_watches SET public_until = ?")
-        .bind(Date.now() + 300_000),
-      db.prepare("UPDATE spaces_anonymous SET direct_cid = policy_cid"),
-      db.prepare("UPDATE spaces_writer_clock SET approved_epoch = 0"),
       db.prepare("DROP TABLE spaces_direct_grants"),
     ]);
     const tasks: Promise<unknown>[] = [];
@@ -1697,12 +1427,8 @@ describe("durable public watches", () => {
     // Keep real projected rows, active partitions, encrypted credential,
     // ordinary checkpoints and an unexpired lease; remove new evidence tables.
     await db.batch([
-      db
-        .prepare("UPDATE spaces_watches SET public_until = ?")
-        .bind(Date.now() + 300_000),
       db.prepare("DROP TABLE spaces_anonymous"),
       db.prepare("DROP TABLE spaces_writer_clock"),
-      db.prepare("DROP TABLE spaces_public_watches"),
     ]);
     const upgraded = restart().integrated(env, {} as ExecutionContext);
     expect((await upgraded.getAccess({ space: groupSpace })).read).toBe(false);
@@ -1728,377 +1454,6 @@ describe("durable public watches", () => {
     ).toMatchObject([{ uri, value: { name: "Member" } }]);
   });
 
-  it.each(["malformed", "repeated", "interrupted", "complete"])(
-    "handles writer pagination and invalidates incomplete editions (%s)",
-    async (mode) => {
-      const { runtime, authority, tick, snapshot, due } = await setup();
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).not.toBeNull();
-      authority.listing = (entry, cursor) => {
-        if (mode === "malformed")
-          return Response.json({
-            repos: [{ ...entry, repoRev: "3kbbbbbbbbbbb" }, {}],
-          });
-        if (cursor && mode === "interrupted")
-          throw new TypeError("network reset");
-        if (cursor && mode === "complete") return Response.json({ repos: [] });
-        return Response.json({ repos: [entry], cursor: "next" });
-      };
-      await due();
-      await tick();
-      expect(Boolean(await snapshot())).toBe(mode === "complete");
-    },
-  );
-
-  it("repairs a public-only writer set after GC without advancing ordinary reconciliation", async () => {
-    const { runtime, authority, tick, snapshot, due, db } = await setup();
-    authority.writer = reader;
-    await runtime.follow(follow);
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-    const states = () =>
-      db.prepare("SELECT repo_did FROM spaces_repo_state").all();
-    expect((await states()).results).toHaveLength(2);
-    delete authority.writer;
-    await db.prepare("UPDATE spaces_public_watches SET checked_at = 1").run();
-    await due();
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-    expect((await states()).results).toHaveLength(1);
-    expect(await getSpaceWatch(db, groupSpace)).toMatchObject({
-      lastReconciledAt: null,
-      spaceRev: null,
-    });
-  });
-
-  it.each(["paused", "idle", "active"] as const)(
-    "an incomplete public pass cannot resume or pause a %s sponsor",
-    async (status) => {
-      const { runtime, authority, tick, snapshot, db } = await setup();
-      await runtime.authorizeSpace(member());
-      await updateWatch(db, groupSpace, {
-        status,
-        nextReconcileAt: Date.now() + 600_000,
-      });
-      authority.listing = () => Response.json({ repos: [{}] });
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).toBeNull();
-      expect((await getSpaceWatch(db, groupSpace))?.status).toBe(status);
-      expect((await runtime.getAccess(member())).read).toBe(
-        status !== "paused",
-      );
-    },
-  );
-
-  it("rejects unknown scheduled modes rather than falling back to mixed", async () => {
-    await expect(setup({ scheduledReconcileMode: "public" })).rejects.toThrow(
-      "scheduledReconcileMode",
-    );
-  });
-
-  it("skips the entire ordinary backlog on overlapping public-only ticks, not on queue delivery", async () => {
-    const renewCredential = vi.fn(async () => null);
-    const privateSpaces = [eventSpace, `${eventSpace}2`, `${eventSpace}3`];
-    const { runtime, db, requests, worker, env, tick, snapshot, authority } = await setup(
-      { scheduledReconcileMode: "public-only", scheduledReconcileLimit: 1, renewCredential },
-      Object.fromEntries(privateSpaces.map((space) => [space, { policy: MEMBERSPACE }])),
-    );
-    for (const [i, space] of privateSpaces.entries()) {
-      await runtime.authorizeSpace({
-        ...member(), space, delegation: delegationFor(reader, space),
-      });
-      await updateWatch(db, space, {
-        status: (["active", "paused", "idle"] as const)[i], nextReconcileAt: 1,
-      });
-    }
-    // A public writer arrives after the ordinary sponsor's last pass.
-    const records = authority.records;
-    delete authority.records;
-    await runtime.authorizeSpace(member());
-    authority.records = records;
-    await updateWatch(db, groupSpace, { nextReconcileAt: 1 });
-    const backlog = () => Promise.all(privateSpaces.map((space) => getSpaceWatch(db, space)));
-    const before = await backlog();
-    await runtime.follow(follow);
-    renewCredential.mockClear();
-    requests.length = 0;
-    const list = vi.spyOn(storage, "listDueWatches");
-    const claim = vi.spyOn(storage, "acquireSyncLease");
-    try {
-      await Promise.all([tick(), tick()]);
-      await tick(); // Nothing public due: do not fill spare capacity.
-      expect(await snapshot()).not.toBeNull();
-      expect(list).not.toHaveBeenCalled();
-      expect(claim).toHaveBeenCalled();
-      expect(claim.mock.calls.every(([, job]) => job.spaceUri === groupSpace)).toBe(true);
-      expect(renewCredential).not.toHaveBeenCalled();
-      expect(requests.every(({ url }) => url.origin === GROUP_HOST)).toBe(true);
-      expect(requests.filter(({ url }) => url.pathname.endsWith("authorizeSpaceSync"))).toHaveLength(1);
-      expect(await backlog()).toEqual(before);
-      expect((await getSpaceWatch(db, groupSpace))?.nextReconcileAt).toBe(1);
-    } finally {
-      list.mockRestore();
-      claim.mockRestore();
-    }
-    const ack = vi.fn();
-    await worker.queue!({
-      messages: [{ body: { kind: "reconcile", space: eventSpace }, ack, retry: vi.fn() }],
-    } as never, env, {} as ExecutionContext);
-    expect(ack).toHaveBeenCalledOnce();
-    expect((await getSpaceWatch(db, eventSpace))!.nextReconcileAt).toBeGreaterThan(1);
-  });
-
-  it("shares a limit-one run with ordinary work, claims once and recovers from a lost worker", async () => {
-    const { runtime, requests, tick, snapshot, db } = await setup({
-      scheduledReconcileLimit: 1,
-    });
-    await runtime.authorizeSpace(member());
-    await updateWatch(db, groupSpace, { nextReconcileAt: 1 });
-    await runtime.follow(follow);
-    await tick();
-    expect(await snapshot()).toBeNull();
-    expect(
-      (await getSpaceWatch(db, groupSpace))!.nextReconcileAt,
-    ).toBeGreaterThan(1);
-    const [job] = await duePublic(db, Date.now(), 1);
-    const claims = await Promise.all([
-      claimPublic(db, job),
-      claimPublic(db, job),
-    ]);
-    expect(claims.filter(Boolean)).toHaveLength(1);
-    await tick();
-    expect(await snapshot()).toBeNull();
-    const now = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 91_000);
-    try {
-      await Promise.all([tick(), tick()]);
-      expect(await snapshot()).not.toBeNull();
-      expect(
-        requests.filter(
-          (r) => !r.delegation && r.url.pathname.endsWith("authorizeSpaceSync"),
-        ),
-      ).toHaveLength(1);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it.each(["mixed", "public-only"])("%s: backs off failures, renews anonymously across restarts and respects expiry", async (scheduledReconcileMode) => {
-    const { runtime, snapshot, tick, authority, requests, db, due } =
-      await setup({ scheduledReconcileMode });
-    await runtime.follow(follow);
-    await runtime.follow(follow);
-    expect(await snapshot()).toBeNull();
-    expect(requests).toHaveLength(0);
-    authority.outage = "authorize";
-    await tick();
-    expect(await getSpaceWatch(db, groupSpace)).toBeNull();
-    const failed = requests.length;
-    delete authority.outage;
-    await runtime.follow(follow);
-    await tick();
-    expect(requests).toHaveLength(failed);
-    await due();
-    await tick();
-    const count = requests.length;
-    const result = await snapshot();
-    expect(result).toMatchObject({
-      generation: 1,
-      records: [{ uri, value: { name: "Garden" } }, null],
-    });
-    expect(requests).toHaveLength(count);
-    expect(await runtime.getAccess({ space: groupSpace })).toMatchObject({
-      read: false,
-    });
-    expect(
-      await db.prepare("SELECT * FROM spaces_credentials").first(),
-    ).toBeNull();
-    const clock = vi.spyOn(Date, "now");
-    try {
-      const now = Date.now();
-      clock.mockReturnValue(now + 301_000);
-      await tick();
-      const renewed = await snapshot();
-      expect(Date.parse(renewed!.expiresAt)).toBeGreaterThan(
-        Date.parse(result!.expiresAt),
-      );
-      expect(requests.every((r) => !r.delegation)).toBe(true);
-      authority.outage = "policy";
-      clock.mockReturnValue(now + 602_000);
-      await tick();
-      // A missed renewal no longer extends a public edition past five minutes.
-      expect(await snapshot()).toBeNull();
-      clock.mockReturnValue(Date.parse(renewed!.expiresAt));
-      expect(await snapshot()).toBeNull();
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it("requires the authority checkpoint and rejects private policies and out-of-scope requests", async () => {
-    const { runtime, snapshot, tick, authority, due } = await setup();
-    await runtime.follow(follow);
-    const records = authority.records;
-    delete authority.records;
-    await tick();
-    expect(await snapshot()).toBeNull();
-    authority.records = records;
-    await due();
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-    await expect(
-      runtime.getPublicSnapshot({
-        ...read,
-        uris: [`${groupSpace}/${reader}/${collection}/one`],
-      }),
-    ).rejects.toMatchObject({ code: "InvalidRequest" });
-    await expect(
-      runtime.getPublicSnapshot({
-        ...read,
-        uris: [uri.replace(groupSpace, eventSpace)],
-      }),
-    ).rejects.toMatchObject({ code: "InvalidRequest" });
-    authority.policy = GROUP_POLICY;
-    await due();
-    await tick();
-    expect(await snapshot()).toBeNull();
-  });
-
-  it("fails closed on partial refresh and stale authority checkpoints", async () => {
-    const { runtime, snapshot, tick, authority, due, db } = await setup();
-    await runtime.follow(follow);
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-    delete authority.records;
-    await due();
-    await tick();
-    expect(await snapshot()).toBeNull();
-    // Missing from the listing is not deletion. Restore and verify again.
-    authority.records = { one: { $type: collection, name: "Garden" } };
-    await due();
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-    await db
-      .prepare("UPDATE spaces_repo_state SET rev = '3kbbbbbbbbbbb'")
-      .run();
-    expect(await snapshot()).toBeNull();
-  });
-
-  it("checks expiry again after reading records and honors the shorter lease", async () => {
-    const { runtime, snapshot, tick } = await setup({ accessLeaseMs: 120_000 });
-    await runtime.follow(follow);
-    await tick();
-    const result = await snapshot();
-    const expiry = Date.parse(result!.expiresAt);
-    expect(expiry - Date.parse(result!.checkedAt)).toBe(120_000);
-    const clock = vi
-      .spyOn(Date, "now")
-      .mockReturnValueOnce(expiry - 1)
-      .mockReturnValue(expiry);
-    try {
-      expect(await runtime.getPublicSnapshot(read)).toBeNull();
-      expect(clock.mock.calls.length).toBeGreaterThanOrEqual(2);
-    } finally {
-      clock.mockRestore();
-    }
-  });
-
-  it("honors a Space type's own lease over the application's", async () => {
-    const { runtime, snapshot, tick } = await setup({
-      accessLeaseMs: 300_000,
-      spaceTypes: { [type]: { ...eventsAndGroups(), accessLeaseMs: 120_000 } },
-    });
-    await runtime.follow(follow);
-    await tick();
-    const result = await snapshot();
-    expect(Date.parse(result!.expiresAt) - Date.parse(result!.checkedAt)).toBe(120_000);
-  });
-
-  it("does not revive a first attempt after unfollow and immediate refollow", async () => {
-    const { runtime, snapshot, tick, authority, db } = await setup();
-    await runtime.follow(follow);
-    authority.deciding = async () => {
-      delete authority.deciding;
-      await runtime.unfollow({ space: groupSpace });
-      await runtime.follow(follow);
-    };
-    await tick();
-    expect(await snapshot()).toBeNull();
-    expect(await getSpaceWatch(db, groupSpace)).toBeNull();
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-  });
-
-  it("fences an in-flight writer checkpoint and retry state after unfollow", async () => {
-    const { runtime, snapshot, tick, authority, db } = await setup();
-    await runtime.follow(follow);
-    authority.archiving = async () => runtime.unfollow({ space: groupSpace });
-    await tick();
-    expect(await snapshot()).toBeNull();
-    expect(
-      await db.prepare("SELECT * FROM spaces_repo_state").first(),
-    ).toBeNull();
-    expect(
-      await db.prepare("SELECT * FROM spaces_repo_failures").first(),
-    ).toBeNull();
-    delete authority.archiving;
-    await runtime.follow(follow);
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-  });
-
-  it.each(["unfollow", "denial", "delete"])(
-    "fences late renewal after %s",
-    async (action) => {
-      const { runtime, snapshot, tick, authority, due, db, requests } =
-        await setup();
-      await runtime.follow(follow);
-      await tick();
-      expect(await snapshot()).not.toBeNull();
-      await due();
-      authority.deciding = async () => {
-        delete authority.deciding;
-        if (action === "unfollow")
-          await runtime.unfollow({ space: groupSpace });
-        if (action === "delete")
-          await hideDeletedSpace(db, (await getSpaceWatch(db, groupSpace))!);
-        if (action === "denial") {
-          authority.anonymous = false;
-          await expect(
-            runtime.authorizeSpace({ space: groupSpace }),
-          ).rejects.toMatchObject({ code: "Forbidden" });
-          authority.anonymous = true;
-        }
-      };
-      await tick();
-      expect(await snapshot()).toBeNull();
-      const count = requests.length;
-      await tick();
-      expect(requests).toHaveLength(count);
-    },
-  );
-
-  it.each(["mixed", "public-only"])("%s: limits public jobs and backs off refusals without blocking other watches", async (scheduledReconcileMode) => {
-    const { runtime, tick, requests, authority, snapshot, due } = await setup({
-      scheduledReconcileMode,
-      scheduledReconcileLimit: 1,
-    });
-    await runtime.follow({ ...follow, space: eventSpace });
-    await runtime.follow(follow);
-    await tick();
-    expect(
-      requests.filter((r) => r.url.pathname.endsWith("authorizeSpaceSync")),
-    ).toHaveLength(1);
-    await tick();
-    expect(await snapshot()).not.toBeNull();
-    authority.anonymous = false;
-    await due();
-    await tick();
-    await tick();
-    expect(await snapshot()).toBeNull();
-  });
 });
 
 describe("reads of a public Space without a person", () => {
@@ -2148,9 +1503,9 @@ describe("reads of a public Space without a person", () => {
       {
         [type]: {
           collections: [collection],
+          authority: () => true,
           policy: [
             { $type: "com.atproto.memberspace.policy", publicRead: true },
-            { $type: "com.atproto.managedspace.policy", managingApp: audience },
           ],
         },
       },
@@ -2168,7 +1523,6 @@ describe("reads of a public Space without a person", () => {
           anonymous: true,
         },
       },
-      { authorization: { authorize: () => true } },
     );
     await expect(
       runtime.authorizeSpace({ space: eventSpace, wait: true }),
@@ -2176,12 +1530,12 @@ describe("reads of a public Space without a person", () => {
     await expect(
       runtime.authorizeSpace({ space: `${eventSpace}m` }),
     ).rejects.toMatchObject({ code: "Forbidden", status: 403 });
-    // Even where the app's own authorizer would say yes to anyone.
-    await runtime.authorizeSpace({
+    // Even when the authority callback would accept anything.
+    await expect(runtime.authorizeSpace({
       userDid: reader,
       space: `${eventSpace}m`,
       delegation: delegationFor(reader, `${eventSpace}m`),
-    });
+    })).rejects.toMatchObject({ code: "PolicyMismatch" });
     expect((await runtime.getAccess({ space: `${eventSpace}m` })).read).toBe(false);
     await expect(
       runtime.listSpaceRecords({ space: `${eventSpace}m`, collection }),
