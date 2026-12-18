@@ -83,6 +83,17 @@ describe("a member's read of a group Space", () => {
     }
   });
 
+  it("opens a Space a person already holds in one snapshot, not a dozen statements", async () => {
+    const w = await warm();
+    for (const [space, answer] of [[MEMBERS, "grant"], [FORUM, "grant"]] as const) {
+      const count = await w.measure(() => w.groups.open({ userDid: ALICE, space }));
+      expect(count.result).toEqual({ read: true, as: ALICE, via: answer });
+      // The snapshot read, and nothing else; `getAccess` is what the same open cost before.
+      within(count, 6);
+      expect(count.statements).toBeLessThanOrEqual(6);
+    }
+  });
+
   it("reads as the group without a decision", async () => {
     const w = await warm();
     const policyUri = `${FORUM}/${GROUP}/${POLICY}/self`;

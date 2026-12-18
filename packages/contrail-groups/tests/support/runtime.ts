@@ -227,6 +227,11 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
         rev: "3kaaaaaaaaaaa",
         commitHash: new Uint8Array(4),
       });
+      // A served Space has a writer clock, which a snapshot read needs.
+      await raw
+        .prepare("INSERT INTO spaces_writer_clock (space_uri, generation, token) VALUES (?, ?, 'clock') ON CONFLICT(space_uri, generation) DO NOTHING")
+        .bind(space, watch.generation)
+        .run();
       return watch;
     };
     /** What an authorization without a person leaves once the host has said
