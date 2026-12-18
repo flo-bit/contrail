@@ -671,10 +671,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         windows: { now: Date.now(), rosterMaxAgeMs, membersWarmMs } });
       if (!snapshot || !at || at < since) return { reason: "unavailable" } as const;
       if (row?.wroteAt) await store.settled(target, at);
-      if (target === members) await store.prove(userDid, group, since, epoch);
-      await store.remember(userDid, target, epoch, snapshot.key);
-      await store.accept(userDid, target, since);
-      if (!row) await store.register(target, group);
+      await store.grant({ userDid, group, space: target, epoch, evidence: snapshot.key, since,
+        ...(target === members ? { proven: since } : {}), register: !row });
       return { unchanged: authorization?.unchanged };
     };
 

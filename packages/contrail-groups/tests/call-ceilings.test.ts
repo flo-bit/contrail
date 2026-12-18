@@ -221,6 +221,35 @@ describe("schema checks", () => {
     await groupsStore(counting as never).provenGroups(ALICE, 0);
     expect({ calls, statements }).toEqual({ calls: 1, statements: 6 });
   });
+
+  it("write what the host's yes leaves in one batch, and the same rows as the four writes did", async () => {
+    const { createSqliteDatabase } = await import("@atmo-dev/contrail/sqlite");
+    const { groupsStore } = await import("../src/store.js");
+    const raw = createSqliteDatabase(":memory:");
+    const calls: string[] = [];
+    const counting = {
+      ...raw,
+      prepare: (sql: string) => {
+        const statement = raw.prepare(sql);
+        return { ...statement, run: () => (calls.push("run"), statement.run()) };
+      },
+      batch: (input: never[]) => (calls.push(`batch ${input.length}`), raw.batch(input)),
+    };
+    const store = groupsStore(counting as never);
+    await store.ready();
+    calls.length = 0;
+    await store.grant({ userDid: ALICE, group: GROUP, space: MEMBERS, epoch: 0, evidence: "e", since: 5, proven: 5, register: true });
+    expect(calls).toEqual(["batch 4"]);
+    expect(await store.proof(ALICE, GROUP)).toBe(5);
+    expect((await store.person(ALICE, GROUP, MEMBERS)).accepted).toEqual({ epoch: 0, evidence: "e" });
+    expect(await store.space(MEMBERS)).not.toBeNull();
+    await store.refuse(ALICE, FORUM, 3);
+    calls.length = 0;
+    await store.grant({ userDid: ALICE, group: GROUP, space: FORUM, epoch: 0, evidence: "f", since: 9, register: false });
+    expect(calls).toEqual(["batch 2"]);
+    expect((await store.person(ALICE, GROUP, FORUM)).refused).toBe(false);
+    expect(await store.space(FORUM)).toBeNull();
+  });
 });
 
 describe("a stale roster", () => {
