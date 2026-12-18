@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { calendar, event, orders, upcoming } from "../examples/upcoming.js";
 import { copy, grow, history, setup } from "./support/warm-fixture.js";
-import { INBOX, POSTS, collections, types } from "./support/warm-plan.js";
+import { INBOX, POSTS, collections } from "./support/warm-plan.js";
 import type { GroupRead, GroupReadInput } from "../src/index.js";
 
 type Cost = { calls: number; batches: number; statements: number; rowsRead: number; rowsWritten: number };
@@ -144,7 +144,7 @@ it.skipIf(process.env.NO_WORKERD)(
   "reads Posts in one call and a review in two on D1, whatever the roster's size",
   async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const f = await setup({ ownTypes: [types[1]] });
+    const f = await setup();
     const require = createRequire(import.meta.url);
     const { Miniflare, convertV4MiniflareOptions } = createRequire(require.resolve("wrangler"))("miniflare");
     const mf = new Miniflare(
@@ -194,7 +194,7 @@ it.skipIf(process.env.NO_WORKERD)(
         group: GROUP,
         space: INBOX,
         lists,
-        // As Mod: certified for this activation, healthy, credential live.
+        // Additional gate for an authorized admin: certified for this activation, healthy, credential live.
         also: (db) => [
           db
             .prepare("SELECT epoch, digest, generation FROM mod_inbox_verified WHERE space = ?")
@@ -241,10 +241,7 @@ it.skipIf(process.env.NO_WORKERD)(
       };
       const legacyReview = async () => {
         await groups.open({ userDid: ALICE, space: MEMBERS });
-        await Promise.all([
-          groups.standing({ userDid: ALICE, group: GROUP }),
-          groups.roles({ userDid: ALICE, group: GROUP }),
-        ]);
+        expect((await groups.standing({ userDid: ALICE, group: GROUP }))?.roles).toContain("admin");
         await spaces.getSpaceState({ userDid: GROUP, space: INBOX });
         await groups.open({ userDid: GROUP, space: INBOX });
         return spaces.readSpace({ userDid: GROUP, space: INBOX }, (reader) =>
@@ -265,7 +262,7 @@ it.skipIf(process.env.NO_WORKERD)(
       // Groups schema batch. Not part of a warm read.
       const cold = await meter.measure(() => groups.read(posts));
       expect(cold.result.read).toBe(true);
-      // The legacy reader alone still records visits. Warm it separately.
+      // Warm the comparison reader separately.
       await legacyReview();
       await groups.read(panel);
       await f.w.settled();

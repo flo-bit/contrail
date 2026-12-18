@@ -62,6 +62,8 @@ export async function setup(options: Parameters<typeof world>[0] = {}) {
   await w.publish(POSTS, ["member"]);
   await w.visit(ALICE, MEMBERS);
   await w.visit(ALICE, POSTS);
+  w.host.readers.set(INBOX, ["admin"]);
+  await w.visit(ALICE, INBOX);
   const createdAt = new Date().toISOString();
   const post = { text: "a post", createdAt };
   const cid = await w.put(POSTS, BOB, collections.gardenPost, "one", post);

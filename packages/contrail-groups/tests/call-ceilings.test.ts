@@ -56,8 +56,8 @@ describe("a member's read of a group Space", () => {
     const w = await warm();
     // A decision from stored records ends with one more statement: that no
     // Space it read from was rewritten while it was read. One per decision,
-    // so two for a read that authorizes twice. (`standing` and `takedowns`
-    // read as the group and make no such decision.)
+    // so two for a read that authorizes twice. (`standing`
+    // reads as the group and makes no such decision.)
     const cases: [string, () => Promise<unknown>, before: number, calls: number][] = [
       ["getAccess, roster", () => w.spaces.getAccess({ userDid: ALICE, space: MEMBERS }), 9, 9],
       ["getAccess, content", () => w.spaces.getAccess({ userDid: ALICE, space: FORUM }), 11, 12],
@@ -70,10 +70,8 @@ describe("a member's read of a group Space", () => {
       ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 16],
       ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 24, 29],
       ["standing", () => w.groups.standing({ userDid: ALICE, group: GROUP }), 8, 9],
-      ["roles", () => w.groups.roles({ userDid: ALICE, group: GROUP }), 11, 19],
       ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 23, 23],
       ["info", () => w.groups.info({ userDid: ALICE, group: GROUP }), 25, 27],
-      ["takedowns", () => w.groups.takedowns({ space: FORUM }), 8, 10],
     ];
     // Before and after removing the duplicate checked_at. Always validate
     // both actual checkpoints rather than trusting a cached time.
@@ -157,8 +155,8 @@ describe("a read of a public Space without a person", () => {
       // the query, and that no rewrite began since it was admitted.
       [() => w.spaces.listSpaceRecords({ space: META, collection: about }), 7],
       [() => w.spaces.getSpaceRecords({ space: META, collection: about, uris: [`${META}/${GROUP}/${about}/self`] }), 7],
-      [() => w.groups.open({ space: META }), 4],
-      [() => w.groups.open({ space: META, policy: true }), 8],
+      [() => w.groups.open({ space: META }), 3],
+      [() => w.groups.open({ space: META, policy: true }), 7],
       [() => w.groups.info({ group: GROUP }), 9],
       [() => w.spaces.readSpace({ space: META }, async (reader) => {
         for (let read = 0; read < 5; read++) await reader.listRecords({ collection: about });
@@ -190,7 +188,7 @@ describe("schema checks", () => {
     // `IF NOT EXISTS` statements as one batch. Then the two reads.
     expect(count.batches).toBe(1);
     within(count, 6, 12);
-    expect({ calls: count.calls, statements: count.statements }).toEqual({ calls: 6, statements: 12 });
+    expect({ calls: count.calls, statements: count.statements }).toEqual({ calls: 6, statements: 11 });
     // And the isolate after that is served warm at once.
     expect((await w.groups.open({ userDid: ALICE, space: FORUM })).read).toBe(true);
   });
@@ -210,7 +208,7 @@ describe("schema checks", () => {
       batch: (input: never[]) => (calls++, (statements += input.length), raw.batch(input)),
     };
     await groupsStore(counting as never).provenGroups(ALICE, 0);
-    expect({ calls, statements }).toEqual({ calls: 1, statements: 7 });
+    expect({ calls, statements }).toEqual({ calls: 1, statements: 6 });
   });
 });
 

@@ -16,8 +16,7 @@ The index has one entry point. Import `createGroups`, scopes, record parsers and
 
 - `createGroupsIndex(options)`: the pieces to add to the application's Spaces worker, and the runtime below.
 - `open({ userDid, space, delegation })`: may this visitor read this Space now, and as whom. With `policy: true` also the Space's published policy record.
-- `standing`, `info`, `roster`, `roles`, `groups`: local views.
-- `takedowns({ space })` and `withoutTakenDown(records, taken)`: the group's takedowns as a filter.
+- `standing`, `info`, `roster`, `groups`: local views.
 - `person(client)`, `group(client)`, `repo(client)`: the client's objects, with every write followed by a sync of what it changed. `changed` and `removed` do the same by hand.
 - The rules themselves as pure functions: `rolesOf`, `rulesOf`, `canRead`, `canWrite`, `roleGrant`, `actionsFor`, `standingOf`, `takenDown`.
 
@@ -26,7 +25,7 @@ The index has one entry point. Import `createGroups`, scopes, record parsers and
 1. **Prove the exact Space.** On a person's first visit, `open` asks the approved host for the members Space, then for the requested Space if different. Supply the visitor's delegation for both. Another member's successful sync proves nothing about this visitor. Use `open`, not a bare `spaces.authorizeSpace`, to establish a Groups reader.
 2. **Reuse only compatible evidence.** A warm read needs the same person's exact acceptance, the same members and target Space generations, roles and policy CID, and a fresh roster that still permits the read. A new combination needs host acceptance even when both copies are recent. A live lease cannot override a changed roster, dirty policy, refusal or removal. Only a personal, exact, live host grant can support an imported exception not explained by the roster.
 3. **Both controls must be fresh.** Require the person's live exact grant and current, verified authority checkpoints for members and target, strictly inside `rosterMaxAgeMs` (default one hour). A roster never substitutes for the target grant. Renew on demand or withhold the result.
-4. **Content is served as stored.** A content Space older than the window is served from the stored copy and refreshed behind the page.
+4. **Content is served as stored.** Within the authorized window an unseen external edit may lag. An expired checkpoint needs recovery before release.
 5. **Everyone else goes to the host.** Someone the roster does not explain (never a member, removed, or holding access the host keeps privately) gets no computed grant. The host is asked with their own delegation, or without one for a public Space.
 
 Only origins in `hosts` take part. The first approved origin resolved for a group is pinned in the private database. Observing another origin during sync or authorization quarantines the entire group, including owner and anonymous reads, across restarts. Revalidate the group and provision a fresh projection to move it. This is not a migration mechanism. Keep the known group Space types on the hooks supplied by `extend` and `contentType`; the app's own `localAccess` cannot override those decisions.
@@ -36,23 +35,16 @@ Only origins in `hosts` take part. The first approved origin resolved for a grou
 ```ts
 import { createSpacesWorker } from '@atmo-dev/contrail-spaces/worker';
 import { getDelegationToken } from '@atmo-dev/contrail-spaces/consumer';
-import { createGroupsIndex, withoutTakenDown } from '@atmo-dev/contrail-groups';
+import { createGroupsIndex } from '@atmo-dev/contrail-groups';
 
 const groups = createGroupsIndex({
   hosts: ['https://groups.example'],
-  // A delegation from a session the application can restore, for a member
-  // or for the group itself (did === group). Null when it holds none.
-  delegation: async ({ did, space }, { env }) => {
-    const session = await restoreSession(env, did).catch(() => null);
-    return session ? getDelegationToken(session, space) : null;
-  },
 });
 
 const spaces = createSpacesWorker(
   groups.extend({
     projection: { namespace: 'app.example', collections: { post: { collection: POST, validate: true } } },
     lexicons: [postLexicon],
-    service: { endpoint: 'https://app.example', audience: 'did:web:app.example#spaces' },
     // The application's own kind of group Space: its collections, plus the
     // policy and labels every group Space carries.
     spaceTypes: { 'app.example.forum': groups.contentType([POST]) },
@@ -61,35 +53,34 @@ const spaces = createSpacesWorker(
 groups.attach(spaces);
 ```
 
-`extend` adds the group collections and schemas, the `org.atgrp.meta` and `org.atgrp.members` Space types, computed read access (`localAccess`), and, when `delegation` is set, credential renewal (`renewCredential`, `renewCredentialAttempts`). The group Space types, `contentType(...)` included, carry their own `accessLeaseMs` equal to the roster window; the application's `accessLeaseMs` is not touched and keeps applying to its other Spaces. An application's own `localAccess` and `renewCredential` still run for Spaces that are not a group's.
+`extend` adds the group collections and schemas, the `org.atgrp.meta` and `org.atgrp.members` Space types, computed read access (`localAccess`), and on-demand reconciliation. The group Space types, `contentType(...)` included, carry their own `accessLeaseMs` equal to the roster window; the application's `accessLeaseMs` is not touched and keeps applying to its other Spaces. An application's own `localAccess` and `renewCredential` still run for Spaces that are not a group's.
 
 On a page:
 
 ```ts
 const index = groups.integrated(env, ctx);
 const opened = await index.open({
-  userDid: session?.did,
+  userDid: session.did,
   space,
-  delegation: session ? (target) => getDelegationToken(session, target) : undefined,
+  delegation: (target) => getDelegationToken(session, target),
 });
 if (!opened.read) return notAllowed(opened.reason); // refused, reauthorize, unavailable
 
-const runtime = spaces.integrated(env, ctx);
-const { records } = await runtime.listSpaceRecords({ userDid: opened.as, space, collection: POST });
-const shown = withoutTakenDown(records, await index.takedowns({ space, signedOut: !session }));
+const page = await index.read({ userDid: session.did, group, space, takedowns: true,
+  lists: [{ collection: POST, limit: 50 }] });
+if (!page.read) return notAllowed(page.reason);
+const shown = page.lists[0].records;
 ```
 
 `opened.as` is the person, or undefined for a public read, which names nobody. Pass it to the Spaces runtime and to `info` and `roster`.
 
 `open` does not throw when `delegation` does. A public Space is still served, and a private one comes back with a reason: `reauthorize` when what was thrown carries a 4xx `status` (a missing scope, an expired session), `unavailable` for anything else.
 
-A visit is written down, which is what keeps a group's Spaces in sync for a while, only when someone was let in and the Space's stored policy is a group's. Someone the host refuses does not keep a Space warm, and a Space of the application's own that is passed to `open` stays the application's to renew.
-
 A page that reads the Space more than once should do it in one `runtime.readSpace({ userDid: opened.as, space }, async (reader) => ...)`: the person is authorized once before the reads and once after them, instead of once per list, and nothing is returned if the answer changed in between. `roster` and `info` are each one such session.
 
 `open({ ..., policy: true })` also returns `opened.policy`, the Space's stored `com.atproto.space.policy` record, read between the two authorizations of one session. An application that checks the policy itself (which role reads, which writes) should take it from there rather than read the record again as the person. `roles({ userDid, group })` returns the group's role records alone, as one authorized list; use it instead of `roster` when the members are not needed.
 
-Apply `takedowns` to every list. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Account labels apply even when signed out. Never expose the members records to anonymous visitors.
+Request `takedowns: true` on every content read. It reads up to 10,000 labels per Space. An incomplete list or failed read hides everything or fails the request. Account labels apply even when signed out. Never expose the members records to anonymous visitors.
 
 Writes go through the client. Wrap it once so the index follows:
 
@@ -113,7 +104,7 @@ Counted over the real Spaces runtime in `tests/call-ceilings.test.ts`, as execut
 | `spaces.getSpaceRecords` (authorized twice) | 23 | 25 |
 | `spaces.readSpace` with n reads | 22 + n | 24 + n |
 | `open` with `policy: true` | 24 | 29 |
-| `standing`, `roles` | 8, 11 | 9, 11 |
+| `standing` | 8 | 9 |
 | `roster`, `info` | 23, 25 | 23, 27 |
 | The same reads as the group itself | 3 to 6 | 3 to 6 |
 | Without a person, a public Space: `getAccess`, one list page, a session of n reads | 3, 7, 6 + n | 3, 7, 6 + n |
@@ -136,7 +127,7 @@ if (found.read) show(found.view.standing, found.lists);
 
 - A warm Posts page with two lists and takedowns took **one** local D1 batch, 10 statements, 44 rows read and no writes at both 10 and 10,000 members. Each overflow wave adds a snapshot. Compare server-only revisions before combining pages. Discard changed generations, writer clocks or rebuilds; retry on a new request, not in a loop.
 - `gate` adds application rules to the same personal proof, exact acceptance, lease, roster and policy checks as `open`. The snapshot can precede a concurrent change. There is no closing authorization after enrichment. Check session, scope and application write barriers on every request.
-- `read` does not track visits, repair or contact a host. On `closed`, try `open` and read again; withhold `unavailable`. Only `unsupported` permits switching readers. To renew previously accepted channels together, first open the roster as the person, then:
+- `read` does not track visits, repair or contact a host. On `closed`, try `open` and read again; withhold `unavailable`. Withhold unsupported plans rather than switching readers. To renew previously accepted channels together, first open the roster as the person, then:
 
 ```ts
 await groups.renew({ userDid, group, origin, spaces: scopedChannels,
@@ -144,7 +135,7 @@ await groups.renew({ userDid, group, origin, spaces: scopedChannels,
 ```
 
 The server must bind `person` to that exact signed-in DID and origin and check current roster, channel and host RPC scopes. Supply a complete, fresh authenticated SDK response, never a filtered, cached or client-provided view. The SDK cannot distinguish a filtered list from omitted unlisted Spaces. `renew` returns `{ renewed, refused }`: discard even warm answers for refused Spaces, including those outside the requested set. Withhold the listing on error because standing may have changed. A readable policy edit skips renewal without recording a refusal. `refresh` returns `{ reason?, unchanged? }`; only `unchanged: true` confirms no reconciliation was needed. Neither result authorizes serving records without `read`. Only use this for ordinary role-based `org.atgrp.policy` Spaces on a host with v0.15.0 readable-policy semantics, not grants, app restrictions or arbitrary policies. A listed URI alone is not access. Re-read after renewal. Shared content checks can still require one writer listing or a new transport per stale Space. There is no group-wide sync credential.
-- **A store only the group reads** (`ownTypes` in `createGroupsIndex`, for example a report inbox): the person is decided for the members Space alone, must be a member with fresh standing, and the application's gate answers for the rest; the pages are then read as the group. A type not registered there is never read as the group. **`gate` is required for these reads**, the index decides nothing about the target itself, so a call without one throws a `TypeError` before reading anything, instead of serving the store to every member. An application that does mean every member with fresh standing passes `gate: () => true`.
+- Filter a list by exact URI with `filterIn: { values }` or by indexed JSON field with `filterIn: { field, values }` (1 to 80 strings). A follow-up read must match the first revision before joining records.
 - Lists page by an exact seek, so a page costs what it returns however many records share a time. At most 200 role definitions are decided on and at most 10,000 labels per Space read; past either the answer is `unavailable`, never a decision on part of them. One read runs at most 100 statements in 30 seconds.
 
 ## Settings
@@ -153,15 +144,12 @@ The server must bind `person` to that exact signed-in DID and origin and check c
 | --- | --- | --- |
 | `hosts` | required | Origins of the group hosts the application approved. |
 | `rosterMaxAgeMs` | one hour | How old the synced roster may be for a computed grant. Also the default read grant length. |
-| `membersWarmMs` | 7 days for discovery | Proof retention window for group hints, never a personal grant. Explicit settings also control roster sponsorship, otherwise one access window. |
-| `contentWarmMs` | one access window | Content sponsorship after last visit. |
-| `delegation` | none | Mints a delegation from a stored session. Without it nothing syncs while nobody is present. |
-| `maxSponsors` | 4 | How many people one renewal may try. At most 19. |
+| `membersWarmMs` | 7 days for discovery | Proof retention window for group hints, never a personal grant. |
 | `database` | `DB` | The shared private binding. Groups adds `groups_proofs`, `groups_acceptances`, `groups_hosts`, `groups_spaces`, `groups_refusals`. |
 
-## Keeping Spaces in sync with nobody present
+## On-demand synchronization
 
-When a group Space's sync credential runs out, a sponsor's delegation buys the next one. The order is: the group's own session, then admins, then any proven member whose role reads that Space; each only if the application can restore their session. A sponsor the host refuses loses their read grant for the Space and is not computed a grant for it, or asked to pay for it, until the host accepts them there on a visit; the next is tried. Refused for the members Space, they lose their proof for the group. A group session the host refuses for a Space is left alone for 24 hours. Past its warm limit a Space is not renewed: it goes idle, keeps its data, is still served to people the fresh roster lets read it, and wakes on the next visit.
+Groups does not schedule maintenance, record visits or restore another person's session. A live display grant can outlast the transport. For an explicit refresh use the current person's exact delegation if the transport is missing. For an accepted personal write, `changed({ group, space, repo, delegation })` can use that writer for read-back. Never repeat the write to repair a read. Keep application fences until verification succeeds. Optional authenticated notifications and `onInvalidate` remain available.
 
 ## What stays live
 
@@ -213,5 +201,5 @@ In the consumer replace all three archives together, regenerate the lockfile wit
 ## Evidence
 
 - Unit tests: mirrored rules and index against a stand-in runtime. Direct client tests live in the standalone SDK. `tests/read-sessions.test.ts` and `tests/call-ceilings.test.ts` run the index over the real Spaces runtime and a real SQLite database, with only the host stood in: changes landing in the middle of a read, and what each read executes.
-- `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; idle and wake; a refused sponsor; the group's own session as sponsor; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
+- `integration/`: a real group host 0.14.0 and a real PDS on a disposable local network, with the index running in workerd. Standing and read access compared with the host's own answers for an admin, a moderator, a member, a removed member and someone who never joined; role change; policy switch; takedown and reversal; and a warm read in a fresh isolate that makes no request at all. `pnpm build` at the repository root, then `node run.mjs` there (needs Docker and the host image, see `integration/README.md`).
 - Not shown: more than one PDS, a production host, a deployed Worker, Postgres, load, rosters past a few members.

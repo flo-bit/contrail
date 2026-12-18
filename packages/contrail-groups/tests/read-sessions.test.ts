@@ -312,15 +312,12 @@ describe("the group views, each one session", () => {
     const roster = await w.groups.roster({ userDid: ALICE, group: GROUP });
     expect(roster?.members.map((member) => member.did).sort()).toEqual([ALICE, BOB, CAROL]);
     expect(roster?.cutOff).toBe(false);
-    const roles = await w.groups.roles({ userDid: ALICE, group: GROUP });
-    expect(roles).toEqual(roster?.roles);
-    expect(roles?.map((role) => role.id).sort()).toEqual(["admin", "member"]);
+    expect(roster?.roles.map((role) => role.id).sort()).toEqual(["admin", "member"]);
     for (const userDid of [ERIN, CAROL, undefined]) {
       expect(await w.groups.roster({ userDid, group: GROUP })).toBeNull();
-      expect(await w.groups.roles({ userDid, group: GROUP })).toBeNull();
     }
     await w.groups.removed({ userDid: ALICE, group: GROUP });
-    expect(await w.groups.roles({ userDid: ALICE, group: GROUP })).toBeNull();
+    expect(await w.groups.roster({ userDid: ALICE, group: GROUP })).toBeNull();
   });
 
   it("standing: the group's own reads of its roster under one check", async () => {

@@ -43,6 +43,8 @@ export interface GroupReadList {
   in?: "members";
   /** Only this writer's records. */
   did?: string;
+  /** Indexed set lookup, by record URI when field is omitted. */
+  filterIn?: { field?: string; values: readonly string[] };
   /** Records per page (default and at most 200). */
   limit?: number;
   /** Most pages to read (default 1). */
@@ -131,9 +133,6 @@ export type GroupRead =
     };
 
 export interface ReaderOptions {
-  /** A group's own Space types the application may read as the group, once
-   * the person holds the members Space and its gate passes. */
-  ownTypes: ReadonlySet<string>;
   rosterMaxAgeMs: number;
   membersWarmMs: number;
 }
@@ -174,7 +173,7 @@ export function createGroupReader(
              WHERE a.user_did = ? AND a.space_uri = x.space_uri) AS accepted_epoch,
            (SELECT a.evidence FROM groups_acceptances a
              WHERE a.user_did = ? AND a.space_uri = x.space_uri) AS accepted_evidence,
-           g.visited_at, g.wrote_at
+           g.wrote_at
          FROM wanted x LEFT JOIN groups_spaces g ON g.space_uri = x.space_uri`,
       )
       .bind(...targets, userDid, userDid, group, userDid, group, userDid, userDid);
@@ -196,15 +195,10 @@ export function createGroupReader(
     if (userDid === group) throw new TypeError("a group does not read as a person");
     const members = membersSpaceUri(group);
     const targets = space === members ? [members] : [members, space];
-    const own = space !== members && options.ownTypes.has(ref.type);
     const meta = metaSpaceUri(group);
     const keys = input.cleanMeta && !targets.includes(meta) ? [...targets, meta] : targets;
     const lists = input.lists ?? [];
     if (lists.length > 6) throw new TypeError("too many lists");
-    // Read as the group, the target has no decision of the index's own:
-    // the application's rule is the only one, and leaving it out is not one.
-    if (own && typeof input.gate !== "function")
-      throw new TypeError("a read as the group needs a gate");
     const started = Date.now();
     const cost = { calls: 0, statements: 0 };
 
@@ -226,7 +220,7 @@ export function createGroupReader(
         ...(input.takedowns ? targets.map(space => ({ space, collection: LABEL_COLLECTION, did: group, limit: PAGE })) : []),
         ...lists.map(list => ({
           space: list.in === "members" ? members : space, collection: list.collection,
-          did: list.did, limit: Math.min(list.limit ?? PAGE, PAGE), after: list.after,
+          did: list.did, filterIn: list.filterIn, limit: Math.min(list.limit ?? PAGE, PAGE), after: list.after,
         })),
       ];
       const extra = (input.also?.(db) ?? []) as never[];
@@ -269,13 +263,7 @@ export function createGroupReader(
             row?.accepted_epoch != null && typeof row.accepted_evidence === "string"
               ? { epoch: Number(row.accepted_epoch), evidence: row.accepted_evidence }
               : null,
-          row:
-            row?.visited_at != null
-              ? {
-                  visitedAt: Number(row.visited_at),
-                  wroteAt: Number(row.wrote_at ?? 0),
-                }
-              : null,
+          row: row?.wrote_at != null ? { wroteAt: Number(row.wrote_at) } : null,
         };
       };
       if (input.cleanMeta) {
@@ -298,9 +286,6 @@ export function createGroupReader(
       const described = targets.map(describe);
       if (described.some((target) => !target.syncedAt)) throw new Stop("closed");
       const decisions = targets.map((target, index) => {
-        // Read as the group: the person is decided for the members Space
-        // alone, and the application's gate answers for the target.
-        if (own && target === space) return null;
         return decide({
           person: person(target),
           roster: seen[0]!.generation,
@@ -313,7 +298,7 @@ export function createGroupReader(
           windows,
         });
       });
-      if (decisions.some((decision) => decision && !decision.read))
+      if (decisions.some((decision) => !decision.read))
         throw new Stop("closed");
       const grants = roleList.records.map((row) => roleGrant(row.rkey, row.value));
       const standing = standingOf(membership, grants);
@@ -335,8 +320,6 @@ export function createGroupReader(
         target: strip(described.at(-1)!),
         also: found.also.slice(1),
       };
-      if (own && (!view.standing.fresh || !view.standing.member || !view.target.policyCid))
-        throw new Stop("closed");
       if (input.gate && input.gate(view) !== true) throw new Stop("closed");
       const labelCount = requests.length - lists.length;
       const results = requests.map(() => [] as GroupRecord[]);

@@ -197,7 +197,6 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           },
         },
       ],
-      service: { endpoint: "https://app.example", audience: "did:web:app.example#spaces" },
       protocol: {
         async fetch() {
           throw new Error("the network is not part of this test");
@@ -252,10 +251,10 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           .bind(space, watch.generation, crypto.randomUUID(), Date.now() + (options.rosterMaxAgeMs ?? 5 * MINUTE)),
         raw
           .prepare(
-            `INSERT INTO spaces_writer_clock (space_uri, generation, token, observed_at) VALUES (?, ?, 'clock', ?)
+            `INSERT INTO spaces_writer_clock (space_uri, generation, token) VALUES (?, ?, 'clock')
              ON CONFLICT(space_uri, generation) DO NOTHING`,
           )
-          .bind(space, watch.generation, Date.now()),
+          .bind(space, watch.generation),
       ]);
       return watch;
     };

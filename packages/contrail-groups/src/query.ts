@@ -98,7 +98,7 @@ export async function queryGroups(runtime: IntegratedSpacesRuntime, db: GroupsDa
     if (!allowed(source)) continue;
     const membership = found.records[spaces.length + rosters.indexOf(members)]?.[0]?.value;
     const roster = found.spaces[spaces.indexOf(members)];
-    const times = (uri: string, facts: SpaceFacts) => ({ at: facts.authoritySyncedAt, row: { visitedAt: 0, wroteAt: Number(rows.get(uri)?.wrote_at ?? 0) } });
+    const times = (uri: string, facts: SpaceFacts) => ({ at: facts.authoritySyncedAt, row: { wroteAt: Number(rows.get(uri)?.wrote_at ?? 0) } });
     const proof = [members, space].map(uri => {
       const i = spaces.indexOf(uri);
       const facts = found.spaces[i];

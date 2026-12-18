@@ -25,21 +25,19 @@ node run.mjs --keep     # leave the network up; then --reuse <run>, and --remove
 
 - **The Worker** (`worker/`) is the application under test. It has no sessions. It asks the suite's own small server for delegation tokens, which stands in for an application's session store, and it writes down every request it makes, so the suite can ask what a page cost.
 - **The suite** (`suite.test.mjs`) is the people. It signs five accounts in with their passwords, signs in as the group through the host's real OAuth flow (the admin's approval is made with the host's own `approveAuthorization`), writes with the built client, and asks the host itself what it would answer: `getGroup` for standing, `authorizeSpaceSync` with the person's own delegation for read access, and the host's own listing for takedowns.
-- Time is moved by editing rows through the Worker's `/sql` route (a credential deleted, a visit or a sync made old). That route exists only in this fixture.
+- Time is moved by editing rows through the Worker's `/sql` route (a credential deleted, a sync made old). That route exists only in this fixture.
 
 ## What it shows
 
 The disposable suite checks:
 
 - A person proves read access to members and then each exact Space. Reuse requires compatible policy and role evidence.
-- Standing (member, roles, actions) and read access for four Spaces equal the host's answers for an admin, a moderator, a member, a removed member and someone who never joined. For members the computed answer alone equals the host's and costs no request.
+- Standing (member, roles, actions) and read access for four Spaces equal the host's answers for an admin, a moderator, a member, a removed member and someone who never joined. Without a live grant the stored proof alone cannot admit anyone.
 - A warm read after restarting the Worker (a fresh isolate on the same database) makes no request to anything.
 - An external removal synced before local lease expiry blocks the removed reader.
 - Simulating a move to a second approved origin via `hostFor` during sync quarantines the other Spaces too, across restarts. This is not a real DID migration.
 - A roster past the window is refreshed with the visitor's delegation first; without a delegation nothing private is served.
 - A role change, a policy switched to public and back, a takedown of a record and of an account and their reversal.
-- A Space past its warm limit goes idle, is still served, and wakes behind the next visit.
-- A sponsor the host refuses for a Space is no longer served it or asked to pay for it, stays in the group until the roster or the host says otherwise, and the next one pays; the group's own session pays first when there is one.
 
 ## What it does not show
 
