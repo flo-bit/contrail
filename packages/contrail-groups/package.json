@@ -1,6 +1,6 @@
 {
   "name": "@atmo-dev/contrail-groups",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Atmosphere Groups (org.atgrp) on Contrail Spaces: groups read from the local index, the group host asked only to sync and to write",
   "license": "MIT",
   "repository": {

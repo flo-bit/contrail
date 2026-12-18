@@ -1,5 +1,11 @@
 # @atmo-dev/contrail-groups
 
+## 0.2.1
+
+### Patch Changes
+
+- Clarify that channel renewal needs the visitor's complete group view, even when renewing only a subset of channels.
+
 ## 0.2.0
 
 ### Minor Changes
