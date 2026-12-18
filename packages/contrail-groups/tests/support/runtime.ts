@@ -140,7 +140,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
   path: string;
   collections: Record<string, string>;
   types: Record<string, string[]>;
-  orders?: SpacesWorkerOptions["orders"]; 
+  orders?: SpacesWorkerOptions["orders"];
 }) {
   const raw = createSqliteDatabase(fixture?.path ?? ":memory:");
   const extra = Object.fromEntries(Object.entries(fixture?.collections ?? {}).map(
