@@ -1,0 +1,5 @@
+---
+"@atmo-dev/contrail-groups": minor
+---
+
+Add a public group directory. `index.refreshPublic()` reads the public profile of groups an application already knows of (name, description, avatar reference, website, join policy) by an anonymous read of each meta Space, at most `limit` per call; a group that is not verifiably public, is at a host the index does not approve, or is taken down by its own labels leaves the list. `index.listPublic()` lists and searches them in one query. Profiles are kept in a new `groups_directory` table of the private database, created on first use; `directoryMaxAgeMs` (default one day) is how long a profile may be listed.

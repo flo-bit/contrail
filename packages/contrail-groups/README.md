@@ -40,6 +40,22 @@ export async function membership(env, ctx, session, group) {
 - Recover on demand with the active visitor only. No session pool or scheduled group renewal. Withhold on outage, stale evidence, host change or `unsupported`. Never fall back to anonymous access on a failed member read.
 - After a personal write, `index.changed({ group, space, repo: userDid, delegation })` attempts read-back. Call `index.removed({ userDid, group })` on removal. Block affected reads until invalidation succeeds. `GroupInvalidationError.writeAccepted` means repair local state, **never replay the write**.
 
+## Public directory
+
+List and search the groups anyone can read, without opening each one on every page. Take candidate DIDs from your own index of `org.atgrp.declaration` records (a different database from this private one) and read their public profile on a schedule. Only the meta Space is read, without a person: no member data, no private Space.
+
+```js
+const index = groups.integrated(env, ctx);
+await index.refreshPublic({ groups: dids, limit: 1 });  // scheduled
+const { groups: found, cursor } = await index.listPublic({ query: 'riders', limit: 20 });
+```
+
+- `refreshPublic({ groups?, limit?, force?, now? })` opens at most `limit` (default 1) of the groups that are new, marked stale, or read more than half of `directoryMaxAgeMs` ago, and returns `{ listed, closed, failed, fresh, deferred }`. One group's failure never fails the others; a failed group keeps what it had. Without `groups` it takes known groups that are due.
+- `listPublic({ query?, limit?, cursor? })` is one query by name, with name or description containing every word of `query`. Each group has `did`, `name`, `description`, `website`, `avatar` (a blob reference: serve it from `space` with the Spaces blob read as a public read), `joinPolicy`, `space` and `checkedAt`.
+- A group is listed only while its meta Space is verified public, at a host in `hosts`, with a name, and nothing it published for this is taken down by its own labels in that Space (the members Space's labels are not public). It leaves the list when found otherwise by `refreshPublic`, by an anonymous `open` of its meta Space, when its host changes, while the application's own write to it is unverified, and after `changed` until it is read again. Anything else leaves it after `directoryMaxAgeMs` (default one day).
+- Profiles are kept in `groups_directory`, in this private database, created on first use. They are never written to your public index.
+- Cost: `refreshPublic` spends about 11 queries per group (10 if its public grant is current), one to choose and one batch to write, plus what Spaces spends syncing the group (23 to 41 queries and 5 or 6 host requests measured). Size `limit` to your plan: on Cloudflare's Free plan (50 queries) use 1. `listPublic` is one query.
+
 ## Upgrade
 
 Use Groups 0.2 with Spaces 0.8 and a new private v4 database. Follow the [Spaces cutover and retention rules](https://github.com/flo-bit/contrail/tree/main/packages/contrail-spaces#upgrade-to-08). Replace the old `/client` import with `@atmo-dev/groups`, use `roster()` for roles and `takedowns: true` on `read()` for moderation.

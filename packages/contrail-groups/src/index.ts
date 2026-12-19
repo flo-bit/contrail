@@ -27,6 +27,7 @@ import {
   CONFIG_COLLECTION,
   CONFIRMATION_COLLECTION,
   GROUP_POLICY_TYPE,
+  LABEL_COLLECTION,
   MEMBERSHIP_COLLECTION,
   MEMBERS_SPACE_TYPE,
   META_SPACE_TYPE,
@@ -34,6 +35,7 @@ import {
   RULE_COLLECTION,
   SPACE_INDEX_COLLECTION,
   SPACE_POLICY_COLLECTION,
+  isDid,
   membersSpaceUri,
   membershipRkey,
   metaSpaceUri,
@@ -65,6 +67,25 @@ import {
   type Windows,
 } from "./decision.js";
 import { createGroupReader, type GroupRead, type GroupReadInput } from "./read.js";
+import {
+  MAX_CANDIDATES,
+  directory,
+  entryOf,
+  refreshLimits,
+  type Entry,
+  type MetaFound,
+  type PublicPage,
+  type PublicQuery,
+  type PublicRefresh,
+  type PublicRefreshInput,
+} from "./directory.js";
+export type {
+  PublicGroup,
+  PublicPage,
+  PublicQuery,
+  PublicRefresh,
+  PublicRefreshInput,
+} from "./directory.js";
 import {
   groupsStore,
   type GroupsDatabase,
@@ -106,6 +127,9 @@ export interface GroupsIndexOptions {
   membersWarmMs?: number;
   /** The binding of the database Spaces uses (default `DB`). */
   database?: string;
+  /** How long a group's public profile may be listed after it was last read
+   * from its public Space (default one day). Read again from half of it. */
+  directoryMaxAgeMs?: number;
 }
 
 /** How a Space was opened for a visitor. */
@@ -163,6 +187,16 @@ export interface GroupsRuntime {
   /** The group's name, picture and join policy from its meta Space. Null
    * when `userDid` (or anyone, without it) cannot read it here. */
   info(input: { userDid?: string; group: string }): Promise<GroupMeta | null>;
+  /** Read the public profile of the groups an application already knows of
+   * (from its own index of declarations), at most `limit` of those missing or
+   * not read lately, each by an anonymous read of its meta Space: no person,
+   * no member data, only a host this index approves. A group that is not
+   * verifiably public leaves the directory. One group's failure never fails
+   * the rest or throws; the result says what happened to each. */
+  refreshPublic(input?: PublicRefreshInput): Promise<PublicRefresh>;
+  /** Groups whose public profile was read lately, by name, in one query,
+   * with a plain text search over name and description. */
+  listPublic(input?: PublicQuery): Promise<PublicPage>;
   /** Members, roles, rules and listed Spaces from the members Space. Null
    * when `userDid` cannot read it here. */
   roster(input: {
@@ -311,9 +345,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
   const hosts = new Set(options.hosts.map((host) => new URL(host).origin));
   const rosterMaxAgeMs = options.rosterMaxAgeMs ?? HOUR;
   const membersWarmMs = options.membersWarmMs ?? 7 * 24 * HOUR;
+  const directoryMaxAgeMs = options.directoryMaxAgeMs ?? 24 * HOUR;
   for (const [name, value] of Object.entries({
     rosterMaxAgeMs,
     membersWarmMs,
+    directoryMaxAgeMs,
   })) {
     if (!Number.isSafeInteger(value) || value < 1)
       throw new TypeError(`${name} must be a positive integer`);
@@ -602,6 +638,10 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       facts,
       mark,
     } = core(env, ctx);
+    const dir = directory(env[binding] as GroupsDatabase, {
+      hosts: [...hosts],
+      maxAgeMs: directoryMaxAgeMs,
+    });
 
     type Access = { read: boolean; grantedAt?: string };
     const access = async (userDid: string | undefined, space: string): Promise<Access> =>
@@ -703,12 +743,73 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         const outcome = failure(error);
         if (!outcome) throw error;
         if (!reason && outcome !== "request") reason = outcome;
+        // The host's own no: a group that closed leaves the directory now,
+        // not when its profile has aged out. Best effort; the next
+        // `refreshPublic` finds it anyway.
+        const group = parseSpaceUri(space)!.authority;
+        if (outcome === "refused" && space === metaSpaceUri(group))
+          await dir.close(group, Date.now()).catch(() => {});
       }
       return { read: false, ...(reason ? { reason } : {}) };
     };
 
+    /** What a group's meta Space says in public: its profile records, policy
+     * and labels, read without a person under one authorization. */
+    const metaRead = (group: string, space: string) =>
+      reading(undefined, space, async (reader): Promise<MetaFound> => {
+        const one = async (collection: string) =>
+          (
+            await reader.getRecords<Row>({
+              collection,
+              uris: [spaceRecordUri(space, group, collection, "self")],
+            })
+          ).records[0] ?? undefined;
+        const [about, config, policy] = await Promise.all(
+          [ABOUT_COLLECTION, CONFIG_COLLECTION, SPACE_POLICY_COLLECTION].map(one),
+        );
+        const labels = await pages((input) => reader.listRecords<Row>(input), LABEL_COLLECTION, group);
+        return { about, config, policy, labels: labels.rows, cutOff: labels.cutOff };
+      });
+
+    const tried = async (group: string, space: string) => {
+      try {
+        return { found: await metaRead(group, space) };
+      } catch (error) {
+        const outcome = failure(error);
+        if (!outcome) throw error;
+        return { outcome };
+      }
+    };
+
+    /** Whether a group is public now, as one anonymous read of its meta
+     * Space says: the stored copy if the host's yes is still current,
+     * otherwise after asking the host once. Null when that could not be
+     * told (an outage, a pass under way): the directory keeps what it had. */
+    const publicEntry = async (group: string, now: number): Promise<Entry | null> => {
+      const space = metaSpaceUri(group);
+      let read = await tried(group, space);
+      if (!read.found) {
+        try {
+          await spaces.authorizeSpace({ space, wait: true });
+        } catch (error) {
+          const outcome = failure(error);
+          if (outcome === "refused") return { group, space, checkedAt: now };
+          if (outcome) return null;
+          throw error;
+        }
+        read = await tried(group, space);
+        if (!read.found && read.outcome === "refused" && (await settle(space)))
+          read = await tried(group, space);
+      }
+      if (read.found) return entryOf(group, space, read.found, now);
+      return read.outcome === "refused" ? { group, space, checkedAt: now } : null;
+    };
+
     const changed: GroupsRuntime["changed"] = async ({ group, space, repo, delegation }) => {
       const targets = space ? [space] : [membersSpaceUri(group), metaSpaceUri(group)];
+      // What is kept of the group's public profile is not listed from the
+      // moment the application writes to it, until it is read again.
+      if (!repo && targets.includes(metaSpaceUri(group))) await dir.stale(group, Date.now());
       for (const target of targets) {
         const since = Date.now();
         // Until a sync that starts now reads the group's repo to the end,
@@ -910,6 +1011,41 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             return metaOf(group, about, config, policy);
           });
         }),
+
+      async refreshPublic(input = {}) {
+        const limit = input.limit ?? refreshLimits.default;
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > refreshLimits.most)
+          throw new TypeError("invalid limit");
+        if (input.groups && input.groups.length > MAX_CANDIDATES)
+          throw new TypeError(`at most ${MAX_CANDIDATES} groups at a time`);
+        if (input.groups && !input.groups.every(isDid)) throw new TypeError("expected group DIDs");
+        const now = input.now ?? Date.now();
+        await store.ready();
+        const { picked, fresh, deferred } = await dir.pick({
+          ...(input.groups ? { groups: input.groups } : {}),
+          limit,
+          force: input.force === true,
+          now,
+        });
+        const result: PublicRefresh = { listed: [], closed: [], failed: [], fresh, deferred };
+        const entries: Entry[] = [];
+        // One at a time: each needs the group's host, and a call has a budget.
+        for (const group of picked) {
+          const entry = await publicEntry(group, now).catch(() => null);
+          if (!entry) result.failed.push(group);
+          else {
+            entries.push(entry);
+            (entry.profile ? result.listed : result.closed).push(group);
+          }
+        }
+        await dir.save(entries);
+        return result;
+      },
+
+      async listPublic(input = {}) {
+        await store.ready();
+        return dir.list(input);
+      },
 
       roster: ({ userDid, group, max }) =>
         local(() =>
