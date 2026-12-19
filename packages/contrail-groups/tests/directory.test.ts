@@ -577,12 +577,21 @@ describe("an application that does not use the directory", () => {
 });
 
 describe("a group's own labels", () => {
-  it("do not hide it for a `!hide`, which its host serves as it does anything else", async () => {
-    const w = await world();
-    await riders(w);
-    await w.put(META, GROUP, LABEL, "h1", { ...takedown(GROUP), val: "!hide" });
-    await w.put(META, GROUP, LABEL, "h2", { ...takedown(`${META}/${GROUP}/${ABOUT}/self`), val: "!hide" });
-    expect((await w.groups.refreshPublic({ groups: [GROUP] })).listed).toEqual([GROUP]);
+  it("keep it out of the list for a `!hide` on the group, its profile or its config, until a read without the label", async () => {
+    for (const uri of [GROUP, `${META}/${GROUP}/${ABOUT}/self`, `${META}/${GROUP}/${CONFIG}/self`]) {
+      const w = await world();
+      await riders(w);
+      expect((await w.groups.refreshPublic({ groups: [GROUP] })).listed).toEqual([GROUP]);
+      await w.put(META, GROUP, LABEL, "h1", { ...takedown(uri), val: "!hide" });
+      expect(await w.groups.refreshPublic({ groups: [GROUP], force: true })).toMatchObject({
+        closed: [GROUP],
+        listed: [],
+      });
+      expect((await w.groups.listPublic()).groups).toEqual([]);
+      await w.remove(META, GROUP, LABEL, "h1");
+      expect(await w.groups.refreshPublic({ groups: [GROUP], force: true })).toMatchObject({ listed: [GROUP] });
+      expect((await w.groups.listPublic()).groups).toHaveLength(1);
+    }
   });
 });
 

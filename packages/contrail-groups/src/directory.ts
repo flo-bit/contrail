@@ -11,7 +11,7 @@ import {
   type BlobRef,
   type JoinPolicy,
 } from "@atmo-dev/groups";
-import { takenDown, type LabelRecord } from "./rules.js";
+import { TAKEDOWN, takenDown, type LabelRecord } from "./rules.js";
 import type { GroupsDatabase } from "./store.js";
 
 /** A group's public profile, as its meta Space published it. */
@@ -113,12 +113,15 @@ const QUERY = 200;
  * failing does not hold the others back. */
 const BACKOFF_MS = 60 * 60_000;
 const MOST_FAILURES = 5;
+/** Labels that keep a group out of the list. `!hide` counts here only: the
+ * group host serves what it marks, so reads of records ignore it. */
+const UNLISTED = [TAKEDOWN, "!hide"];
 
 /** Public, or not: from the three records and the labels of one read of the
  * meta Space made without a person. A group is listed only if its stored
  * policy lets anyone read, it has a name, and nothing it published for the
- * directory (its profile, its config, or the group itself) is taken down by
- * its own labels in that Space. The members Space's labels are not public,
+ * directory (its profile, its config, or the group itself) is taken down or
+ * hidden (`!takedown`, `!hide`) by its own labels in that Space. The members Space's labels are not public,
  * so they are not asked. */
 export function entryOf(group: string, space: string, found: MetaFound, now: number): Entry {
   const closed = { group, space, checkedAt: now } as const;
@@ -131,7 +134,7 @@ export function entryOf(group: string, space: string, found: MetaFound, now: num
   );
   const name = meta.name?.trim();
   if (!meta.publicRead || !name) return closed;
-  const taken = takenDown(group, found.labels, [], now);
+  const taken = takenDown(group, found.labels, [], now, UNLISTED);
   if (taken.hidesAccount(group)) return closed;
   for (const record of [found.about, found.config])
     if (record && taken.hides(record.uri, record.did, record.cid)) return closed;
