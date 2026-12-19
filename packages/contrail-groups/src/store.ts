@@ -83,6 +83,20 @@ export interface GroupsStore {
   /** The rows of several Spaces in one statement; none for one not registered. */
   rows(spaces: readonly string[]): Promise<Map<string, SpaceRow>>;
   register(space: string, group: string): Promise<void>;
+  /** What the host's yes leaves for one Space, as one transaction: their proof of the group
+   * (for the members Space), the acceptance, the refusals it supersedes, and the Space's row
+   * (when it has none). The same four writes as `prove`, `remember`, `accept` and `register`. */
+  grant(input: {
+    userDid: string;
+    group: string;
+    space: string;
+    epoch: number;
+    evidence: string;
+    since: number;
+    /** When the person proved the group, if this Space is its members Space. */
+    proven?: number;
+    register?: boolean;
+  }): Promise<void>;
   /** Clear only writes strictly before the verified pass began. */
   settled(spaceUri: string, at: number): Promise<void>;
   wrote(spaceUri: string, group: string, now: number): Promise<void>;
@@ -121,8 +135,37 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
   ): SpaceRow => ({
     wroteAt: Number(row.wrote_at),
   });
+  const rememberStatement = (userDid: string, space: string, epoch: number, evidence: string) =>
+    db.prepare(`INSERT INTO groups_acceptances (user_did, space_uri, epoch, evidence) VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_did, space_uri) DO UPDATE SET epoch = excluded.epoch, evidence = excluded.evidence
+        WHERE groups_acceptances.epoch < excluded.epoch OR
+          (groups_acceptances.epoch = excluded.epoch AND groups_acceptances.evidence <> excluded.evidence)`).bind(userDid, space, epoch, evidence);
+  const proveStatement = (userDid: string, group: string, now: number, epoch: number) =>
+    db
+      .prepare(
+        `INSERT INTO groups_proofs (user_did, group_did, proven_at) VALUES (?, ?, ?)
+             ON CONFLICT (user_did, group_did) DO UPDATE SET proven_at = excluded.proven_at
+             WHERE groups_proofs.epoch = ?`,
+      )
+      .bind(userDid, group, now, epoch);
+  const acceptStatement = (userDid: string, spaceUri: string, since: number) =>
+    db
+      .prepare(`DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ? AND refused_at < ?`)
+      .bind(spaceUri, userDid, since);
+  const registerStatement = (space: string, group: string) =>
+    db.prepare(`INSERT INTO groups_spaces (space_uri, group_did) VALUES (?, ?)
+        ON CONFLICT(space_uri) DO NOTHING`).bind(space, group);
   return {
     ready: () => run(async () => {}),
+    grant: ({ userDid, group, space, epoch, evidence, since, proven, register }) =>
+      run(async () => {
+        await db.batch([
+          ...(proven === undefined ? [] : [proveStatement(userDid, group, proven, epoch)]),
+          rememberStatement(userDid, space, epoch, evidence),
+          acceptStatement(userDid, space, since),
+          ...(register ? [registerStatement(space, group)] : []),
+        ]);
+      }),
     person: (userDid, group, spaceUri) =>
       run(async () => {
         const row = await db
@@ -195,21 +238,11 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
       `SELECT epoch FROM groups_proofs WHERE user_did = ? AND group_did = ?`,
     ).bind(userDid, group).first<{epoch: number}>())?.epoch ?? 0)),
     remember: (userDid, space, epoch, evidence) => run(async () => {
-      await db.prepare(`INSERT INTO groups_acceptances (user_did, space_uri, epoch, evidence) VALUES (?, ?, ?, ?)
-        ON CONFLICT(user_did, space_uri) DO UPDATE SET epoch = excluded.epoch, evidence = excluded.evidence
-        WHERE groups_acceptances.epoch < excluded.epoch OR
-          (groups_acceptances.epoch = excluded.epoch AND groups_acceptances.evidence <> excluded.evidence)`).bind(userDid, space, epoch, evidence).run();
+      await rememberStatement(userDid, space, epoch, evidence).run();
     }),
     prove: (userDid, group, now, epoch) =>
       run(async () => {
-        await db
-          .prepare(
-            `INSERT INTO groups_proofs (user_did, group_did, proven_at) VALUES (?, ?, ?)
-             ON CONFLICT (user_did, group_did) DO UPDATE SET proven_at = excluded.proven_at
-             WHERE groups_proofs.epoch = ?`,
-          )
-          .bind(userDid, group, now, epoch)
-          .run();
+        await proveStatement(userDid, group, now, epoch).run();
       }),
     unprove: (userDid, group) =>
       run(async () => {
@@ -257,8 +290,7 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
         return new Map(results.map((row) => [row.space_uri, spaceRow(row)]));
       }),
     register: (space, group) => run(async () => {
-      await db.prepare(`INSERT INTO groups_spaces (space_uri, group_did) VALUES (?, ?)
-        ON CONFLICT(space_uri) DO NOTHING`).bind(space, group).run();
+      await registerStatement(space, group).run();
     }),
     settled: (spaceUri, now) =>
       run(async () => {
@@ -306,12 +338,7 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
       }),
     accept: (userDid, spaceUri, since) =>
       run(async () => {
-        await db
-          .prepare(
-            `DELETE FROM groups_refusals WHERE space_uri = ? AND user_did = ? AND refused_at < ?`,
-          )
-          .bind(spaceUri, userDid, since)
-          .run();
+        await acceptStatement(userDid, spaceUri, since).run();
       }),
     forgetRefusals: (userDid, group) =>
       run(async () => {

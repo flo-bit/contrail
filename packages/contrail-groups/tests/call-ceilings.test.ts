@@ -66,8 +66,9 @@ describe("a member's read of a group Space", () => {
       // Authorized, read, authorized again.
       ["exact records", () => w.spaces.getSpaceRecords({ userDid: ALICE, space: FORUM, collection: POST, uris: [postUri] }), 23, 25],
       ["freshness", () => w.spaces.getSpaceFreshness({ userDid: ALICE, space: FORUM }), 12, 13],
-      ["open, roster", () => w.groups.open({ userDid: ALICE, space: MEMBERS }), 10, 10],
-      ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 16],
+      // One snapshot read since `open` takes a yes from `read` (was 10 and 16 through `getAccess`).
+      ["open, roster", () => w.groups.open({ userDid: ALICE, space: MEMBERS }), 10, 6],
+      ["open, content", () => w.groups.open({ userDid: ALICE, space: FORUM }), 12, 6],
       ["open with its policy", () => w.groups.open({ userDid: ALICE, space: FORUM, policy: true }), 24, 29],
       ["standing", () => w.groups.standing({ userDid: ALICE, group: GROUP }), 8, 9],
       ["roster", () => w.groups.roster({ userDid: ALICE, group: GROUP }), 23, 23],
@@ -81,6 +82,30 @@ describe("a member's read of a group Space", () => {
       within(count, calls);
       expect(count.result, name).not.toBeNull();
     }
+  });
+
+  it("opens a Space a person already holds in one snapshot, not a dozen statements", async () => {
+    const w = await warm();
+    for (const [space, answer] of [[MEMBERS, "grant"], [FORUM, "grant"]] as const) {
+      const count = await w.measure(() => w.groups.open({ userDid: ALICE, space }));
+      expect(count.result).toEqual({ read: true, as: ALICE, via: answer });
+      // The snapshot read, and nothing else; `getAccess` is what the same open cost before.
+      within(count, 6);
+    }
+  });
+
+  it("asks getAccess when the snapshot cannot say yes, and never turns its no into a yes", async () => {
+    const w = await warm();
+    // A Space with no writer clock (as older projections have) cannot be read as a
+    // snapshot: the open falls back to `getAccess`, which still lets the member in.
+    await w.raw.prepare("DELETE FROM spaces_writer_clock WHERE space_uri = ?").bind(FORUM).run();
+    const fallback = await w.measure(() => w.groups.open({ userDid: ALICE, space: FORUM }));
+    expect(fallback.result).toEqual({ read: true, as: ALICE, via: "grant" });
+    expect(fallback.calls).toBeGreaterThan(6);
+    // Someone who was never a member: the snapshot says no, and so does `getAccess`.
+    const stranger = await w.measure(() => w.groups.open({ userDid: ERIN, space: FORUM }));
+    expect(stranger.result).toMatchObject({ read: false });
+    expect((await w.spaces.getAccess({ userDid: ERIN, space: FORUM })).read).toBe(false);
   });
 
   it("reads as the group without a decision", async () => {
@@ -210,6 +235,35 @@ describe("schema checks", () => {
     await groupsStore(counting as never).provenGroups(ALICE, 0);
     expect({ calls, statements }).toEqual({ calls: 1, statements: 6 });
   });
+
+  it("write what the host's yes leaves in one batch, and the same rows as the four writes did", async () => {
+    const { createSqliteDatabase } = await import("@atmo-dev/contrail/sqlite");
+    const { groupsStore } = await import("../src/store.js");
+    const raw = createSqliteDatabase(":memory:");
+    const calls: string[] = [];
+    const counting = {
+      ...raw,
+      prepare: (sql: string) => {
+        const statement = raw.prepare(sql);
+        return { ...statement, run: () => (calls.push("run"), statement.run()) };
+      },
+      batch: (input: never[]) => (calls.push(`batch ${input.length}`), raw.batch(input)),
+    };
+    const store = groupsStore(counting as never);
+    await store.ready();
+    calls.length = 0;
+    await store.grant({ userDid: ALICE, group: GROUP, space: MEMBERS, epoch: 0, evidence: "e", since: 5, proven: 5, register: true });
+    expect(calls).toEqual(["batch 4"]);
+    expect(await store.proof(ALICE, GROUP)).toBe(5);
+    expect((await store.person(ALICE, GROUP, MEMBERS)).accepted).toEqual({ epoch: 0, evidence: "e" });
+    expect(await store.space(MEMBERS)).not.toBeNull();
+    await store.refuse(ALICE, FORUM, 3);
+    calls.length = 0;
+    await store.grant({ userDid: ALICE, group: GROUP, space: FORUM, epoch: 0, evidence: "f", since: 9, register: false });
+    expect(calls).toEqual(["batch 2"]);
+    expect((await store.person(ALICE, GROUP, FORUM)).refused).toBe(false);
+    expect(await store.space(FORUM)).toBeNull();
+  });
 });
 
 describe("a stale roster", () => {
@@ -219,5 +273,15 @@ describe("a stale roster", () => {
     const count = await w.measure(() => w.spaces.getAccess({ userDid: ALICE, space: FORUM }));
     expect(count.result).toEqual({ read: false });
     within(count, 11);
+  });
+
+  it("is renewed through the host, which saves each yes in one batch", async () => {
+    const w = await warm();
+    vi.setSystemTime(Date.now() + 6 * MINUTE);
+    const count = await w.measure(() => w.visit(ALICE, FORUM));
+    expect(count.result).toMatchObject({ read: true });
+    // One batch for the members Space's yes and one for the forum's; four writes each before.
+    expect(count.batches).toBe(2);
+    within(count, 52, 55);
   });
 });
