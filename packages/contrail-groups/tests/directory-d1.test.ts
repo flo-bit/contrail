@@ -123,6 +123,23 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     expect(waiting.picked).toEqual([didOf(1)]);
     expect((await dir.pick({ groups: [away], limit: 5, force: true, now: now + 61 * 60_000 })).picked).toEqual([away]);
     expect((await dir.list({ limit: 100 }, now)).groups.map((group) => group.did)).not.toContain(away);
+
+    // A change and a close each cost one call too, and make a row that cannot
+    // be listed, a close only for a group with a host.
+    const closing = didOf(901);
+    const changed = didOf(902);
+    await groupsStore(db).pin(closing, HOST, true);
+    calls = 0;
+    await dir.close(closing, metaOf(closing), now);
+    await dir.close(didOf(903), metaOf(didOf(903)), now); // no host: no row
+    await dir.stale(changed, metaOf(changed), now);
+    expect(calls).toBe(3);
+    const rows = await dir.pick({ groups: [closing, changed, didOf(903)], limit: 5, force: false, now });
+    expect(rows.picked).toEqual([didOf(903), changed]); // unknown, then a change never read
+    expect(rows.fresh).toEqual([closing]);
+    const listed = (await dir.list({ limit: 100 }, now)).groups.map((group) => group.did);
+    expect(listed).not.toContain(closing);
+    expect(listed).not.toContain(changed);
   } finally {
     await mf.dispose();
   }

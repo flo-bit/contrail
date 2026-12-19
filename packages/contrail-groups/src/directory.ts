@@ -458,31 +458,42 @@ export function directory(
       return lost;
     },
 
-    /** The group's public Space was found closed: out now, and its profile
-     * dropped. Only a group already here: a read that names a group never
-     * listed makes no row. */
-    async close(group: string, now: number) {
+    /** The group's public Space was found closed by the host: out now, and
+     * its profile dropped. It makes a row, so that a read that began before
+     * cannot list the group afterwards, but only for a group this index has
+     * a host for: a read that names any other group makes none. */
+    async close(group: string, space: string, now: number) {
       await prepared();
       await db
         .prepare(
-          `UPDATE groups_directory SET public = 0, name = NULL, name_key = NULL, search_key = NULL,
-             description = NULL, website = NULL, avatar = NULL, join_policy = NULL, checked_at = ?
-           WHERE group_did = ? AND checked_at <= ?`,
+          `INSERT INTO groups_directory (group_did, space_uri, public, checked_at, tried_at)
+           SELECT ?, ?, 0, ?, ?
+           WHERE EXISTS (SELECT 1 FROM groups_hosts WHERE group_did = ? AND moved = 0)
+           ON CONFLICT (group_did) DO UPDATE SET public = 0, name = NULL, name_key = NULL,
+             search_key = NULL, description = NULL, website = NULL, avatar = NULL,
+             join_policy = NULL, checked_at = excluded.checked_at, tried_at = excluded.tried_at,
+             failures = 0
+           WHERE groups_directory.checked_at <= excluded.checked_at`,
         )
-        .bind(now, group, now)
+        .bind(group, space, now, now, group)
         .run();
     },
 
     /** The application wrote to the group's meta Space: what is kept of it
-     * is not listed until it is read again. */
-    async stale(group: string, now: number) {
+     * is not listed until it is read again, and no read that began before
+     * now can say otherwise, also when none was kept yet. */
+    async stale(group: string, space: string, now: number) {
       await prepared();
       await db
-        .prepare(`UPDATE groups_directory SET stale_at = ? WHERE group_did = ? AND stale_at < ?`)
-        .bind(now, group, now)
+        .prepare(
+          `INSERT INTO groups_directory (group_did, space_uri, public, checked_at, stale_at)
+           VALUES (?, ?, 0, 0, ?)
+           ON CONFLICT (group_did) DO UPDATE SET stale_at = excluded.stale_at
+           WHERE groups_directory.stale_at < excluded.stale_at`,
+        )
+        .bind(group, space, now)
         .run();
     },
-
   };
 }
 

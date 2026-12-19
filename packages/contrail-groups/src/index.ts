@@ -131,6 +131,12 @@ export interface GroupsIndexOptions {
   /** How long a group's public profile may be listed after it was last read
    * from its public Space (default one day). Read again from half of it. */
   directoryMaxAgeMs?: number;
+  /** Turn the public directory on (`refreshPublic`, `listPublic`). Off by
+   * default: an application that does not list groups then spends nothing on
+   * it, not a table and not a query in `changed` or `open`. Set it wherever
+   * this index is made, so that `changed` and `open` keep the directory
+   * current too. */
+  directory?: boolean;
 }
 
 /** How a Space was opened for a visitor. */
@@ -194,10 +200,12 @@ export interface GroupsRuntime {
    * no member data, only a host this index approves. A group that is not
    * verifiably public leaves the directory. One group's failure never fails
    * the rest or throws; the result says what happened to each, and why a
-   * group failed. A group that failed waits before it is asked again. */
+   * group failed. A group that failed waits before it is asked again.
+   * Needs the `directory` option. */
   refreshPublic(input?: PublicRefreshInput): Promise<PublicRefresh>;
   /** Groups whose public profile was read lately, by name, in one query,
-   * with a plain text search over name and description. */
+   * with a plain text search over name and description. Needs the
+   * `directory` option. */
   listPublic(input?: PublicQuery): Promise<PublicPage>;
   /** Members, roles, rules and listed Spaces from the members Space. Null
    * when `userDid` cannot read it here. */
@@ -257,6 +265,8 @@ export class GroupInvalidationError extends Error {
     this.name = "GroupInvalidationError";
   }
 }
+
+const directoryOff = "the public directory is off: pass `directory: true` to createGroupsIndex";
 
 type Outcome = "refused" | "reauthorize" | "unavailable" | "request";
 
@@ -348,6 +358,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
   const rosterMaxAgeMs = options.rosterMaxAgeMs ?? HOUR;
   const membersWarmMs = options.membersWarmMs ?? 7 * 24 * HOUR;
   const directoryMaxAgeMs = options.directoryMaxAgeMs ?? 24 * HOUR;
+  const directoryOn = options.directory === true;
   for (const [name, value] of Object.entries({
     rosterMaxAgeMs,
     membersWarmMs,
@@ -746,11 +757,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         if (!outcome) throw error;
         if (!reason && outcome !== "request") reason = outcome;
         // The host's own no: a group that closed leaves the directory now,
-        // not when its profile has aged out. Best effort; the next
-        // `refreshPublic` finds it anyway.
+        // not when its profile has aged out. Best effort, and never a reason
+        // for this read to fail: the next `refreshPublic` finds it anyway.
         const group = parseSpaceUri(space)!.authority;
-        if (outcome === "refused" && space === metaSpaceUri(group))
-          await dir.close(group, Date.now()).catch(() => {});
+        if (directoryOn && outcome === "refused" && space === metaSpaceUri(group))
+          await dir.close(group, space, Date.now()).catch(() => {});
       }
       return { read: false, ...(reason ? { reason } : {}) };
     };
@@ -821,14 +832,19 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
 
     const changed: GroupsRuntime["changed"] = async ({ group, space, repo, delegation }) => {
       const targets = space ? [space] : [membersSpaceUri(group), metaSpaceUri(group)];
-      // What is kept of the group's public profile is not listed from the
-      // moment the application writes to it, until it is read again.
-      if (!repo && targets.includes(metaSpaceUri(group))) await dir.stale(group, Date.now());
       for (const target of targets) {
         const since = Date.now();
         // Until a sync that starts now reads the group's repo to the end,
         // nothing stored for this Space counts as current.
-        if (!repo) await store.wrote(target, group, since);
+        if (!repo) {
+          await store.wrote(target, group, since);
+          // What is kept of the group's public profile is not listed from the
+          // moment the application writes to it, until it is read again.
+          // After the write is recorded, and never a reason for this to fail:
+          // while the write is unverified the group is not listed anyway.
+          if (directoryOn && target === metaSpaceUri(group))
+            await dir.stale(group, target, since).catch(() => {});
+        }
         try {
           await spaces.syncSpace({
             userDid: group,
@@ -1027,6 +1043,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         }),
 
       async refreshPublic(input = {}) {
+        if (!directoryOn) throw new Error(directoryOff);
         const limit = input.limit ?? refreshLimits.default;
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > refreshLimits.most)
           throw new TypeError("invalid limit");
@@ -1079,6 +1096,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       },
 
       async listPublic(input = {}) {
+        if (!directoryOn) throw new Error(directoryOff);
         await store.ready();
         return dir.list(input);
       },

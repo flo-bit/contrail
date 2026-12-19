@@ -2,7 +2,7 @@
 // the host is a stand-in (see `support/runtime.ts`). Every group here is one
 // whose meta Space is opened without a person: nothing below uses a member.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { directory } from "../src/directory.js";
+import { directory, entryOf } from "../src/directory.js";
 import {
   GROUP,
   HOST,
@@ -10,9 +10,12 @@ import {
   META,
   MINUTE,
   spaceOf,
-  world,
+  world as plain,
   type World,
 } from "./support/runtime.js";
+
+/** An application that turned the directory on. */
+const world = (options: Parameters<typeof plain>[0] = {}) => plain({ directory: true, ...options });
 
 const HOUR = 60 * MINUTE;
 const ABOUT = "org.atgrp.about";
@@ -531,6 +534,48 @@ describe("what it costs the database", () => {
   });
 });
 
+describe("an application that does not use the directory", () => {
+  const tables = async (w: World) =>
+    (await w.raw.prepare("SELECT name FROM sqlite_master WHERE name = 'groups_directory'").all()).results.length;
+
+  it("pays nothing for it: no table, no statement in changed or in a refused open", async () => {
+    const off = await plain();
+    await riders(off);
+    const on = await world();
+    await riders(on);
+    const change = (w: World) => w.measure(() => w.groups.changed({ group: GROUP, space: META }));
+    // The first call on a new isolate also makes the tables.
+    await change(off);
+    await change(on);
+    vi.setSystemTime(Date.now() + 1000);
+    const [without, withIt] = [await change(off), await change(on)];
+    expect(withIt.calls - without.calls).toBe(1);
+    expect(withIt.statements - without.statements).toBe(1);
+    expect(await tables(off)).toBe(0);
+    // A refused anonymous open of a meta Space: the same.
+    for (const w of [off, on]) await w.publish(META, ["member"], false);
+    vi.setSystemTime(Date.now() + 6 * MINUTE);
+    const open = (w: World) => w.measure(() => w.groups.open({ space: META }));
+    const [closedOff, closedOn] = [await open(off), await open(on)];
+    expect(closedOff.result).toMatchObject({ read: false, reason: "refused" });
+    expect(closedOn.calls - closedOff.calls).toBe(1);
+    expect(await tables(off)).toBe(0);
+    await expect(off.groups.refreshPublic()).rejects.toThrow(/directory/);
+    await expect(off.groups.listPublic()).rejects.toThrow(/directory/);
+  });
+
+  it("never fails a change or an open because the directory could not be written", async () => {
+    const w = await world();
+    await riders(w);
+    // A table of the same name that these statements cannot use.
+    await w.raw.prepare("CREATE TABLE groups_directory (unrelated TEXT)").run();
+    await expect(w.groups.changed({ group: GROUP, space: META })).resolves.toBeUndefined();
+    await w.publish(META, ["member"], false);
+    vi.setSystemTime(Date.now() + 6 * MINUTE);
+    expect(await w.groups.open({ space: META })).toMatchObject({ read: false, reason: "refused" });
+  });
+});
+
 describe("a group's own labels", () => {
   it("do not hide it for a `!hide`, which its host serves as it does anything else", async () => {
     const w = await world();
@@ -551,10 +596,55 @@ describe("a query", () => {
 });
 
 describe("an anonymous open of a meta Space", () => {
-  it("makes no directory row for a group it finds closed that was never listed", async () => {
+  it("leaves a row that cannot be listed for a group at an approved host, and none for any other", async () => {
     const w = await world();
-    expect(await w.groups.open({ space: META })).toMatchObject({ read: false, reason: "refused" });
+    const rows = async () => (await w.raw.prepare("SELECT count(*) AS n FROM groups_directory").first<{ n: number }>())?.n;
     await w.groups.listPublic(); // the directory's table exists
-    expect((await w.raw.prepare("SELECT count(*) AS n FROM groups_directory").first<{ n: number }>())?.n).toBe(0);
+    // A group this application has no host for: a visitor can name any.
+    const stranger = didOf("stranger");
+    expect(await w.groups.open({ space: metaOf(stranger) })).toMatchObject({ read: false });
+    expect(await rows()).toBe(0);
+    expect(await w.groups.open({ space: META })).toMatchObject({ read: false, reason: "refused" });
+    expect(await rows()).toBe(1);
+    expect((await w.groups.listPublic()).groups).toEqual([]);
+  });
+
+  it("does not let a first read that began before the host closed the group list it", async () => {
+    const w = await world();
+    await riders(w);
+    const dir = directory(w.raw as never, { hosts: [HOST], maxAgeMs: 24 * HOUR });
+    const began = Date.now();
+    const read = entryOf(GROUP, META, {
+      about: { uri: `${META}/${GROUP}/${ABOUT}/self`, did: GROUP, cid: CID, value: { displayName: "Riders" } },
+      config: undefined,
+      policy: { value: { policy: { $type: "org.atgrp.policy", publicRead: true, grants: [] } } },
+      labels: [],
+      cutOff: false,
+    }, began);
+    expect(read.profile).toBeDefined();
+    // The host's no reaches the application while that read is on its way
+    // to the database: there is no row yet to close.
+    await dir.close(GROUP, META, began + 1000);
+    await dir.save([read], [], began);
+    expect((await dir.list({}, began + 2000)).groups).toEqual([]);
+    // A read that began after it can list the group again.
+    await dir.save([{ ...read, checkedAt: began + 3000 }], [], began + 3000);
+    expect((await dir.list({}, began + 4000)).groups).toHaveLength(1);
+  });
+
+  it("does not let a first read that began before a change list the group, though none was kept", async () => {
+    const w = await world();
+    await riders(w);
+    const began = Date.now();
+    vi.setSystemTime(began + 1000);
+    await w.groups.changed({ group: GROUP, space: META });
+    expect((await w.raw.prepare("SELECT public FROM groups_directory").all<{ public: number }>()).results).toEqual([
+      { public: 0 },
+    ]);
+    // A slow first pass, begun before the change, finishes after it.
+    await w.groups.refreshPublic({ groups: [GROUP], now: began });
+    expect((await w.groups.listPublic()).groups).toEqual([]);
+    vi.setSystemTime(Date.now() + 1000);
+    expect((await w.groups.refreshPublic({ groups: [GROUP] })).listed).toEqual([GROUP]);
   });
 });
