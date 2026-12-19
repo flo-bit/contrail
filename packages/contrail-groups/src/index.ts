@@ -677,6 +677,15 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       return { unchanged: authorization?.unchanged };
     };
 
+    /** The application's own write to a Space is cleared only by a verified
+     * pass over it (`mark`). Without one pending there is nothing to clear. */
+    const settle = async (space: string): Promise<boolean> => {
+      const group = parseSpaceUri(space)!.authority;
+      if (!(await store.pinned(group, space)).space?.wroteAt) return false;
+      await mark(space, group, 0);
+      return true;
+    };
+
     const anonymous = async (
       space: string,
       reason: Opened["reason"],
@@ -685,9 +694,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       if ((await reads(undefined, space)).read) return { read: true, via: "public" };
       try {
         await spaces.authorizeSpace({ space, wait: true });
-        const group = parseSpaceUri(space)!.authority;
-        await mark(space, group, 0);
         if ((await reads(undefined, space)).read) return { read: true, via: "public" };
+        // Refused only because of a write the application made: a verified
+        // pass has just read the group's repo to the end, so clear it.
+        if (await settle(space) && (await reads(undefined, space)).read)
+          return { read: true, via: "public" };
       } catch (error) {
         const outcome = failure(error);
         if (!outcome) throw error;
