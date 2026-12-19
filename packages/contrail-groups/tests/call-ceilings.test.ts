@@ -91,7 +91,6 @@ describe("a member's read of a group Space", () => {
       expect(count.result).toEqual({ read: true, as: ALICE, via: answer });
       // The snapshot read, and nothing else; `getAccess` is what the same open cost before.
       within(count, 6);
-      expect(count.statements).toBeLessThanOrEqual(6);
     }
   });
 
@@ -274,5 +273,15 @@ describe("a stale roster", () => {
     const count = await w.measure(() => w.spaces.getAccess({ userDid: ALICE, space: FORUM }));
     expect(count.result).toEqual({ read: false });
     within(count, 11);
+  });
+
+  it("is renewed through the host, which saves each yes in one batch", async () => {
+    const w = await warm();
+    vi.setSystemTime(Date.now() + 6 * MINUTE);
+    const count = await w.measure(() => w.visit(ALICE, FORUM));
+    expect(count.result).toMatchObject({ read: true });
+    // One batch for the members Space's yes and one for the forum's; four writes each before.
+    expect(count.batches).toBe(2);
+    within(count, 52, 55);
   });
 });
