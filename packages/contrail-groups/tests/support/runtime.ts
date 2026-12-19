@@ -154,6 +154,10 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
    * in regardless. The stored records are written separately (`put`). */
   const host = {
     down: false,
+    /** Spaces the host fails to answer for, the rest being well. */
+    failing: new Set<string>(),
+    /** Spaces the host says yes to, though what it leaves says no. */
+    hollow: new Set<string>(),
     roles: new Map<string, string[]>(),
     readers: new Map<string, string[]>(),
     exceptions: new Set<string>(),
@@ -269,13 +273,14 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
         ...real,
         async authorizeSpace({ userDid, space, delegation }) {
           calls.push(`authorize ${userDid ?? "anyone"} ${space.split("/").slice(2).join("/")}`);
-          if (host.down) throw new SpacesRuntimeError("UpstreamFailure", 503);
+          if (host.down || host.failing.has(space)) throw new SpacesRuntimeError("UpstreamFailure", 503);
           if (userDid && delegation !== `token ${userDid} ${space}`)
             throw new SpacesRuntimeError("InvalidToken", 401);
           if (!hostAllows(userDid, space)) {
             if (userDid) await storage.revokeAccessLeases(raw, { userDid, spaceUri: space });
             throw new SpacesRuntimeError("NotAuthorized", 403);
           }
+          if (!userDid && host.hollow.has(space)) return { space, generation: 1, accessExpiresAt: "" };
           if (!userDid) {
             const watch = await approved(space);
             return { space, generation: watch.generation, accessExpiresAt: "" };

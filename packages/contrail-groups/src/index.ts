@@ -70,6 +70,7 @@ import { createGroupReader, type GroupRead, type GroupReadInput } from "./read.j
 import {
   MAX_CANDIDATES,
   directory,
+  type Attempt,
   entryOf,
   refreshLimits,
   type Entry,
@@ -192,7 +193,8 @@ export interface GroupsRuntime {
    * not read lately, each by an anonymous read of its meta Space: no person,
    * no member data, only a host this index approves. A group that is not
    * verifiably public leaves the directory. One group's failure never fails
-   * the rest or throws; the result says what happened to each. */
+   * the rest or throws; the result says what happened to each, and why a
+   * group failed. A group that failed waits before it is asked again. */
   refreshPublic(input?: PublicRefreshInput): Promise<PublicRefresh>;
   /** Groups whose public profile was read lately, by name, in one query,
    * with a plain text search over name and description. */
@@ -783,26 +785,38 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
 
     /** Whether a group is public now, as one anonymous read of its meta
      * Space says: the stored copy if the host's yes is still current,
-     * otherwise after asking the host once. Null when that could not be
-     * told (an outage, a pass under way): the directory keeps what it had. */
-    const publicEntry = async (group: string, now: number): Promise<Entry | null> => {
+     * otherwise after asking the host once. Not an entry but a reason when
+     * that could not be told (an outage, a pass under way): the directory
+     * keeps what it had. */
+    const publicEntry = async (group: string, now: number): Promise<{ entry: Entry } | { reason: string }> => {
       const space = metaSpaceUri(group);
+      const closed = { entry: { group, space, checkedAt: now } } as const;
+      const why = (outcome: Outcome) => (outcome === "request" ? "unavailable" : outcome);
       let read = await tried(group, space);
       if (!read.found) {
         try {
           await spaces.authorizeSpace({ space, wait: true });
         } catch (error) {
           const outcome = failure(error);
-          if (outcome === "refused") return { group, space, checkedAt: now };
-          if (outcome) return null;
+          if (outcome === "refused") return closed;
+          if (outcome) return { reason: why(outcome) };
           throw error;
         }
         read = await tried(group, space);
         if (!read.found && read.outcome === "refused" && (await settle(space)))
           read = await tried(group, space);
       }
-      if (read.found) return entryOf(group, space, read.found, now);
-      return read.outcome === "refused" ? { group, space, checkedAt: now } : null;
+      if (read.found) return { entry: entryOf(group, space, read.found, now) };
+      if (read.outcome === "refused") {
+        // The host said yes and the stored copy says no. At a host this index
+        // does not approve, that is the answer: closed. Otherwise (a lease
+        // that lapsed between the two, a write not yet cleared) it is not the
+        // host's no, and "closed" would keep the group out for half a
+        // profile's life: it is tried again after its wait.
+        const { origin } = await store.pinned(group, space);
+        return origin !== null && hosts.has(origin) ? { reason: "refused after the host accepted" } : closed;
+      }
+      return { reason: why(read.outcome) };
     };
 
     const changed: GroupsRuntime["changed"] = async ({ group, space, repo, delegation }) => {
@@ -1021,24 +1035,46 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         if (input.groups && !input.groups.every(isDid)) throw new TypeError("expected group DIDs");
         const now = input.now ?? Date.now();
         await store.ready();
-        const { picked, fresh, deferred } = await dir.pick({
+        const { picked, fresh, deferred, backedOff } = await dir.pick({
           ...(input.groups ? { groups: input.groups } : {}),
           limit,
           force: input.force === true,
           now,
         });
-        const result: PublicRefresh = { listed: [], closed: [], failed: [], fresh, deferred };
+        const result: PublicRefresh = {
+          listed: [],
+          closed: [],
+          failed: [],
+          reasons: {},
+          fresh,
+          deferred,
+          backedOff,
+        };
         const entries: Entry[] = [];
+        const attempts: Attempt[] = [];
         // One at a time: each needs the group's host, and a call has a budget.
         for (const group of picked) {
-          const entry = await publicEntry(group, now).catch(() => null);
-          if (!entry) result.failed.push(group);
-          else {
-            entries.push(entry);
-            (entry.profile ? result.listed : result.closed).push(group);
+          const found = await publicEntry(group, now).catch((error: unknown) => ({
+            reason: error instanceof Error && error.message ? error.message.slice(0, 200) : "failed",
+          }));
+          if ("entry" in found) {
+            entries.push(found.entry);
+            (found.entry.profile ? result.listed : result.closed).push(group);
+          } else {
+            result.failed.push(group);
+            result.reasons[group] = found.reason;
+            attempts.push({ group, space: metaSpaceUri(group) });
           }
         }
-        await dir.save(entries);
+        // A row that could not be stored is a failure of its group, not of the rest.
+        for (const [group, reason] of await dir.save(entries, attempts, now)) {
+          for (const list of [result.listed, result.closed]) {
+            const at = list.indexOf(group);
+            if (at >= 0) list.splice(at, 1);
+          }
+          result.failed.push(group);
+          result.reasons[group] = reason;
+        }
         return result;
       },
 

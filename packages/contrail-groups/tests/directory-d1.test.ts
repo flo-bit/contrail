@@ -74,7 +74,7 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
         ),
       );
     }
-    await dir.list({ now }); // the table exists
+    await dir.list({}, now); // the table exists
     calls = 0;
     await dir.save(entries);
     expect(calls).toBe(1);
@@ -83,7 +83,7 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     const seen: string[] = [];
     let cursor: string | undefined;
     do {
-      const page = await dir.list({ limit: 100, now, ...(cursor ? { cursor } : {}) });
+      const page = await dir.list({ limit: 100, ...(cursor ? { cursor } : {}) }, now);
       seen.push(...page.groups.map((group) => group.did));
       cursor = page.cursor;
     } while (cursor);
@@ -92,8 +92,8 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
 
     // Wildcards in the search are text, and the search is one query.
     calls = 0;
-    expect((await dir.list({ query: "50% off_r", limit: 100, now })).groups).toHaveLength(50);
-    expect((await dir.list({ query: "off_r%d", limit: 100, now })).groups).toHaveLength(0);
+    expect((await dir.list({ query: "50% off_r", limit: 100 }, now)).groups).toHaveLength(50);
+    expect((await dir.list({ query: "off_r%d", limit: 100 }, now)).groups).toHaveLength(0);
     expect(calls).toBe(2);
 
     // Choosing among hundreds of candidates is one query; none is due.
@@ -108,9 +108,21 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
 
     // A host this application does not ask, and one that moved, are not listed.
     await groupsStore(db).pin(didOf(0), "https://elsewhere.example", true);
-    expect((await dir.list({ limit: 100, now })).groups[0].did).toBe(didOf(1));
+    expect((await dir.list({ limit: 100 }, now)).groups[0].did).toBe(didOf(1));
     // A profile past its time is not listed.
-    expect((await dir.list({ limit: 100, now: now + DAY + 1 })).groups).toEqual([]);
+    expect((await dir.list({ limit: 100 }, now + DAY + 1)).groups).toEqual([]);
+
+    // A failed read costs one call, also for a group with no row yet, and the
+    // group waits; its row cannot be listed.
+    const away = didOf(900);
+    calls = 0;
+    await dir.save([], [{ group: away, space: metaOf(away) }], now);
+    expect(calls).toBe(1);
+    const waiting = await dir.pick({ groups: [away, didOf(1)], limit: 5, force: true, now: now + 1000 });
+    expect(waiting.backedOff).toEqual([away]);
+    expect(waiting.picked).toEqual([didOf(1)]);
+    expect((await dir.pick({ groups: [away], limit: 5, force: true, now: now + 61 * 60_000 })).picked).toEqual([away]);
+    expect((await dir.list({ limit: 100 }, now)).groups.map((group) => group.did)).not.toContain(away);
   } finally {
     await mf.dispose();
   }

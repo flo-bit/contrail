@@ -2,6 +2,7 @@
 // the host is a stand-in (see `support/runtime.ts`). Every group here is one
 // whose meta Space is opened without a person: nothing below uses a member.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { directory } from "../src/directory.js";
 import {
   GROUP,
   HOST,
@@ -74,6 +75,8 @@ async function riders(w: World, about: Record<string, unknown> = {}) {
   await w.put(META, GROUP, CONFIG, "self", { joinPolicy: "open" });
 }
 
+const nothing = { listed: [], closed: [], failed: [], reasons: {}, fresh: [], deferred: [], backedOff: [] };
+
 const takedown = (uri: string, extra: Record<string, unknown> = {}) => ({
   val: "!takedown",
   uri,
@@ -90,7 +93,7 @@ describe("refreshing the public profile of groups", () => {
     const closed = await addGroup(w, "private", { displayName: "Secret" }, { public: false });
     const nameless = await addGroup(w, "nameless", { description: "no display name" });
     const result = await w.groups.refreshPublic({ groups: [GROUP, club, closed, nameless], limit: 10 });
-    expect(result).toEqual({ listed: [GROUP, club], closed: [closed, nameless], failed: [], fresh: [], deferred: [] });
+    expect(result).toEqual({ ...nothing, listed: [GROUP, club], closed: [closed, nameless] });
     const page = await w.groups.listPublic();
     expect(page.groups.map((group) => group.name)).toEqual(["Chess Club", "Riders"]);
     expect(page.groups[1]).toEqual({
@@ -158,7 +161,10 @@ describe("refreshing the public profile of groups", () => {
     expect((await w.groups.listPublic()).groups).toHaveLength(1);
     vi.setSystemTime(Date.now() + 2 * HOUR);
     expect((await w.groups.listPublic()).groups).toEqual([]);
-    expect((await w.groups.listPublic({ now: Date.now() - 2 * HOUR })).groups).toHaveLength(1);
+    // The caller cannot move the clock: only the real one decides.
+    expect((await w.groups.listPublic({ now: Date.now() - 2 * HOUR } as never)).groups).toEqual([]);
+    vi.setSystemTime(Date.now() - 2 * HOUR);
+    expect((await w.groups.listPublic()).groups).toHaveLength(1);
   });
 
   it.each([
@@ -251,21 +257,111 @@ describe("refreshing the public profile of groups", () => {
     // newcomers' is not there, and the host is down.
     w.host.down = true;
     const mixed = await w.groups.refreshPublic({ groups: [newcomers, GROUP, club], force: true, limit: 10 });
-    expect(mixed).toEqual({ listed: [GROUP, club], closed: [], failed: [newcomers], fresh: [], deferred: [] });
+    expect(mixed).toEqual({
+      ...nothing,
+      listed: [GROUP, club],
+      failed: [newcomers],
+      reasons: { [newcomers]: "unavailable" },
+    });
     // The host stays down and the grants lapse: every group fails, the call
     // does not, and what was listed stays listed until its time is up.
     vi.setSystemTime(Date.now() + 13 * HOUR);
     const down = await w.groups.refreshPublic({ groups: [newcomers, GROUP, club], limit: 10 });
-    expect(down).toEqual({ listed: [], closed: [], failed: expect.any(Array), fresh: [], deferred: [] });
+    expect(down).toEqual({ ...nothing, failed: expect.any(Array), reasons: expect.any(Object) });
+    expect(Object.keys(down.reasons).sort()).toEqual([GROUP, club, newcomers].sort());
     expect(down.failed.sort()).toEqual([GROUP, club, newcomers].sort());
     expect((await w.groups.listPublic()).groups.map((group) => group.did).sort()).toEqual([club, GROUP].sort());
     // A group that was found closed earlier is not brought back by an outage.
+    // (Those that failed wait an hour before they are asked again.)
+    expect((await w.groups.refreshPublic({ groups: [GROUP] })).backedOff).toEqual([GROUP]);
+    vi.setSystemTime(Date.now() + 2 * HOUR);
     w.host.down = false;
     await w.publish(META, ["member"], false);
     expect((await w.groups.refreshPublic({ groups: [GROUP] })).closed).toEqual([GROUP]);
     w.host.down = true;
     expect((await w.groups.refreshPublic({ groups: [GROUP], force: true })).failed).toEqual([GROUP]);
     expect((await w.groups.listPublic()).groups.map((group) => group.did)).toEqual([club]);
+  });
+
+  it("does not let a group that keeps failing hold up the others", async () => {
+    const w = await world();
+    await riders(w);
+    const stuck = await addGroup(w, "stuck", { displayName: "Stuck" });
+    const club = await addGroup(w, "chessclub", { displayName: "Chess Club" });
+    w.host.failing.add(metaOf(stuck));
+    // Missing, in the order given: the failing one is first in line.
+    const groups = [stuck, GROUP, club];
+    const first = await w.groups.refreshPublic({ groups, limit: 1 });
+    expect(first).toMatchObject({ failed: [stuck], reasons: { [stuck]: "unavailable" }, listed: [] });
+    // It waits: the next pass takes the next group, and says who waits.
+    const second = await w.groups.refreshPublic({ groups, limit: 1 });
+    expect(second).toMatchObject({ listed: [GROUP], failed: [], backedOff: [stuck], deferred: [club] });
+    expect((await w.groups.refreshPublic({ groups, limit: 1 })).listed).toEqual([club]);
+    // The failure left a row that is not listed.
+    expect((await w.groups.listPublic()).groups.map((group) => group.did)).toEqual([club, GROUP]);
+    // After an hour it is asked again, and fails again: now for four hours.
+    vi.setSystemTime(Date.now() + HOUR + MINUTE);
+    expect(await w.groups.refreshPublic({ groups, limit: 1 })).toMatchObject({ failed: [stuck], fresh: [GROUP, club] });
+    vi.setSystemTime(Date.now() + 3 * HOUR);
+    expect((await w.groups.refreshPublic({ groups, limit: 1 })).backedOff).toEqual([stuck]);
+    vi.setSystemTime(Date.now() + 2 * HOUR);
+    w.host.failing.clear();
+    expect(await w.groups.refreshPublic({ groups, limit: 1 })).toMatchObject({ listed: [stuck], backedOff: [] });
+    expect((await w.groups.listPublic()).groups.map((group) => group.name)).toEqual(["Chess Club", "Riders", "Stuck"]);
+  });
+
+  it("keeps a listed group that fails listed, and leaves it to the others meanwhile", async () => {
+    const w = await world();
+    await riders(w);
+    const club = await addGroup(w, "chessclub", { displayName: "Chess Club" });
+    // Both were read long ago, the failing one first: due, and the oldest.
+    await w.groups.refreshPublic({ groups: [GROUP], now: Date.now() - 20 * HOUR });
+    await w.groups.refreshPublic({ groups: [club], now: Date.now() - 19 * HOUR });
+    vi.setSystemTime(Date.now() + 2 * HOUR); // the grants lapse
+    w.host.failing.add(META);
+    expect((await w.groups.refreshPublic({ groups: [GROUP], limit: 1 })).failed).toEqual([GROUP]);
+    expect((await w.groups.listPublic()).groups.map((group) => group.did).sort()).toEqual([club, GROUP].sort());
+    // Without candidates, the stored rows are chosen the same way.
+    const alone = await w.groups.refreshPublic({ limit: 1 });
+    expect(alone).toMatchObject({ listed: [club], failed: [] });
+  });
+
+  it("does not store a group as closed because the stored copy refused right after the host said yes", async () => {
+    const w = await world();
+    await riders(w);
+    await w.groups.refreshPublic({ groups: [GROUP] });
+    vi.setSystemTime(Date.now() + 13 * HOUR);
+    w.host.hollow.add(META);
+    const result = await w.groups.refreshPublic({ groups: [GROUP] });
+    expect(result).toMatchObject({ closed: [], failed: [GROUP], reasons: { [GROUP]: "refused after the host accepted" } });
+    expect((await w.groups.listPublic()).groups).toHaveLength(1);
+  });
+
+  it("keeps the rest of a batch when one row cannot be stored, and says which", async () => {
+    const w = await world();
+    await riders(w);
+    const dir = directory(w.raw as never, { hosts: [HOST], maxAgeMs: 24 * HOUR });
+    const entry = (name: string, extra: object = {}) => {
+      const group = didOf(name);
+      return {
+        group,
+        space: metaOf(group),
+        checkedAt: Date.now(),
+        profile: { did: group, name, joinPolicy: "open" as const, space: metaOf(group), ...extra },
+      };
+    };
+    const good = entry("good");
+    const unwritable = entry("loop", { avatar: { size: 1n } }); // JSON cannot hold it
+    const refused = { ...entry("nospace"), space: null as unknown as string }; // the database says no
+    const lost = await dir.save([good, unwritable, refused, entry("also")], [{ group: didOf("away"), space: metaOf(didOf("away")) }]);
+    expect([...lost.keys()].sort()).toEqual([didOf("loop"), didOf("nospace")].sort());
+    expect([...lost.values()].every((reason) => reason.startsWith("not stored: "))).toBe(true);
+    const rows = await w.raw.prepare("SELECT group_did, public, failures FROM groups_directory ORDER BY group_did").all<{ group_did: string; public: number; failures: number }>();
+    expect(rows.results.map((row) => [row.group_did, row.public, row.failures])).toEqual([
+      [didOf("also"), 1, 0],
+      [didOf("away"), 0, 1],
+      [didOf("good"), 1, 0],
+    ]);
   });
 
   it("does not throw for a group Spaces cannot address", async () => {
@@ -307,7 +403,7 @@ describe("refreshing the public profile of groups", () => {
     await expect(w.groups.refreshPublic({ groups: [GROUP], limit: 0 })).rejects.toThrow(TypeError);
     await expect(w.groups.refreshPublic({ groups: [GROUP], limit: 51 })).rejects.toThrow(TypeError);
     await expect(w.groups.refreshPublic({ groups: Array.from({ length: 501 }, (_, i) => didOf(`g${i}`)) })).rejects.toThrow(TypeError);
-    expect(await w.groups.refreshPublic({ groups: [] })).toEqual({ listed: [], closed: [], failed: [], fresh: [], deferred: [] });
+    expect(await w.groups.refreshPublic({ groups: [] })).toEqual(nothing);
   });
 });
 
@@ -432,6 +528,25 @@ describe("what it costs the database", () => {
     within(await w.measure(() => w.groups.refreshPublic({ groups, limit: 50 })), 1);
     // Every read is anonymous, and every one of them is one authorization.
     expect(w.calls.every((call) => call.startsWith("authorize anyone "))).toBe(true);
+  });
+});
+
+describe("a group's own labels", () => {
+  it("do not hide it for a `!hide`, which its host serves as it does anything else", async () => {
+    const w = await world();
+    await riders(w);
+    await w.put(META, GROUP, LABEL, "h1", { ...takedown(GROUP), val: "!hide" });
+    await w.put(META, GROUP, LABEL, "h2", { ...takedown(`${META}/${GROUP}/${ABOUT}/self`), val: "!hide" });
+    expect((await w.groups.refreshPublic({ groups: [GROUP] })).listed).toEqual([GROUP]);
+  });
+});
+
+describe("a query", () => {
+  it("is refused when it is too long or not text", async () => {
+    const w = await world();
+    await expect(w.groups.listPublic({ query: "a".repeat(201) })).rejects.toThrow(TypeError);
+    await expect(w.groups.listPublic({ query: 5 as never })).rejects.toThrow(TypeError);
+    await expect(w.groups.listPublic({ query: "a".repeat(200) })).resolves.toEqual({ groups: [] });
   });
 });
 

@@ -39,8 +39,6 @@ export interface PublicQuery {
   limit?: number;
   /** From a previous page: its position, not a grant. */
   cursor?: string;
-  /** The clock, for tests and replays (default now). */
-  now?: number;
 }
 
 export interface PublicPage {
@@ -68,15 +66,24 @@ export interface PublicRefreshInput {
 export interface PublicRefresh {
   /** Public, and now in the directory. */
   listed: string[];
-  /** Not public (closed, concealed, taken down, a host this application does
-   * not ask, or no profile), and now out of the directory. */
+  /** Not publicly readable (closed or concealed from anyone without an
+   * account, taken down, a host this application does not ask, or no
+   * profile), and now out of the directory. */
   closed: string[];
-  /** Could not be told now: an outage, or a pass still running. Left as it was. */
+  /** Could not be told now (an outage, a pass still running, or a profile
+   * that could not be stored), or not stored. A listed one stays as it was;
+   * `reasons` says why. */
   failed: string[];
+  /** Why each group in `failed` failed, in a few words. */
+  reasons: Record<string, string>;
   /** Left alone: current. */
   fresh: string[];
   /** Due, but over `limit`: ask again. */
   deferred: string[];
+  /** Due, but failed lately: not asked again until its wait is over (an
+   * hour after the first failure, then longer), so that it does not take the
+   * place of the others. Always empty without `groups`. */
+  backedOff: string[];
 }
 
 /** What one read of a public meta Space found. */
@@ -100,6 +107,12 @@ const MOST = 100;
 const DEFAULT_REFRESH = 1;
 const MOST_REFRESH = 50;
 const WORDS = 8;
+const QUERY = 200;
+/** After a failed read a group is left alone for this long times the square
+ * of the failures in a row (up to `MOST_FAILURES`), so that one that keeps
+ * failing does not hold the others back. */
+const BACKOFF_MS = 60 * 60_000;
+const MOST_FAILURES = 5;
 
 /** Public, or not: from the three records and the labels of one read of the
  * meta Space made without a person. A group is listed only if its stored
@@ -151,7 +164,9 @@ const TABLE = [
      avatar TEXT,
      join_policy TEXT,
      checked_at BIGINT NOT NULL,
-     stale_at BIGINT NOT NULL DEFAULT 0
+     stale_at BIGINT NOT NULL DEFAULT 0,
+     tried_at BIGINT NOT NULL DEFAULT 0,
+     failures INTEGER NOT NULL DEFAULT 0
    )`,
   `CREATE INDEX IF NOT EXISTS groups_directory_by_name
      ON groups_directory (public, name_key, group_did)`,
@@ -189,17 +204,29 @@ function position(cursor: string): [string, string] {
 
 /** The words of a query, each a lower-case fragment that must occur. */
 export function words(query: string | undefined): string[] {
+  if (query !== undefined && typeof query !== "string") throw new TypeError("invalid query");
+  if ((query ?? "").length > QUERY) throw new TypeError("query too long");
   const found = (query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
   if (found.length > WORDS) throw new TypeError("too many words in the query");
   return found;
 }
 
+/** A group whose read failed: not listed, not changed, and left alone for a
+ * while. */
+export interface Attempt {
+  group: string;
+  space: string;
+}
+
+const failureOf = (error: unknown) =>
+  (error instanceof Error ? error.message : String(error)).slice(0, 200) || "failed";
+
 export function directory(
   db: GroupsDatabase,
   options: { hosts: readonly string[]; maxAgeMs: number },
 ) {
-  /** The table exists: made on first use, once for this isolate, so an
-   * application that never lists groups never pays for it. */
+  /** The table exists: made on first use, once for this isolate. Only an
+   * application that turned the directory on reaches this. */
   const prepared = () => {
     let init = ready.get(db);
     if (!init) {
@@ -219,16 +246,64 @@ export function directory(
   /** Profiles older than this are not listed. Re-reading starts at half. */
   const refreshAfter = Math.floor(options.maxAgeMs / 2);
 
+  const upsert = (entry: Entry) => {
+    const profile = entry.profile;
+    const text = profile ? `${profile.name}\n${profile.description ?? ""}`.toLowerCase() : null;
+    return db
+      .prepare(
+        `INSERT INTO groups_directory (group_did, space_uri, public, name, name_key, search_key,
+           description, website, avatar, join_policy, checked_at, tried_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (group_did) DO UPDATE SET space_uri = excluded.space_uri,
+           public = excluded.public, name = excluded.name, name_key = excluded.name_key,
+           search_key = excluded.search_key, description = excluded.description,
+           website = excluded.website, avatar = excluded.avatar,
+           join_policy = excluded.join_policy, checked_at = excluded.checked_at,
+           tried_at = excluded.checked_at, failures = 0
+         WHERE groups_directory.checked_at <= excluded.checked_at
+           AND groups_directory.stale_at < excluded.checked_at`,
+      )
+      .bind(
+        entry.group,
+        entry.space,
+        profile ? 1 : 0,
+        profile?.name ?? null,
+        profile ? profile.name.toLowerCase() : null,
+        text,
+        profile?.description ?? null,
+        profile?.website ?? null,
+        profile?.avatar ? JSON.stringify(profile.avatar) : null,
+        profile?.joinPolicy ?? null,
+        entry.checkedAt,
+        entry.checkedAt,
+      );
+  };
+
+  /** A read that failed: when, and how many in a row. Nothing else of the
+   * row changes, so what is listed stays as it was, and a group not known
+   * yet gets a row that cannot be listed. */
+  const attempt = (found: Attempt, now: number) =>
+    db
+      .prepare(
+        `INSERT INTO groups_directory (group_did, space_uri, public, checked_at, tried_at, failures)
+         VALUES (?, ?, 0, 0, ?, 1)
+         ON CONFLICT (group_did) DO UPDATE SET
+           tried_at = CASE WHEN excluded.tried_at > groups_directory.tried_at
+                           THEN excluded.tried_at ELSE groups_directory.tried_at END,
+           failures = CASE WHEN groups_directory.failures < ${MOST_FAILURES}
+                           THEN groups_directory.failures + 1 ELSE ${MOST_FAILURES} END`,
+      )
+      .bind(found.group, found.space, now);
+
   return {
     /** One query: only groups whose last public read is recent, that nothing
      * has marked stale since, that still sit at a host this application asks,
      * and whose meta Space the application has not written to since it was
-     * last brought up to date. */
-    async list(input: PublicQuery): Promise<PublicPage> {
+     * last brought up to date. `now` is the real clock, unless a test says. */
+    async list(input: PublicQuery, now = Date.now()): Promise<PublicPage> {
       await prepared();
       const limit = input.limit ?? PAGE;
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MOST) throw new TypeError("invalid limit");
-      const now = input.now ?? Date.now();
       const after = input.cursor === undefined ? undefined : position(input.cursor);
       const terms = words(input.query);
       const { results } = await db
@@ -277,7 +352,8 @@ export function directory(
 
     /** The groups to open now, one query: those with no row, those marked
      * stale since they were read, and those read longer ago than half the
-     * time a profile is listed for, oldest first. */
+     * time a profile is listed for, oldest first. A group whose last reads
+     * failed waits (`backedOff`) so that it does not stand in the way. */
     async pick(input: { groups?: readonly string[]; limit: number; force: boolean; now: number }) {
       await prepared();
       const { limit, force, now } = input;
@@ -286,75 +362,100 @@ export function directory(
         const { results } = await db
           .prepare(
             `SELECT group_did FROM groups_directory
-             WHERE stale_at >= checked_at OR checked_at <= ?
+             WHERE (stale_at >= checked_at OR checked_at <= ?)
+               AND (failures = 0 OR tried_at + ? * failures * failures <= ?)
              ORDER BY checked_at LIMIT ?`,
           )
-          .bind(cutoff, limit + 1)
+          .bind(cutoff, BACKOFF_MS, now, limit + 1)
           .all<{ group_did: string }>();
         const due = results.map((row) => row.group_did);
-        return { picked: due.slice(0, limit), fresh: [] as string[], deferred: due.slice(limit) };
+        return {
+          picked: due.slice(0, limit),
+          fresh: [] as string[],
+          deferred: due.slice(limit),
+          backedOff: [] as string[],
+        };
       }
       const wanted = [...new Set(input.groups)];
       const { results } = await db
         .prepare(
-          `SELECT group_did, checked_at, stale_at FROM groups_directory
+          `SELECT group_did, checked_at, stale_at, tried_at, failures FROM groups_directory
            WHERE group_did IN (SELECT value FROM json_each(?))`,
         )
         .bind(JSON.stringify(wanted))
-        .all<{ group_did: string; checked_at: number | string; stale_at: number | string }>();
+        .all<{
+          group_did: string;
+          checked_at: number | string;
+          stale_at: number | string;
+          tried_at: number | string;
+          failures: number | string;
+        }>();
       const known = new Map(results.map((row) => [row.group_did, row]));
       const due = (group: string) => {
         const row = known.get(group);
         return !row || force || Number(row.stale_at) >= Number(row.checked_at) || Number(row.checked_at) <= cutoff;
       };
+      const waiting = (group: string) => {
+        const row = known.get(group);
+        const failures = Number(row?.failures ?? 0);
+        return failures > 0 && Number(row?.tried_at) + BACKOFF_MS * failures * failures > now;
+      };
       const fresh = wanted.filter((group) => !due(group));
+      const backedOff = wanted.filter((group) => due(group) && waiting(group));
       const queue = wanted
-        .filter(due)
+        .filter((group) => due(group) && !waiting(group))
         .sort(
           (a, b) =>
             Number(known.get(a)?.checked_at ?? -1) - Number(known.get(b)?.checked_at ?? -1),
         );
-      return { picked: queue.slice(0, limit), fresh, deferred: queue.slice(limit) };
+      return { picked: queue.slice(0, limit), fresh, deferred: queue.slice(limit), backedOff };
     },
 
-    /** What a pass found, in one batch. A row is replaced only by a read made
-     * no earlier than it, and never by one that began before the application
-     * last wrote to the group's meta Space. */
-    async save(entries: readonly Entry[]) {
+    /** What a pass found, and the reads that failed, in one batch. A row is
+     * replaced only by a read made no earlier than it, and never by one that
+     * began before the application last wrote to the group's meta Space or
+     * before the group was found closed. If the batch is refused (one bad
+     * row refuses all of it) each statement is tried alone, and what could
+     * not be stored is returned with why. */
+    async save(
+      entries: readonly Entry[],
+      failed: readonly Attempt[] = [],
+      now = Date.now(),
+    ): Promise<Map<string, string>> {
       await prepared();
-      if (!entries.length) return;
-      await db.batch(
-        entries.map((entry) => {
-          const profile = entry.profile;
-          const text = profile ? `${profile.name}\n${profile.description ?? ""}`.toLowerCase() : null;
-          return db
-            .prepare(
-              `INSERT INTO groups_directory (group_did, space_uri, public, name, name_key, search_key,
-                 description, website, avatar, join_policy, checked_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (group_did) DO UPDATE SET space_uri = excluded.space_uri,
-                 public = excluded.public, name = excluded.name, name_key = excluded.name_key,
-                 search_key = excluded.search_key, description = excluded.description,
-                 website = excluded.website, avatar = excluded.avatar,
-                 join_policy = excluded.join_policy, checked_at = excluded.checked_at
-               WHERE groups_directory.checked_at <= excluded.checked_at
-                 AND groups_directory.stale_at < excluded.checked_at`,
-            )
-            .bind(
-              entry.group,
-              entry.space,
-              profile ? 1 : 0,
-              profile?.name ?? null,
-              profile ? profile.name.toLowerCase() : null,
-              text,
-              profile?.description ?? null,
-              profile?.website ?? null,
-              profile?.avatar ? JSON.stringify(profile.avatar) : null,
-              profile?.joinPolicy ?? null,
-              entry.checkedAt,
-            );
-        }),
-      );
+      const lost = new Map<string, string>();
+      const work: Array<{ group: string; stored: boolean; make: () => ReturnType<typeof attempt> }> = [
+        ...entries.map((entry) => ({ group: entry.group, stored: true, make: () => upsert(entry) })),
+        ...failed.map((found) => ({ group: found.group, stored: false, make: () => attempt(found, now) })),
+      ];
+      const statements = (): Array<ReturnType<typeof attempt> | Error> =>
+        work.map((item) => {
+          try {
+            return item.make();
+          } catch (error) {
+            return error instanceof Error ? error : new Error(String(error));
+          }
+        });
+      const made = statements();
+      if (!made.length) return lost;
+      if (made.every((one): one is ReturnType<typeof attempt> => !(one instanceof Error))) {
+        try {
+          await db.batch(made);
+          return lost;
+        } catch {
+          // Fall through: find the statement that spoiled it.
+        }
+      }
+      for (const [index, item] of work.entries()) {
+        const one = made[index]!;
+        try {
+          if (one instanceof Error) throw one;
+          await one.run();
+        } catch (error) {
+          if (item.stored) lost.set(item.group, `not stored: ${failureOf(error)}`);
+        }
+      }
+      return lost;
     },
 
     /** The group's public Space was found closed: out now, and its profile
