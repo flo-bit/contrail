@@ -74,6 +74,14 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
         ),
       );
     }
+    // A public watch and the same anonymous grant epoch as at verification.
+    await d1.batch([
+      d1.prepare(`CREATE TABLE spaces_watches AS SELECT value AS space_uri, 1 AS generation,
+        'active' AS status, 1 AS public_read FROM json_each(?)`).bind(JSON.stringify(entries.map((entry) => entry.space))),
+      d1.prepare(`CREATE TABLE spaces_anonymous AS SELECT space_uri, generation, 0 AS epoch,
+        'policy' AS policy_cid FROM spaces_watches`),
+      d1.prepare(`CREATE TABLE spaces_direct_grants AS SELECT * FROM spaces_anonymous`),
+    ]);
     await dir.list({}, now); // the table exists
     calls = 0;
     await dir.save(entries);
@@ -89,6 +97,8 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     } while (cursor);
     expect(calls).toBe(2);
     expect(seen).toEqual(Array.from({ length: 150 }, (_, n) => didOf(n)));
+    expect((await dir.list({ groups: seen.slice(25, 125) }, now)).groups).toHaveLength(100);
+    expect((await dir.pick({ limit: 1, force: true, now })).picked).toEqual([...seen].sort().slice(0, 1));
 
     // Wildcards in the search are text, and the search is one query.
     calls = 0;
@@ -134,9 +144,8 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     await dir.close(didOf(903), metaOf(didOf(903)), now); // no host: no row
     await dir.stale(changed, metaOf(changed), now);
     expect(calls).toBe(3);
-    const rows = await dir.pick({ groups: [closing, changed, didOf(903)], limit: 5, force: false, now });
-    expect(rows.picked).toEqual([didOf(903), changed]); // unknown, then a change never read
-    expect(rows.fresh).toEqual([closing]);
+    const rows = await dir.pick({ groups: [closing, changed, didOf(903)], limit: 5, force: false, now: now + 1 });
+    expect(rows.picked).toEqual([didOf(903), changed, closing]); // only explicit candidates can nominate them
     const listed = (await dir.list({ limit: 100 }, now)).groups.map((group) => group.did);
     expect(listed).not.toContain(closing);
     expect(listed).not.toContain(changed);

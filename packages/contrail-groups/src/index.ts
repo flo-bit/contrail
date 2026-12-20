@@ -803,7 +803,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
      * otherwise after asking the host once. Not an entry but a reason when
      * that could not be told (an outage, a pass under way): the directory
      * keeps what it had. */
-    const publicEntry = async (group: string, now: number): Promise<{ entry: Entry } | { reason: string }> => {
+    const publicEntry = async (group: string, now: number): Promise<{ entry: Entry } | { reason: string } | { excluded: true }> => {
       const space = metaSpaceUri(group);
       const closed = { entry: { group, space, checkedAt: now } } as const;
       const why = (outcome: Outcome) => (outcome === "request" ? "unavailable" : outcome);
@@ -812,6 +812,10 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         try {
           await spaces.authorizeSpace({ space, wait: true });
         } catch (error) {
+          // Spaces reports host policy denials as unavailable, not a host
+          // refusing public access. Never cache this index's choice as a
+          // closure or an outage for another index using the same store.
+          if ((error as { code?: string } | null)?.code === "HostNotAllowed") return { excluded: true };
           const outcome = failure(error);
           if (outcome === "refused") return closed;
           if (outcome) return { reason: why(outcome) };
@@ -829,7 +833,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         // host's no, and "closed" would keep the group out for half a
         // profile's life: it is tried again after its wait.
         const { origin } = await store.pinned(group, space);
-        return origin !== null && hosts.has(origin) ? { reason: "refused after the host accepted" } : closed;
+        return origin !== null && hosts.has(origin) ? { reason: "refused after the host accepted" } : { excluded: true };
       }
       return { reason: why(read.outcome) };
     };
@@ -840,7 +844,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         const since = Date.now();
         // Until a sync that starts now reads the group's repo to the end,
         // nothing stored for this Space counts as current.
-        if (!repo) {
+        const authorityWrite = !repo || repo === group;
+        if (authorityWrite) {
           await store.wrote(target, group, since);
           // What is kept of the group's public profile is not listed from the
           // moment the application writes to it, until it is read again.
@@ -856,7 +861,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             ...(repo ? { repo } : {}),
             wait: true,
           });
-          if (!repo) await mark(target, group, since);
+          if (authorityWrite) await mark(target, group, since);
         } catch (error) {
           if (!failure(error)) throw error;
           const code = (error as { code?: string }).code;
@@ -1079,7 +1084,9 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           const found = await publicEntry(group, now).catch((error: unknown) => ({
             reason: error instanceof Error && error.message ? error.message.slice(0, 200) : "failed",
           }));
-          if ("entry" in found) {
+          if ("excluded" in found) {
+            result.closed.push(group);
+          } else if ("entry" in found) {
             entries.push(found.entry);
             (found.entry.profile ? result.listed : result.closed).push(group);
           } else {
@@ -1166,7 +1173,10 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
       changed,
 
       person(client) {
-        const members = (args: unknown[]) => changed({ group: groupOf(args[0]) });
+        const members = (args: unknown[]) => {
+          const group = groupOf(args[0]);
+          return changed({ group, space: membersSpaceUri(group) });
+        };
         const own = (args: unknown[]) => {
           const group = groupOf(args[0]);
           return changed({ group, space: membersSpaceUri(group), repo: client.did });
@@ -1225,7 +1235,11 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             const space = String(args[0]);
             // Only once the host confirms it is gone.
             const gone = await local(() => spaces.confirmSpaceDeleted({ space }));
-            if (gone?.deleted) await store.forgetSpace(space);
+            if (gone?.deleted) {
+              if (directoryOn && space === metaSpaceUri(group))
+                await dir.close(group, space, Date.now(), "removed").catch(() => {});
+              await store.forgetSpace(space);
+            }
             await members();
           },
         });

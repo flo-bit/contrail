@@ -137,7 +137,9 @@ describe("refreshing the public profile of groups", () => {
     const began = Date.now();
     await w.groups.unlistPublic({ group: GROUP });
     // Even a concurrent read in the same millisecond cannot restore it.
-    await w.groups.refreshPublic({ groups: [GROUP], now: began });
+    const calls = w.calls.length;
+    expect(await w.groups.refreshPublic({ groups: [GROUP], now: began })).toEqual({ ...nothing, deferred: [GROUP] });
+    expect(w.calls).toHaveLength(calls);
     expect((await w.groups.listPublic()).groups.map((g) => g.did)).toEqual([other]);
     expect(await w.raw.prepare("SELECT name, avatar FROM groups_directory WHERE group_did = ?")
       .bind(GROUP).first()).toEqual({ name: null, avatar: null });
@@ -163,6 +165,91 @@ describe("refreshing the public profile of groups", () => {
     expect(await w.groups.refreshPublic({ limit: 2 })).toEqual({ ...nothing, listed: [GROUP] });
     expect(await w.groups.refreshPublic({ groups: [other], force: true })).toEqual({ ...nothing, closed: [other] });
     expect((await scoped([origin]).list({})).groups.map((g) => g.did)).toEqual([other]);
+  });
+
+  it("does not turn a real Spaces HostNotAllowed into a move, closure or backoff", async () => {
+    const w = await world();
+    await riders(w);
+    const unpinned = await addGroup(w, "unset", { displayName: "Unset" }, { pinned: false });
+    const other = w.on(w.raw, ["https://other.example"]).groups;
+    w.host.pds.set(unpinned, HOST);
+    expect(await other.refreshPublic({ groups: [unpinned] })).toEqual({ ...nothing, closed: [unpinned] });
+    expect(await w.raw.prepare("SELECT public FROM groups_directory WHERE group_did = ?").bind(unpinned).first()).toBeNull();
+    w.host.pds.clear();
+    await w.store.pin(unpinned, HOST, true);
+    expect((await w.groups.refreshPublic({ groups: [unpinned, GROUP], limit: 2 })).listed).toEqual([unpinned, GROUP]);
+    vi.setSystemTime(Date.now() + HOUR);
+    w.host.pds.set(GROUP, HOST);
+    expect(await other.open({ space: META })).toMatchObject({ read: false, reason: "unavailable" });
+    expect(await w.store.origin(GROUP)).toBe(HOST);
+    w.host.pds.clear();
+    await w.publish(META, ["member"], false);
+    expect(await other.open({ space: META })).toMatchObject({ read: false, reason: "refused" });
+    expect((await w.groups.listPublic()).groups).toHaveLength(2);
+  });
+
+  it("does not share failure backoff across approved host sets", async () => {
+    const w = await world();
+    await riders(w);
+    const wide = w.on(w.raw, [HOST, "https://other.example"]).groups;
+    w.host.down = true;
+    expect((await wide.refreshPublic({ groups: [GROUP] })).failed).toEqual([GROUP]);
+    expect((await wide.refreshPublic({ groups: [GROUP] })).backedOff).toEqual([GROUP]);
+    w.host.down = false;
+    expect((await w.groups.refreshPublic({ groups: [GROUP] })).listed).toEqual([GROUP]);
+  });
+
+  it("never nominates groups through a change or an anonymous refusal", async () => {
+    const w = await world();
+    const club = await addGroup(w, "club", { displayName: "Club" });
+    await w.groups.changed({ group: club, space: metaOf(club) });
+    expect(await w.groups.open({ space: META })).toMatchObject({ read: false });
+    await riders(w);
+    vi.setSystemTime(Date.now() + 25 * HOUR);
+    expect(await w.groups.refreshPublic({ limit: 2, force: true })).toEqual(nothing);
+    expect((await w.groups.refreshPublic({ groups: [GROUP, club], limit: 2 })).listed.sort()).toEqual([GROUP, club].sort());
+  });
+
+  it("keeps profiles on joins but invalidates a label written through the group repo", async () => {
+    const w = await world();
+    await riders(w);
+    await w.groups.refreshPublic({ groups: [GROUP] });
+    const person = w.groups.person({ did: didOf("visitor"), async requestJoin() {}, async acceptInvite() {} } as never);
+    await person.requestJoin(GROUP as never);
+    await person.acceptInvite(GROUP as never);
+    expect((await w.groups.listPublic()).groups).toHaveLength(1);
+    const repo = w.groups.repo({ did: GROUP, async put() {
+      await w.put(META, GROUP, LABEL, "hide", takedown(GROUP, { val: "!hide" }));
+    } } as never);
+    await repo.put(META, LABEL, "hide", {} as never);
+    expect((await w.groups.listPublic()).groups).toEqual([]);
+    vi.setSystemTime(Date.now() + 1);
+    expect((await w.groups.refreshPublic({ groups: [GROUP] })).closed).toEqual([GROUP]);
+  });
+
+  it("honors local withdrawal, paused and deleted watches and anonymous denials", async () => {
+    const w = await world();
+    await riders(w);
+    await w.groups.refreshPublic({ groups: [GROUP] });
+    for (const [status, readable, count] of [["paused", 1, 0], ["hidden", 1, 0], ["active", 0, 0], ["idle", 1, 1]] as const) {
+      await w.raw.prepare("UPDATE spaces_watches SET status = ?, public_read = ? WHERE space_uri = ?")
+        .bind(status, readable, META).run();
+      expect((await w.groups.listPublic()).groups).toHaveLength(count);
+    }
+    await w.raw.prepare("UPDATE spaces_anonymous SET epoch = epoch + 1 WHERE space_uri = ?").bind(META).run();
+    expect((await w.groups.listPublic()).groups).toEqual([]);
+  });
+
+  it("clears the directory profile when the group confirms a deletion", async () => {
+    const w = await world();
+    await riders(w);
+    await w.groups.refreshPublic({ groups: [GROUP] });
+    const app = w.on(w.raw);
+    app.index.attach({ integrated: () => ({ ...app.spaces, confirmSpaceDeleted: async () => ({ deleted: true }) }) });
+    const groups = app.index.integrated(app.env as never, w.ctx);
+    await groups.group({ did: GROUP, async deleteSpace() {} } as never).deleteSpace(META);
+    expect(await w.raw.prepare("SELECT public, name FROM groups_directory").first()).toEqual({ public: -1, name: null });
+    expect(await groups.refreshPublic({ force: true })).toEqual(nothing);
   });
 
   it("does not list a group whose stored policy is not public", async () => {
@@ -385,6 +472,27 @@ describe("refreshing the public profile of groups", () => {
     const result = await w.groups.refreshPublic({ groups: [GROUP] });
     expect(result).toMatchObject({ closed: [], failed: [GROUP], reasons: { [GROUP]: "refused after the host accepted" } });
     expect((await w.groups.listPublic()).groups).toHaveLength(1);
+  });
+
+  it("ignores late or duplicate attempts and stale successes across newer outcomes", async () => {
+    const w = await world();
+    await riders(w);
+    const dir = directory(w.raw as never, { hosts: [HOST], maxAgeMs: 24 * HOUR });
+    const t = Date.now();
+    const attempt = { group: GROUP, space: META };
+    await w.groups.refreshPublic({ groups: [GROUP] });
+    const state = () => w.raw.prepare("SELECT public, tried_at, failures FROM groups_directory").first();
+    await dir.save([], [attempt], t - 1);
+    await dir.save([], [attempt], t);
+    expect(await state()).toEqual({ public: 1, tried_at: t, failures: 0 });
+    await dir.save([], [attempt], t + 10);
+    await dir.save([], [attempt], t + 10);
+    await dir.save([], [attempt], t + 5);
+    await dir.save([{ ...attempt, checkedAt: t + 2, profile: { did: GROUP, name: "old", space: META, joinPolicy: null } }]);
+    expect(await state()).toEqual({ public: 1, tried_at: t + 10, failures: 1 });
+    await dir.close(GROUP, META, t + 11, "removed");
+    await dir.save([], [attempt], t + 10);
+    expect(await state()).toEqual({ public: -1, tried_at: t + 11, failures: 0 });
   });
 
   it("keeps the rest of a batch when one row cannot be stored, and says which", async () => {
@@ -640,6 +748,7 @@ describe("a group's own labels", () => {
       });
       expect((await w.groups.listPublic()).groups).toEqual([]);
       await w.remove(META, GROUP, LABEL, "h1");
+      vi.setSystemTime(Date.now() + 1);
       expect(await w.groups.refreshPublic({ groups: [GROUP], force: true })).toMatchObject({ listed: [GROUP] });
       expect((await w.groups.listPublic()).groups).toHaveLength(1);
     }
@@ -673,6 +782,7 @@ describe("an anonymous open of a meta Space", () => {
     const w = await world();
     await riders(w);
     const dir = directory(w.raw as never, { hosts: [HOST], maxAgeMs: 24 * HOUR });
+    await w.groups.open({ space: META });
     const began = Date.now();
     const read = entryOf(GROUP, META, {
       about: { uri: `${META}/${GROUP}/${ABOUT}/self`, did: GROUP, cid: CID, value: { displayName: "Riders" } },
@@ -686,6 +796,7 @@ describe("an anonymous open of a meta Space", () => {
     // to the database: there is no row yet to close.
     await dir.close(GROUP, META, began + 1000);
     await dir.save([read], [], began);
+    await dir.save([{ ...read, checkedAt: began + 1000 }]);
     expect((await dir.list({}, began + 2000)).groups).toEqual([]);
     // A read that began after it can list the group again.
     await dir.save([{ ...read, checkedAt: began + 3000 }], [], began + 3000);
@@ -699,7 +810,7 @@ describe("an anonymous open of a meta Space", () => {
     vi.setSystemTime(began + 1000);
     await w.groups.changed({ group: GROUP, space: META });
     expect((await w.raw.prepare("SELECT public FROM groups_directory").all<{ public: number }>()).results).toEqual([
-      { public: 0 },
+      { public: -1 },
     ]);
     // A slow first pass, begun before the change, finishes after it.
     await w.groups.refreshPublic({ groups: [GROUP], now: began });

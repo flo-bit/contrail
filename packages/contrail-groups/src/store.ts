@@ -210,7 +210,8 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
       if (approved) await db.prepare(`INSERT INTO groups_hosts (group_did, origin) VALUES (?, ?)
         ON CONFLICT(group_did) DO UPDATE SET moved = 1 WHERE groups_hosts.origin <> excluded.origin`)
         .bind(group, origin).run();
-      else await db.prepare(`UPDATE groups_hosts SET moved = 1 WHERE group_did = ?`).bind(group).run();
+      else await db.prepare(`UPDATE groups_hosts SET moved = 1 WHERE group_did = ? AND origin <> ?`)
+        .bind(group, origin).run();
       return approved && (await groupsStore(db).origin(group)) === origin;
     }),
     pinned: (group, spaceUri) =>
