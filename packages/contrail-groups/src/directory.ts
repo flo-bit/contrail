@@ -62,12 +62,12 @@ export interface PublicRefreshInput {
   limit?: number;
   /** Open them even if their profile is current. */
   force?: boolean;
-  /** The clock, for tests and replays (default now). */
+  /** Read start time for replays (default now, never in the future). */
   now?: number;
 }
 
 export interface PublicRefresh {
-  /** Public, and now in the directory. */
+  /** Read as public. A concurrent invalidation still wins at list time. */
   listed: string[];
   /** Not publicly readable (closed or concealed from anyone without an
    * account, taken down, a host this application does not ask, or no
@@ -249,6 +249,8 @@ export function directory(
     return init;
   };
   const hosts = JSON.stringify([...options.hosts]);
+  const approved = `SELECT group_did FROM groups_hosts
+    WHERE moved = 0 AND origin IN (SELECT value FROM json_each(?))`;
   /** Profiles older than this are not listed. Re-reading starts at half. */
   const refreshAfter = Math.floor(options.maxAgeMs / 2);
 
@@ -321,8 +323,7 @@ export function directory(
                   d.join_policy, d.checked_at
            FROM groups_directory d
            WHERE d.public = 1 AND d.checked_at > ? AND d.stale_at < d.checked_at
-             AND d.group_did IN (SELECT h.group_did FROM groups_hosts h
-               WHERE h.moved = 0 AND h.origin IN (SELECT value FROM json_each(?)))
+             AND d.group_did IN (${approved})
              AND NOT EXISTS (SELECT 1 FROM groups_spaces s WHERE s.space_uri = d.space_uri AND s.wrote_at > 0)
              ${input.groups ? "AND d.group_did IN (SELECT value FROM json_each(?))" : ""}
              ${terms.map(() => `AND d.search_key LIKE ? ESCAPE '\\'`).join(" ")}
@@ -372,35 +373,47 @@ export function directory(
         const { results } = await db
           .prepare(
             `SELECT group_did FROM groups_directory
-             WHERE (stale_at >= checked_at OR checked_at <= ?)
+             WHERE public <> -1 AND group_did IN (${approved})
+               AND (stale_at >= checked_at OR checked_at <= ?)
                AND (failures = 0 OR tried_at + ? * failures * failures <= ?)
              ORDER BY checked_at LIMIT ?`,
           )
-          .bind(cutoff, BACKOFF_MS, now, limit + 1)
+          .bind(hosts, cutoff, BACKOFF_MS, now, limit + 1)
           .all<{ group_did: string }>();
         const due = results.map((row) => row.group_did);
         return {
+          excluded: [] as string[],
           picked: due.slice(0, limit),
           fresh: [] as string[],
           deferred: due.slice(limit),
           backedOff: [] as string[],
         };
       }
-      const wanted = [...new Set(input.groups)];
+      // Per-host indexes may share one store. Do not ask a different host's
+      // group, or turn a local refusal into a closure for the other index.
       const { results } = await db
         .prepare(
-          `SELECT group_did, checked_at, stale_at, tried_at, failures FROM groups_directory
-           WHERE group_did IN (SELECT value FROM json_each(?))`,
+          `SELECT w.value AS group_did, h.origin, h.moved, d.checked_at, d.stale_at, d.tried_at, d.failures
+           FROM json_each(?) w LEFT JOIN groups_hosts h ON h.group_did = w.value
+           LEFT JOIN groups_directory d ON d.group_did = w.value ORDER BY w.key`,
         )
-        .bind(JSON.stringify(wanted))
+        .bind(JSON.stringify([...new Set(input.groups)]))
         .all<{
           group_did: string;
-          checked_at: number | string;
-          stale_at: number | string;
-          tried_at: number | string;
-          failures: number | string;
+          origin: string | null;
+          moved: number | null;
+          checked_at: number | string | null;
+          stale_at: number | string | null;
+          tried_at: number | string | null;
+          failures: number | string | null;
         }>();
-      const known = new Map(results.map((row) => [row.group_did, row]));
+      const excluded: string[] = [];
+      const wanted: string[] = [];
+      for (const row of results) {
+        const outside = row.moved || (row.origin && !options.hosts.includes(row.origin));
+        (outside ? excluded : wanted).push(row.group_did);
+      }
+      const known = new Map(results.filter((row) => row.checked_at !== null).map((row) => [row.group_did, row]));
       const due = (group: string) => {
         const row = known.get(group);
         return !row || force || Number(row.stale_at) >= Number(row.checked_at) || Number(row.checked_at) <= cutoff;
@@ -418,7 +431,7 @@ export function directory(
           (a, b) =>
             Number(known.get(a)?.checked_at ?? -1) - Number(known.get(b)?.checked_at ?? -1),
         );
-      return { picked: queue.slice(0, limit), fresh, deferred: queue.slice(limit), backedOff };
+      return { excluded, picked: queue.slice(0, limit), fresh, deferred: queue.slice(limit), backedOff };
     },
 
     /** What a pass found, and the reads that failed, in one batch. A row is
@@ -471,21 +484,26 @@ export function directory(
     /** The group's public Space was found closed by the host: out now, and
      * its profile dropped. It makes a row, so that a read that began before
      * cannot list the group afterwards, but only for a group this index has
-     * a host for: a read that names any other group makes none. */
-    async close(group: string, space: string, now: number) {
+     * a host for: a read that names any other group makes none.
+     * An explicit removal by the application is stronger (public = -1):
+     * fence even the first read before a pin exists, and skip automatic
+     * refresh until the app explicitly supplies this DID again. */
+    async close(group: string, space: string, now: number, reason: "closed" | "removed" = "closed") {
       await prepared();
+      const removed = reason === "removed";
       await db
         .prepare(
-          `INSERT INTO groups_directory (group_did, space_uri, public, checked_at, tried_at)
-           SELECT ?, ?, 0, ?, ?
-           WHERE EXISTS (SELECT 1 FROM groups_hosts WHERE group_did = ? AND moved = 0)
-           ON CONFLICT (group_did) DO UPDATE SET public = 0, name = NULL, name_key = NULL,
+          `INSERT INTO groups_directory (group_did, space_uri, public, checked_at, tried_at, stale_at)
+           SELECT ?, ?, ?, ?, ?, ?
+           WHERE ? = 1 OR EXISTS (SELECT 1 FROM groups_hosts WHERE group_did = ? AND moved = 0)
+           ON CONFLICT (group_did) DO UPDATE SET public = excluded.public, name = NULL, name_key = NULL,
              search_key = NULL, description = NULL, website = NULL, avatar = NULL,
              join_policy = NULL, checked_at = excluded.checked_at, tried_at = excluded.tried_at,
-             failures = 0
-           WHERE groups_directory.checked_at <= excluded.checked_at`,
+             failures = 0, stale_at = MAX(groups_directory.stale_at, excluded.stale_at)
+           WHERE excluded.public = -1 OR (groups_directory.public <> -1
+             AND groups_directory.checked_at <= excluded.checked_at)`,
         )
-        .bind(group, space, now, now, group)
+        .bind(group, space, removed ? -1 : 0, now, now, removed ? now : 0, removed ? 1 : 0, group)
         .run();
     },
 

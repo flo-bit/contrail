@@ -129,7 +129,7 @@ export interface GroupsIndexOptions {
   /** The binding of the database Spaces uses (default `DB`). */
   database?: string;
   /** How long a group's public profile may be listed after it was last read
-   * from its public Space (default one day). Read again from half of it. */
+   * from its public Space (default and maximum one day). Read again from half of it. */
   directoryMaxAgeMs?: number;
   /** Turn the public directory on (`refreshPublic`, `listPublic`). Off by
    * default: an application that does not list groups then spends nothing on
@@ -207,6 +207,9 @@ export interface GroupsRuntime {
    * with a plain text search over name and description. Needs the
    * `directory` option. */
   listPublic(input?: PublicQuery): Promise<PublicPage>;
+  /** A declaration disappeared or was moderated. Drop its profile until
+   * explicitly nominated again in `refreshPublic({ groups })`. */
+  unlistPublic(input: { group: string }): Promise<void>;
   /** Members, roles, rules and listed Spaces from the members Space. Null
    * when `userDid` cannot read it here. */
   roster(input: {
@@ -367,6 +370,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     if (!Number.isSafeInteger(value) || value < 1)
       throw new TypeError(`${name} must be a positive integer`);
   }
+  if (directoryMaxAgeMs > 24 * HOUR) throw new TypeError("directoryMaxAgeMs cannot exceed one day");
   const binding = options.database ?? "DB";
   let attached: Spaces<Env> | undefined;
   let cursorBinding = "SPACES_CREDENTIAL_ENCRYPTION_KEY";
@@ -1051,8 +1055,9 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           throw new TypeError(`at most ${MAX_CANDIDATES} groups at a time`);
         if (input.groups && !input.groups.every(isDid)) throw new TypeError("expected group DIDs");
         const now = input.now ?? Date.now();
+        if (!Number.isSafeInteger(now) || now < 1 || now > Date.now()) throw new TypeError("invalid refresh time");
         await store.ready();
-        const { picked, fresh, deferred, backedOff } = await dir.pick({
+        const { excluded, picked, fresh, deferred, backedOff } = await dir.pick({
           ...(input.groups ? { groups: input.groups } : {}),
           limit,
           force: input.force === true,
@@ -1060,7 +1065,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         });
         const result: PublicRefresh = {
           listed: [],
-          closed: [],
+          closed: excluded,
           failed: [],
           reasons: {},
           fresh,
@@ -1093,6 +1098,13 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           result.reasons[group] = reason;
         }
         return result;
+      },
+
+      async unlistPublic({ group }) {
+        if (!directoryOn) throw new Error(directoryOff);
+        if (!isDid(group)) throw new TypeError("expected a group DID");
+        await store.ready();
+        await dir.close(group, metaSpaceUri(group), Date.now(), "removed");
       },
 
       async listPublic(input = {}) {

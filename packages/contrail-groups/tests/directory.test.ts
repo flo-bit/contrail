@@ -129,6 +129,42 @@ describe("refreshing the public profile of groups", () => {
     await expect(w.groups.listPublic({ groups: ["nope"] })).rejects.toThrow(TypeError);
   });
 
+  it("removes a lost declaration until the application explicitly supplies it again", async () => {
+    const w = await world();
+    await riders(w);
+    const other = await addGroup(w, "chessclub", { displayName: "Chess" });
+    await w.groups.refreshPublic({ groups: [GROUP, other], limit: 2 });
+    const began = Date.now();
+    await w.groups.unlistPublic({ group: GROUP });
+    // Even a concurrent read in the same millisecond cannot restore it.
+    await w.groups.refreshPublic({ groups: [GROUP], now: began });
+    expect((await w.groups.listPublic()).groups.map((g) => g.did)).toEqual([other]);
+    expect(await w.raw.prepare("SELECT name, avatar FROM groups_directory WHERE group_did = ?")
+      .bind(GROUP).first()).toEqual({ name: null, avatar: null });
+    vi.setSystemTime(began + 13 * HOUR);
+    await w.groups.changed({ group: GROUP, space: META });
+    expect((await w.groups.refreshPublic({ limit: 2 })).listed).toEqual([other]);
+    vi.setSystemTime(Date.now() + 1);
+    expect((await w.groups.refreshPublic({ groups: [GROUP] })).listed).toEqual([GROUP]);
+    expect((await w.groups.listPublic()).groups).toHaveLength(2);
+  });
+
+  it("shares a directory across host scopes without refreshing another host's profiles", async () => {
+    const w = await world();
+    await riders(w);
+    const other = await addGroup(w, "chessclub", { displayName: "Chess" });
+    await w.groups.refreshPublic({ groups: [GROUP, other], limit: 2 });
+    const origin = "https://other.example";
+    await w.raw.prepare("UPDATE groups_hosts SET origin = ? WHERE group_did = ?").bind(origin, other).run();
+    const scoped = (hosts: string[]) => directory(w.raw as never, { hosts, maxAgeMs: 24 * HOUR });
+    expect((await scoped([HOST, origin]).list({})).groups.map((g) => g.did)).toEqual([other, GROUP]);
+    expect((await scoped([origin]).list({})).groups.map((g) => g.did)).toEqual([other]);
+    vi.setSystemTime(Date.now() + 13 * HOUR);
+    expect(await w.groups.refreshPublic({ limit: 2 })).toEqual({ ...nothing, listed: [GROUP] });
+    expect(await w.groups.refreshPublic({ groups: [other], force: true })).toEqual({ ...nothing, closed: [other] });
+    expect((await scoped([origin]).list({})).groups.map((g) => g.did)).toEqual([other]);
+  });
+
   it("does not list a group whose stored policy is not public", async () => {
     const w = await world();
     await riders(w);
@@ -413,6 +449,9 @@ describe("refreshing the public profile of groups", () => {
 
   it("refuses input that is not group DIDs or is too much", async () => {
     const w = await world();
+    await expect(world({ directoryMaxAgeMs: 24 * HOUR + 1 })).rejects.toThrow(/one day/);
+    await expect(w.groups.refreshPublic({ groups: [GROUP], now: Date.now() + 1 })).rejects.toThrow(TypeError);
+    await expect(w.groups.unlistPublic({ group: "not a did" })).rejects.toThrow(TypeError);
     await expect(w.groups.refreshPublic({ groups: ["not a did"] })).rejects.toThrow(TypeError);
     await expect(w.groups.refreshPublic({ groups: [GROUP], limit: 0 })).rejects.toThrow(TypeError);
     await expect(w.groups.refreshPublic({ groups: [GROUP], limit: 51 })).rejects.toThrow(TypeError);
@@ -572,6 +611,7 @@ describe("an application that does not use the directory", () => {
     expect(closedOn.calls - closedOff.calls).toBe(1);
     expect(await tables(off)).toBe(0);
     await expect(off.groups.refreshPublic()).rejects.toThrow(/directory/);
+    await expect(off.groups.unlistPublic({ group: GROUP })).rejects.toThrow(/directory/);
     await expect(off.groups.listPublic()).rejects.toThrow(/directory/);
   });
 

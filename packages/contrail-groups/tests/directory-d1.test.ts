@@ -140,6 +140,15 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     const listed = (await dir.list({ limit: 100 }, now)).groups.map((group) => group.did);
     expect(listed).not.toContain(closing);
     expect(listed).not.toContain(changed);
+
+    // A withdrawn declaration can race the first sync, before any pin.
+    const removed = didOf(904);
+    await dir.close(removed, metaOf(removed), now, "removed");
+    await groupsStore(db).pin(removed, HOST, true);
+    await dir.close(removed, metaOf(removed), now + 1);
+    const due = { limit: 500, force: false, now: now + DAY };
+    expect((await dir.pick(due)).picked).not.toContain(removed);
+    expect((await dir.pick({ ...due, groups: [removed] })).picked).toEqual([removed]);
   } finally {
     await mf.dispose();
   }
