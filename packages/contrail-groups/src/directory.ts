@@ -39,6 +39,9 @@ export interface PublicQuery {
   limit?: number;
   /** From a previous page: its position, not a grant. */
   cursor?: string;
+  /** Only these groups (at most 100 DIDs), for naming the groups an
+   * application already holds, such as the authors of a page of events. */
+  groups?: readonly string[];
 }
 
 export interface PublicPage {
@@ -309,6 +312,9 @@ export function directory(
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MOST) throw new TypeError("invalid limit");
       const after = input.cursor === undefined ? undefined : position(input.cursor);
       const terms = words(input.query);
+      if (input.groups && input.groups.length > MOST) throw new TypeError(`at most ${MOST} groups at a time`);
+      if (input.groups && !input.groups.every((did) => /^did:[a-z0-9]+:[A-Za-z0-9._:%-]+$/.test(did)))
+        throw new TypeError("expected group DIDs");
       const { results } = await db
         .prepare(
           `SELECT d.group_did, d.space_uri, d.name, d.name_key, d.description, d.website, d.avatar,
@@ -318,11 +324,12 @@ export function directory(
              AND d.group_did IN (SELECT h.group_did FROM groups_hosts h
                WHERE h.moved = 0 AND h.origin IN (SELECT value FROM json_each(?)))
              AND NOT EXISTS (SELECT 1 FROM groups_spaces s WHERE s.space_uri = d.space_uri AND s.wrote_at > 0)
+             ${input.groups ? "AND d.group_did IN (SELECT value FROM json_each(?))" : ""}
              ${terms.map(() => `AND d.search_key LIKE ? ESCAPE '\\'`).join(" ")}
              ${after ? "AND (d.name_key, d.group_did) > (?, ?)" : ""}
            ORDER BY d.name_key, d.group_did LIMIT ?`,
         )
-        .bind(now - options.maxAgeMs, hosts, ...terms.map((word) => `%${escape(word)}%`), ...(after ?? []), limit + 1)
+        .bind(now - options.maxAgeMs, hosts, ...(input.groups ? [JSON.stringify([...input.groups])] : []), ...terms.map((word) => `%${escape(word)}%`), ...(after ?? []), limit + 1)
         .all<{
           group_did: string;
           space_uri: string;

@@ -118,6 +118,17 @@ describe("refreshing the public profile of groups", () => {
       expect((await w.raw.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())?.n).toBe(0);
   });
 
+  it("lists only the groups asked for by DID", async () => {
+    const w = await world();
+    await riders(w);
+    const club = await addGroup(w, "chessclub", { displayName: "Chess Club" });
+    await w.groups.refreshPublic({ groups: [GROUP, club], limit: 10 });
+    expect((await w.groups.listPublic({ groups: [club] })).groups.map((group) => group.name)).toEqual(["Chess Club"]);
+    expect((await w.groups.listPublic({ groups: [] })).groups).toEqual([]);
+    expect((await w.groups.listPublic({ groups: [club], query: "riders" })).groups).toEqual([]);
+    await expect(w.groups.listPublic({ groups: ["nope"] })).rejects.toThrow(TypeError);
+  });
+
   it("does not list a group whose stored policy is not public", async () => {
     const w = await world();
     await riders(w);
