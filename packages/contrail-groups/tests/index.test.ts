@@ -9,7 +9,7 @@ import type {
   SpacesWorkerOptions,
 } from "@atmo-dev/contrail-spaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GroupClient, PersonClient } from "@atmo-dev/groups";
+import { GroupsError, type GroupClient, type PersonClient } from "@atmo-dev/groups";
 import {
   createGroupsIndex,
   groupCollections,
@@ -109,6 +109,7 @@ function network() {
     if (!(await allowed(userDid, space))) throw failure("Forbidden", "refused");
   };
   const spaces = {
+    async ready() {},
     async getAccess({ userDid, space }: { userDid?: string; space: string }) {
       const read = await allowed(userDid, space);
       const until = userDid ? grants.get(`${userDid} ${space}`) : undefined;
@@ -733,6 +734,46 @@ describe("opening a Space", () => {
     // The new policy is here: the roster says no to every other member too.
     expect((await groups.standing({ userDid: DAVE, group: GROUP }))?.fresh).toBe(true);
     expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
+  });
+
+  it("keeps concealed mint failures separate from authority refusals and consent", async () => {
+    const { groups, calls, settled } = fixture();
+    const userDid = CAROL;
+    await groups.open({ userDid, space: FORUM, delegation: token(userDid) });
+    await settled();
+    calls.length = 0;
+    const concealed = { reason: "unavailable", delegation: "concealed" };
+    const delegation = () => {
+      throw Object.assign(new Error(), { status: 400, code: "SpaceNotFound", outcome: "refused" });
+    };
+    expect(await groups.refresh({ userDid, space: FORUM, delegation })).toEqual(concealed);
+    expect((await groups.open({ userDid, space: FORUM })).read).toBe(true);
+    later(6 * MINUTE);
+    expect(await groups.open({ userDid, space: FORUM, delegation })).toEqual({ read: false, ...concealed });
+    expect(await groups.groups({ userDid })).toEqual([GROUP]);
+    expect(calls).toEqual([]);
+    expect(await groups.refresh({ userDid, space: FORUM, delegation: async () => {
+      throw new GroupsError("refused", "concealed", { status: 404, error: "SpaceNotFound" });
+    } })).toEqual(concealed);
+    for (const status of [408, 429, 503]) {
+      expect(await groups.refresh({ userDid, space: FORUM, delegation: async () => {
+        throw { status, code: "SpaceNotFound" };
+      } })).toEqual({ reason: "unavailable" });
+    }
+  });
+
+  it.each([
+    [new GroupsError("unavailable", "bad answer", { status: 400 }), "unavailable"],
+    [new GroupsError("refused", "application", { status: 403, error: "AppNotAuthorized" }), "unavailable"],
+    [new GroupsError("reauthorize", "missing scope"), "reauthorize"],
+    [new GroupsError("reauthorize", "overloaded", { status: 429 }), "unavailable"],
+    [new GroupsError("reauthorize", "down", { status: 503 }), "unavailable"],
+  ] as const)("respects structured mint failures: %s", async (error, reason) => {
+    const { groups, calls } = fixture();
+    const input = { userDid: CAROL, space: FORUM, delegation: async () => { throw error; } };
+    expect(await groups.open(input)).toEqual({ read: false, reason });
+    expect(await groups.refresh(input)).toEqual({ reason });
+    expect(calls).toEqual([]);
   });
 
   it("never substitutes a public grant for missing personal consent", async () => {

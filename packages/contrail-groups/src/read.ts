@@ -129,6 +129,9 @@ export type GroupRead =
        * one of the Space types cannot be read this way at all; nothing was
        * decided, and the application's other readers are the ones to use. */
       reason: "closed" | "unavailable" | "unsupported";
+      /** Server only. Present only when the application's gate vetoed admission.
+       * Absence does not mean the gate passed or that repair is safe. */
+      gateRejected?: true;
       cost: { calls: number; statements: number };
     };
 
@@ -300,6 +303,10 @@ export function createGroupReader(
       });
       if (decisions.some((decision) => !decision.read))
         throw new Stop("closed");
+      // A new grant can follow a revocation without a single writer change.
+      // Commit to admission evidence without publishing roles or lease identifiers.
+      const basis = JSON.stringify([userDid, fence, decisions.map((decision, i) =>
+        [decision.evidence, seen[i]!.lease!.evidence, seen[i]!.revocations])]);
       const grants = roleList.records.map((row) => roleGrant(row.rkey, row.value));
       const standing = standingOf(membership, grants);
       const about = person(members);
@@ -320,7 +327,8 @@ export function createGroupReader(
         target: strip(described.at(-1)!),
         also: found.also.slice(1),
       };
-      if (input.gate && input.gate(view) !== true) throw new Stop("closed");
+      if (input.gate && input.gate(view) !== true)
+        return { read: false, reason: "closed", gateRejected: true, cost };
       const labelCount = requests.length - lists.length;
       const results = requests.map(() => [] as GroupRecord[]);
       const cursors = requests.map((): SnapshotCursor | undefined => undefined);
@@ -345,7 +353,8 @@ export function createGroupReader(
         pages = next.lists.slice();
       }
       const taken = labelCount ? takenDown(group, results[labelCount - 1], labelCount === 2 ? results[0] : [], now) : undefined;
-      const revision = JSON.stringify([userDid, fence]);
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(basis));
+      const revision = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
       return {
         read: true,
         view,

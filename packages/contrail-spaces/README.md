@@ -33,6 +33,8 @@ export async function notes(env, ctx, session, space) {
 }
 ```
 
+Before creating extension tables, await `index.ready()`. Hooks that only have a database binding can use `await worker.storageReady(db)` to await this worker's existing layout check for that exact binding. It returns `false` if initialization has not started or failed, and never starts setup itself.
+
 ## PostgreSQL
 
 On Node, pass `createPostgresDatabase(pool)` from `@atmo-dev/contrail/postgres` as `DB` with a dedicated private schema. Several processes may initialize the same schema concurrently. The storage and read-session tests run on PGlite; server tests cover concurrent setup and checkpoint hashes. PostgreSQL does not support `snapshot()` or Groups reads that depend on it. Use D1 or SQLite for those.
