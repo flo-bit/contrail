@@ -101,7 +101,7 @@ it.skipIf(!process.env.GARDEN_ROOT || process.env.NO_WORKERD)(
           .run();
         await projection
           .prepare(grow)
-          .bind(size - 3, ALICE, `${MEMBERS}\x001`)
+          .bind(size - 3, ALICE, `${MEMBERS}#1`)
           .run();
         const result = await read();
         expect(result.shell.standing.state).toBe("member");

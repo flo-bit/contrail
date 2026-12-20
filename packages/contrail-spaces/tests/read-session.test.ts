@@ -8,7 +8,7 @@ import {
   ingestRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import { describe, expect, it, vi } from "vitest";
 import { createIsolatedProjection } from "../src/isolated-projection";
 import {
@@ -67,7 +67,7 @@ async function fixture(extra: Partial<Parameters<typeof createSpacesWorker>[0]> 
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
-  const db = createSqliteDatabase(":memory:");
+  const db = createTestDb();
   await initSpacesStorage(db, projection);
   await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" });
   await ensureSpaceWatch(db, { spaceUri: groupSpace, policy: "authority" });
@@ -721,8 +721,8 @@ describe("readSpace", () => {
           /** One chunk of the writer's new copy. */
           chunk: (text: string) =>
             db
-              .prepare("UPDATE isolated_records_note SET record = json_set(record, '$.text', ?) WHERE scope_key = ?")
-              .bind(text, spaceProjectionKey(space, 1))
+              .prepare("UPDATE isolated_records_note SET record = ? WHERE scope_key = ?")
+              .bind(JSON.stringify({ $type: collection, text }), spaceProjectionKey(space, 1))
               .run(),
         };
       };

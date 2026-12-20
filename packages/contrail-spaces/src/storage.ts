@@ -138,8 +138,7 @@ async function existingCreates(db: Database, format: string) {
   );
 }
 
-/** Thrown before anything is created or changed in a database written by a
- * version that kept staged writer copies. */
+/** Thrown before any writes when a database has an incompatible projection format. */
 export class SpacesStorageLayoutError extends Error {
   constructor() {
     super(
@@ -159,6 +158,7 @@ async function incompatibleLayout(db: Database, format: string): Promise<boolean
       `SELECT column_name FROM information_schema.columns
        WHERE table_schema = current_schema() AND (
          (table_name = 'spaces_repo_state' AND column_name = 'visible_writer_generation') OR
+         (table_name LIKE 'isolated!_%' ESCAPE '!' AND column_name = 'partition_generation') OR
          (table_name ~ '^(spaces|isolated)_' AND NOT EXISTS (
            SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = '${format}'
          ))) LIMIT 1`,
@@ -179,12 +179,16 @@ export async function initSpacesStorage(
       throw new TypeError("invalid Space order configuration");
   }
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(config)));
-  // Stay within PostgreSQL's 63-byte identifier limit as well as SQLite's.
-  const format = "idx_isolated_writer_v4_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
+  // v5 uses '#' instead of NUL in projection keys and credential contexts.
+  // Refuse v4 even when the collections match. Keep the name within PostgreSQL's 63 bytes.
+  const format = "idx_isolated_writer_v5_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
   const exists = await existingCreates(db, format);
   if (exists.staged) throw new SpacesStorageLayoutError();
   await initIsolatedProjection(db, projection, exists, orders, format);
   const bigint = db.dialect?.bigintType ?? "INTEGER";
+  // PostgreSQL has no BLOB. SQLite keeps it, so its DDL still matches the
+  // catalog snapshot above.
+  const bytes = getDialect(db).engine === "postgres" ? "BYTEA" : "BLOB";
   const statements = [
     `CREATE TABLE IF NOT EXISTS spaces_transaction_guard (
       ok INTEGER NOT NULL CONSTRAINT spaces_sync_fence CHECK (ok = 1)
@@ -224,7 +228,7 @@ export async function initSpacesStorage(
     `CREATE TABLE IF NOT EXISTS spaces_anonymous (
       space_uri TEXT NOT NULL, generation INTEGER NOT NULL,
       epoch INTEGER NOT NULL DEFAULT 0,
-      repo_rev TEXT, repo_hash BLOB, policy_cid TEXT,
+      repo_rev TEXT, repo_hash ${bytes}, policy_cid TEXT,
       PRIMARY KEY (space_uri, generation)
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_repo_state (
@@ -233,8 +237,8 @@ export async function initSpacesStorage(
       repo_did TEXT NOT NULL,
       pds_url TEXT NOT NULL,
       rev TEXT NOT NULL,
-      lt_hash BLOB NOT NULL,
-      commit_hash BLOB NOT NULL,
+      lt_hash ${bytes} NOT NULL,
+      commit_hash ${bytes} NOT NULL,
       incomplete INTEGER NOT NULL DEFAULT 0,
       updated_at ${bigint} NOT NULL,
       PRIMARY KEY (space_uri, space_generation, repo_did)
@@ -258,7 +262,7 @@ export async function initSpacesStorage(
       certified_rev TEXT NOT NULL,
       required_rev TEXT,
       repo_rev TEXT NOT NULL,
-      repo_hash BLOB NOT NULL
+      repo_hash ${bytes} NOT NULL
     )`,
     `CREATE TABLE IF NOT EXISTS spaces_access_leases (
       user_did TEXT NOT NULL,
@@ -276,7 +280,7 @@ export async function initSpacesStorage(
     `CREATE TABLE IF NOT EXISTS spaces_access_revocations (
       user_did TEXT NOT NULL,
       space_uri TEXT NOT NULL,
-      counter INTEGER NOT NULL,
+      counter ${bigint} NOT NULL,
       revoked_at ${bigint} NOT NULL,
       PRIMARY KEY (user_did, space_uri)
     )`,
@@ -908,7 +912,7 @@ export async function loadReadGrant(db: Database, input: Parameters<typeof loadA
        SELECT live.*, revocations FROM (
          SELECT COALESCE((SELECT counter FROM spaces_access_revocations
            WHERE user_did = ? AND space_uri = ?), 0) AS revocations
-       ) LEFT JOIN live ON 1`,
+       ) AS counters LEFT JOIN live ON 1 = 1`,
     )
     .bind(input.userDid, input.spaceUri, input.generation, input.now ?? Date.now(), input.userDid, input.spaceUri)
     .first<{ evidence: string | null; expires_at: number | null; created_at: number | null; revocations: number }>();

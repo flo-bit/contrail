@@ -142,7 +142,7 @@ const FIELDS = "r.uri, r.did, r.rkey, r.cid, r.record, r.time_us";
 // The scope of the watch's current generation, derived in the statement
 // itself, so the rows and the facts are of one generation by construction.
 // Same bytes as `spaceProjectionKey`.
-const SCOPE = "(w.space_uri || char(0) || CAST(w.generation AS TEXT))";
+const SCOPE = "(w.space_uri || '#' || CAST(w.generation AS TEXT))";
 
 function record(row: Record<string, unknown>): SnapshotRecord {
   const value = row.record;

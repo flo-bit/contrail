@@ -62,9 +62,9 @@ it.skipIf(!process.env.WARM_PROFILE)(
         process.stdout.write(`SQLite plan ${plan.join("; ")}\n`);
         expect(plan.join(" ")).not.toMatch(/SCAN (r|p|w|isolated_records_)/);
       };
-      const key = `${MEMBERS}\x001`;
-      const postKey = `${POSTS}\x001`;
-      const modKey = `${INBOX}\x001`;
+      const key = `${MEMBERS}#1`;
+      const postKey = `${POSTS}#1`;
+      const modKey = `${INBOX}#1`;
       const scopes = await db
         .prepare(
           `SELECT DISTINCT hex(scope_key) AS scope FROM isolated_records_groupPolicy

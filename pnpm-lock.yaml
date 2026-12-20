@@ -315,9 +315,18 @@ importers:
       '@cloudflare/workers-types':
         specifier: ^5.20260804.1
         version: 5.20260815.1
+      '@electric-sql/pglite':
+        specifier: 0.5.11
+        version: 0.5.11
       '@types/node':
         specifier: ^26.1.2
         version: 26.1.2
+      '@types/pg':
+        specifier: ^8.20.4
+        version: 8.20.4
+      pg:
+        specifier: ^8.22.0
+        version: 8.22.0
       tsup:
         specifier: ^8.5.1
         version: 8.5.1(jiti@2.7.0)(postcss@8.5.34)(tsx@4.23.6)(typescript@6.0.3)

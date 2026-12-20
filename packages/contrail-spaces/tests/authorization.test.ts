@@ -4,7 +4,7 @@ import {
   ingestRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import { describe, expect, it } from "vitest";
 import {
   isPolicyRead,
@@ -60,7 +60,7 @@ async function fixture(response: () => Response | Promise<Response>) {
     validation: { verifyCid: false },
   });
   bindRecordValidationLexicons(projection, lexicons);
-  const db = createSqliteDatabase(":memory:");
+  const db = createTestDb();
   await initSpacesStorage(db, projection);
   for (const spaceUri of [space, otherSpace]) {
     await ensureSpaceWatch(db, { spaceUri, policy: "com.atproto.memberspace.policy" as const });
@@ -327,7 +327,7 @@ describe("Space reauthorization failures", () => {
       profiles: [],
       collections: { note: { collection, validate: true } },
     });
-    const inner = createSqliteDatabase(":memory:");
+    const inner = createTestDb();
     let failFirst = true;
     const flakyDb = {
       ...inner,
@@ -371,7 +371,7 @@ describe("Space reauthorization failures", () => {
       profiles: [],
       collections: { note: { collection, validate: true } },
     });
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await advanceSpaceRev(db, watch, { spaceRev: "3m22222222225" });
@@ -471,7 +471,7 @@ describe("Space reauthorization failures", () => {
       profiles: [],
       collections: { note: { collection, validate: true } },
     });
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await advanceSpaceRev(db, watch, { spaceRev: "3m22222222225" });

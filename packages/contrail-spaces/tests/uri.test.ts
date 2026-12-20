@@ -56,6 +56,12 @@ describe("Space URIs", () => {
     expect(spaceProjectionKey(space, 1)).not.toBe(spaceProjectionKey(space, 2));
   });
 
+  it("keeps projection keys storable as PostgreSQL text", () => {
+    expect(spaceProjectionKey(space, 2)).toBe(`${space}#2`);
+    expect(spaceProjectionKey(space, 2)).not.toContain("\u0000");
+    expect(() => parseSpaceUri(`${space}#2`)).toThrow();
+  });
+
   it("rejects ordinary, handle-based, space-ref-as-record, and overlong paths", () => {
     expect(() =>
       parseSpaceUri("at://did:plc:alice/garden.atmo.circle/self"),
