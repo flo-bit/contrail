@@ -1,5 +1,11 @@
 # @atmo-dev/contrail
 
+## 0.42.1
+
+### Patch Changes
+
+- 288c6c7: Fail initialization when schema metadata cannot be read instead of rebuilding full-text search indexes. A fresh database still initializes normally, and the next successful read can reuse an existing schema.
+
 ## 0.42.0
 
 ### Minor Changes
