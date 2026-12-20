@@ -94,6 +94,35 @@ function assertScope(scope: IsolatedScope): void {
   if (!scope.key) throw new TypeError("isolated scope key must not be empty");
 }
 
+/** PostgreSQL's `IF NOT EXISTS` is a check, not a lock: two initializers
+ * creating one table, type or index at once can both pass it, and the later one
+ * fails on a duplicate catalog key once the first commits. The object exists by
+ * then. Same codes as Contrail core's schema setup. */
+function isConcurrentCreateError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "42P07" || code === "42P06" || code === "42710") return true;
+  if (code !== "23505") return false;
+  const constraint = (error as { constraint?: unknown }).constraint;
+  return (
+    constraint === "pg_type_typname_nsp_index" ||
+    constraint === "pg_class_relname_nsp_index" ||
+    constraint === "pg_namespace_nspname_index"
+  );
+}
+
+/** Run one `CREATE ... IF NOT EXISTS`. After losing that race, run it once
+ * more: it finds the object and does nothing. A name something else already
+ * holds fails again. */
+async function runCreate(db: Database, sql: string): Promise<void> {
+  try {
+    await db.prepare(sql).run();
+  } catch (error) {
+    if (!isConcurrentCreateError(error)) throw error;
+    await db.prepare(sql).run();
+  }
+}
+
 /** Run schema statements that must all succeed in as few calls as the
  * database takes: one transaction per 50. Each is `IF NOT EXISTS`. A batch
  * that fails is run again one statement at a time, so everything before the
@@ -108,7 +137,7 @@ export async function createTogether(
     try {
       await db.batch(chunk.map((sql) => db.prepare(sql)));
     } catch {
-      for (const sql of chunk) await db.prepare(sql).run();
+      for (const sql of chunk) await runCreate(db, sql);
     }
   }
 }

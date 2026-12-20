@@ -3,7 +3,7 @@
 Index private or shared Spaces on your server. Use [Contrail Groups](https://www.npmjs.com/package/@atmo-dev/contrail-groups) for `org.atgrp` membership and moderation. For a single direct PDS call, use `/consumer` without an index.
 
 ```sh
-pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.8
+pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.9
 ```
 
 Bind an empty private D1 or SQLite database as `DB` and a stable base64-encoded 32-byte secret as `SPACES_CREDENTIAL_ENCRYPTION_KEY`. Pass your authenticated OAuth session (`did`, `handle`) with read permission. This example reads an existing `com.example.notes` Space with a published private member-list policy. Replace the example type and Lexicon with yours.
@@ -33,6 +33,10 @@ export async function notes(env, ctx, session, space) {
 }
 ```
 
+## PostgreSQL
+
+On Node, pass `createPostgresDatabase(pool)` from `@atmo-dev/contrail/postgres` as `DB` with a dedicated private schema. Several processes may initialize the same schema concurrently. The storage and read-session tests run on PGlite; server tests cover concurrent setup and checkpoint hashes. PostgreSQL does not support `snapshot()` or Groups reads that depend on it. Use D1 or SQLite for those.
+
 ## Access and recovery
 
 - The PDS owns writes and policies. The index stores verified plaintext records, checkpoints, grants and encrypted sync credentials, not OAuth sessions. Keep private reads, caches, logs and backups out of public indexes. Use `indexedOnly: true` for core profile lookups.
@@ -41,8 +45,12 @@ export async function notes(env, ctx, session, space) {
 - Anonymous reads require separate authorization without a session and a verified public policy. After renewal, recheck visibility and the exact record citation before `getSpaceBlob`. Serve only allowed media types, privately.
 - Optional callbacks: set `notificationRegistration: 'enabled'` and a reachable `notificationEndpoint`. Route `confirmRegistration` and `notifySpaceUpdate` under `/xrpc/com.atproto.space.*` to `worker.fetch`. See [private-status](https://github.com/flo-bit/contrail/tree/main/apps/private-status) for sessions, callbacks and scheduled renewal.
 
-## Upgrade to 0.8
+## Upgrade to 0.9
 
-Writer format v4 requires a **new empty private database**. Resolve pending writes, denials and quarantines before switching. Reauthorize from the host, never copy grants or checkpoints. Keep the old Worker and database together for rollback. Preserve application state, keys and sessions.
+Writer format v5 requires a **new empty private database** for each projection, including D1 and SQLite databases created by 0.8 (v4). The projection key now uses `#` instead of NUL. Stored rows, encrypted credentials and webhook tokens depend on it. Initialization rejects the old layout with `SpacesStorageLayoutError` before writing anything.
+
+1. Resolve pending writes, denials and quarantines. Preserve application state, keys and sessions. Keep the old Worker and its databases together for rollback.
+2. Bind new, empty private databases. Never copy grants, credentials or checkpoints. Do not rename the old writer index.
+3. Reauthorize each Space at its host to rebuild the projection. If callbacks are enabled, this also registers the new webhook token. Verify delivery: the PDS keeps sending the old token until re-registration, and those requests are refused.
 
 A delete removes the value, not all traces. `isolated_record_versions` keeps the URI, writer DID, prior CID and revision until replacement, writer removal or generation purge. Backups have separate retention.

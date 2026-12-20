@@ -1,4 +1,4 @@
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
 import { resolveConfig } from "@atmo-dev/contrail";
 import { describe, expect, it } from "vitest";
 import { generateCredentialEncryptionKey } from "../src/crypto";
@@ -36,7 +36,7 @@ const space = "at:space/did:plc:alice/garden.atmo.circle/self";
 
 describe("Spaces storage boundaries", () => {
   it("gives renewed read grants distinct evidence and fences stale invalidations", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const input = { userDid: "did:plc:bob", spaceUri: space, generation: 1 };
     const expiresAt = Date.now() + 60_000;
@@ -54,7 +54,7 @@ describe("Spaces storage boundaries", () => {
   });
 
   it("patches only supplied columns in updateWatch so concurrent updates do not clobber", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await Promise.all([
@@ -78,7 +78,7 @@ describe("Spaces storage boundaries", () => {
   });
 
   it("returns false from advanceSpaceRev if CAS retries are exhausted without advancing", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await advanceSpaceRev(db, watch, { spaceRev: "3m22222222221" });
@@ -160,7 +160,7 @@ describe("Spaces storage boundaries", () => {
   });
 
   it("binds encrypted credentials and access leases to the Space generation", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     const key = await generateCredentialEncryptionKey();
@@ -227,7 +227,7 @@ describe("Spaces storage boundaries", () => {
   it.each([false, true])(
     "invalidates only the failed credential (concurrent replacement=%s)",
     async (replace) => {
-      const db = createSqliteDatabase(":memory:");
+      const db = createTestDb();
       await initSpacesStorage(db, projection);
       await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
       const encryptionKey = await generateCredentialEncryptionKey();
@@ -292,7 +292,7 @@ describe("Spaces storage boundaries", () => {
   );
 
   it("does not let an in-flight reconciliation reactivate a paused watch", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await updateWatch(db, space, { status: "paused" });
@@ -305,7 +305,7 @@ describe("Spaces storage boundaries", () => {
   });
 
   it("lists only owned or currently authorized provider connections", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const watch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     expect(
@@ -339,7 +339,7 @@ describe("Spaces storage boundaries", () => {
   });
 
   it("allows only one unexpired sync-lease owner and fences stale owners", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const lease = {
       spaceUri: space,
@@ -364,7 +364,7 @@ describe("Spaces storage boundaries", () => {
   });
 
   it("rediscovery is hidden-only and stale deletion cannot clear the new generation", async () => {
-    const db = createSqliteDatabase(":memory:");
+    const db = createTestDb();
     await initSpacesStorage(db, projection);
     const oldWatch = await ensureSpaceWatch(db, { spaceUri: space, policy: "com.atproto.memberspace.policy" as const });
     await expect(rediscoverSpace(db, space)).rejects.toThrow(

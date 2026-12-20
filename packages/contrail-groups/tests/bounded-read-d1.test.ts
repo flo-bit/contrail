@@ -105,7 +105,7 @@ it.skipIf(!process.env.PRIVATE_BENCH || process.env.NO_WORKERD)("benchmarks whol
       return d1.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<200)
         INSERT INTO isolated_records_event(scope_key,uri,did,rkey,cid,record,time_us,indexed_at,instant_us)
         SELECT ?, ? || n, ?, n, 'test-cid-' || n, json_object('$type',?,'name',? || n,'startsAt',strftime('%Y-%m-%dT%H:%M:%SZ',?+n,'unixepoch')), n, 0, (?+n)*1000000 FROM seq`)
-        .bind(`${space}\x001`, `${space}/${ALICE}/${event}/`, ALICE, event, `${i}:`, from/1e6+(50-i)*200, from/1e6+(50-i)*200);
+        .bind(`${space}#1`, `${space}/${ALICE}/${event}/`, ALICE, event, `${i}:`, from/1e6+(50-i)*200, from/1e6+(50-i)*200);
     }));
     const meter = metered(d1);
     const index = w.on(meter.db).groups;
@@ -270,7 +270,7 @@ it.skipIf(process.env.NO_WORKERD)(
       for (const size of [10, 10_000]) {
         const reset = "DELETE FROM isolated_records_groupMembership WHERE rkey LIKE 'did:example:%'";
         await d1.prepare(reset).run();
-        await d1.prepare(grow).bind(size - 3, ALICE, `${MEMBERS}\x001`).run();
+        await d1.prepare(grow).bind(size - 3, ALICE, `${MEMBERS}#1`).run();
         expect(await d1.prepare("SELECT count(*) n FROM isolated_records_groupMembership").first("n")).toBe(size);
 
         const read = await meter.measure(() => groups.read(posts));
@@ -319,12 +319,12 @@ it.skipIf(process.env.NO_WORKERD)(
       );
 
       // 401 reports of one time: three pages of 200, each an exact seek.
-      await d1.prepare(history).bind(400, `${INBOX}\x001`).run();
+      await d1.prepare(history).bind(400, `${INBOX}#1`).run();
       const paged = await meter.measure(() => groups.read(panel));
       expect(uris(paged.result).map((list) => list.length)).toEqual([401, 0, 1]);
       const oracle = await d1
         .prepare("SELECT uri FROM isolated_records_report WHERE scope_key = ? ORDER BY time_us DESC, uri ASC")
-        .bind(`${INBOX}\x001`)
+        .bind(`${INBOX}#1`)
         .all<{ uri: string }>();
       expect(uris(paged.result)[0]).toEqual(oracle.results.map((row) => row.uri));
       expect(paged).toMatchObject({ calls: 3, statements: 16, rowsWritten: 0 });
@@ -333,7 +333,7 @@ it.skipIf(process.env.NO_WORKERD)(
       expect(paged.rowsRead).toBeLessThan(1400);
       // 10,000 more of that same time: a later page costs what an early one did.
       await d1.prepare("DELETE FROM isolated_records_report WHERE rkey <> 'r1'").run();
-      await d1.prepare(history).bind(10_000, `${INBOX}\x001`).run();
+      await d1.prepare(history).bind(10_000, `${INBOX}#1`).run();
       const pages = [];
       let after: { timeUs: number; uri: string } | undefined;
       for (let page = 0; page < 4; page++) {

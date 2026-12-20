@@ -1,6 +1,6 @@
 {
   "name": "@atmo-dev/contrail-spaces",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Experimental AT Protocol Spaces synchronization and private projections for Contrail",
   "license": "MIT",
   "repository": {
@@ -45,6 +45,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:postgres": "CONTRAIL_TEST_DIALECT=postgres vitest run --testTimeout=60000",
+    "test:postgres:live": "vitest run tests/postgres-concurrent-init.test.ts",
     "test:workerd": "node tests/workerd-smoke.mjs",
     "test:built": "node tests/built-entries.mjs"
   },
@@ -64,7 +66,10 @@
   "devDependencies": {
     "@atmo-dev/contrail": "workspace:*",
     "@cloudflare/workers-types": "^5.20260804.1",
+    "@electric-sql/pglite": "0.5.11",
     "@types/node": "^26.1.2",
+    "@types/pg": "^8.20.4",
+    "pg": "^8.22.0",
     "tsup": "^8.5.1",
     "typescript": "^6.0.3",
     "vitest": "^4.1.10",

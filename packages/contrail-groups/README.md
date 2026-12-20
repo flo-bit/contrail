@@ -3,7 +3,7 @@
 Read `org.atgrp` groups from a private [Contrail Spaces](https://www.npmjs.com/package/@atmo-dev/contrail-spaces) index. Use `@atmo-dev/groups` directly for writes, invitations and join requests.
 
 ```sh
-pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.8 @atmo-dev/contrail-groups@^0.2 @atmo-dev/groups@^0.6
+pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.9 @atmo-dev/contrail-groups@^0.2 @atmo-dev/groups@^0.6
 ```
 
 Use the Spaces `DB` and `SPACES_CREDENTIAL_ENCRYPTION_KEY` bindings. Replace the host with an approved origin. Pass the group DID and the current visitor's server-side OAuth session with members read permission.
@@ -63,4 +63,4 @@ const { groups: found, cursor } = await index.listPublic({ query: 'riders', limi
 
 ## Upgrade
 
-Use Groups 0.2 with Spaces 0.8 and a new private v4 database. Follow the [Spaces cutover and retention rules](https://github.com/flo-bit/contrail/tree/main/packages/contrail-spaces#upgrade-to-08). Replace the old `/client` import with `@atmo-dev/groups`, use `roster()` for roles and `takedowns: true` on `read()` for moderation.
+Use D1 or SQLite for Groups. Spaces 0.8 uses writer format v4. Upgrading to Spaces 0.9 requires a new private v5 database and reauthorization of each Space. Follow the [Spaces cutover and retention rules](https://github.com/flo-bit/contrail/tree/main/packages/contrail-spaces#upgrade-to-09). Replace the old `/client` import with `@atmo-dev/groups`, use `roster()` for roles and `takedowns: true` on `read()` for moderation.

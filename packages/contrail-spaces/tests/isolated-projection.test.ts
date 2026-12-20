@@ -7,7 +7,8 @@ import {
   queryRecords,
   resolveConfig,
 } from "@atmo-dev/contrail";
-import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { createTestDb } from "./helpers";
+import { spaceProjectionKey } from "../src/uri";
 import {
   createIsolatedProjection,
   deleteIsolatedWriterStatements,
@@ -15,8 +16,6 @@ import {
   listIsolatedWriterRecords,
   queryIsolatedRecords,
 } from "../src/isolated-projection";
-
-const createTestDb = () => createSqliteDatabase(":memory:");
 
 let hasFts5 = false;
 try {
@@ -50,7 +49,7 @@ const config = resolveConfig({
 
 const scope = (space: string, generation = 1) => ({
   kind: "isolated" as const,
-  key: `${space}\u0000${generation}`,
+  key: spaceProjectionKey(space, generation),
 });
 
 function event(input: {
