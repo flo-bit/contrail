@@ -154,6 +154,12 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
    * in regardless. The stored records are written separately (`put`). */
   const host = {
     down: false,
+    /** Resolve these DIDs through real Spaces authorization and reconciliation. */
+    pds: new Map<string, string>(),
+    /** Spaces the host fails to answer for, the rest being well. */
+    failing: new Set<string>(),
+    /** Spaces the host says yes to, though what it leaves says no. */
+    hollow: new Set<string>(),
     roles: new Map<string, string[]>(),
     readers: new Map<string, string[]>(),
     exceptions: new Set<string>(),
@@ -171,8 +177,8 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
   };
   const parseGroup = (space: string) => space.split("/")[1];
 
-  const make = (database: Database) => {
-    const index = createGroupsIndex({ hosts: [HOST], ...options });
+  const make = (database: Database, hosts = options.hosts ?? [HOST]) => {
+    const index = createGroupsIndex({ ...options, hosts });
     const extended = index.extend({
       orders: fixture?.orders,
       projection: {
@@ -198,8 +204,18 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
         },
       ],
       protocol: {
-        async fetch() {
-          throw new Error("the network is not part of this test");
+        async fetch(input: URL | Request | string) {
+          const url = new URL(input instanceof Request ? input.url : input);
+          const id = decodeURIComponent(url.pathname.slice(1));
+          const serviceEndpoint = host.pds.get(id);
+          if (url.hostname === "plc.directory" && serviceEndpoint) return Response.json({
+            id, service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint }],
+          });
+          if (url.origin === HOST && url.pathname.endsWith(".listWriters")) {
+            calls.push(`writers ${url.searchParams.get("space")}`);
+            return Response.json({ repos: [] });
+          }
+          throw new Error(`unexpected host request: ${url.pathname}`);
         },
       },
       spaceTypes: {
@@ -251,7 +267,8 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           .prepare(
             `INSERT INTO spaces_direct_grants (space_uri, generation, attempt, edition, expires_at, writer_token, epoch, policy_cid)
              VALUES (?, ?, 'attempt', ?, ?, 'clock', 0, 'policy')
-             ON CONFLICT(space_uri, generation) DO UPDATE SET edition = excluded.edition, expires_at = excluded.expires_at`,
+             ON CONFLICT(space_uri, generation) DO UPDATE SET edition = excluded.edition, expires_at = excluded.expires_at,
+               epoch = excluded.epoch, writer_token = excluded.writer_token, policy_cid = excluded.policy_cid`,
           )
           .bind(space, watch.generation, crypto.randomUUID(), Date.now() + (options.rosterMaxAgeMs ?? 5 * MINUTE)),
         raw
@@ -269,13 +286,15 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
         ...real,
         async authorizeSpace({ userDid, space, delegation }) {
           calls.push(`authorize ${userDid ?? "anyone"} ${space.split("/").slice(2).join("/")}`);
-          if (host.down) throw new SpacesRuntimeError("UpstreamFailure", 503);
+          if (host.pds.has(parseGroup(space))) return real.authorizeSpace({ userDid, space, delegation, wait: true });
+          if (host.down || host.failing.has(space)) throw new SpacesRuntimeError("UpstreamFailure", 503);
           if (userDid && delegation !== `token ${userDid} ${space}`)
             throw new SpacesRuntimeError("InvalidToken", 401);
           if (!hostAllows(userDid, space)) {
             if (userDid) await storage.revokeAccessLeases(raw, { userDid, spaceUri: space });
             throw new SpacesRuntimeError("NotAuthorized", 403);
           }
+          if (!userDid && host.hollow.has(space)) return { space, generation: 1, accessExpiresAt: "" };
           if (!userDid) {
             const watch = await approved(space);
             return { space, generation: watch.generation, accessExpiresAt: "" };
@@ -289,7 +308,12 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           });
           return { space, generation: watch.generation, accessExpiresAt: "" };
         },
-        async syncSpace({ userDid, space }) {
+        async syncSpace(input) {
+          const { userDid, space } = input;
+          if (host.pds.has(parseGroup(space))) {
+            vi.setSystemTime(Date.now() + 1); // the write fence has committed
+            return real.syncSpace(input);
+          }
           await real.getAccess({ userDid, space }).then(({ read }) => {
             if (!read) throw new SpacesRuntimeError("Forbidden", 403);
           });
@@ -424,7 +448,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
     store: groupsStore(raw),
     storage,
     /** The same application on another database (a D1 binding). */
-    on: (database: unknown) => make(database as Database),
+    on: (database: unknown, hosts?: readonly string[]) => make(database as Database, hosts),
     ctx,
     calls,
     host,

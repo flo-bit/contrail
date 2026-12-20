@@ -176,19 +176,22 @@ export interface TakenDown {
  * account takes out all it wrote; one on a record takes out that record, or
  * only the version it names. A label past its `exp` counts for nothing, and
  * so does one the group did not write. For the members Space itself pass its
- * labels as `here` and nothing as `everywhere`. */
+ * labels as `here` and nothing as `everywhere`. `values` are the label values
+ * that count (only `!takedown` unless a caller says otherwise: the directory
+ * adds `!hide` for what it lists, nothing that reads records does). */
 export function takenDown(
   group: string,
   here: readonly LabelRecord[],
   everywhere: readonly LabelRecord[] = [],
   now = Date.now(),
+  values: readonly string[] = [TAKEDOWN],
 ): TakenDown {
   const accounts = new Set<string>();
   const records: Array<[uri: string, version: string | null]> = [];
   for (const label of [...here, ...everywhere]) {
     if (label.did !== group) continue;
     const value = object(label.value);
-    if (!value || value.val !== TAKEDOWN) continue;
+    if (!value || typeof value.val !== "string" || !values.includes(value.val)) continue;
     const exp = millisOf(value.exp);
     if (exp !== null && exp <= now) continue;
     const uri = typeof value.uri === "string" ? value.uri : "";
