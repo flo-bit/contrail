@@ -1,5 +1,7 @@
 import { createTestDb } from "./helpers";
-import { resolveConfig } from "@atmo-dev/contrail";
+import { resolveConfig, type Database } from "@atmo-dev/contrail";
+import { createSqliteDatabase } from "@atmo-dev/contrail/sqlite";
+import { policyCheckpoint, writerChanged } from "../src/anonymous";
 import { describe, expect, it } from "vitest";
 import { generateCredentialEncryptionKey } from "../src/crypto";
 import {
@@ -13,6 +15,9 @@ import {
   invalidateAccessLease,
   invalidateRevokedCredential,
   listConnectedSpaceWatches,
+  listRepoStatesAndFailures,
+  recordRepoFailure,
+  saveRepoStateStatement,
   loadAccessLease,
   loadCredential,
   readSyncTail,
@@ -120,6 +125,45 @@ describe("Spaces storage boundaries", () => {
     expect(first.clock).toEqual(expect.any(String));
     expect(first.states).toEqual([]);
     expect((await readSyncTail(db, watch, true)).clock).toBe(first.clock);
+  });
+
+  it.each([false, true])("handles a dialectless wrapper (batch returns rows: %s)", async (rows) => {
+    const raw = createSqliteDatabase(":memory:");
+    await initSpacesStorage(raw, projection);
+    // SQLite's normal batch returns write metadata. Its row-returning mode
+    // exercises the D1 SQL, including the checkpoint join, without workerd.
+    let batches = 0;
+    const db: Database = {
+      prepare: raw.prepare,
+      batch(statements) {
+        batches++;
+        return rows ? raw.readBatch!(statements) : raw.batch(statements);
+      },
+    };
+    const watch = await ensureSpaceWatch(db, {
+      spaceUri: space, anonymous: { generation: 1, epoch: 0 },
+    });
+    expect(batches).toBe(1);
+    const hash = new Uint8Array([1, 2, 3]);
+    const rev = "3kaaaaaaaaaaa";
+    await raw.batch([
+      saveRepoStateStatement(raw, {
+        spaceUri: space, spaceGeneration: 1, repoDid: watch.authorityDid,
+        rev, commitHash: hash, ltHash: hash, pdsUrl: "https://example.test",
+      }),
+      policyCheckpoint(raw, space, 1, rev, hash, "policy"),
+      writerChanged(raw, space, 1),
+    ]);
+    await recordRepoFailure(raw, watch, "did:plc:bob", { error: "retry" });
+    const view = await listRepoStatesAndFailures(db, watch);
+    expect(view.states).toMatchObject([{ repoDid: watch.authorityDid, rev }]);
+    expect(view.failures).toMatchObject([{ repoDid: "did:plc:bob" }]);
+    expect(await readSyncTail(db, watch, true)).toMatchObject({
+      ...view, authority: view.states[0], clock: expect.any(String), checkpointPolicy: "policy",
+    });
+    await policyCheckpoint(raw, space, 1, rev, new Uint8Array([9]), "policy").run();
+    expect((await readSyncTail(db, watch, true)).checkpointPolicy).toBeNull();
+    expect(batches).toBe(4);
   });
 
   it("derives deterministic per-generation notify tokens without database writes", async () => {

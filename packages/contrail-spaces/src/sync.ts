@@ -1175,7 +1175,7 @@ export class SpacesSyncEngine {
             watch.spaceUri,
             repoDid,
             undefined,
-            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch, noFailure: !failure },
+            { deadline, expectedGeneration: watch.generation, requirePolicy: Boolean(direct), known: watch },
           );
           if (outcome === "deleted" || outcome === "skipped") {
             pass.halted = pass.stopped = true;
@@ -1667,10 +1667,6 @@ export class SpacesSyncEngine {
        * here (URI, generation, authority); its status and generation are read
        * again once the writer's lease is held, before anything is fetched. */
       known?: SpaceWatch;
-      /** The caller read this writer's failure list moments ago and the
-       * writer was not on it: there is nothing to clear on success. A failure
-       * recorded since stays until the writer's next successful sync. */
-      noFailure?: boolean;
     } = {},
   ): Promise<SyncRepoResult> {
     const watch = options.known ?? (await getSpaceWatch(this.db, spaceUri));
@@ -1751,6 +1747,12 @@ export class SpacesSyncEngine {
         repoDid,
         owner,
       });
+    // A failure can arrive after the initial listing and before we take the
+    // lease. Clear it with the final checkpoint, never with a rebuild chunk.
+    // Notifications must first compare the stored revision with their target.
+    const checkpointFence = advertised?.rev ? fence : () => [
+      clearRepoFailureStatement(this.db, watch, repoDid), ...fence(),
+    ];
     let credential: LoadedCredentialTransport | undefined;
     let hostContacted = false;
     try {
@@ -1773,6 +1775,7 @@ export class SpacesSyncEngine {
           transport,
           assertLease,
           fence,
+          checkpointFence,
           options.deadline,
           options.requirePolicy,
         );
@@ -1808,7 +1811,7 @@ export class SpacesSyncEngine {
           error: "Repo host is behind its notified revision",
           retryInMs: 30_000,
         });
-      } else if (!options.noFailure) {
+      } else if (advertised?.rev) {
         await clearRepoFailure(this.db, watch, repoDid);
       }
       await this.config.onInvalidate?.(spaceUri);
@@ -1889,6 +1892,7 @@ export class SpacesSyncEngine {
     transport: SpaceCredentialTransport,
     assertLease: () => Promise<void>,
     fence: () => Statement[],
+    checkpointFence: () => Statement[],
     deadline?: number,
     requirePolicy = false,
   ): Promise<void> {
@@ -1897,7 +1901,7 @@ export class SpacesSyncEngine {
     // unfinished rewrite is no base for an incremental read: recover in full.
     if (!state || state.incomplete || (requirePolicy && repoDid === watch.authorityDid && !(await checkpointPolicy(this.db, state))?.policy_cid)) {
       try {
-        await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+        await this.recoverRepo(watch, repoDid, transport, assertLease, fence, checkpointFence);
       } catch (error) {
         // A repo that has never been written (or was GC'd after being cleared)
         // answers RepoNotFound; treat it as an empty repo.
@@ -1905,6 +1909,8 @@ export class SpacesSyncEngine {
           if (state) {
             await assertLease();
             await this.removeWriter(watch, state, fence, { clearFailure: true });
+          } else {
+            await this.db.batch(checkpointFence());
           }
           return;
         }
@@ -1919,7 +1925,7 @@ export class SpacesSyncEngine {
         transport,
         assertLease,
         deadline,
-        fence,
+        checkpointFence,
       );
     } catch (error) {
       if (error instanceof SpaceProtocolError && error.repoNotFound) {
@@ -1940,7 +1946,7 @@ export class SpacesSyncEngine {
         `[spaces] incremental sync fell back to recovery: ${describeFailure(error)}`,
       );
       try {
-        await this.recoverRepo(watch, repoDid, transport, assertLease, fence);
+        await this.recoverRepo(watch, repoDid, transport, assertLease, fence, checkpointFence);
       } catch (recoveryError) {
         if (
           recoveryError instanceof SpaceProtocolError &&
@@ -2221,6 +2227,7 @@ export class SpacesSyncEngine {
     transport: SpaceCredentialTransport,
     assertLease: () => Promise<void>,
     fence: () => Statement[] = () => [],
+    checkpointFence = fence,
   ): Promise<void> {
     let writerPds = await this.identities.resolvePds(repoDid);
     const recover = async (forceRefresh: boolean) => {
@@ -2390,7 +2397,7 @@ export class SpacesSyncEngine {
       ...(repoDid === watch.authorityDid ? [policyCheckpoint(this.db, watch.spaceUri, watch.generation,
         recovered.commit.rev, recovered.commit.data,
         recovered.records.find(r => r.collection === POLICY_COLLECTION && r.rkey === "self")?.cid.toString() ?? null)] : []),
-      ...fence(),
+      ...checkpointFence(),
     ];
     const chunkSize = this.budget.recoveryBatchSize;
     await assertLease();

@@ -11,6 +11,7 @@ import type { Database } from "@atmo-dev/contrail";
 import { createSpacesWorker } from "../src/worker";
 import { metered } from "./fixtures/metered-db";
 import { writerChanged } from "../src/anonymous";
+import { getAuthoritySyncedAt, listRepoFailures, recordRepoFailure } from "../src/storage";
 import { publicHost } from "./fixtures/public-host";
 
 const group = "did:plc:gggggggggggggggggggggggg";
@@ -121,9 +122,12 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
 
   it("counts a cold open, a renewal and a warm read", async () => {
     const w = await open();
-    const runtime = w.isolate();
-
-    const init = await w.meter.measure(() => runtime.ready!());
+    const init = await w.meter.measure(async () => {
+      const runtime = w.isolate();
+      await runtime.ready!();
+      return runtime;
+    });
+    const runtime = init.result;
     const cold = await w.meter.measure(async () => {
       const authorized = await runtime.authorizeSpace({ space, wait: true });
       return { authorized, count: await w.read(runtime) };
@@ -146,9 +150,9 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
 
     // A new isolate on a database that already holds the Space.
     vi.setSystemTime(Date.now() + 11 * MINUTE);
-    const next = w.isolate();
     w.authority.requests.length = 0;
     const isolated = await w.meter.measure(async () => {
+      const next = w.isolate();
       await next.authorizeSpace({ space, wait: true });
       return w.read(next);
     });
@@ -166,12 +170,35 @@ describe.each(process.env.NO_WORKERD ? ["SQLite"] : ["SQLite", "workerd D1"])("a
       renewalRequests: renewalRequests.length,
     }).toEqual({
       init: { queries: 4, statements: 26 },
-      cold: d1 ? { queries: 28, statements: 48 } : { queries: 36, statements: 50 },
+      cold: d1 ? { queries: 28, statements: 49 } : { queries: 36, statements: 51 },
       warm: { queries: 5, statements: 5 },
       renewal: d1 ? { queries: 16, statements: 29 } : { queries: 23, statements: 31 },
       isolate: d1 ? { queries: 17, statements: 30 } : { queries: 24, statements: 32 },
       renewalRequests: 6,
     });
+  }, 120_000);
+
+  it("clears a failure recorded during the writer listing before granting access", async () => {
+    const w = await open();
+    const fetch = w.authority.fetch;
+    const watch = { spaceUri: space, generation: 1 };
+    let failed = false;
+    w.authority.fetch = async (...args) => {
+      const response = await fetch(...args);
+      if (w.authority.requests.at(-1) === "listWriters") {
+        // Another sync fails after this pass read the retry queue but before
+        // it takes the writer lease and commits a verified recovery.
+        await recordRepoFailure(w.meter.db, watch, group, { error: "transient" });
+        failed = true;
+      }
+      return response;
+    };
+    const runtime = w.isolate();
+    await runtime.authorizeSpace({ space, wait: true });
+    expect(failed).toBe(true);
+    expect(await listRepoFailures(w.meter.db, watch)).toEqual([]);
+    expect(await getAuthoritySyncedAt(w.meter.db, watch)).not.toBeNull();
+    expect(await w.read(runtime)).toBe(3);
   }, 120_000);
 
   it("withholds approval when another writer commits during the final policy check", async () => {

@@ -428,11 +428,16 @@ export async function ensureSpaceWatch(
     );
   let watch: SpaceWatch | null;
   if (input.anonymous && db.dialect === undefined) {
-    const result = await db.batch([
+    const statements = [
       ...anonymousGuard(db, input.spaceUri, input.anonymous), ensure, watchStatement(db, input.spaceUri),
-    ]);
-    const row = result.at(-1).results[0];
-    watch = row ? rowToWatch(row) : null;
+    ];
+    const result = await db.batch(statements);
+    // Wrappers can omit dialect and still return only write metadata. The
+    // guard and upsert already committed: repeat only the read in that case.
+    const rows = result?.[statements.length - 1]?.results;
+    watch = Array.isArray(rows)
+      ? (rows[0] ? rowToWatch(rows[0]) : null)
+      : await getSpaceWatch(db, input.spaceUri);
   } else {
     if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), ensure]);
     else await ensure.run();
@@ -1395,18 +1400,23 @@ export async function listRepoFailures(
   return (rows.results ?? []).map(rowToFailure);
 }
 
+/** Missing dialect is not proof that a batch returns D1 row sets. */
+function hasRowSets(batch: unknown, count: number): batch is { results: Record<string, unknown>[] }[] {
+  return Array.isArray(batch) && batch.length === count &&
+    batch.every(result => Array.isArray(result?.results));
+}
+
 /** A Space's repo states and failing writers, read together. */
 export async function listRepoStatesAndFailures(
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
 ): Promise<{ states: SpaceRepoState[]; failures: SpaceRepoFailure[] }> {
-  if (db.dialect !== undefined)
-    return { states: await listRepoStates(db, watch), failures: await listRepoFailures(db, watch) };
-  const [states, failures] = await db.batch([
-    repoStatesStatement(db, watch),
-    repoFailuresStatement(db, watch),
-  ]);
-  return { states: states.results.map(rowToRepo), failures: failures.results.map(rowToFailure) };
+  if (db.dialect === undefined) {
+    const batch = await db.batch([repoStatesStatement(db, watch), repoFailuresStatement(db, watch)]);
+    if (hasRowSets(batch, 2))
+      return { states: batch[0].results.map(rowToRepo), failures: batch[1].results.map(rowToFailure) };
+  }
+  return { states: await listRepoStates(db, watch), failures: await listRepoFailures(db, watch) };
 }
 
 /** What a reconcile pass reads once its writers have been synced, to decide
@@ -1423,7 +1433,7 @@ export async function readSyncTail(
 ) {
   const { spaceUri, generation, authorityDid } = watch;
   if (direct && db.dialect === undefined) {
-    const [latest, failed, evidence, writers] = await db.batch([
+    const batch = await db.batch([
       watchStatement(db, spaceUri),
       repoFailuresStatement(db, watch),
       db.prepare(`SELECT c.token, a.policy_cid FROM spaces_writer_clock c
@@ -1434,12 +1444,13 @@ export async function readSyncTail(
         WHERE c.space_uri = ? AND c.generation = ?`).bind(authorityDid, spaceUri, generation),
       repoStatesStatement(db, watch),
     ]);
-    const proof = evidence.results[0];
-    if (proof) {
-      const states: SpaceRepoState[] = writers.results.map(rowToRepo);
+    if (hasRowSets(batch, 4) && batch[2].results[0]) {
+      const [latest, failed, evidence, writers] = batch;
+      const proof = evidence.results[0];
+      const states = writers.results.map(rowToRepo);
       return {
         watch: latest.results[0] ? rowToWatch(latest.results[0]) : null,
-        failures: failed.results.map(rowToFailure) as SpaceRepoFailure[],
+        failures: failed.results.map(rowToFailure),
         authority: states.find(state => state.repoDid === authorityDid) ?? null,
         states,
         clock: String(proof.token),
