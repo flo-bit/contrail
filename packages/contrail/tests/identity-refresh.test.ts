@@ -7,18 +7,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "./helpers";
 import { Contrail } from "../src/contrail";
 import {
+  getPDS,
   ingestRecords,
   initSchema,
+  resolveIdentity,
   resolveConfig,
   resolveProfiles,
   type Database,
   type IngestEvent,
 } from "../src/index";
-import { __resetPdsCachesForTests } from "../src/core/client";
+import { __resetPdsCachesForTests, primeResolvedIdentity } from "../src/core/client";
+import type { Did } from "@atcute/lexicons";
 import {
   HYDRATION_REFRESH_PAUSE_MS,
   __resetIdentityRefreshForTests,
   hydrationRefreshPaused,
+  resolveActor,
+  applyIdentityEvent,
 } from "../src/core/identity";
 import { MAX_HYDRATION_IDENTITY_REFRESHES } from "../src/core/router/profiles";
 import type { DidDocumentResolver } from "@atcute/identity-resolver";
@@ -240,6 +245,126 @@ describe("profile hydration refreshes stale handles", () => {
     expect(slingshotLookups(fetcher)).toEqual([did]);
   });
 
+  it("upgrades existing identities without losing the handle or renewing its freshness", async () => {
+    const did = didFor(0);
+    const old = Date.now() - 2 * DAY_MS;
+    await seedIdentity(db, did, "old.test", old);
+    await db.prepare("ALTER TABLE identities DROP COLUMN attempted_at").run();
+    await db.prepare("ALTER TABLE identities DROP COLUMN pds_resolved_at").run();
+    await db.prepare("UPDATE _contrail_meta SET value = 'previous' WHERE key = 'schema_fingerprint'").run();
+    await initSchema(db, config);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({});
+    await resolveProfiles(db, config, [did]);
+    await resolveProfiles(db, config, [did]);
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+    expect(await storedHandle(db, did)).toBe("old.test");
+    expect(await storedResolvedAt(db, did)).toBe(old);
+  });
+
+  it.each(["failed", "PDS only"])("does not reclaim a moved handle after a %s lookup", async (kind) => {
+    const [did, owner] = [didFor(0), didFor(1)];
+    const handle = "moved.example";
+    const old = Date.now() - 2 * DAY_MS;
+    await seedIdentity(db, did, handle, old);
+    await seedProfile(db, did);
+    const fetcher = stubSlingshot({});
+    if (kind === "PDS only") fetcher.mockResolvedValueOnce(Response.json({ did, pds: PDS }));
+    await resolveProfiles(db, config, [did]);
+    fetcher.mockResolvedValueOnce(Response.json({ did: owner, handle, pds: PDS }));
+    expect(await resolveActor(db, handle, config)).toBe(owner);
+    expect(await resolveActor(db, handle, config)).toBe(owner);
+    expect(await storedResolvedAt(db, did)).toBe(old);
+    expect(slingshotLookups(fetcher)).toEqual([did, handle]);
+  });
+
+  it("keeps a newer PDS exclusion through failed hydration and cold ingest", async () => {
+    const did = didFor(0);
+    const blocked = "https://blocked.example";
+    const collection = "com.example.event";
+    const cold = () => resolveConfig({ ...BASE, collections: { event: { collection } }, excludeRepos: { pds: [blocked] } });
+    const excluding = cold();
+    await initSchema(db, excluding);
+    await seedIdentity(db, did, "old.test", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    await db.prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .bind(did, blocked, Date.now() - DAY_MS).run();
+    const fetcher = stubSlingshot({});
+    await resolveProfiles(db, excluding, [did]);
+    expect(fetcher).not.toHaveBeenCalled();
+    // Another reader without the rule actually attempts the failed refresh.
+    await resolveProfiles(db, config, [did]);
+    expect(slingshotLookups(fetcher)).toEqual([did]);
+    // A verified handle without a PDS must not renew the stale host either.
+    await applyIdentityEvent(db, did, "changed.test");
+    const event: IngestEvent = {
+      did, collection, uri: `at://${did}/${collection}/one`, rkey: "one", cid: "cid-one",
+      operation: "create", record: "{}", time_us: 1, indexed_at: 1,
+    };
+    for (const reader of [excluding, cold()]) {
+      const result = await ingestRecords(db, [event], reader);
+      expect(result.dropped.excludedRepository).toBe(1);
+      expect(result.accepted).toHaveLength(0);
+    }
+  });
+
+  it.each(["resolveIdentity", "getPDS"])("keeps primed evidence older than a later exclusion via %s", async (consumer) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0) as Did;
+    const blocked = "https://blocked.example";
+    const collection = "com.example.event";
+    const cold = () => resolveConfig({ ...BASE, collections: { event: { collection } }, excludeRepos: { pds: [blocked] } });
+    const excluding = cold();
+    await initSchema(db, excluding);
+    const fetcher = stubSlingshot({});
+    const at = Date.now();
+    primeResolvedIdentity(did, { did, handle: "old.test", pds: PDS });
+    await db.prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .bind(did, blocked, at + 1000).run();
+    vi.setSystemTime(at + 2000);
+    if (consumer === "resolveIdentity") {
+      expect((await resolveIdentity(db, did, excluding)).resolved_at).toBe(at);
+    } else {
+      await getPDS(did, db, excluding);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await storedResolvedAt(db, did)).toBe(at);
+    const result = await ingestRecords(db, [{
+      did, collection, uri: `at://${did}/${collection}/one`, rkey: "one", cid: "cid-one",
+      operation: "create", record: "{}", time_us: 1, indexed_at: 1,
+    }], cold());
+    expect(result.dropped.excludedRepository).toBe(1);
+    expect(result.accepted).toHaveLength(0);
+  });
+
+  it("does not replace a newer partial PDS row with an older primed identity", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0) as Did;
+    primeResolvedIdentity(did, { did, handle: "old.test", pds: PDS });
+    vi.setSystemTime(Date.now() + 1000);
+    await db.prepare("INSERT INTO identities (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .bind(did, "https://new.example", Date.now()).run();
+    vi.setSystemTime(Date.now() + 1000);
+    expect(await getPDS(did, db, config)).toBe("https://new.example");
+    expect(await storedHandle(db, did)).toBeNull();
+  });
+
+  it.each(["refresh", "event"])("does not let a delayed lookup replace a newer %s", async (winner) => {
+    const did = didFor(0);
+    await seedIdentity(db, did, "stale.test", Date.now() - 2 * DAY_MS);
+    await seedProfile(db, did);
+    const slow = gatedSlingshot({ [did]: "old.example" });
+    const read = resolveProfiles(db, config, [did]);
+    await vi.waitFor(() => expect(slow.lookups).toEqual([did]));
+    const fast = stubSlingshot({ [did]: "new.example" });
+    if (winner === "event") await applyIdentityEvent(db, did, "new.example");
+    else await resolveProfiles(db, config, [did]);
+    slow.open();
+    expect((await read)[did][0].handle).toBe("new.example");
+    expect((await resolveProfiles(db, config, [did]))[did][0].handle).toBe("new.example");
+    expect(fast).toHaveBeenCalledTimes(winner === "event" ? 0 : 1);
+  });
+
   it("does not look up an excluded repository", async () => {
     const did = didFor(0);
     await seedIdentity(db, did, "old.bsky.social", Date.now() - 2 * DAY_MS);
@@ -266,8 +391,8 @@ describe("profile hydration refreshes stale handles", () => {
     const first = await resolveProfiles(db, config, [slow]);
     expect(first[slow]?.[0]?.handle).toBe("old-0.test");
     expect(lookups).toEqual([slow]);
-    // Saved like a failed lookup, so it is not tried again for a day.
-    expect(await storedResolvedAt(db, slow)).toBe(Date.now());
+    // Back off for a day without renewing trust in the stored handle.
+    expect(await storedResolvedAt(db, slow)).toBe(Date.now() - 2 * DAY_MS);
 
     const second = await resolveProfiles(db, config, [other]);
     expect(second[other]?.[0]?.handle).toBe("old-1.test");
@@ -313,7 +438,7 @@ describe("profile hydration refreshes stale handles", () => {
     expect(profiles[did]?.[0]?.handle).toBe("old.bsky.social");
     expect(Date.now() - started).toBeLessThan(4_000);
     // Counted as a timeout: saved like a failed lookup, and reads pause.
-    expect(await storedResolvedAt(db, did)).toBeGreaterThanOrEqual(started);
+    expect(await storedResolvedAt(db, did)).toBeLessThan(started);
     expect(hydrationRefreshPaused()).toBe(true);
   });
 

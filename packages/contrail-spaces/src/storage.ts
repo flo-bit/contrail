@@ -13,7 +13,7 @@ import {
   type EncryptedValue,
 } from "./crypto";
 import type { StoredSpaceCredential } from "./protocol";
-import { anonymousGuard, denialStatements, type AnonymousFence } from "./anonymous";
+import { anonymousGuard, checkpointPolicy, denialStatements, writerClock, type AnonymousFence } from "./anonymous";
 import { parseSpaceUri, spaceProjectionKey } from "./uri";
 import { isSpacePolicyKind, type SpacePolicyKind } from "./policy";
 
@@ -367,17 +367,15 @@ function rowToWatch(row: Record<string, unknown>): SpaceWatch {
   };
 }
 
+function watchStatement(db: Database, spaceUri: string) {
+  return db.prepare(`SELECT ${WATCH_COLUMNS} FROM spaces_watches WHERE space_uri = ?`).bind(spaceUri);
+}
+
 export async function getSpaceWatch(
   db: Database,
   spaceUri: string,
 ): Promise<SpaceWatch | null> {
-  const row = await db
-    .prepare(
-      `SELECT ${WATCH_COLUMNS}
-     FROM spaces_watches WHERE space_uri = ?`,
-    )
-    .bind(spaceUri)
-    .first<Record<string, unknown>>();
+  const row = await watchStatement(db, spaceUri).first<Record<string, unknown>>();
   return row ? rowToWatch(row) : null;
 }
 
@@ -428,9 +426,23 @@ export async function ensureSpaceWatch(
       input.publicRead === undefined ? 0 : 1,
       input.expectedGeneration ?? null,
     );
-  if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), ensure]);
-  else await ensure.run();
-  const watch = await getSpaceWatch(db, input.spaceUri);
+  let watch: SpaceWatch | null;
+  if (input.anonymous && db.dialect === undefined) {
+    const statements = [
+      ...anonymousGuard(db, input.spaceUri, input.anonymous), ensure, watchStatement(db, input.spaceUri),
+    ];
+    const result = await db.batch(statements);
+    // Wrappers can omit dialect and still return only write metadata. The
+    // guard and upsert already committed: repeat only the read in that case.
+    const rows = result?.[statements.length - 1]?.results;
+    watch = Array.isArray(rows)
+      ? (rows[0] ? rowToWatch(rows[0]) : null)
+      : await getSpaceWatch(db, input.spaceUri);
+  } else {
+    if (input.anonymous) await db.batch([...anonymousGuard(db, input.spaceUri, input.anonymous), ensure]);
+    else await ensure.run();
+    watch = await getSpaceWatch(db, input.spaceUri);
+  }
   if (!watch) throw new Error("Could not retain Space watch");
   if (input.expectedGeneration !== undefined && watch.generation !== input.expectedGeneration)
     throw new Error("Space generation changed during authorization");
@@ -587,6 +599,8 @@ export async function updateWatch(
     expectedGeneration?: number;
     expectedStatus?: WatchStatus;
   },
+  /** Statements to commit in the same transaction, before the update. */
+  alongside: Statement[] = [],
 ): Promise<void> {
   const sets: string[] = [];
   const bindings: unknown[] = [];
@@ -644,14 +658,13 @@ export async function updateWatch(
     )
     .bind(...bindings);
   if (input.anonymous) {
-    await db.batch([
-      ...anonymousGuard(db, spaceUri, input.anonymous),
-      update,
-    ]);
+    await db.batch([...anonymousGuard(db, spaceUri, input.anonymous), ...alongside, update]);
   } else if (input.status === "paused" || input.publicRead === false) {
     const generation = input.expectedGeneration ?? (await getSpaceWatch(db, spaceUri))?.generation;
-    if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), update]);
-  } else await update.run();
+    if (generation !== undefined) await db.batch([...denialStatements(db, spaceUri, generation), ...alongside, update]);
+    else if (alongside.length) throw new Error("Space watch update has nothing to commit with");
+  } else if (alongside.length) await db.batch([...alongside, update]);
+  else await update.run();
 }
 
 function credentialContext(spaceUri: string, generation: number): string {
@@ -1202,18 +1215,23 @@ function rowToRepo(row: Record<string, unknown>): SpaceRepoState {
   };
 }
 
-export async function listRepoStates(
+const repoStatesStatement = (
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
-): Promise<SpaceRepoState[]> {
-  const rows = await db
+) =>
+  db
     .prepare(
       `SELECT space_uri, space_generation, repo_did, pds_url,
             rev, lt_hash, commit_hash, incomplete
      FROM spaces_repo_state WHERE space_uri = ? AND space_generation = ?`,
     )
-    .bind(watch.spaceUri, watch.generation)
-    .all<Record<string, unknown>>();
+    .bind(watch.spaceUri, watch.generation);
+
+export async function listRepoStates(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<SpaceRepoState[]> {
+  const rows = await repoStatesStatement(db, watch).all<Record<string, unknown>>();
   return (rows.results ?? []).map(rowToRepo);
 }
 
@@ -1356,23 +1374,102 @@ export async function watchesWhole(
   });
 }
 
-export async function listRepoFailures(
+const repoFailuresStatement = (
   db: Database,
   watch: Pick<SpaceWatch, "spaceUri" | "generation">,
-): Promise<SpaceRepoFailure[]> {
-  const rows = await db
+) =>
+  db
     .prepare(
       `SELECT repo_did, failures, retry_after, last_error FROM spaces_repo_failures
      WHERE space_uri = ? AND space_generation = ?`,
     )
-    .bind(watch.spaceUri, watch.generation)
-    .all<Record<string, unknown>>();
-  return (rows.results ?? []).map((row) => ({
-    repoDid: String(row.repo_did),
-    failures: Number(row.failures),
-    retryAfter: Number(row.retry_after),
-    lastError: String(row.last_error),
-  }));
+    .bind(watch.spaceUri, watch.generation);
+
+const rowToFailure = (row: Record<string, unknown>): SpaceRepoFailure => ({
+  repoDid: String(row.repo_did),
+  failures: Number(row.failures),
+  retryAfter: Number(row.retry_after),
+  lastError: String(row.last_error),
+});
+
+export async function listRepoFailures(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<SpaceRepoFailure[]> {
+  const rows = await repoFailuresStatement(db, watch).all<Record<string, unknown>>();
+  return (rows.results ?? []).map(rowToFailure);
+}
+
+/** Missing dialect is not proof that a batch returns D1 row sets. */
+function hasRowSets(batch: unknown, count: number): batch is { results: Record<string, unknown>[] }[] {
+  return Array.isArray(batch) && batch.length === count &&
+    batch.every(result => Array.isArray(result?.results));
+}
+
+/** A Space's repo states and failing writers, read together. */
+export async function listRepoStatesAndFailures(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+): Promise<{ states: SpaceRepoState[]; failures: SpaceRepoFailure[] }> {
+  if (db.dialect === undefined) {
+    const batch = await db.batch([repoStatesStatement(db, watch), repoFailuresStatement(db, watch)]);
+    if (hasRowSets(batch, 2))
+      return { states: batch[0].results.map(rowToRepo), failures: batch[1].results.map(rowToFailure) };
+  }
+  return { states: await listRepoStates(db, watch), failures: await listRepoFailures(db, watch) };
+}
+
+/** What a reconcile pass reads once its writers have been synced, to decide
+ * whether the Space is complete: the watch, the failing writers, the
+ * authority's checkpoint, and for an anonymous grant also every writer's
+ * state, the writer clock and the policy the public checkpoint was verified
+ * against. One query where the database allows it, so all of it is one moment;
+ * the clock comes before the states it guards, as it always did, and an
+ * approval is still decided by one statement that compares the clock. */
+export async function readSyncTail(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation" | "authorityDid">,
+  direct: boolean,
+) {
+  const { spaceUri, generation, authorityDid } = watch;
+  if (direct && db.dialect === undefined) {
+    const batch = await db.batch([
+      watchStatement(db, spaceUri),
+      repoFailuresStatement(db, watch),
+      db.prepare(`SELECT c.token, a.policy_cid FROM spaces_writer_clock c
+        LEFT JOIN spaces_repo_state r ON r.space_uri = c.space_uri
+          AND r.space_generation = c.generation AND r.repo_did = ?
+        LEFT JOIN spaces_anonymous a ON a.space_uri = c.space_uri AND a.generation = c.generation
+          AND a.repo_rev = r.rev AND a.repo_hash = r.commit_hash
+        WHERE c.space_uri = ? AND c.generation = ?`).bind(authorityDid, spaceUri, generation),
+      repoStatesStatement(db, watch),
+    ]);
+    if (hasRowSets(batch, 4) && batch[2].results[0]) {
+      const [latest, failed, evidence, writers] = batch;
+      const proof = evidence.results[0];
+      const states = writers.results.map(rowToRepo);
+      return {
+        watch: latest.results[0] ? rowToWatch(latest.results[0]) : null,
+        failures: failed.results.map(rowToFailure),
+        authority: states.find(state => state.repoDid === authorityDid) ?? null,
+        states,
+        clock: String(proof.token),
+        checkpointPolicy: proof.policy_cid as string | null,
+      };
+    }
+  }
+  // Adapters without D1 batch semantics, or a projection needing its first
+  // clock. Read the clock before the states, never reuse pre-clock evidence.
+  const latest = await getSpaceWatch(db, spaceUri);
+  const failures = await listRepoFailures(db, watch);
+  const clock = direct ? await writerClock(db, spaceUri, generation) : null;
+  const states = direct ? await listRepoStates(db, watch) : null;
+  const authority = states ? states.find(state => state.repoDid === authorityDid) ?? null
+    : await getRepoState(db, watch, authorityDid);
+  return {
+    watch: latest, failures, authority, states, clock: clock?.token ?? null,
+    checkpointPolicy: direct && authority ? (await checkpointPolicy(db, authority))?.policy_cid ?? null : null,
+  };
 }
 
 /** A newly issued higher revision is known uncertainty, even when the
@@ -1395,7 +1492,19 @@ export async function markAuthoritySynced(
   cursor: string,
   authority: Pick<SpaceRepoState, "rev" | "commitHash">,
 ): Promise<void> {
-  await db
+  await markAuthoritySyncedStatement(db, watch, at, cursor, authority).run();
+}
+
+/** The statement of `markAuthoritySynced`, for a caller that commits it with
+ * others. The same rules apply to where it may be used. */
+export function markAuthoritySyncedStatement(
+  db: Database,
+  watch: Pick<SpaceWatch, "spaceUri" | "generation">,
+  at: number,
+  cursor: string,
+  authority: Pick<SpaceRepoState, "rev" | "commitHash">,
+): Statement {
+  return db
     .prepare(
       `INSERT INTO spaces_authority_sync (space_uri, space_generation, synced_at, certified_rev, repo_rev, repo_hash)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -1414,8 +1523,7 @@ export async function markAuthoritySynced(
                 OR (excluded.certified_rev = spaces_authority_sync.certified_rev
                     AND excluded.synced_at > spaces_authority_sync.synced_at)))`,
     )
-    .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash)
-    .run();
+    .bind(watch.spaceUri, watch.generation, at, cursor, authority.rev, authority.commitHash);
 }
 
 /** Refresh only the viewer grant and certificate when the verified policy,
@@ -1637,6 +1745,10 @@ export async function deleteRepoState(
   await deleteRepoStateStatement(db, watch, repoDid).run();
 }
 
+// A lease statement answers with the row it wrote (`RETURNING`), so taking or
+// renewing a lease is one query, not a write and a read. When the statement
+// did not take the row (another owner holds it, or it ran out), nothing comes
+// back, which is the same answer the read after it used to give.
 export async function acquireSyncLease(
   db: Database,
   input: {
@@ -1649,14 +1761,15 @@ export async function acquireSyncLease(
 ): Promise<boolean> {
   const now = Date.now();
   const expires = now + (input.ttlMs ?? 60_000);
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO spaces_sync_leases
        (space_uri, space_generation, repo_did, owner, expires_at)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(space_uri, space_generation, repo_did) DO UPDATE SET
        owner = excluded.owner, expires_at = excluded.expires_at
-     WHERE spaces_sync_leases.expires_at <= ? OR spaces_sync_leases.owner = ?`,
+     WHERE spaces_sync_leases.expires_at <= ? OR spaces_sync_leases.owner = ?
+     RETURNING owner, expires_at`,
     )
     .bind(
       input.spaceUri,
@@ -1667,13 +1780,6 @@ export async function acquireSyncLease(
       now,
       input.owner,
     )
-    .run();
-  const row = await db
-    .prepare(
-      `SELECT owner, expires_at FROM spaces_sync_leases
-     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
-    )
-    .bind(input.spaceUri, input.generation, input.repoDid)
     .first<{
       owner: string;
       expires_at: number;
@@ -1693,11 +1799,12 @@ export async function renewSyncLease(
 ): Promise<boolean> {
   const now = Date.now();
   const expires = now + (input.ttlMs ?? 60_000);
-  await db
+  const row = await db
     .prepare(
       `UPDATE spaces_sync_leases SET expires_at = ?
      WHERE space_uri = ? AND space_generation = ? AND repo_did = ?
-       AND owner = ? AND expires_at > ?`,
+       AND owner = ? AND expires_at > ?
+     RETURNING owner, expires_at`,
     )
     .bind(
       expires,
@@ -1707,13 +1814,6 @@ export async function renewSyncLease(
       input.owner,
       now,
     )
-    .run();
-  const row = await db
-    .prepare(
-      `SELECT owner, expires_at FROM spaces_sync_leases
-     WHERE space_uri = ? AND space_generation = ? AND repo_did = ?`,
-    )
-    .bind(input.spaceUri, input.generation, input.repoDid)
     .first<{
       owner: string;
       expires_at: number;

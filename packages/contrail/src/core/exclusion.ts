@@ -111,7 +111,7 @@ export async function findExcludedRepositories(
     const marks = chunk.map(() => "?").join(",");
     const rows = await db
       .prepare(
-        `SELECT did, pds, resolved_at FROM repo_hosts WHERE did IN (${marks}) UNION ALL SELECT did, pds, resolved_at FROM identities WHERE pds IS NOT NULL AND did IN (${marks})`,
+        `SELECT did, pds, resolved_at FROM repo_hosts WHERE did IN (${marks}) UNION ALL SELECT did, pds, COALESCE(pds_resolved_at, resolved_at) FROM identities WHERE pds IS NOT NULL AND did IN (${marks})`,
       )
       .bind(...chunk, ...chunk)
       .all<{ did: string; pds: string; resolved_at: number | string }>();

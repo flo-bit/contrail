@@ -19,6 +19,7 @@ import {
   ROLE,
   STAFF,
   spaceOf,
+  token,
   world,
   type World,
 } from "./support/runtime.js";
@@ -133,6 +134,70 @@ describe("the bounded reader", () => {
     expect(w.calls).toEqual([]);
   });
 
+  it("distinguishes a veto from missing evidence without disclosing the gate's rows", async () => {
+    const w = await warm();
+    const gate = vi.fn(() => false);
+    const missing = await w.groups.read(posts(CAROL, { gate }));
+    expect(missing).toMatchObject({ read: false, reason: "closed" });
+    expect(missing).not.toHaveProperty("gateRejected");
+    expect(gate).not.toHaveBeenCalled();
+    expect(await w.groups.read(posts(ALICE, { gate }))).toEqual({
+      read: false, reason: "closed", gateRejected: true, cost: { calls: 1, statements: 9 },
+    });
+    expect(gate).toHaveBeenCalledTimes(1);
+  });
+
+  it("rechecks the original viewer and gate without rereading posts or labels", async () => {
+    const w = await warm();
+    await w.groups.ready();
+    await w.raw.prepare("CREATE TABLE pending (viewer TEXT)").run();
+    const input = posts(ALICE, {
+      also: db => [db.prepare("SELECT viewer FROM pending WHERE viewer = ?").bind(ALICE)],
+      gate: view => view.userDid === ALICE && !view.also[0].length,
+    });
+    const first = w.groups.read(input);
+    Object.assign(input, { userDid: BOB, space: STAFF, gate: undefined, also: undefined });
+    const found = await first;
+    if (!found.read) throw Error("closed");
+    expect(found.view.userDid).toBe(ALICE);
+    expect(await w.groups.recheck({ ...found })).toBe("closed");
+    expect(await w.on(w.db).groups.recheck(found)).toBe("closed");
+    found.view.userDid = BOB;
+    found.revision = "changed by caller";
+    const count = await w.measure(() => w.groups.recheck(found));
+    expect(count.result).toBe("same");
+    expect(count.statements).toBe(7);
+    await w.raw.prepare("INSERT INTO pending VALUES (?)").bind(ALICE).run();
+    expect(await w.groups.recheck(found)).toBe("closed");
+    await w.raw.prepare("DELETE FROM pending").run();
+    await w.store.unprove(ALICE, GROUP);
+    expect(await w.groups.recheck(found)).toBe("closed");
+    expect(w.calls).toEqual([]);
+  });
+
+  it.each(["removal", "revocation", "refusal"])("does not reuse a revision after %s and readmission", async change => {
+    const w = await warm();
+    const input = posts(ALICE);
+    const before = await w.groups.read(input);
+    if (!before.read) throw Error("closed");
+    expect(before.revision).toMatch(/^[a-f0-9]{64}$/);
+    const target = { userDid: ALICE, space: FORUM };
+    if (change === "removal") await w.groups.removed({ userDid: ALICE, group: GROUP });
+    if (change === "revocation") await w.spaces.revokeAccess(target);
+    if (change === "refusal") await w.store.refuse(ALICE, FORUM, Date.now());
+    expect(await w.groups.recheck(before)).toBe("closed");
+    vi.setSystemTime(Date.now() + 1);
+    if (change === "removal") expect((await w.visit(ALICE, FORUM)).read).toBe(true);
+    else expect((await w.groups.refresh({ ...target, delegation: token(ALICE) })).reason).toBeUndefined();
+    const after = await w.groups.read(input);
+    if (!after.read) throw Error("not readmitted");
+    expect(after.view.members.clock).toBe(before.view.members.clock);
+    expect(after.view.target.clock).toBe(before.view.target.clock);
+    expect(after.revision).not.toBe(before.revision);
+    expect(await w.groups.recheck(before)).toBe("changed");
+    expect(await w.groups.recheck(after)).toBe("same");
+  });
+
   it("keeps directory writes and revisions in the same transaction", async () => {
     const w = await warm();
     const request = posts(ALICE, { cleanMeta: true });
@@ -144,8 +209,10 @@ describe("the bounded reader", () => {
     const next = await w.groups.read(request);
     if (!next.read) throw Error("closed");
     expect(next.revision).not.toEqual(first.revision);
+    expect(await w.groups.recheck(first)).toBe("changed");
     await w.store.wrote(spaceOf(GROUP, "org.atgrp.meta"), GROUP, Date.now());
     expect(await w.groups.read(request)).toMatchObject({ read: false, reason: "unavailable" });
+    expect(await w.groups.recheck(next)).toBe("unavailable");
     expect((await w.groups.read(posts(ALICE))).read).toBe(true);
     const gate = vi.fn(() => true);
     expect((await w.groups.read(posts(ALICE, {gate}))).read).toBe(true);
