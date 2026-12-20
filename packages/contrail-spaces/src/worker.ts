@@ -1645,17 +1645,31 @@ export function createSpacesWorker<
         // Record verified policy loss before any fallible credential or
         // personal lease write, including a concurrent viewer revocation.
         if (!decision.publicRead) await denyPublic(db, parsed.uri, targetGeneration);
-        if (fence && (await anonymousFence(db, parsed.uri, targetGeneration)).epoch !== fence.epoch) throw notPublic();
-        const watch =
-          input.rediscover === true
-            ? await rediscoverSpace(db, parsed.uri, { ...decision, expectedGeneration: targetGeneration })
-            : await ensureSpaceWatch(db, {
-                spaceUri: parsed.uri,
-                expectedGeneration: targetGeneration,
-                policy: decision.policy,
-                publicRead: decision.publicRead,
-                anonymous: fence,
-              });
+        let watch;
+        try {
+          watch =
+            input.rediscover === true
+              ? await rediscoverSpace(db, parsed.uri, { ...decision, expectedGeneration: targetGeneration })
+              : await ensureSpaceWatch(db, {
+                  spaceUri: parsed.uri,
+                  expectedGeneration: targetGeneration,
+                  policy: decision.policy,
+                  publicRead: decision.publicRead,
+                  anonymous: fence,
+                });
+        } catch (error) {
+          // The write compares the denial count in its own transaction, so a
+          // denial since this attempt began stops it there. That, and nothing
+          // else, is the one answer of a Space that is not public.
+          if (fence) {
+            const denied = await anonymousFence(db, parsed.uri, targetGeneration).then(
+              (current) => current.epoch !== fence.epoch,
+              () => false,
+            );
+            if (denied) throw notPublic();
+          }
+          throw error;
+        }
         if (watch.policy !== decision.policy) {
           throw new SpacesRuntimeError(
             "PolicyChanged",
