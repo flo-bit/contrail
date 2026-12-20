@@ -1,6 +1,7 @@
 // The public directory over the real Spaces runtime and a real database; only
 // the host is a stand-in (see `support/runtime.ts`). Every group here is one
 // whose meta Space is opened without a person: nothing below uses a member.
+import { generateKeyPairSync } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { directory, entryOf } from "../src/directory.js";
 import {
@@ -225,6 +226,39 @@ describe("refreshing the public profile of groups", () => {
     expect((await w.groups.listPublic()).groups).toEqual([]);
     vi.setSystemTime(Date.now() + 1);
     expect((await w.groups.refreshPublic({ groups: [GROUP] })).closed).toEqual([GROUP]);
+  });
+
+  it("certifies both repo moderation and ordinary group edits through real Spaces sync", async () => {
+    const w = await world();
+    // The local checkpoint already contains the write. Only a pass over the
+    // authority's writer log can certify that it is current after the write.
+    await w.synced(META);
+    await w.raw.prepare("UPDATE spaces_watches SET last_full_reconcile_at = ?, next_reconcile_at = ? WHERE space_uri = ?")
+      .bind(Date.now(), Date.now() + HOUR, META).run();
+    await w.raw.prepare(`INSERT INTO spaces_anonymous (space_uri, generation, epoch, repo_rev, repo_hash, policy_cid)
+      SELECT space_uri, space_generation, 0, repo_rev, repo_hash, 'policy' FROM spaces_authority_sync WHERE space_uri = ?`)
+      .bind(META).run();
+    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const key = Buffer.from(privateKey.export({ format: "jwk" }).d!, "base64url").toString("base64");
+    await w.storage.saveCredential(w.raw, {
+      spaceUri: META, generation: 1, viewerDid: GROUP,
+      encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      credential: { format: "http-signature-v1", token: "test", privateKey: key, expiresAt: Date.now() + HOUR },
+    });
+    w.host.pds.set(GROUP, HOST);
+    const hide = takedown(GROUP, { val: "!hide" });
+    const repo = w.groups.repo({ did: GROUP, put: () => w.put(META, GROUP, LABEL, "hide", hide) } as never);
+    const about = { displayName: "Club" };
+    const group = w.groups.group({ did: GROUP, updateAbout: () => w.put(META, GROUP, ABOUT, "self", about) } as never);
+    for (const write of [() => repo.put(META, LABEL, "hide", hide as never), () => group.updateAbout(about)]) {
+      vi.setSystemTime(Date.now() + 10);
+      const before = Date.now();
+      await write();
+      expect(w.calls.pop()).toBe(`writers ${META}`);
+      expect(await w.storage.getAuthoritySyncedAt(w.raw, { spaceUri: META, generation: 1 })).toBeGreaterThan(before);
+      expect((await w.store.pinned(GROUP, META)).space?.wroteAt).toBe(0);
+    }
+    expect(await w.groups.info({ userDid: GROUP, group: GROUP })).toMatchObject({ name: "Club" });
   });
 
   it("honors local withdrawal, paused and deleted watches and anonymous denials", async () => {

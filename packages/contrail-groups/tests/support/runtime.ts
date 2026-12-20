@@ -154,7 +154,7 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
    * in regardless. The stored records are written separately (`put`). */
   const host = {
     down: false,
-    /** Resolve these DIDs through the real Spaces authorization path. */
+    /** Resolve these DIDs through real Spaces authorization and reconciliation. */
     pds: new Map<string, string>(),
     /** Spaces the host fails to answer for, the rest being well. */
     failing: new Set<string>(),
@@ -211,7 +211,11 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           if (url.hostname === "plc.directory" && serviceEndpoint) return Response.json({
             id, service: [{ id: "#atproto_pds", type: "AtprotoPersonalDataServer", serviceEndpoint }],
           });
-          throw new Error("the network is not part of this test");
+          if (url.origin === HOST && url.pathname.endsWith(".listWriters")) {
+            calls.push(`writers ${url.searchParams.get("space")}`);
+            return Response.json({ repos: [] });
+          }
+          throw new Error(`unexpected host request: ${url.pathname}`);
         },
       },
       spaceTypes: {
@@ -304,7 +308,12 @@ export async function world(options: Partial<GroupsIndexOptions> = {}, fixture?:
           });
           return { space, generation: watch.generation, accessExpiresAt: "" };
         },
-        async syncSpace({ userDid, space }) {
+        async syncSpace(input) {
+          const { userDid, space } = input;
+          if (host.pds.has(parseGroup(space))) {
+            vi.setSystemTime(Date.now() + 1); // the write fence has committed
+            return real.syncSpace(input);
+          }
           await real.getAccess({ userDid, space }).then(({ read }) => {
             if (!read) throw new SpacesRuntimeError("Forbidden", 403);
           });

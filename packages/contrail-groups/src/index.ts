@@ -854,14 +854,18 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
           if (directoryOn && target === metaSpaceUri(group))
             await dir.stale(group, target, since).catch(() => {});
         }
-        try {
+        const sync = async () => {
+          // A single-repo pass cannot certify the authority's writer log.
           await spaces.syncSpace({
             userDid: group,
             space: target,
-            ...(repo ? { repo } : {}),
+            ...(!authorityWrite ? { repo } : {}),
             wait: true,
           });
           if (authorityWrite) await mark(target, group, since);
+        };
+        try {
+          await sync();
         } catch (error) {
           if (!failure(error)) throw error;
           const code = (error as { code?: string }).code;
@@ -870,8 +874,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
             await local(async () => {
               const result = await exchange(repo, group, space, await store.epoch(repo, group), delegation);
               // An unchanged listing may not include a just-accepted write yet.
-              if (!result.reason || result.transportReady)
-                await spaces.syncSpace({ userDid: group, space, repo, wait: true });
+              if (!result.reason || result.transportReady) await sync();
             });
           }
         }
