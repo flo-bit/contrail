@@ -138,8 +138,7 @@ async function existingCreates(db: Database, format: string) {
   );
 }
 
-/** Thrown before anything is created or changed in a database written by a
- * version that kept staged writer copies. */
+/** Thrown before any writes when a database has an incompatible projection format. */
 export class SpacesStorageLayoutError extends Error {
   constructor() {
     super(
@@ -180,8 +179,9 @@ export async function initSpacesStorage(
       throw new TypeError("invalid Space order configuration");
   }
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(config)));
-  // Stay within PostgreSQL's 63-byte identifier limit as well as SQLite's.
-  const format = "idx_isolated_writer_v4_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
+  // v5 uses '#' instead of NUL in projection keys and credential contexts.
+  // Refuse v4 even when the collections match. Keep the name within PostgreSQL's 63 bytes.
+  const format = "idx_isolated_writer_v5_" + Array.from(new Uint8Array(hash, 0, 20), byte => byte.toString(16).padStart(2, "0")).join("");
   const exists = await existingCreates(db, format);
   if (exists.staged) throw new SpacesStorageLayoutError();
   await initIsolatedProjection(db, projection, exists, orders, format);

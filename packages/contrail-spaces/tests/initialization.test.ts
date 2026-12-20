@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createTestDb, TEST_POSTGRES } from "./helpers";
 import { postgresDialect, resolveConfig } from "@atmo-dev/contrail";
+import { initIsolatedProjection } from "../src/isolated-projection";
 import {
   acquireSyncLease,
   ensureSpaceWatch,
@@ -15,6 +16,7 @@ import {
   saveRepoStateStatement,
   getRepoState,
   syncLeaseFenceStatements,
+  SpacesStorageLayoutError,
 } from "../src/storage";
 
 const space = "at:space/did:plc:alice/garden.example.circle/self";
@@ -52,6 +54,37 @@ describe("Spaces storage initialization and fencing", () => {
     } else {
       await db.prepare("SELECT uri FROM isolated_records_note INDEXED BY idx_exact_isolated_records_note").all();
     }
+  });
+
+  it.skipIf(TEST_POSTGRES)("rejects a matching 0.8 (v4) projection before any writes", async () => {
+    const db = createTestDb();
+    // The exact writer index for this configuration in 0.8. The tables match,
+    // but v4 rows were stored under a NUL-delimited projection key.
+    const projection = resolveConfig({
+      namespace: config.namespace,
+      profiles: [],
+      collections: { note: { collection: "garden.example.note" } },
+    });
+    const marker = "idx_isolated_writer_v4_4e28e8379b60cdd4319fc3473ba5d07227e08063";
+    await initIsolatedProjection(db, projection, undefined, {}, marker);
+    const key = [space, 1].join("\u0000");
+    await db.prepare(`INSERT INTO isolated_records_note
+      (scope_key, uri, did, rkey, record, time_us, indexed_at)
+      VALUES (?, 'u', 'did:plc:alice', 'one', '{}', 1, 1)`).bind(key).run();
+
+    const statements: string[] = [];
+    const observed = {
+      ...db,
+      prepare(sql: string) {
+        statements.push(sql);
+        return db.prepare(sql);
+      },
+    };
+    await expect(initSpacesStorage(observed, projection)).rejects.toBeInstanceOf(SpacesStorageLayoutError);
+    expect(statements).toEqual([expect.stringContaining("SELECT name, sql FROM sqlite_master")]);
+    expect(
+      await db.prepare("SELECT uri FROM isolated_records_note WHERE scope_key = ?").bind(key).first(),
+    ).toEqual({ uri: "u" });
   });
 
   it("leaves a v3 writer projection and unresolved operations untouched before DDL", async () => {
