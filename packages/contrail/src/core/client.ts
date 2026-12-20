@@ -201,20 +201,24 @@ export function primeResolvedIdentity(did: string, identity: ResolvedIdentity): 
 }
 
 /** @internal Resolve an identity, using one primed by the `excludeRepos`
- *  lookup when there is one. */
+ *  lookup when there is one. Keep its original timestamp: consuming a
+ *  primed result does not verify its handle or PDS again. */
 export async function resolveIdentityOnce(
   identifier: string,
   config?: ContrailConfig,
   signal?: AbortSignal,
-): Promise<ResolvedIdentity | undefined> {
-  return takePrimedIdentity(identifier) ?? resolvePDS(identifier, config, signal);
+): Promise<{ identity: ResolvedIdentity | undefined; at: number }> {
+  const primed = takePrimedIdentity(identifier);
+  if (primed) return primed;
+  const at = Date.now();
+  return { identity: await resolvePDS(identifier, config, signal), at };
 }
 
-function takePrimedIdentity(did: string): ResolvedIdentity | undefined {
+function takePrimedIdentity(did: string) {
   const entry = primedIdentities.get(did);
   if (!entry) return undefined;
   primedIdentities.delete(did);
-  return Date.now() - entry.at <= PDS_CACHE_TTL ? entry.identity : undefined;
+  return Date.now() - entry.at <= PDS_CACHE_TTL ? entry : undefined;
 }
 
 /** Resolve a repository's PDS (memory, `identities`, then the network).
@@ -284,12 +288,13 @@ async function resolvePDSCached(
     }
   }
 
-  const started = Date.now();
-  const resolved = takePrimedIdentity(did) ?? await resolvePDS(did, config, signal);
-  if (!resolved?.pds) return knownPds;
+  const { identity: resolved, at } = await resolveIdentityOnce(did, config, signal);
+  // A partial row can itself be newer than the primed lookup. Do not
+  // replace it while trying to fill a missing handle or PDS.
+  if (!resolved?.pds || (observed !== null && at < observed)) return knownPds;
 
   pdsCacheSet(did, resolved.pds);
-  if (db) await saveIdentity(db, did, resolved, started, observed, config);
+  if (db) await saveIdentity(db, did, resolved, at, observed, config);
   else if (config) rememberRepositoryHost(config, did, resolved.pds);
 
   return resolved.pds;

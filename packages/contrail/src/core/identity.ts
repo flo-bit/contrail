@@ -1,7 +1,7 @@
 import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
-import { resolveIdentityOnce, type ResolvedIdentity } from "./client";
+import { resolveIdentityOnce } from "./client";
 import { saveIdentity } from "./identity-store";
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -32,15 +32,14 @@ async function fetchAndSave(
   cached?: CachedIdentity | null,
   config?: ContrailConfig,
 ): Promise<Identity> {
-  const started = Date.now();
-  const resolved = await resolveIdentityOnce(identifier, config);
+  const { identity: resolved, at } = await resolveIdentityOnce(identifier, config);
   const observed = cached ? cached.attempted_at ?? cached.resolved_at : null;
-  await saveIdentity(db, identifier, resolved, started, observed, config);
+  await saveIdentity(db, identifier, resolved, at, observed, config);
   return {
     did: identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
     pds: resolved?.pds ?? cached?.pds ?? null,
-    resolved_at: resolved?.handle ? started : cached?.resolved_at ?? 0,
+    resolved_at: resolved?.handle ? at : cached?.resolved_at ?? 0,
   };
 }
 
@@ -141,11 +140,10 @@ async function refreshIdentity(
   observed: number,
   config?: ContrailConfig,
 ): Promise<void> {
-  const started = Date.now();
   const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
-  let resolved: ResolvedIdentity | undefined;
+  let lookup: Awaited<ReturnType<typeof resolveIdentityOnce>> | undefined;
   try {
-    resolved = await untilAborted(resolveIdentityOnce(did, config, signal), signal);
+    lookup = await untilAborted(resolveIdentityOnce(did, config, signal), signal);
   } catch (error) {
     if (!signal.aborted) throw error;
     // A did:plc lookup that times out means the resolver or PLC is slow, so
@@ -154,7 +152,7 @@ async function refreshIdentity(
       hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
     }
   }
-  await saveIdentity(db, did, resolved, started, observed, config);
+  await saveIdentity(db, did, lookup?.identity, lookup?.at ?? Date.now(), observed, config);
 }
 
 /**
@@ -190,12 +188,11 @@ export async function resolveActor(
   if (cached && !isStale(cached.resolved_at)) return cached.did;
 
   // Resolve via slingshot
-  const started = Date.now();
-  const resolved = await resolveIdentityOnce(actor, config);
+  const { identity: resolved, at } = await resolveIdentityOnce(actor, config);
   if (!resolved?.did || !isDid(resolved.did)) return null;
 
   const identity = { ...resolved, handle: resolved.handle ?? actor };
-  await saveIdentity(db, resolved.did, identity, started, undefined, config);
+  await saveIdentity(db, resolved.did, identity, at, undefined, config);
 
   return resolved.did;
 }

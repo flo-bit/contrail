@@ -7,14 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "./helpers";
 import { Contrail } from "../src/contrail";
 import {
+  getPDS,
   ingestRecords,
   initSchema,
+  resolveIdentity,
   resolveConfig,
   resolveProfiles,
   type Database,
   type IngestEvent,
 } from "../src/index";
-import { __resetPdsCachesForTests } from "../src/core/client";
+import { __resetPdsCachesForTests, primeResolvedIdentity } from "../src/core/client";
+import type { Did } from "@atcute/lexicons";
 import {
   HYDRATION_REFRESH_PAUSE_MS,
   __resetIdentityRefreshForTests,
@@ -303,6 +306,47 @@ describe("profile hydration refreshes stale handles", () => {
       expect(result.dropped.excludedRepository).toBe(1);
       expect(result.accepted).toHaveLength(0);
     }
+  });
+
+  it.each(["resolveIdentity", "getPDS"])("keeps primed evidence older than a later exclusion via %s", async (consumer) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0) as Did;
+    const blocked = "https://blocked.example";
+    const collection = "com.example.event";
+    const cold = () => resolveConfig({ ...BASE, collections: { event: { collection } }, excludeRepos: { pds: [blocked] } });
+    const excluding = cold();
+    await initSchema(db, excluding);
+    const fetcher = stubSlingshot({});
+    const at = Date.now();
+    primeResolvedIdentity(did, { did, handle: "old.test", pds: PDS });
+    await db.prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .bind(did, blocked, at + 1000).run();
+    vi.setSystemTime(at + 2000);
+    if (consumer === "resolveIdentity") {
+      expect((await resolveIdentity(db, did, excluding)).resolved_at).toBe(at);
+    } else {
+      await getPDS(did, db, excluding);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(await storedResolvedAt(db, did)).toBe(at);
+    const result = await ingestRecords(db, [{
+      did, collection, uri: `at://${did}/${collection}/one`, rkey: "one", cid: "cid-one",
+      operation: "create", record: "{}", time_us: 1, indexed_at: 1,
+    }], cold());
+    expect(result.dropped.excludedRepository).toBe(1);
+    expect(result.accepted).toHaveLength(0);
+  });
+
+  it("does not replace a newer partial PDS row with an older primed identity", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const did = didFor(0) as Did;
+    primeResolvedIdentity(did, { did, handle: "old.test", pds: PDS });
+    vi.setSystemTime(Date.now() + 1000);
+    await db.prepare("INSERT INTO identities (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .bind(did, "https://new.example", Date.now()).run();
+    vi.setSystemTime(Date.now() + 1000);
+    expect(await getPDS(did, db, config)).toBe("https://new.example");
+    expect(await storedHandle(db, did)).toBeNull();
   });
 
   it.each(["refresh", "event"])("does not let a delayed lookup replace a newer %s", async (winner) => {
