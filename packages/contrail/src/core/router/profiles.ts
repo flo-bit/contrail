@@ -5,7 +5,12 @@ import type {
   ProfileConfig,
 } from "../types";
 import { recordsTableName, normalizeProfileConfig } from "../types";
-import { resolveIdentities } from "../identity";
+import {
+  hydrationRefreshPaused,
+  identityStale,
+  refreshIdentities,
+  resolveIdentities,
+} from "../identity";
 import { getPDS } from "../client";
 import { cachedRepositoryDecision } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
@@ -13,6 +18,10 @@ import type { Did } from "@atcute/lexicons";
 import { batchedInQuery, formatRecord } from "./helpers";
 import type { SelfLabel } from "../labels";
 import { visibleRecordSql, hiddenSubjects } from "../moderation";
+
+/** Most stale identities one profile hydration re-resolves before it answers.
+ * The rest keep their stored handle until a later read. */
+export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
 
 export interface ProfileEntry {
   did: string;
@@ -99,6 +108,7 @@ const PROFILE_READ_BATCH_SIZE = 50;
 interface IndexedProfileRow extends Omit<RecordRow, "collection"> {
   indexed_uri: string | null;
   identity_did: string | null;
+  identity_resolved_at: number | null;
   handle: string | null;
   hidden: number;
   miss_until: string | null;
@@ -114,6 +124,8 @@ async function readIndexedProfiles(
 ) {
   const result: Record<string, ProfileEntry[]> = {};
   const missingIdentities = new Set<string>();
+  // Stored identities older than the refresh interval.
+  const staleIdentities = new Set<string>();
   const missingProfiles: Array<{ did: string; profile: ProfileConfig }> = [];
   const handles = new Map<string, string | null>();
   const visibleDids = new Set<string>();
@@ -132,7 +144,8 @@ async function readIndexedProfiles(
          candidates AS (
            SELECT requested.did, requested.uri, r.uri AS indexed_uri,
                   r.rkey, r.cid, r.record, r.time_us, r.indexed_at,
-                  i.did AS identity_did, i.handle, m.value AS miss_until
+                  i.did AS identity_did, i.resolved_at AS identity_resolved_at,
+                  i.handle, m.value AS miss_until
            FROM requested
            LEFT JOIN ${table} r ON r.uri = requested.uri
            LEFT JOIN identities i ON i.did = requested.did
@@ -157,6 +170,7 @@ async function readIndexedProfiles(
         visibleDids.add(row.did);
         handles.set(row.did, row.handle);
         if (!row.identity_did) missingIdentities.add(row.did);
+        else if (identityStale(row.identity_resolved_at ?? 0)) staleIdentities.add(row.did);
         if (row.indexed_uri) {
           (result[row.did] ??= []).push({
             ...formatProfile({ ...row, collection }),
@@ -176,7 +190,14 @@ async function readIndexedProfiles(
       result[did] = [{ did, handle: handles.get(did) ?? null }];
     }
   }
-  return { result, missingIdentities: [...missingIdentities], missingProfiles };
+  return {
+    result,
+    missingIdentities: [...missingIdentities],
+    // In request order (row order differs by database), so the callers'
+    // first DIDs, such as record authors, are refreshed first.
+    staleIdentities: dids.filter((did) => staleIdentities.has(did)),
+    missingProfiles,
+  };
 }
 
 export interface ResolveProfilesOptions {
@@ -209,15 +230,33 @@ export async function resolveProfiles(
       ),
     );
   }
-  if (!indexed.missingIdentities.length && !indexed.missingProfiles.length) {
+  // Ingest re-resolves a day-old identity only when its account writes a
+  // record, so an account that writes nothing indexed keeps a stale handle
+  // unless a read refreshes it. Re-resolve a few per read; the rest keep
+  // their stored handle until a later one.
+  const staleIdentities = hydrationRefreshPaused()
+    ? []
+    : indexed.staleIdentities
+        .filter((did) => cachedRepositoryDecision(config, did) !== "excluded")
+        .slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
+  if (
+    !indexed.missingIdentities.length &&
+    !staleIdentities.length &&
+    !indexed.missingProfiles.length
+  ) {
     return indexed.result;
   }
 
-  // Only genuinely missing identities need a second lookup or resolution;
-  // indexed handles and live negative-cache entries stay on the fast path.
-  if (indexed.missingIdentities.length) {
-    await resolveIdentities(db, indexed.missingIdentities, config);
-  }
+  // Only missing or stale identities need resolution; fresh indexed handles
+  // and live negative-cache entries stay on the fast path.
+  await Promise.all([
+    indexed.missingIdentities.length
+      ? resolveIdentities(db, indexed.missingIdentities, config)
+      : undefined,
+    staleIdentities.length
+      ? refreshIdentities(db, staleIdentities, config)
+      : undefined,
+  ]);
   // Never fetch (or remember a miss for) an excluded repository's profile.
   const missingProfiles = indexed.missingProfiles.filter(
     ({ did }) => cachedRepositoryDecision(config, did) !== "excluded",

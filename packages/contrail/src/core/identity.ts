@@ -1,11 +1,15 @@
 import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
-import { resolveIdentityOnce } from "./client";
+import { resolveIdentityOnce, type ResolvedIdentity } from "./client";
 import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
+const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
+/** After a did:plc lookup times out, hydration in this process answers from
+ * stored handles for this long, so a slow resolver cannot hold every read. */
+export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
 
 export interface Identity {
   did: string;
@@ -49,6 +53,17 @@ async function fetchAndSave(
   config?: ContrailConfig,
 ): Promise<Identity> {
   const resolved = await resolveIdentityOnce(identifier, config);
+  return saveLookup(db, identifier, resolved, cached, config);
+}
+
+/** Save what a lookup brought back; a failed one keeps the stored values. */
+async function saveLookup(
+  db: Database,
+  identifier: string,
+  resolved: ResolvedIdentity | undefined,
+  cached?: Identity | null,
+  config?: ContrailConfig,
+): Promise<Identity> {
   const identity: Identity = {
     did: resolved?.did ?? identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
@@ -108,6 +123,81 @@ export async function resolveIdentities(
   }
 
   return map;
+}
+
+let hydrationRefreshPausedUntil = 0;
+
+/** @internal */
+export function __resetIdentityRefreshForTests(): void {
+  hydrationRefreshPausedUntil = 0;
+}
+
+/** Whether hydration is answering from stored handles after a timeout. */
+export function hydrationRefreshPaused(): boolean {
+  return Date.now() < hydrationRefreshPausedUntil;
+}
+
+/** Whether a stored identity is older than the refresh interval (24 hours). */
+export function identityStale(resolvedAt: number): boolean {
+  return isStale(resolvedAt);
+}
+
+/** Settle with `promise`, or reject once `signal` aborts, whichever is first.
+ * A configured resolver may ignore the signal; the read does not wait on it. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function refreshIdentity(
+  db: Database,
+  did: string,
+  config?: ContrailConfig,
+): Promise<void> {
+  const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
+  let resolved: ResolvedIdentity | undefined;
+  try {
+    resolved = await untilAborted(resolveIdentityOnce(did, config, signal), signal);
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    // A did:plc lookup that times out means the resolver or PLC is slow, so
+    // stop waiting on it for a while. A did:web host is one account's problem.
+    if (did.startsWith("did:plc:")) {
+      hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
+    }
+  }
+  // A timed-out lookup is saved like any failed one: the stored handle stays
+  // and is not tried again for a day, so an unreachable host costs one wait a day.
+  await saveLookup(db, did, resolved, undefined, config);
+}
+
+/**
+ * Re-resolve stored identities whose handle may be out of date, in parallel,
+ * each bounded by a short timeout. Profile hydration uses this so a handle
+ * change reaches readers even when the account writes nothing that is indexed.
+ */
+export async function refreshIdentities(
+  db: Database,
+  dids: string[],
+  config?: ContrailConfig,
+): Promise<void> {
+  if (hydrationRefreshPaused()) return;
+  await Promise.allSettled(
+    [...new Set(dids)].filter(isDid).map((did) => refreshIdentity(db, did, config)),
+  );
 }
 
 export async function resolveActor(
