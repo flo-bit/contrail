@@ -9,7 +9,7 @@ import { Client, simpleFetchHandler } from "@atcute/client";
 import type {} from "@atcute/atproto";
 import type { ContrailConfig, Database } from "./types";
 import { pdsExcluded, rememberRepositoryHost } from "./exclusion-rules";
-import { labelBackfillEnqueueStatements } from "./moderation";
+import { saveIdentity } from "./identity-store";
 
 // Slingshot-first PDS resolution with fallback to DID document resolution
 const SLINGSHOT_URL =
@@ -201,20 +201,24 @@ export function primeResolvedIdentity(did: string, identity: ResolvedIdentity): 
 }
 
 /** @internal Resolve an identity, using one primed by the `excludeRepos`
- *  lookup when there is one. */
+ *  lookup when there is one. Keep its original timestamp: consuming a
+ *  primed result does not verify its handle or PDS again. */
 export async function resolveIdentityOnce(
   identifier: string,
   config?: ContrailConfig,
   signal?: AbortSignal,
-): Promise<ResolvedIdentity | undefined> {
-  return takePrimedIdentity(identifier) ?? resolvePDS(identifier, config, signal);
+): Promise<{ identity: ResolvedIdentity | undefined; at: number }> {
+  const primed = takePrimedIdentity(identifier);
+  if (primed) return primed;
+  const at = Date.now();
+  return { identity: await resolvePDS(identifier, config, signal), at };
 }
 
-function takePrimedIdentity(did: string): ResolvedIdentity | undefined {
+function takePrimedIdentity(did: string) {
   const entry = primedIdentities.get(did);
   if (!entry) return undefined;
   primedIdentities.delete(did);
-  return Date.now() - entry.at <= PDS_CACHE_TTL ? entry.identity : undefined;
+  return Date.now() - entry.at <= PDS_CACHE_TTL ? entry : undefined;
 }
 
 /** Resolve a repository's PDS (memory, `identities`, then the network).
@@ -262,14 +266,17 @@ async function resolvePDSCached(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   let knownPds: string | undefined;
+  let observed: number | null = null;
   if (db) {
     const cached = await db
-      .prepare("SELECT pds, handle FROM identities WHERE did = ? AND pds IS NOT NULL")
+      .prepare("SELECT pds, handle, COALESCE(attempted_at, resolved_at) AS observed FROM identities WHERE did = ?")
       .bind(did)
-      .first<{ pds: string; handle: string | null }>();
+      .first<{ pds: string | null; handle: string | null; observed: number }>();
+    observed = cached?.observed ?? null;
     if (cached?.pds) {
       pdsCacheSet(did, cached.pds);
-      if (config) rememberRepositoryHost(config, did, cached.pds);
+      // A cached PDS may predate a newer repo_hosts exclusion. It is not
+      // fresh evidence for admission.
       // A row with both a PDS and a handle is a complete cache hit. A row with
       // a PDS but no handle is a *partial* resolution — slingshot can return a
       // PDS without a handle under load — so fall through to re-resolve and
@@ -281,25 +288,14 @@ async function resolvePDSCached(
     }
   }
 
-  const resolved = takePrimedIdentity(did) ?? await resolvePDS(did, config, signal);
-  if (!resolved?.pds) return knownPds;
+  const { identity: resolved, at } = await resolveIdentityOnce(did, config, signal);
+  // A partial row can itself be newer than the primed lookup. Do not
+  // replace it while trying to fill a missing handle or PDS.
+  if (!resolved?.pds || (observed !== null && at < observed)) return knownPds;
 
   pdsCacheSet(did, resolved.pds);
-  if (config) rememberRepositoryHost(config, did, resolved.pds);
-  if (excludedPds(config, resolved.pds)) return resolved.pds;
-
-  // Persist to DB for future runs. COALESCE keeps an existing handle when this
-  // resolution didn't return one, and never nulls a good handle.
-  if (db) {
-    const statement = db
-      .prepare(
-        "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT(did) DO UPDATE SET pds = excluded.pds, handle = COALESCE(excluded.handle, identities.handle), resolved_at = excluded.resolved_at"
-      )
-      .bind(did, resolved.handle, resolved.pds, Date.now());
-    const queued = labelBackfillEnqueueStatements(db, [did], config, true);
-    if (queued.length) await db.batch([...queued, statement]);
-    else await statement.run();
-  }
+  if (db) await saveIdentity(db, did, resolved, at, observed, config);
+  else if (config) rememberRepositoryHost(config, did, resolved.pds);
 
   return resolved.pds;
 }

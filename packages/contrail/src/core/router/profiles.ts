@@ -12,7 +12,7 @@ import {
   resolveIdentities,
 } from "../identity";
 import { getPDS } from "../client";
-import { cachedRepositoryDecision } from "../exclusion";
+import { cachedRepositoryDecision, excludesByPds, pdsExcluded } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
 import type { Did } from "@atcute/lexicons";
 import { batchedInQuery, formatRecord } from "./helpers";
@@ -108,7 +108,8 @@ const PROFILE_READ_BATCH_SIZE = 50;
 interface IndexedProfileRow extends Omit<RecordRow, "collection"> {
   indexed_uri: string | null;
   identity_did: string | null;
-  identity_resolved_at: number | null;
+  identity_attempted_at: number | null;
+  repository_pds?: string | null;
   handle: string | null;
   hidden: number;
   miss_until: string | null;
@@ -121,11 +122,16 @@ async function readIndexedProfiles(
   db: Database,
   profileConfigs: ProfileConfig[],
   dids: string[],
+  config?: ContrailConfig,
 ) {
+  // Read-through must respect durable exclusions even in a cold process.
+  // As in findExcludedRepositories, repo_hosts wins ties. The table exists
+  // only when PDS rules are configured.
+  const checkHosts = config && excludesByPds(config);
   const result: Record<string, ProfileEntry[]> = {};
   const missingIdentities = new Set<string>();
   // Stored identities older than the refresh interval.
-  const staleIdentities = new Set<string>();
+  const staleIdentities = new Map<string, number>();
   const missingProfiles: Array<{ did: string; profile: ProfileConfig }> = [];
   const handles = new Map<string, string | null>();
   const visibleDids = new Set<string>();
@@ -144,11 +150,15 @@ async function readIndexedProfiles(
          candidates AS (
            SELECT requested.did, requested.uri, r.uri AS indexed_uri,
                   r.rkey, r.cid, r.record, r.time_us, r.indexed_at,
-                  i.did AS identity_did, i.resolved_at AS identity_resolved_at,
+                  i.did AS identity_did, COALESCE(i.attempted_at, i.resolved_at) AS identity_attempted_at,
+                  ${checkHosts ? `CASE WHEN i.pds IS NOT NULL AND
+                    (h.did IS NULL OR COALESCE(i.pds_resolved_at, i.resolved_at) > h.resolved_at)
+                    THEN i.pds ELSE h.pds END AS repository_pds,` : ""}
                   i.handle, m.value AS miss_until
            FROM requested
            LEFT JOIN ${table} r ON r.uri = requested.uri
            LEFT JOIN identities i ON i.did = requested.did
+           ${checkHosts ? "LEFT JOIN repo_hosts h ON h.did = requested.did" : ""}
            LEFT JOIN _contrail_meta m ON m.key = 'profile-miss:' || requested.uri
          )
          SELECT p.*, CASE WHEN ${visibleRecordSql("p")} THEN 0 ELSE 1 END AS hidden
@@ -169,14 +179,20 @@ async function readIndexedProfiles(
         }
         visibleDids.add(row.did);
         handles.set(row.did, row.handle);
-        if (!row.identity_did) missingIdentities.add(row.did);
-        else if (identityStale(row.identity_resolved_at ?? 0)) staleIdentities.add(row.did);
+        const excluded = config && (pdsExcluded(config, row.repository_pds) ||
+          cachedRepositoryDecision(config, row.did) === "excluded");
+        if (!excluded) {
+          if (!row.identity_did) missingIdentities.add(row.did);
+          else if (row.identity_attempted_at != null && identityStale(row.identity_attempted_at)) {
+            staleIdentities.set(row.did, row.identity_attempted_at);
+          }
+        }
         if (row.indexed_uri) {
           (result[row.did] ??= []).push({
             ...formatProfile({ ...row, collection }),
             handle: row.handle,
           });
-        } else if (!(Number(row.miss_until) > now)) {
+        } else if (!excluded && !(Number(row.miss_until) > now)) {
           missingProfiles.push({ did: row.did, profile });
         }
       }
@@ -195,7 +211,8 @@ async function readIndexedProfiles(
     missingIdentities: [...missingIdentities],
     // In request order (row order differs by database), so the callers'
     // first DIDs, such as record authors, are refreshed first.
-    staleIdentities: dids.filter((did) => staleIdentities.has(did)),
+    staleIdentities: dids.filter((did) => staleIdentities.has(did))
+      .map((did): [string, number] => [did, staleIdentities.get(did)!]),
     missingProfiles,
   };
 }
@@ -221,7 +238,7 @@ export async function resolveProfiles(
 
   dids = [...new Set(dids)];
   const profileConfigs = config.profiles.map(normalizeProfileConfig);
-  const indexed = await readIndexedProfiles(db, profileConfigs, dids);
+  const indexed = await readIndexedProfiles(db, profileConfigs, dids, options.indexedOnly ? undefined : config);
   if (options.indexedOnly) {
     // The identity-only fallback of an unknown DID carries nothing.
     return Object.fromEntries(
@@ -236,9 +253,7 @@ export async function resolveProfiles(
   // their stored handle until a later one.
   const staleIdentities = hydrationRefreshPaused()
     ? []
-    : indexed.staleIdentities
-        .filter((did) => cachedRepositoryDecision(config, did) !== "excluded")
-        .slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
+    : indexed.staleIdentities.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
   if (
     !indexed.missingIdentities.length &&
     !staleIdentities.length &&

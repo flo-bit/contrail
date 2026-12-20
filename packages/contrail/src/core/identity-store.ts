@@ -1,0 +1,59 @@
+import type { ResolvedIdentity } from "./client";
+import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid, rulesFor } from "./exclusion-rules";
+import { labelBackfillEnqueueStatements } from "./moderation";
+import type { ContrailConfig, Database } from "./types";
+
+/** A lookup attempt throttles retries, but only fields actually returned by
+ * the resolver gain freshness. NULL clocks on pre-upgrade rows inherit the
+ * original resolved_at (now the handle clock). Never write cached fallbacks. */
+export async function saveIdentity(
+  db: Database,
+  did: string,
+  resolved: ResolvedIdentity | undefined,
+  started: number,
+  // null: observed missing; undefined: handle lookup, DID unknown until now.
+  observed: number | null | undefined,
+  config?: ContrailConfig,
+): Promise<void> {
+  const handle = resolved?.handle ?? null;
+  const pds = resolved?.pds ?? null;
+  if (config && repositoryExcludedByDid(config, did)) return;
+  if (config && pds && pdsExcluded(config, pds)) {
+    rememberRepositoryHost(config, did, pds);
+    return;
+  }
+
+  const attempted = Date.now();
+  if (observed != null) {
+    // UPDATE only: neither resurrect a deleted identity nor replace a newer
+    // lookup or Jetstream event that won while this request was in flight.
+    await db.prepare(`UPDATE identities SET
+        handle = COALESCE(?, handle), pds = COALESCE(?, pds), attempted_at = ?,
+        resolved_at = COALESCE(?, resolved_at),
+        pds_resolved_at = COALESCE(?, pds_resolved_at, resolved_at)
+      WHERE did = ? AND COALESCE(attempted_at, resolved_at) = ?`)
+      .bind(handle, pds, attempted, handle ? started : null, pds ? started : null, did, observed)
+      .run();
+  } else {
+    const conflict = observed === null ? "DO NOTHING" : `DO UPDATE SET
+      handle = excluded.handle, resolved_at = excluded.resolved_at, attempted_at = excluded.attempted_at,
+      pds = COALESCE(excluded.pds, identities.pds),
+      pds_resolved_at = COALESCE(excluded.pds_resolved_at, identities.pds_resolved_at, identities.resolved_at)
+      WHERE COALESCE(identities.attempted_at, identities.resolved_at) < excluded.resolved_at`;
+    const statement = db.prepare(`INSERT INTO identities
+        (did, handle, pds, resolved_at, attempted_at, pds_resolved_at) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(did) ${conflict}`)
+      .bind(did, handle, pds, handle ? started : 0, attempted, pds ? started : null);
+    const queued = labelBackfillEnqueueStatements(db, [did], config, true);
+    if (queued.length) await db.batch([...queued, statement]);
+    else await statement.run();
+  }
+
+  // A conditional write may have lost. Never publish its candidate to the
+  // admission cache; let the next check compare the durable host clocks.
+  if (config && pds) {
+    const rules = rulesFor(config);
+    const known = rules?.known.get(did);
+    if (rules && known && !rules.hosts.has(known)) rules.known.delete(did);
+  }
+}
