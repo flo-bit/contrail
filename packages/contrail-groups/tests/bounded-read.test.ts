@@ -19,6 +19,7 @@ import {
   ROLE,
   STAFF,
   spaceOf,
+  token,
   world,
   type World,
 } from "./support/runtime.js";
@@ -160,6 +161,7 @@ describe("the bounded reader", () => {
     if (!found.read) throw Error("closed");
     expect(found.view.userDid).toBe(ALICE);
     expect(await w.groups.recheck({ ...found })).toBe("closed");
+    expect(await w.on(w.db).groups.recheck(found)).toBe("closed");
     found.view.userDid = BOB;
     found.revision = "changed by caller";
     const count = await w.measure(() => w.groups.recheck(found));
@@ -171,6 +173,29 @@ describe("the bounded reader", () => {
     await w.store.unprove(ALICE, GROUP);
     expect(await w.groups.recheck(found)).toBe("closed");
     expect(w.calls).toEqual([]);
+  });
+
+  it.each(["removal", "revocation", "refusal"])("does not reuse a revision after %s and readmission", async change => {
+    const w = await warm();
+    const input = posts(ALICE);
+    const before = await w.groups.read(input);
+    if (!before.read) throw Error("closed");
+    expect(before.revision).toMatch(/^[a-f0-9]{64}$/);
+    const target = { userDid: ALICE, space: FORUM };
+    if (change === "removal") await w.groups.removed({ userDid: ALICE, group: GROUP });
+    if (change === "revocation") await w.spaces.revokeAccess(target);
+    if (change === "refusal") await w.store.refuse(ALICE, FORUM, Date.now());
+    expect(await w.groups.recheck(before)).toBe("closed");
+    vi.setSystemTime(Date.now() + 1);
+    if (change === "removal") expect((await w.visit(ALICE, FORUM)).read).toBe(true);
+    else expect((await w.groups.refresh({ ...target, delegation: token(ALICE) })).reason).toBeUndefined();
+    const after = await w.groups.read(input);
+    if (!after.read) throw Error("not readmitted");
+    expect(after.view.members.clock).toBe(before.view.members.clock);
+    expect(after.view.target.clock).toBe(before.view.target.clock);
+    expect(after.revision).not.toBe(before.revision);
+    expect(await w.groups.recheck(before)).toBe("changed");
+    expect(await w.groups.recheck(after)).toBe("same");
   });
 
   it("keeps directory writes and revisions in the same transaction", async () => {

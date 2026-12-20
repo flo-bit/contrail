@@ -356,6 +356,9 @@ export interface SpacesWorkerHandler<
   /** Trusted in-process API for an application that already authenticated the
    * user. It is the only way to read: there is no HTTP route for it. */
   integrated(env: Env, ctx: ExecutionContext): IntegratedSpacesRuntime;
+  /** For storage extensions without an environment. Wait for this worker's
+   * existing layout check on this exact binding. Never starts initialization. */
+  storageReady?(db: object): Promise<boolean>;
 }
 
 export interface SpacesWorkerOptions<
@@ -2591,6 +2594,16 @@ export function createSpacesWorker<
 
   return {
     integrated,
+    async storageReady(db) {
+      const init = initialized.get(db);
+      if (!init) return false;
+      try {
+        await init;
+        return true;
+      } catch {
+        return false;
+      }
+    },
     fetch(request, env, ctx) {
       return handle(request, env, ctx).catch((error) =>
         errorResponse(error, logger),

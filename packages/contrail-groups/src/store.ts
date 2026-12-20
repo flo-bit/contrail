@@ -110,11 +110,10 @@ export interface GroupsStore {
   forgetRefusals(userDid: string, group: string): Promise<void>;
 }
 
-export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<void> | undefined): GroupsStore {
+function schema(db: GroupsDatabase): Promise<void> {
   let init = ready.get(db);
   if (!init) {
     init = (async () => {
-      await beforeCreate?.();
       // One call for a new isolate. A batch that fails is run again one
       // statement at a time, so the statement that failed is the error.
       try {
@@ -126,8 +125,25 @@ export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<voi
     ready.set(db, init);
     init.catch(() => ready.delete(db));
   }
+  return init;
+}
+
+export function groupsStore(db: GroupsDatabase, beforeCreate?: () => Promise<void> | undefined): GroupsStore {
+  // The DDL is shared by database, not the validation of a particular Spaces layout.
+  let pending: Promise<void> | undefined;
+  const ensure = () => {
+    if (!pending) {
+      pending = (async () => {
+        await beforeCreate?.();
+        await schema(db);
+      })();
+      pending.catch(() => { pending = undefined; });
+    }
+    return pending;
+  };
+  ensure();
   const run = async <T>(work: () => Promise<T>) => {
-    await init;
+    await ensure();
     return work();
   };
   const spaceRow = (
