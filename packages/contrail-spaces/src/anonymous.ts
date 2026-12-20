@@ -14,21 +14,25 @@ export interface DirectAttempt extends AnonymousFence {
 }
 
 /** Reserve before contacting the authority. Only the attempt changes here:
- * a previous approval keeps its original expiry, even if renewal fails. */
+ * a previous approval keeps its original expiry, even if renewal fails. The
+ * epoch comes back with the reservation, one query. (A denial after it is
+ * read is still caught: every write of this attempt compares the epoch.) */
 export async function beginDirect(
   db: Database,
   space: string,
   generation: number,
 ): Promise<DirectAttempt> {
   const attempt = crypto.randomUUID();
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO spaces_direct_grants (space_uri, generation, attempt)
-    VALUES (?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET attempt = excluded.attempt`,
+    VALUES (?, ?, ?) ON CONFLICT(space_uri, generation) DO UPDATE SET attempt = excluded.attempt
+    RETURNING COALESCE((SELECT epoch FROM spaces_anonymous WHERE space_uri = ? AND generation = ?), 0) AS epoch`,
     )
-    .bind(space, generation, attempt)
-    .run();
-  return { ...(await anonymousFence(db, space, generation)), attempt };
+    .bind(space, generation, attempt, space, generation)
+    .first<{ epoch: number }>();
+  if (!row) throw new Error("Could not reserve anonymous attempt");
+  return { generation, epoch: Number(row.epoch), attempt };
 }
 
 export async function anonymousFence(
@@ -176,18 +180,19 @@ export async function writerClock(
     .first<{ token: string }>();
 }
 
-export async function approveDirect(
+/** Commit the approval with the certificate and watch, unless already expired. */
+export function approveDirectStatement(
   db: Database,
   space: string,
   fence: DirectAttempt,
   token: string,
   cid: string,
   expiresAt: number,
-) {
+): Statement | null {
   // The only operation that publishes an expiry. All evidence, including
   // the exact issuing attempt, is compared and recorded in one statement.
-  if (expiresAt <= Date.now()) return;
-  await db
+  if (expiresAt <= Date.now()) return null;
+  return db
     .prepare(
       `UPDATE spaces_direct_grants
     SET edition = attempt, expires_at = ?, writer_token = ?, epoch = ?, policy_cid = ?
@@ -209,8 +214,7 @@ export async function approveDirect(
       token,
       fence.epoch,
       cid,
-    )
-    .run();
+    );
 }
 
 export async function directEdition(
