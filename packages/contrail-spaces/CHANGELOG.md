@@ -1,5 +1,12 @@
 # @atmo-dev/contrail-spaces
 
+## 0.9.1
+
+### Patch Changes
+
+- 2938fcd: Reduce D1 calls when opening or renewing access to a public Space without a session. Renewal still checks the published policy and the full writer listing.
+- 1298bd7: Expose `worker.storageReady(db)` so storage extensions can check the existing layout validation for the exact database binding without starting initialization or issuing additional queries.
+
 ## 0.9.0
 
 ### Minor Changes

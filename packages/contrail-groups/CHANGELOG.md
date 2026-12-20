@@ -1,5 +1,16 @@
 # @atmo-dev/contrail-groups
 
+## 0.3.0
+
+### Minor Changes
+
+- 83c5ed2: Expose `ready()`, distinguish application vetoes with `gateRejected`, and recheck a successful snapshot with `index.recheck(snapshot)` on the same runtime. A concealed `SpaceNotFound` during delegation minting now reports `unavailable` with `delegation: 'concealed'` instead of `reauthorize`. Handle this before any generic outage fallback. Revisions now change on replacement grants and readmission. Host pin hooks require validated storage: use Spaces 0.9.1 or later for standalone Spaces initialization, or call Groups `ready()` first.
+- 8f242cc: Add a public group directory. `index.refreshPublic()` reads the public profile of groups an application already knows of (name, description, avatar reference, website, join policy) by an anonymous read of each meta Space, at most `limit` per call; a group that is not verifiably public, is at a host the index does not approve, or has a `!hide` or `!takedown` label on its account, profile or config in its meta Space leaves the list. `index.listPublic()` lists and searches them in one query. Use `index.unlistPublic({ group })` when the group's declaration disappears or is moderated. It is off unless `createGroupsIndex({ directory: true })`; a group whose read fails waits before it is asked again. Profiles are kept in a new `groups_directory` table of the private database, created on first use; `directoryMaxAgeMs` (default and maximum one day) is how long a profile may be listed.
+
+### Patch Changes
+
+- ad61617: An anonymous `open()` of a group's meta Space asks the database four fewer queries when the host has to be asked. The sign-off that clears the application's own writes runs only when a write is pending, not after every authorization.
+
 ## 0.2.2
 
 ### Patch Changes
