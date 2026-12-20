@@ -101,7 +101,8 @@ describe("refreshStaleIdentities does not clobber a known handle", () => {
     const row = await readIdentity(DID);
     expect(row?.handle).toBe("carol.test"); // preserved, not nulled
     expect(row?.pds).toBe(PDS);
-    expect(row?.resolved_at).toBeGreaterThan(0); // refresh did run
+    expect(row?.resolved_at).toBe(0); // no new handle evidence
+    expect(fetchSpy).toHaveBeenCalled();
   });
 
   it("still applies a changed handle (non-null overwrites)", async () => {

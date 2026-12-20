@@ -138,7 +138,9 @@ CREATE TABLE IF NOT EXISTS identities (
   did TEXT PRIMARY KEY,
   handle TEXT,
   pds TEXT,
-  resolved_at ${dialect.bigintType} NOT NULL
+  resolved_at ${dialect.bigintType} NOT NULL,
+  attempted_at ${dialect.bigintType},
+  pds_resolved_at ${dialect.bigintType}
 );
 CREATE INDEX IF NOT EXISTS idx_identities_handle ON identities(handle);
 CREATE TABLE IF NOT EXISTS record_versions (
@@ -731,6 +733,9 @@ interface MigrationOp {
 }
 
 const MIGRATIONS: MigrationOp[] = [
+  // NULL on legacy rows: both clocks fall back to resolved_at until first update.
+  { table: "identities", column: "attempted_at", columnDef: "BIGINT" },
+  { table: "identities", column: "pds_resolved_at", columnDef: "BIGINT" },
   {
     table: "backfills",
     column: "retries",

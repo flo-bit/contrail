@@ -2,8 +2,7 @@ import type { Did } from "@atcute/lexicons";
 import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
 import { resolveIdentityOnce, type ResolvedIdentity } from "./client";
-import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid } from "./exclusion-rules";
-import { labelBackfillEnqueueStatements } from "./moderation";
+import { saveIdentity } from "./identity-store";
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
 const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
@@ -15,31 +14,12 @@ export interface Identity {
   did: string;
   handle: string | null;
   pds: string | null;
+  /** Last successful handle resolution (milliseconds), or 0 if unknown. */
   resolved_at: number;
 }
 
-/** Whether `excludeRepos` keeps this identity out of the index. No I/O. */
-function identityExcluded(identity: { did: string; pds: string | null }, config?: ContrailConfig): boolean {
-  if (!config?.excludeRepos) return false;
-  if (identity.pds) rememberRepositoryHost(config, identity.did, identity.pds);
-  return repositoryExcludedByDid(config, identity.did) || pdsExcluded(config, identity.pds);
-}
-
-async function saveIdentity(db: Database, identity: Identity, config?: ContrailConfig): Promise<void> {
-  // An excluded repository leaves no identity (nor label backfill) behind.
-  if (identityExcluded(identity, config)) return;
-  const statement = db
-    .prepare(
-      // COALESCE so a null handle/pds from a partial resolution never clobbers
-      // a previously-resolved value (e.g. refreshStaleIdentities passes through
-      // a null handle when slingshot omits it). A fresh non-null value still
-      // overwrites — handle changes apply normally.
-      "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?) ON CONFLICT(did) DO UPDATE SET handle = COALESCE(excluded.handle, identities.handle), pds = COALESCE(excluded.pds, identities.pds), resolved_at = excluded.resolved_at"
-    )
-    .bind(identity.did, identity.handle, identity.pds, identity.resolved_at);
-  const queued = labelBackfillEnqueueStatements(db, [identity.did], config, true);
-  if (queued.length) await db.batch([...queued, statement]);
-  else await statement.run();
+interface CachedIdentity extends Identity {
+  attempted_at: number | null;
 }
 
 function isStale(resolvedAt: number): boolean {
@@ -49,29 +29,19 @@ function isStale(resolvedAt: number): boolean {
 async function fetchAndSave(
   db: Database,
   identifier: string,
-  cached?: Identity | null,
+  cached?: CachedIdentity | null,
   config?: ContrailConfig,
 ): Promise<Identity> {
+  const started = Date.now();
   const resolved = await resolveIdentityOnce(identifier, config);
-  return saveLookup(db, identifier, resolved, cached, config);
-}
-
-/** Save what a lookup brought back; a failed one keeps the stored values. */
-async function saveLookup(
-  db: Database,
-  identifier: string,
-  resolved: ResolvedIdentity | undefined,
-  cached?: Identity | null,
-  config?: ContrailConfig,
-): Promise<Identity> {
-  const identity: Identity = {
-    did: resolved?.did ?? identifier,
+  const observed = cached ? cached.attempted_at ?? cached.resolved_at : null;
+  await saveIdentity(db, identifier, resolved, started, observed, config);
+  return {
+    did: identifier,
     handle: resolved?.handle ?? cached?.handle ?? null,
     pds: resolved?.pds ?? cached?.pds ?? null,
-    resolved_at: Date.now(),
+    resolved_at: resolved?.handle ? started : cached?.resolved_at ?? 0,
   };
-  await saveIdentity(db, identity, config);
-  return identity;
 }
 
 export async function resolveIdentity(
@@ -80,11 +50,14 @@ export async function resolveIdentity(
   config?: ContrailConfig,
 ): Promise<Identity> {
   const cached = await db
-    .prepare("SELECT did, handle, pds, resolved_at FROM identities WHERE did = ?")
+    .prepare("SELECT did, handle, pds, resolved_at, attempted_at FROM identities WHERE did = ?")
     .bind(did)
-    .first<Identity>();
+    .first<CachedIdentity>();
 
-  if (cached && !isStale(cached.resolved_at)) return cached;
+  if (cached && !isStale(cached.attempted_at ?? cached.resolved_at)) {
+    const { attempted_at, ...identity } = cached;
+    return identity;
+  }
 
   return fetchAndSave(db, did, cached, config);
 }
@@ -165,8 +138,10 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 async function refreshIdentity(
   db: Database,
   did: string,
+  observed: number,
   config?: ContrailConfig,
 ): Promise<void> {
+  const started = Date.now();
   const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
   let resolved: ResolvedIdentity | undefined;
   try {
@@ -179,9 +154,7 @@ async function refreshIdentity(
       hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
     }
   }
-  // A timed-out lookup is saved like any failed one: the stored handle stays
-  // and is not tried again for a day, so an unreachable host costs one wait a day.
-  await saveLookup(db, did, resolved, undefined, config);
+  await saveIdentity(db, did, resolved, started, observed, config);
 }
 
 /**
@@ -191,12 +164,12 @@ async function refreshIdentity(
  */
 export async function refreshIdentities(
   db: Database,
-  dids: string[],
+  stale: Array<[string, number]>,
   config?: ContrailConfig,
 ): Promise<void> {
   if (hydrationRefreshPaused()) return;
   await Promise.allSettled(
-    [...new Set(dids)].filter(isDid).map((did) => refreshIdentity(db, did, config)),
+    stale.filter(([did]) => isDid(did)).map(([did, at]) => refreshIdentity(db, did, at, config)),
   );
 }
 
@@ -210,22 +183,19 @@ export async function resolveActor(
 
   // Look up handle in identities table
   const cached = await db
-    .prepare("SELECT did, resolved_at FROM identities WHERE handle = ?")
+    .prepare("SELECT did, resolved_at FROM identities WHERE handle = ? ORDER BY resolved_at DESC LIMIT 1")
     .bind(actor)
     .first<{ did: string; resolved_at: number }>();
 
   if (cached && !isStale(cached.resolved_at)) return cached.did;
 
   // Resolve via slingshot
+  const started = Date.now();
   const resolved = await resolveIdentityOnce(actor, config);
   if (!resolved?.did || !isDid(resolved.did)) return null;
 
-  await saveIdentity(db, {
-    did: resolved.did,
-    handle: resolved.handle ?? actor,
-    pds: resolved.pds ?? null,
-    resolved_at: Date.now(),
-  }, config);
+  const identity = { ...resolved, handle: resolved.handle ?? actor };
+  await saveIdentity(db, resolved.did, identity, started, undefined, config);
 
   return resolved.did;
 }
@@ -244,8 +214,9 @@ export function applyIdentityEventStatement(
   updatedAt = Date.now(),
 ): Statement {
   return db
-    .prepare("UPDATE identities SET handle = ?, resolved_at = ? WHERE did = ?")
-    .bind(handle, updatedAt, did);
+    .prepare(`UPDATE identities SET handle = ?, resolved_at = ?, attempted_at = ?,
+      pds_resolved_at = COALESCE(pds_resolved_at, resolved_at) WHERE did = ?`)
+    .bind(handle, updatedAt, updatedAt, did);
 }
 
 export async function applyIdentityEvent(
@@ -267,29 +238,29 @@ export async function refreshStaleIdentities(
   if (unique.length === 0) return;
 
   const staleThreshold = Date.now() - STALE_MS;
-  const toRefresh: string[] = [];
+  const toRefresh: Array<[string, CachedIdentity | undefined]> = [];
 
   const BATCH = 50;
   for (let i = 0; i < unique.length; i += BATCH) {
     const chunk = unique.slice(i, i + BATCH);
     const placeholders = chunk.map(() => "?").join(",");
     const rows = await db
-      .prepare(`SELECT did, resolved_at FROM identities WHERE did IN (${placeholders})`)
+      .prepare(`SELECT did, handle, pds, resolved_at, attempted_at FROM identities WHERE did IN (${placeholders})`)
       .bind(...chunk)
-      .all<{ did: string; resolved_at: number }>();
+      .all<CachedIdentity>();
 
-    const found = new Map((rows.results ?? []).map((r) => [r.did, r.resolved_at]));
+    const found = new Map((rows.results ?? []).map((r) => [r.did, r]));
     for (const did of chunk) {
-      const resolvedAt = found.get(did);
-      if (resolvedAt === undefined || resolvedAt < staleThreshold) {
-        toRefresh.push(did);
+      const cached = found.get(did);
+      if (!cached || (cached.attempted_at ?? cached.resolved_at) < staleThreshold) {
+        toRefresh.push([did, cached]);
       }
     }
   }
 
-  for (const did of toRefresh) {
+  for (const [did, cached] of toRefresh) {
     try {
-      await fetchAndSave(db, did, undefined, config);
+      await fetchAndSave(db, did, cached, config);
     } catch {
       // Silently skip unresolvable identities
     }
