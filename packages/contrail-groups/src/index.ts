@@ -607,6 +607,32 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
     const access = async (userDid: string | undefined, space: string): Promise<Access> =>
       (await local(() => spaces.getAccess({ userDid, space }))) ?? { read: false };
 
+    /** `access` for a person, answered by `read`'s one transaction instead of the
+     * dozen statements of `access`: the same decision (`decide`) on the same
+     * stored facts. Only a yes is taken from it. Anything else (not provable
+     * from what is stored, a database without snapshots, a read that could not
+     * be made, the group itself, no person) is asked of `access`, which also
+     * decides stored copies a snapshot cannot read, so a no is never new. */
+    const admits = async (userDid: string | undefined, group: string, target: string): Promise<Access> => {
+      if (userDid && userDid !== group) {
+        try {
+          await store.ready();
+          const answer = await createGroupReader(spaces, env[binding] as GroupsDatabase, {
+            rosterMaxAgeMs,
+            membersWarmMs,
+          })({ userDid, group, space: target });
+          // A person who reads has a live grant: say so as `access` does (`via` is "grant"). Only
+          // that it is set is used here. The time is when the Space was last known current, not
+          // the lease's `grantedAt`, so don't hand it on as that.
+          if (answer.read)
+            return { read: true, grantedAt: new Date(answer.view.target.syncedAt || answer.view.now).toISOString() };
+        } catch {
+          // The longer path decides, and reports what it finds.
+        }
+      }
+      return access(userDid, target);
+    };
+
     const exchange = async (userDid: string, group: string, target: string, epoch: number,
       delegation: (space: string) => Promise<string>) => {
       const members = membersSpaceUri(group);
@@ -646,10 +672,8 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
         windows: { now: Date.now(), rosterMaxAgeMs, membersWarmMs } });
       if (!snapshot || !at || at < since) return { reason: "unavailable" } as const;
       if (row?.wroteAt) await store.settled(target, at);
-      if (target === members) await store.prove(userDid, group, since, epoch);
-      await store.remember(userDid, target, epoch, snapshot.key);
-      await store.accept(userDid, target, since);
-      if (!row) await store.register(target, group);
+      await store.grant({ userDid, group, space: target, epoch, evidence: snapshot.key, since,
+        ...(target === members ? { proven: since } : {}), register: !row });
       return { unchanged: authorization?.unchanged };
     };
 
@@ -765,7 +789,7 @@ export function createGroupsIndex<Env extends SpacesWorkerEnv = SpacesWorkerEnv>
          * `policy: true` the answer and the policy are one authorized read:
          * let in, the record read, let in again on the same evidence. */
         const reads = async (who: string | undefined, target: string): Promise<Access> => {
-          if (!input.policy || target !== space) return access(who, target);
+          if (!input.policy || target !== space) return admits(who, group, target);
           policy = undefined;
           const found = await local(() =>
             reading(who, space, async (reader) => ({
