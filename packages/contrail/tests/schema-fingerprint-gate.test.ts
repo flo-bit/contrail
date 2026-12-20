@@ -1,8 +1,10 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createSqliteDatabase } from "../src/adapters/sqlite";
 import {
+  backfillPending,
   initSchema,
   ingestRecords,
+  retryPendingBackfills,
   queryRecords,
   saveCursor,
   getLastCursor,
@@ -11,19 +13,30 @@ import { getMeta, setMeta } from "../src/core/db/meta";
 import { FTS_FINGERPRINTS_KEY, LEGACY_MIGRATIONS_KEY } from "../src/core/db/schema";
 import { resolveConfig } from "../src/index";
 import type { Database, Statement } from "../src/index";
-import { makeEvent } from "./helpers";
+import { createTestDb, makeEvent } from "./helpers";
 
 // initSchema replays ~40 DDL statements serially on every call; on recycled
 // Workers isolates that's hundreds of ms of cold-start round-trips. The
 // fingerprint gate must skip all of it after a single read when the schema is
 // unchanged, and re-apply when it changes.
 
-function recordingDb(real: Database): { db: Database; prepares: string[] } {
+function recordingDb(real: Database, metaRead?: () => Promise<unknown>) {
   const prepares: string[] = [];
   const db: Database = {
     prepare(sql: string): Statement {
       prepares.push(sql);
-      return real.prepare(sql);
+      const stmt = real.prepare(sql);
+      if (metaRead && sql.startsWith("SELECT (SELECT value FROM _contrail_meta")) {
+        return {
+          ...stmt,
+          bind(...args) {
+            const bound = stmt.bind(...args);
+            vi.spyOn(bound, "first").mockImplementationOnce(metaRead);
+            return bound;
+          },
+        };
+      }
+      return stmt;
     },
     batch(stmts: Statement[]): Promise<any[]> {
       return real.batch(stmts);
@@ -43,7 +56,96 @@ const CONFIG = resolveConfig({
   },
 });
 
+const SEARCH_CONFIG = resolveConfig({
+  namespace: "com.example",
+  profiles: [],
+  collections: {
+    event: { collection: "community.lexicon.calendar.event", searchable: ["name"] },
+  },
+});
+
 describe("schema fingerprint gate", () => {
+  it.each([
+    ["overload", new Error("D1_ERROR: database is overloaded")],
+    ["other table", new Error("D1_ERROR: no such table: _contrail_meta_old: SQLITE_ERROR")],
+    ["other relation", Object.assign(new Error('relation "other" does not exist'), { code: "42P01" })],
+    ["missing row", null],
+    ["partial row", { v0: null }],
+    ["invalid field", { v0: 42, v1: null, v2: null, v3: null, v4: null, v5: null, v6: null }],
+  ] as const)("stops before any writes on a schema read failure: %s", async (_, fault) => {
+    const real = createTestDb();
+    await initSchema(real, SEARCH_CONFIG);
+    await ingestRecords(real, [makeEvent({ record: { name: "Meetup" } })], SEARCH_CONFIG);
+
+    const failed = recordingDb(real, async () => {
+      if (fault instanceof Error) throw fault;
+      return fault;
+    });
+    const batch = vi.spyOn(failed.db, "batch");
+    const init = initSchema(failed.db, SEARCH_CONFIG);
+    if (fault instanceof Error) await expect(init).rejects.toBe(fault);
+    else await expect(init).rejects.toThrow(/invalid.*metadata/i);
+    expect(failed.prepares).toEqual([expect.stringMatching(/^SELECT .*_contrail_meta/)]);
+    expect(batch).not.toHaveBeenCalled();
+
+    const retry = recordingDb(real);
+    await initSchema(retry.db, SEARCH_CONFIG);
+    expect(retry.prepares).toEqual(failed.prepares);
+    const result = await queryRecords(real, SEARCH_CONFIG, { collection: "event", search: "Meetup" });
+    expect(result.records).toHaveLength(1);
+  });
+
+  it("bootstraps on D1's missing metadata table error", async () => {
+    const real = createSqliteDatabase(":memory:");
+    const read = vi.fn(async () => {
+      throw new Error("D1_ERROR: no such table: _contrail_meta: SQLITE_ERROR");
+    });
+    const { db } = recordingDb(real, read);
+    delete db.dialect; // D1 uses the default dialect.
+    await initSchema(db, CONFIG);
+    expect(read).toHaveBeenCalledOnce();
+    expect(await getMeta(real, "schema_fingerprint")).toBeTruthy();
+  });
+
+  it("bootstraps with all keys absent and repairs a missing FTS map on schema upgrade", async () => {
+    const real = createSqliteDatabase(":memory:");
+    await real.prepare("CREATE TABLE _contrail_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").run();
+    await initSchema(real, SEARCH_CONFIG);
+    await ingestRecords(real, [makeEvent()], SEARCH_CONFIG);
+    await real.prepare("DROP TABLE fts_event_rows").run();
+    await setMeta(real, "schema_fingerprint", "old");
+
+    const repair = recordingDb(real);
+    await initSchema(repair.db, SEARCH_CONFIG);
+    expect(repair.prepares.filter((sql) => sql === "DELETE FROM fts_event")).toHaveLength(1);
+    const result = await queryRecords(real, SEARCH_CONFIG, { collection: "event", search: "Test" });
+    expect(result.records).toHaveLength(1);
+  });
+
+  it("leaves interrupted bulk FTS repair to the next dirty retry", async () => {
+    const real = createSqliteDatabase(":memory:");
+    await initSchema(real, SEARCH_CONFIG);
+    await ingestRecords(real, [makeEvent()], SEARCH_CONFIG);
+    const dirty = "backfill_derived_projections_dirty";
+    await real.prepare(`CREATE TRIGGER interrupt BEFORE UPDATE ON _contrail_meta
+      WHEN NEW.key = '${dirty}' AND NEW.value = '0'
+      BEGIN SELECT RAISE(ABORT, 'interrupted'); END`).run();
+    await expect(backfillPending(real, SEARCH_CONFIG)).rejects.toThrow(/interrupted/);
+    await real.prepare("DROP TRIGGER interrupt").run();
+    expect(await getMeta(real, dirty)).toBe("1");
+
+    const warm = recordingDb(real);
+    await initSchema(warm.db, SEARCH_CONFIG);
+    expect(warm.prepares).toHaveLength(1);
+    const retry = recordingDb(real);
+    await retryPendingBackfills(retry.db, SEARCH_CONFIG);
+    expect(retry.prepares).toContain("DELETE FROM fts_event");
+    expect(await getMeta(real, dirty)).toBe("0");
+    const clean = recordingDb(real);
+    await retryPendingBackfills(clean.db, SEARCH_CONFIG);
+    expect(clean.prepares).not.toContain("DELETE FROM fts_event");
+  });
+
   it("applies the full DDL on first init, then skips a matching second init", async () => {
     const real = createSqliteDatabase(":memory:");
 

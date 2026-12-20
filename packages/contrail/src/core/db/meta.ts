@@ -1,16 +1,7 @@
+import { getDialect, isPostgresDialect } from "../dialect";
 import type { Database } from "../types";
 
-/**
- * Generic single-row-per-key store backed by `_contrail_meta(key, value)`.
- * Backs the schema-fingerprint gate (schema.ts) and the optimize cadence
- * timestamp (the ingest tick).
- *
- * Reads are tolerant: if the table doesn't exist yet — the first `initSchema`
- * before any DDL has run — the read resolves to null rather than throwing, so a
- * caller treats "no table" the same as "no value". Any transient read error
- * degrades the same way (callers fall back to doing the work), which is safe
- * because the only callers gate idempotent work on the result.
- */
+/** Best-effort single-key read. Schema initialization uses getMetaValues instead. */
 export async function getMeta(db: Database, key: string): Promise<string | null> {
   try {
     const row = await db
@@ -23,8 +14,18 @@ export async function getMeta(db: Database, key: string): Promise<string | null>
   }
 }
 
-/** Read several keys in one query. Tolerant like `getMeta`: any failure
- * resolves to an empty map.
+function isMissingMetaTable(db: Database, error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (isPostgresDialect(getDialect(db))) {
+    // Match undefined_table and its target, not localized wording or quotes.
+    return "code" in error && error.code === "42P01" && /\b_contrail_meta\b/.test(error.message);
+  }
+  // SQLite and D1 have no distinct missing-table error code.
+  return /^(?:D1_ERROR: )?no such table: _contrail_meta(?:: SQLITE_ERROR)?$/.test(error.message);
+}
+
+/** Read schema gates in one query. Only a missing table means first setup:
+ * treating a failed read as empty can trigger a full FTS rebuild.
  *
  * One primary-key lookup per key, as scalar subqueries of a single row,
  * rather than `key IN (…)`: this runs on every `init`, and the table also
@@ -38,24 +39,31 @@ export async function getMetaValues(
   keys: string[]
 ): Promise<Map<string, string>> {
   if (keys.length === 0) return new Map();
+  let row: Record<string, unknown> | null;
   try {
-    const row = await db
+    row = await db
       .prepare(
         `SELECT ${keys
           .map((_, i) => `(SELECT value FROM _contrail_meta WHERE key = ?) AS v${i}`)
           .join(", ")}`
       )
       .bind(...keys)
-      .first<Record<string, string | null>>();
-    const values = new Map<string, string>();
-    keys.forEach((key, i) => {
-      const value = row?.[`v${i}`];
-      if (value !== null && value !== undefined) values.set(key, value);
-    });
-    return values;
-  } catch {
-    return new Map();
+      .first<Record<string, unknown>>();
+  } catch (error) {
+    if (isMissingMetaTable(db, error)) return new Map();
+    throw error;
   }
+
+  // Scalar subqueries always yield one row, with SQL NULL for each absent key.
+  const values = new Map<string, string>();
+  keys.forEach((key, i) => {
+    const column = `v${i}`;
+    const value = row && Object.hasOwn(row, column) ? row[column] : undefined;
+    if (value === null) return;
+    if (typeof value !== "string") throw new Error("Invalid schema metadata row");
+    values.set(key, value);
+  });
+  return values;
 }
 
 export async function setMeta(
