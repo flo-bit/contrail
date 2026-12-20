@@ -735,6 +735,32 @@ describe("opening a Space", () => {
     expect((await groups.open({ userDid: DAVE, space: FORUM })).read).toBe(false);
   });
 
+  it("keeps concealed mint failures separate from authority refusals and consent", async () => {
+    const { groups, calls, settled } = fixture();
+    const userDid = CAROL;
+    await groups.open({ userDid, space: FORUM, delegation: token(userDid) });
+    await settled();
+    calls.length = 0;
+    const concealed = { reason: "unavailable", delegation: "concealed" };
+    const delegation = () => {
+      throw Object.assign(new Error(), { status: 400, code: "SpaceNotFound", outcome: "refused" });
+    };
+    expect(await groups.refresh({ userDid, space: FORUM, delegation })).toEqual(concealed);
+    expect((await groups.open({ userDid, space: FORUM })).read).toBe(true);
+    later(6 * MINUTE);
+    expect(await groups.open({ userDid, space: FORUM, delegation })).toEqual({ read: false, ...concealed });
+    expect(await groups.groups({ userDid })).toEqual([GROUP]);
+    expect(calls).toEqual([]);
+    expect(await groups.refresh({ userDid, space: FORUM, delegation: async () => {
+      throw { status: 404, error: "SpaceNotFound" };
+    } })).toEqual(concealed);
+    for (const status of [408, 429, 503]) {
+      expect(await groups.refresh({ userDid, space: FORUM, delegation: async () => {
+        throw { status, code: "SpaceNotFound" };
+      } })).toEqual({ reason: "unavailable" });
+    }
+  });
+
   it("never substitutes a public grant for missing personal consent", async () => {
     const { groups, settled } = fixture();
     await groups.open({ userDid: ALICE, space: FORUM, delegation: token(ALICE) });

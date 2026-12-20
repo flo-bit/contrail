@@ -3,7 +3,7 @@
 Read `org.atgrp` groups from a private [Contrail Spaces](https://www.npmjs.com/package/@atmo-dev/contrail-spaces) index. Use `@atmo-dev/groups` directly for writes, invitations and join requests.
 
 ```sh
-pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.9 @atmo-dev/contrail-groups@^0.2 @atmo-dev/groups@^0.6
+pnpm add @atmo-dev/contrail@^0.42 @atmo-dev/contrail-spaces@^0.9 @atmo-dev/contrail-groups@^0.3 @atmo-dev/groups@^0.6
 ```
 
 Use the Spaces `DB` and `SPACES_CREDENTIAL_ENCRYPTION_KEY` bindings. Replace the host with an approved origin. Pass the group DID and the current visitor's server-side OAuth session with members read permission.
@@ -39,6 +39,14 @@ export async function membership(env, ctx, session, group) {
 - To renew prior access to several channels, pass only session-authorized targets in `index.renew({ userDid, group, origin, spaces, getGroupView })`. Return the visitor’s **full, unfiltered** group view from `getGroupView`. Omitting a channel can revoke its cached access.
 - Recover on demand with the active visitor only. No session pool or scheduled group renewal. Withhold on outage, stale evidence, host change or `unsupported`. Never fall back to anonymous access on a failed member read.
 - After a personal write, `index.changed({ group, space, repo: userDid, delegation })` attempts read-back. Call `index.removed({ userDid, group })` on removal. Block affected reads until invalidation succeeds. `GroupInvalidationError.writeAccepted` means repair local state, **never replay the write**.
+
+## Admission checks
+
+Call `await index.ready()` before setting up application tables on the same database. Use `also` and a synchronous `gate` to check those tables in the admission transaction. A closed read with `gateRejected: true` means the gate vetoed it. Keep this signal server-side. Do not repair a veto. Without the flag the gate may never have run: check pending operations and session consent before attempting any repair, then read again.
+
+After asynchronous work, `await index.recheck(snapshot)` repeats admission for the original viewer and Space with the original `also`, `gate` and `cleanMeta`, without fetching payload or label lists. Pass the original successful result to the same runtime; copies and foreign results return `closed`. Only `same` confirms admission on that revision. Discard the old result on `changed`, `closed`, `unavailable`, `unsupported` or error. This does not revalidate the application session or consent.
+
+`open` and `refresh` now report a mint-time 4xx `SpaceNotFound` as `reason: 'unavailable', delegation: 'concealed'` instead of `reauthorize` (408 and 429 remain ordinary outages). Check this detail before generic outage handling. It proves neither membership nor refusal and must not trigger sign-in or public fallback. Only a host refusal can invalidate proof or record a refusal during the exchange.
 
 ## Upgrade
 

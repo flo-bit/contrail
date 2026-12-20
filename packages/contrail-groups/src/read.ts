@@ -129,6 +129,9 @@ export type GroupRead =
        * one of the Space types cannot be read this way at all; nothing was
        * decided, and the application's other readers are the ones to use. */
       reason: "closed" | "unavailable" | "unsupported";
+      /** Server only. Present only when the application's gate vetoed admission.
+       * Absence does not mean the gate passed or that repair is safe. */
+      gateRejected?: true;
       cost: { calls: number; statements: number };
     };
 
@@ -320,7 +323,8 @@ export function createGroupReader(
         target: strip(described.at(-1)!),
         also: found.also.slice(1),
       };
-      if (input.gate && input.gate(view) !== true) throw new Stop("closed");
+      if (input.gate && input.gate(view) !== true)
+        return { read: false, reason: "closed", gateRejected: true, cost };
       const labelCount = requests.length - lists.length;
       const results = requests.map(() => [] as GroupRecord[]);
       const cursors = requests.map((): SnapshotCursor | undefined => undefined);
