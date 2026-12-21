@@ -1,8 +1,15 @@
 {
  "title": "A PDS listing page that commits after live ingestion applied a newer delete resurrects the deleted record.",
- "expect": "fail",
- "invariant": "F2",
  "base": "c588ecd",
+ "openInvariants": [
+  "C1",
+  "F1",
+  "F2",
+  "Q1",
+  "Q2",
+  "Q4",
+  "Q5"
+ ],
  "violations": [
   "[step 1 snapshot] C1 cursor=110 but at://did:plc:sim2/community.lexicon.calendar.event/ev3 is at rev 222222222222e, older than checkpointed seq 100 rev 222222222222g (delete)",
   "[drain] C1 cursor=110 but at://did:plc:sim2/community.lexicon.calendar.event/ev3 is at rev 222222222222e, older than checkpointed seq 100 rev 222222222222g (delete)",
@@ -13,7 +20,7 @@
   "Q4 search delta returned [\"at://did:plc:sim2/community.lexicon.calendar.event/ev3\"] expected []",
   "Q4 search ember returned [\"at://did:plc:sim2/community.lexicon.calendar.event/ev3\"] expected []",
   "Q5 search index holds 1 rows for 0 live events",
-  "I1 replaying the full history in reverse changed durable state"
+  "[full replay] C1 cursor=110 but at://did:plc:sim2/community.lexicon.calendar.event/ev3 is at rev 222222222222e, older than checkpointed seq 100 rev 222222222222g (delete)"
  ],
  "trace": {
   "version": 1,

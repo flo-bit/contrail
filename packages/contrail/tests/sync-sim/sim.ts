@@ -31,6 +31,8 @@ import type {
   ResolvedContrailConfig,
   Statement,
 } from "../../src/index";
+import { vi } from "vitest";
+import { backfillUser } from "../../src/index";
 import { createTestDb, TEST_POSTGRES } from "../helpers";
 
 // ---------------------------------------------------------------- trace types
@@ -76,17 +78,25 @@ export interface OobStep {
   fault: FaultKind | null;
 }
 
-/** A PDS `listRecords` page for one repository collection, ingested the way
- * backfill does (an authoritative current observation, no revisions). */
+/** A PDS backfill of one repository collection through `backfillUser`, with a
+ * fake `listRecords` client. The simulated clock is set to the moment the
+ * response arrives, which is the time backfill stamps the page with. */
 export interface SnapshotStep {
   t: "snapshot";
   did: string;
   collection: string;
   /** How many operations the PDS is ahead of the furthest one delivered. */
   ahead: number;
-  /** Operations the page is behind by when it commits (a page fetched, then
-   * overtaken by live ingestion before its transaction). 0 for a fresh page. */
+  /** Operations the listing is behind live ingestion by when it commits (the
+   * PDS read it, live ingestion then applied newer operations, and only then
+   * did the page transaction run). 0 for a listing live has not overtaken. */
   stale: number;
+  /** Operations committed on the PDS between its read of the listing and the
+   * arrival of the response. Live ingestion delivers them afterwards, in
+   * order. Absent or 0: the response arrives before the next operation. */
+  lag?: number;
+  /** Records per `listRecords` page. Absent: one page. */
+  pageSize?: number;
   fault: FaultKind | null;
 }
 
@@ -162,8 +172,12 @@ export interface GenOptions {
   /** Upper bound on history length. */
   size?: number;
   /** Also generate backfill pages that commit after live ingestion overtook
-   * them. Off by default: see repros/stale-backfill-page.json. */
+   * them. Off by default: open finding, see repros/stale-backfill-page-*. */
   staleSnapshots?: boolean;
+  /** Also generate backfill responses that arrive after later operations were
+   * committed on the PDS. Off by default: open finding, see
+   * repros/arrival-stamp-*. */
+  arrivalLag?: boolean;
 }
 
 export function generateTrace(seed: number, options: GenOptions = {}): Trace {
@@ -249,6 +263,10 @@ export function generateTrace(seed: number, options: GenOptions = {}): Trace {
         stale: options.staleSnapshots && r() < 0.5 ? 1 + int(6) : 0,
         fault: r() < 0.2 ? pick(["before", "after"] as const) : null,
       });
+      // Derived without drawing, so seeds keep producing the same schedules.
+      const added = steps[steps.length - 1] as SnapshotStep;
+      added.pageSize = [1, 2, 100][(added.ahead + i) % 3]!;
+      if (options.arrivalLag && r() < 0.6) added.lag = 1 + int(4);
       continue;
     }
     if (r() < 0.3) {
@@ -354,8 +372,8 @@ function canonical(value: unknown): string {
 }
 
 /** Invariants that must hold at every quiescent point, mid-run included. */
-function checkConsistency(trace: Trace, snap: Snapshot, out: string[]): void {
-  const resolve = versionResolver(trace);
+function checkConsistency(trace: Trace, snap: Snapshot, served: Served, out: string[]): void {
+  const resolve = versionResolver(trace, served);
   const rows = new Map([...snap.events, ...snap.rsvps].map((row) => [row.uri, row]));
   const versions = new Map(snap.versions.map((v) => [v.uri, v]));
 
@@ -432,29 +450,27 @@ function checkConsistency(trace: Trace, snap: Snapshot, out: string[]): void {
   }
 }
 
+/** What the PDS listings actually contained: `uri\0stamp` to the operation a
+ * served record came from. Recorded by the fake PDS, not read from Contrail. */
+export type Served = Map<string, HistoryOp>;
+
 /** Map a stored version back to the repository operation it observed: by
- * revision for live commits, by observation time for a PDS listing. */
-function versionResolver(trace: Trace): (version: VersionRow) => HistoryOp | undefined {
+ * revision for live commits, by listing for a PDS page. */
+function versionResolver(trace: Trace, served: Served): (version: VersionRow) => HistoryOp | undefined {
   const byRev = new Map<string, HistoryOp>();
   for (const op of trace.history) {
     if (op.kind === "commit") byRev.set(`${uriOf(op)}\0${op.rev}`, op);
   }
-  return (version) => {
-    if (version.source_revision !== null) return byRev.get(`${version.uri}\0${version.source_revision}`);
-    let found: HistoryOp | undefined;
-    for (const op of trace.history) {
-      if (op.kind === "commit" && uriOf(op) === version.uri && op.time_us < Number(version.source_time_us)) {
-        found = op;
-      }
-    }
-    return found && found.op !== "delete" ? found : undefined;
-  };
+  return (version) =>
+    version.source_revision !== null
+      ? byRev.get(`${version.uri}\0${version.source_revision}`)
+      : served.get(`${version.uri}\0${Number(version.source_time_us)}`);
 }
 
 /** Final convergence: durable state equals the repositories' own state. */
-function checkFinal(trace: Trace, snap: Snapshot, out: string[]): void {
+function checkFinal(trace: Trace, snap: Snapshot, served: Served, out: string[]): void {
   const last = lastOps(trace.history);
-  const resolve = versionResolver(trace);
+  const resolve = versionResolver(trace, served);
   const versions = new Map(snap.versions.map((v) => [v.uri, v]));
   for (const [uri, op] of last) {
     const version = versions.get(uri);
@@ -653,9 +669,6 @@ function toIngestEvent(op: HistoryOp) {
 
 export interface RunOptions {
   mutant?: Mutant;
-  /** Ingest PDS pages the way backfill does, as an authoritative observation
-   * that skips the durable version comparison. Default true. */
-  snapshotAuthoritative?: boolean;
   /** Database to run against. Defaults to a fresh test database. */
   db?: Database;
 }
@@ -694,11 +707,23 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     for (const op of ops) furthest = Math.max(furthest, op.seq);
   };
 
+  // Simulated wall clock (only `Date` is faked). It follows the furthest
+  // operation handed over, so nothing is ever stamped before data it has seen.
+  let nowMs = BASE_US / 1000;
+  const clock = (ms: number) => {
+    nowMs = Math.max(nowMs, ms);
+    vi.setSystemTime(nowMs);
+  };
+  const afterOp = (op: HistoryOp) => op.time_us / 1000 + 5;
+  vi.useFakeTimers({ toFake: ["Date"] });
+  clock(nowMs);
+
+  const served: Served = new Map();
   let lastCursor = -1;
   const quiescent = async (label: string) => {
     const snap = await snapshot(db);
     const found: string[] = [];
-    checkConsistency(trace, snap, found);
+    checkConsistency(trace, snap, served, found);
     if ((snap.cursor ?? -1) < lastCursor) {
       found.push(`C2 cursor moved backwards from ${lastCursor} to ${snap.cursor}`);
     }
@@ -723,6 +748,7 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     bump("delivered", newer.length);
     db.arm(step.faults);
     handed(queue);
+    for (const op of queue) clock(afterOp(op));
     let index = 0;
     return {
       cursor: from,
@@ -745,7 +771,8 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
   };
 
   /** One process lifetime: consecutive `keepProcess` sessions reconnect
-   * in-process, the last one ends with an abort (shutdown or crash). */
+   * in-process, the last one ends with an abort (shutdown or crash). The
+   * process has one batch size, the first session's. */
   const live = async (steps: SessionStep[]) => {
     const stop = new AbortController();
     let next = 0;
@@ -779,37 +806,49 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
           ? position - step.stale
           : Math.min(history.length - 1, position + step.ahead);
         if (at < 0) continue;
-        // The listing is observed just after operation `at`.
-        const observedUs = history[at]!.time_us + 500;
-        const page = [...lastOps(history, history[at]!.seq)].filter(
-          ([, op]) => op.op !== "delete" && op.did === step.did && op.collection === step.collection,
-        );
-        bump(step.stale > 0 ? "snapshotStale" : "snapshot");
-        bump("snapshotRecords", page.length);
+        // The PDS reads the listing just after operation `at`. The response
+        // arrives later: never before what live ingestion already applied, and
+        // after `lag` further operations when the response is slow.
+        const arrival = step.stale > 0 ? position : Math.min(history.length - 1, at + (step.lag ?? 0));
+        const listing = [...lastOps(history, history[at]!.seq)]
+          .filter(([, op]) => op.op !== "delete" && op.did === step.did && op.collection === step.collection)
+          .map(([uri, op]) => ({ uri, cid: op.cid, value: op.record, rkey: op.rkey!, op }))
+          .sort((a, b) => (a.rkey < b.rkey ? -1 : 1));
+        const size = step.pageSize ?? 100;
+        let fetches = 0;
+        const client = {
+          get: async (_nsid: string, request: { params: { cursor?: string } }) => {
+            fetches++;
+            const rest = listing.filter((record) => !request.params.cursor || record.rkey > request.params.cursor);
+            const records = rest.slice(0, size);
+            bump("snapshotRecords", records.length);
+            clock(afterOp(history[arrival]!));
+            for (const record of records) served.set(`${record.uri}\0${Date.now() * 1000}`, record.op);
+            return {
+              ok: true,
+              status: 200,
+              data: {
+                records: records.map(({ uri, cid, value }) => ({ uri, cid, value })),
+                ...(rest.length > size ? { cursor: records[records.length - 1]!.rkey } : {}),
+              },
+            };
+          },
+        };
         if (step.stale === 0) handed(history.slice(0, at + 1));
         if (step.fault) db.arm([{ at: 0, kind: step.fault }]);
-        try {
-          await ingestRecords(
-            db,
-            page.map(([, op]) =>
-              createIngestEvent({
-                did: op.did,
-                collection: op.collection!,
-                rkey: op.rkey!,
-                operation: "create",
-                cid: op.cid,
-                value: op.record,
-                timeUs: expectedTimeUs(op, observedUs),
-                source: { id: "pds-backfill", time_us: observedUs, revision: null, cursor: null },
-              }),
-            ),
-            config,
-            { skipFeedFanout: true, authoritativeSourceObservation: options.snapshotAuthoritative !== false },
-          );
-        } catch (error) {
-          if (!(error instanceof InjectedFault)) throw error;
-        }
+        await backfillUser(db, step.did, step.collection, Infinity, config, { client: client as any, maxRetries: 0 });
         db.disarm();
+        // Backfill records its own failures instead of throwing them.
+        const status = await db
+          .prepare("SELECT last_error FROM backfills WHERE did = ? AND collection = ?")
+          .bind(step.did, step.collection)
+          .first<{ last_error: string | null }>();
+        if (status?.last_error && !status.last_error.includes("injected:")) {
+          violations.push(`[step ${i} snapshot] X1 backfill failed: ${status.last_error}`);
+        }
+        if (fetches === 0) bump("snapshotAlreadyComplete");
+        else bump(step.stale > 0 ? "snapshotStale" : arrival > at ? "snapshotLagged" : "snapshot");
+        if (fetches > 1) bump("snapshotMultiPage");
         await quiescent(`step ${i} snapshot`);
         continue;
       }
@@ -825,6 +864,7 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
           if (!(error instanceof InjectedFault)) throw error;
         }
         db.disarm();
+        for (const op of ops) clock(afterOp(op));
         await quiescent(`step ${i} oob`);
         continue;
       }
@@ -839,7 +879,7 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     // Drain: one clean connection from the durable cursor to the end.
     await live([{ t: "session", deliver: Infinity, replay: 0, dupEvery: 0, end: "close", batchSize: trace.drainBatch ?? 7, keepProcess: false, faults: [] }]);
     const drained = await quiescent("drain");
-    checkFinal(trace, drained, violations);
+    checkFinal(trace, drained, served, violations);
     await checkIndexes(db, config, trace, violations);
 
     // Idempotence: the whole history again, newest first, changes nothing.
@@ -856,6 +896,8 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     bump("tombstones", replayed.versions.filter((v) => v.operation === "delete").length);
   } catch (error) {
     violations.push(`X1 unexpected error: ${error instanceof Error ? (error.stack ?? error.message) : error}`);
+  } finally {
+    vi.useRealTimers();
   }
   return { ok: violations.length === 0, violations, coverage };
 }
@@ -897,7 +939,13 @@ export async function shrink(
       const step = best.steps[i]!;
       const variants: Step[] =
         step.t === "snapshot"
-          ? [{ ...step, fault: null }, { ...step, ahead: 0 }, { ...step, stale: Math.max(1, step.stale - 1) * Math.sign(step.stale) }]
+          ? [
+              { ...step, fault: null },
+              { ...step, ahead: 0 },
+              { ...step, pageSize: 100 },
+              ...(step.stale > 1 ? [{ ...step, stale: step.stale - 1 }] : []),
+              ...((step.lag ?? 0) > 1 ? [{ ...step, lag: step.lag! - 1 }] : []),
+            ]
           : step.t === "oob"
           ? [
               { ...step, fault: null },
@@ -922,6 +970,11 @@ export async function shrink(
     progress = JSON.stringify(best) !== before;
   }
   return { trace: best, runs };
+}
+
+/** The invariant code of a violation line: `[step 3 oob] V2 ...` is `V2`. */
+export function violationCode(violation: string): string {
+  return violation.replace(/^\[[^\]]*\] /, "").split(/[ :]/)[0]!;
 }
 
 export function mergeCoverage(into: Coverage, from: Coverage): void {

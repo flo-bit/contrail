@@ -1,8 +1,12 @@
 {
  "title": "A PDS listing page that commits after live ingestion applied a newer update reverts the record to its older version.",
- "expect": "fail",
- "invariant": "F1",
  "base": "c588ecd",
+ "openInvariants": [
+  "C1",
+  "F1",
+  "Q2",
+  "Q4"
+ ],
  "violations": [
   "[step 1 snapshot] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)",
   "[drain] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)",
@@ -13,7 +17,7 @@
   "Q4 search bravo returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
   "Q4 search cedar returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
   "Q4 search delta returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
-  "I1 replaying the full history in reverse changed durable state"
+  "[full replay] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)"
  ],
  "trace": {
   "version": 1,
