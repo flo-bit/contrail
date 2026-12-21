@@ -45,6 +45,13 @@ export interface PublicQuery {
   groups?: readonly string[];
 }
 
+/** One group's rank in the application's order: any finite number, or
+ * `null` to clear it. */
+export interface PublicRank {
+  did: string;
+  rank: number | null;
+}
+
 export interface PublicPage {
   /** By name, then DID. */
   groups: PublicGroup[];
@@ -112,6 +119,12 @@ const DEFAULT_REFRESH = 1;
 const MOST_REFRESH = 50;
 const WORDS = 8;
 const QUERY = 200;
+/** Most groups one `updatePublicRanks` call may name. */
+const MOST_RANKS = 500;
+/** Ranks in one statement: 50 rows of two bound parameters (DID, rank) are
+ * exactly D1's limit of 100 a statement, so nothing more may be bound in it.
+ * 500 ranks are 10 statements of one batch. */
+const RANKS_PER_STATEMENT = 50;
 /** After a failed read a group is left alone for this long times the square
  * of the failures in a row (up to `MOST_FAILURES`), so that one that keeps
  * failing does not hold the others back. */
@@ -178,6 +191,12 @@ const TABLE = [
    )`,
   `CREATE INDEX IF NOT EXISTS groups_directory_by_name
      ON groups_directory (public, name_key, group_did)`,
+  // The application's order: a rank per group, nothing else. A rank never
+  // lists a group; `list` reads it only beside a row it lists anyway.
+  `CREATE TABLE IF NOT EXISTS groups_directory_rank (
+     group_did TEXT PRIMARY KEY,
+     rank REAL NOT NULL
+   )`,
 ];
 const ready = new WeakMap<object, Promise<void>>();
 
@@ -191,6 +210,8 @@ const unbase64 = (text: string) =>
   new TextDecoder().decode(
     Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (char) => char.charCodeAt(0)),
   );
+
+const isRank = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
 function position(cursor: string): [string, string] {
   try {
@@ -369,6 +390,47 @@ export function directory(
           ? { cursor: base64(JSON.stringify([last.name_key, last.group_did])) }
           : {}),
       };
+    },
+
+    /** The application's ranks, in one call: set the ranks given, clear
+     * those given as `null`, leave every other group's as it is. A rank is
+     * kept for any DID: it is read only beside a group `list` lists anyway,
+     * so it can never make one appear. Ranks are bound as parameters, never
+     * carried in JSON: SQLite reads a JSON number to about 15 digits (and the
+     * largest doubles as infinity), a bound double exactly. */
+    async ranks(input: readonly PublicRank[]): Promise<void> {
+      if (!Array.isArray(input)) throw new TypeError("expected an array of ranks");
+      if (input.length > MOST_RANKS) throw new TypeError(`at most ${MOST_RANKS} groups at a time`);
+      const seen = new Set<string>();
+      for (const item of input as readonly unknown[]) {
+        const { did, rank } = (item ?? {}) as { did?: unknown; rank?: unknown };
+        if (typeof did !== "string" || !isDid(did)) throw new TypeError("expected group DIDs");
+        if (rank !== null && !isRank(rank)) throw new TypeError("invalid rank: a finite number, or null");
+        if (seen.has(did)) throw new TypeError("a group may be given once");
+        seen.add(did);
+      }
+      if (!input.length) return;
+      await prepared();
+      const set = input.filter((item): item is { did: string; rank: number } => item.rank !== null);
+      const cleared = input.filter((item) => item.rank === null);
+      const statements = [
+        ...(cleared.length
+          ? [db.prepare(`DELETE FROM groups_directory_rank WHERE group_did IN (SELECT value FROM json_each(?))`)
+              .bind(JSON.stringify(cleared.map((item) => item.did)))]
+          : []),
+        ...Array.from({ length: Math.ceil(set.length / RANKS_PER_STATEMENT) }, (_, chunk) => {
+          const rows = set.slice(chunk * RANKS_PER_STATEMENT, (chunk + 1) * RANKS_PER_STATEMENT);
+          return db
+            .prepare(
+              `INSERT INTO groups_directory_rank (group_did, rank)
+               VALUES ${rows.map(() => "(?, ?)").join(", ")}
+               ON CONFLICT (group_did) DO UPDATE SET rank = excluded.rank`,
+            )
+            .bind(...rows.flatMap((item) => [item.did, item.rank || 0]));
+        }),
+      ];
+      if (statements.length === 1) await statements[0]!.run();
+      else await db.batch(statements);
     },
 
     /** The groups to open now, one query: those with no row, those marked

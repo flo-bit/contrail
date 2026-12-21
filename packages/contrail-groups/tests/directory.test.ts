@@ -675,6 +675,66 @@ describe("listing and searching", () => {
   });
 });
 
+describe("the application's ranks", () => {
+  async function many() {
+    const w = await world();
+    await riders(w);
+    await addGroup(w, "chessclub", { displayName: "Chess Club", description: "Boards on Tuesday" });
+    await addGroup(w, "riderclub", { displayName: "Rider Club", description: "Fast and 50% off_road" });
+    await addGroup(w, "zebras", { displayName: "zebras", description: "Quiet" });
+    await addGroup(w, "apples", { displayName: "Äpfel", description: "Orchard" });
+    const groups = [GROUP, didOf("chessclub"), didOf("riderclub"), didOf("zebras"), didOf("apples")];
+    expect((await w.groups.refreshPublic({ groups, limit: 10 })).listed).toHaveLength(5);
+    return w;
+  }
+  it("stores every finite double as given, and orders them as JavaScript does", async () => {
+    const w = await world();
+    let seed = 7;
+    const random = () => ((seed = (seed * 1103515245 + 12345) >>> 0), seed);
+    const view = new DataView(new ArrayBuffer(8));
+    const ranks: number[] = [];
+    // Some written with 17 digits, some next to each other, the extremes.
+    ranks.push(0.1, 0.2, 0.30000000000000004, 0.3, 1e21, 123456789012345680000, 5e-324, -5e-324,
+      Number.MAX_VALUE, -Number.MAX_VALUE, 2 ** 53, 2 ** 53 + 2, 9007199254740991, 1.7976931348623155e308);
+    while (ranks.length < 500) {
+      view.setUint32(0, random());
+      view.setUint32(4, random());
+      const value = view.getFloat64(0);
+      if (Number.isFinite(value)) ranks.push(value);
+    }
+    const dids = ranks.map((_, i) => didOf(`d${i}`));
+    await w.groups.updatePublicRanks(dids.map((did, i) => ({ did, rank: ranks[i]! })));
+    const rows = await w.raw.prepare("SELECT group_did, rank FROM groups_directory_rank ORDER BY rank DESC, group_did")
+      .all<{ group_did: string; rank: number }>();
+    expect(rows.results.map((row) => row.rank)).toEqual(
+      dids.map((did, i) => ({ did, rank: ranks[i]! || 0 }))
+        .sort((a, b) => b.rank - a.rank || (a.did < b.did ? -1 : 1)).map(({ rank }) => rank),
+    );
+    for (const row of rows.results) expect(Object.is(row.rank, ranks[dids.indexOf(row.group_did)]! || 0)).toBe(true);
+  });
+
+  it("refuses ranks and groups it cannot take, and more than 500 at a time", async () => {
+    const w = await many();
+    const update = (ranks: unknown) => w.groups.updatePublicRanks(ranks as never);
+    for (const rank of [Number.NaN, Infinity, -Infinity, "1", "", 1n, true, undefined, {}, [1]])
+      await expect(update([{ did: GROUP, rank }])).rejects.toThrow(TypeError);
+    for (const did of ["not a did", "", 5, undefined])
+      await expect(update([{ did, rank: 1 }])).rejects.toThrow(TypeError);
+    for (const ranks of [undefined, null, "x", { ranks: [] }, { groups: [] }, [null], [GROUP], [{ group: GROUP, rank: 1 }]])
+      await expect(update(ranks)).rejects.toThrow(TypeError);
+    await expect(update([{ did: GROUP, rank: 1 }, { did: GROUP, rank: null }])).rejects.toThrow(/once/);
+    const batch = (n: number) => Array.from({ length: n }, (_, i) => ({ did: didOf(`g${i}`), rank: i - 250.5 }));
+    await expect(update(batch(501))).rejects.toThrow(/500/);
+    // Nothing was stored by a refused call.
+    const count = async () =>
+      (await w.raw.prepare("SELECT count(*) AS n FROM groups_directory_rank").first<{ n: number }>())?.n;
+    expect(await count()).toBe(0);
+    await update(batch(500));
+    await update([{ did: GROUP, rank: -0 }]);
+    expect(await count()).toBe(501);
+  });
+});
+
 describe("what it costs the database", () => {
   // Executed binding calls and statements, as `call-ceilings.test.ts` counts
   // them: measured, not targets. The group host's own answers are the
@@ -692,11 +752,30 @@ describe("what it costs the database", () => {
     for (const input of [{}, { limit: 100 }, { query: "group 1" }, { query: "zzz" }]) {
       within(await w.measure(() => w.groups.listPublic(input)), 1);
     }
-    // A new isolate makes sure of Groups' tables and of this one, once each.
+    // A new isolate makes sure of Groups' tables and of the directory's two,
+    // once each.
     w.restart();
     const first = await w.measure(() => w.groups.listPublic());
     expect(first.batches).toBe(2);
-    within(first, 4, 10);
+    within(first, 4, 11);
+  });
+
+  it("sets the application's ranks in one call", async () => {
+    const w = await world();
+    await riders(w);
+    const groups = [GROUP];
+    for (let i = 0; i < 12; i++) groups.push(await addGroup(w, `group${i}`, { displayName: `Group ${i}` }));
+    await w.groups.refreshPublic({ groups, limit: 50 });
+    const ranks = groups.map((did, i) => ({ did, rank: i % 3 ? i / 7 : null }));
+    // Ranks and clears together: one batch of two statements.
+    within(await w.measure(() => w.groups.updatePublicRanks(ranks)), 1, 2);
+    within(await w.measure(() => w.groups.updatePublicRanks(ranks.filter((item) => item.rank !== null))), 1);
+    within(await w.measure(() => w.groups.updatePublicRanks([])), 0);
+    // 500 ranks are bound as parameters, 50 to a statement: still one call.
+    const most = Array.from({ length: 500 }, (_, i) => ({ did: didOf(`m${i}`), rank: i / 3 as number | null }));
+    within(await w.measure(() => w.groups.updatePublicRanks(most)), 1, 10);
+    most[0]!.rank = null;
+    within(await w.measure(() => w.groups.updatePublicRanks(most)), 1, 11);
   });
 
   it("refreshes in one query to choose, the same reads for every group, and one batch to write", async () => {
@@ -755,6 +834,8 @@ describe("an application that does not use the directory", () => {
     await expect(off.groups.refreshPublic()).rejects.toThrow(/directory/);
     await expect(off.groups.unlistPublic({ group: GROUP })).rejects.toThrow(/directory/);
     await expect(off.groups.listPublic()).rejects.toThrow(/directory/);
+    await expect(off.groups.updatePublicRanks([])).rejects.toThrow(/directory/);
+    expect(await tables(off)).toBe(0);
   });
 
   it("never fails a change or an open because the directory could not be written", async () => {

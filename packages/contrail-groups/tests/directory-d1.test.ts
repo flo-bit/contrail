@@ -100,6 +100,16 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     expect((await dir.list({ groups: seen.slice(25, 125) }, now)).groups).toHaveLength(100);
     expect((await dir.pick({ limit: 1, force: true, now })).picked).toEqual([...seen].sort().slice(0, 1));
 
+    // The most ranks one call takes: one batch on D1, 50 to a statement,
+    // each at D1's limit of 100 bound parameters.
+    calls = 0;
+    const most = Array.from({ length: 500 }, (_, i) => ({ did: didOf(2000 + i), rank: i / 7 - 30 }));
+    await dir.ranks(most);
+    expect(calls).toBe(1);
+    const kept = await d1.prepare("SELECT group_did, rank FROM groups_directory_rank WHERE group_did IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(most.map((item) => item.did))).all<{ group_did: string; rank: number }>();
+    expect(kept.results).toHaveLength(500);
+    for (const row of kept.results) expect(row.rank).toBe(most[Number(row.group_did.slice(-4)) - 2000]!.rank);
     // Wildcards in the search are text, and the search is one query.
     calls = 0;
     expect((await dir.list({ query: "50% off_r", limit: 100 }, now)).groups).toHaveLength(50);
