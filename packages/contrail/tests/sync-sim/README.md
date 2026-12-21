@@ -90,10 +90,13 @@ update or delete for the same record overwrites it (`backfill.ts` ingests pages
 with `authoritativeSourceObservation`, which skips the durable version
 comparison). A deleted record comes back, or an update is reverted, and nothing
 redelivers the newer operation. Also pinned against `backfillUser` directly in
-`sync-simulator.test.ts`. With `CONTRAIL_SIM_SNAPSHOT_ORDERED=1` the same
-schedules pass, so ordinary version comparison is sufficient. Stale pages are
-off by default so the suite stays green; enable with
-`CONTRAIL_SIM_STALE_SNAPSHOTS=1`.
+`sync-simulator.test.ts`. The window is the time between the PDS reading the
+listing and the page transaction committing. With
+`CONTRAIL_SIM_SNAPSHOT_ORDERED=1` the same schedules pass, but only because the
+simulator stamps a page with the time the PDS read it. Backfill stamps pages
+with the time the response arrived, which is after the overtaking operation, so
+turning on version comparison alone would not fix it. Stale pages are off by
+default so the suite stays green; enable with `CONTRAIL_SIM_STALE_SNAPSHOTS=1`.
 
 ## Limits
 
