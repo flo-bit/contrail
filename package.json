@@ -18,6 +18,8 @@
     "bench:cost": "node --no-warnings --experimental-strip-types apps/benchmark/src/cost.ts",
     "bench:cost:ci": "pnpm bench:cost --profile ci --baseline apps/benchmark/baselines/cost-ci.json --output apps/benchmark/results/cost-ci.json",
     "test:cost": "pnpm --filter contrail-backfill-benchmark test:cost",
+    "bench:scale": "node --no-warnings --experimental-strip-types apps/benchmark/src/scale.ts",
+    "test:scale": "pnpm --filter contrail-backfill-benchmark test:scale",
     "typecheck": "turbo run typecheck",
     "dev": "turbo run dev",
     "clean": "turbo run clean",
