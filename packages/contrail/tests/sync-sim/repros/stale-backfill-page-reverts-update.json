@@ -1,0 +1,79 @@
+{
+ "title": "A PDS listing page that commits after live ingestion applied a newer update reverts the record to its older version.",
+ "expect": "fail",
+ "invariant": "F1",
+ "base": "c588ecd",
+ "violations": [
+  "[step 1 snapshot] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)",
+  "[drain] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)",
+  "F1 at://did:plc:sim1/community.lexicon.calendar.event/ev0 ended at rev 222222222222i (create), expected update rev 222222222222r",
+  "Q2 filter mode=inperson returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
+  "Q2 filter mode=hybrid returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
+  "Q4 search alpha returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
+  "Q4 search bravo returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
+  "Q4 search cedar returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
+  "Q4 search delta returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
+  "I1 replaying the full history in reverse changed durable state"
+ ],
+ "trace": {
+  "version": 1,
+  "seed": 123,
+  "history": [
+   {
+    "seq": 130,
+    "kind": "commit",
+    "did": "did:plc:sim1",
+    "time_us": 1700000000130000,
+    "collection": "community.lexicon.calendar.event",
+    "rkey": "ev0",
+    "op": "create",
+    "rev": "222222222222i",
+    "record": {
+     "$type": "community.lexicon.calendar.event",
+     "name": "bravo alpha",
+     "mode": "inperson",
+     "startsAt": "2026-06-07T12:00:00.000Z"
+    },
+    "cid": "bafysimsudfim1i3af2k"
+   },
+   {
+    "seq": 210,
+    "kind": "commit",
+    "did": "did:plc:sim1",
+    "time_us": 1700000000210000,
+    "collection": "community.lexicon.calendar.event",
+    "rkey": "ev0",
+    "op": "update",
+    "rev": "222222222222r",
+    "record": {
+     "$type": "community.lexicon.calendar.event",
+     "name": "cedar delta",
+     "mode": "hybrid",
+     "startsAt": "2026-01-13T18:00:00.000Z"
+    },
+    "cid": "bafysimufbz4z1n66zi8"
+   }
+  ],
+  "steps": [
+   {
+    "t": "session",
+    "deliver": 2,
+    "replay": 0,
+    "dupEvery": 2,
+    "end": "close",
+    "batchSize": 50,
+    "keepProcess": false,
+    "faults": []
+   },
+   {
+    "t": "snapshot",
+    "did": "did:plc:sim1",
+    "collection": "community.lexicon.calendar.event",
+    "ahead": 2,
+    "stale": 1,
+    "fault": null
+   }
+  ],
+  "drainBatch": 1
+ }
+}

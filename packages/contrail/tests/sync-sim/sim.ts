@@ -76,7 +76,21 @@ export interface OobStep {
   fault: FaultKind | null;
 }
 
-export type Step = SessionStep | OobStep;
+/** A PDS `listRecords` page for one repository collection, ingested the way
+ * backfill does (an authoritative current observation, no revisions). */
+export interface SnapshotStep {
+  t: "snapshot";
+  did: string;
+  collection: string;
+  /** How many operations the PDS is ahead of the furthest one delivered. */
+  ahead: number;
+  /** Operations the page is behind by when it commits (a page fetched, then
+   * overtaken by live ingestion before its transaction). 0 for a fresh page. */
+  stale: number;
+  fault: FaultKind | null;
+}
+
+export type Step = SessionStep | OobStep | SnapshotStep;
 
 export interface Trace {
   version: 1;
@@ -147,6 +161,9 @@ const BASE_US = 1_700_000_000_000_000;
 export interface GenOptions {
   /** Upper bound on history length. */
   size?: number;
+  /** Also generate backfill pages that commit after live ingestion overtook
+   * them. Off by default: see repros/stale-backfill-page.json. */
+  staleSnapshots?: boolean;
 }
 
 export function generateTrace(seed: number, options: GenOptions = {}): Trace {
@@ -212,7 +229,7 @@ export function generateTrace(seed: number, options: GenOptions = {}): Trace {
         };
     if (r() < 0.3) {
       // Application time, sometimes in the future (must clamp to source time).
-      record.createdAt = new Date((time_us + (int(3) - 1) * 5_000_000) / 1000).toISOString();
+      record.createdAt = new Date((time_us + (int(3) - 1) * 3_600_000_000) / 1000).toISOString();
     }
     history.push({
       seq, kind: "commit", did, time_us, collection, rkey, op,
@@ -223,6 +240,17 @@ export function generateTrace(seed: number, options: GenOptions = {}): Trace {
   const steps: Step[] = [];
   const stepCount = 1 + int(7);
   for (let i = 0; i < stepCount; i++) {
+    if (r() < 0.2) {
+      steps.push({
+        t: "snapshot",
+        did: pick(dids),
+        collection: pick([EVENT_NSID, RSVP_NSID]),
+        ahead: int(6),
+        stale: options.staleSnapshots && r() < 0.5 ? 1 + int(6) : 0,
+        fault: r() < 0.2 ? pick(["before", "after"] as const) : null,
+      });
+      continue;
+    }
     if (r() < 0.3) {
       const count = 1 + int(Math.min(12, history.length));
       const seqs = Array.from({ length: count }, () => pick(history).seq);
@@ -254,11 +282,11 @@ const uriOf = (op: HistoryOp) => `at://${op.did}/${op.collection}/${op.rkey}`;
 
 /** Record/application time: `createdAt` when valid and not in the future of
  * the source observation, else the source observation time. */
-function expectedTimeUs(op: HistoryOp): number {
+function expectedTimeUs(op: HistoryOp, observedUs = op.time_us): number {
   const raw = op.record?.createdAt;
-  if (typeof raw !== "string") return op.time_us;
+  if (typeof raw !== "string") return observedUs;
   const us = Date.parse(raw) * 1000;
-  return Number.isFinite(us) && us > 0 && us <= op.time_us ? us : op.time_us;
+  return Number.isFinite(us) && us > 0 && us <= observedUs ? us : observedUs;
 }
 
 /** Last operation per URI in repository order. */
@@ -287,6 +315,7 @@ interface VersionRow {
   cid: string | null;
   source_revision: string | null;
   source_cursor: string | null;
+  source_time_us: number;
 }
 
 interface Snapshot {
@@ -306,7 +335,7 @@ async function snapshot(db: Database): Promise<Snapshot> {
       "SELECT uri, did, rkey, cid, record, time_us FROM records_rsvp ORDER BY uri",
     ),
     versions: await all<VersionRow>(
-      "SELECT uri, operation, cid, source_revision, source_cursor FROM record_versions ORDER BY uri",
+      "SELECT uri, operation, cid, source_revision, source_cursor, source_time_us FROM record_versions ORDER BY uri",
     ),
     cursor: await getLastCursor(db),
   };
@@ -315,24 +344,30 @@ async function snapshot(db: Database): Promise<Snapshot> {
 const parse = (row: Row): any =>
   typeof row.record === "string" ? JSON.parse(row.record) : row.record;
 
+/** Key-order independent JSON (PostgreSQL JSONB does not keep key order). */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : v,
+  );
+}
+
 /** Invariants that must hold at every quiescent point, mid-run included. */
 function checkConsistency(trace: Trace, snap: Snapshot, out: string[]): void {
-  const byRev = new Map<string, HistoryOp>();
-  for (const op of trace.history) {
-    if (op.kind === "commit") byRev.set(`${uriOf(op)}\0${op.rev}`, op);
-  }
+  const resolve = versionResolver(trace);
   const rows = new Map([...snap.events, ...snap.rsvps].map((row) => [row.uri, row]));
   const versions = new Map(snap.versions.map((v) => [v.uri, v]));
 
   // V1: every stored version is a real repository operation (no invention).
   // V2: the visible row agrees with its version (no orphan or missing row).
   for (const version of snap.versions) {
-    const op = byRev.get(`${version.uri}\0${version.source_revision}`);
+    const op = resolve(version);
     if (!op) {
       out.push(`V1 version of ${version.uri} rev=${version.source_revision} is not in the repository history`);
       continue;
     }
-    if (op.op !== version.operation) {
+    if (version.source_revision !== null && op.op !== version.operation) {
       out.push(`V1 version of ${version.uri} has operation ${version.operation}, source said ${op.op}`);
     }
     const row = rows.get(version.uri);
@@ -347,11 +382,12 @@ function checkConsistency(trace: Trace, snap: Snapshot, out: string[]): void {
     if (row.cid !== op.cid || version.cid !== op.cid) {
       out.push(`V2 ${version.uri} cid row=${row.cid} version=${version.cid} expected=${op.cid}`);
     }
-    if (JSON.stringify(parse(row)) !== JSON.stringify(op.record)) {
+    if (canonical(parse(row)) !== canonical(op.record)) {
       out.push(`V2 ${version.uri} stored record differs from rev ${op.rev}`);
     }
-    if (Number(row.time_us) !== expectedTimeUs(op)) {
-      out.push(`V2 ${version.uri} time_us=${row.time_us} expected=${expectedTimeUs(op)}`);
+    const wantTime = expectedTimeUs(op, Number(version.source_time_us));
+    if (Number(row.time_us) !== wantTime) {
+      out.push(`V2 ${version.uri} time_us=${row.time_us} expected=${wantTime}`);
     }
     const [, , did, , rkey] = version.uri.split("/");
     if (row.did !== did || row.rkey !== rkey) {
@@ -367,9 +403,10 @@ function checkConsistency(trace: Trace, snap: Snapshot, out: string[]): void {
   if (snap.cursor !== null) {
     for (const [uri, op] of lastOps(trace.history, snap.cursor)) {
       const version = versions.get(uri);
-      if (!version || (version.source_revision ?? "") < op.rev!) {
+      const held = version ? resolve(version) : undefined;
+      if (!held || held.seq < op.seq) {
         out.push(
-          `C1 cursor=${snap.cursor} but ${uri} is at rev ${version?.source_revision ?? "<none>"}, ` +
+          `C1 cursor=${snap.cursor} but ${uri} is at rev ${held?.rev ?? "<none>"}, ` +
             `older than checkpointed seq ${op.seq} rev ${op.rev} (${op.op})`,
         );
       }
@@ -395,17 +432,37 @@ function checkConsistency(trace: Trace, snap: Snapshot, out: string[]): void {
   }
 }
 
+/** Map a stored version back to the repository operation it observed: by
+ * revision for live commits, by observation time for a PDS listing. */
+function versionResolver(trace: Trace): (version: VersionRow) => HistoryOp | undefined {
+  const byRev = new Map<string, HistoryOp>();
+  for (const op of trace.history) {
+    if (op.kind === "commit") byRev.set(`${uriOf(op)}\0${op.rev}`, op);
+  }
+  return (version) => {
+    if (version.source_revision !== null) return byRev.get(`${version.uri}\0${version.source_revision}`);
+    let found: HistoryOp | undefined;
+    for (const op of trace.history) {
+      if (op.kind === "commit" && uriOf(op) === version.uri && op.time_us < Number(version.source_time_us)) {
+        found = op;
+      }
+    }
+    return found && found.op !== "delete" ? found : undefined;
+  };
+}
+
 /** Final convergence: durable state equals the repositories' own state. */
 function checkFinal(trace: Trace, snap: Snapshot, out: string[]): void {
   const last = lastOps(trace.history);
+  const resolve = versionResolver(trace);
   const versions = new Map(snap.versions.map((v) => [v.uri, v]));
   for (const [uri, op] of last) {
     const version = versions.get(uri);
     if (!version) {
       out.push(`F1 ${uri} has no version, expected ${op.op} rev ${op.rev}`);
-    } else if (version.source_revision !== op.rev) {
-      out.push(`F1 ${uri} ended at rev ${version.source_revision} (${version.operation}), expected ${op.op} rev ${op.rev}`);
-    } else if (version.source_cursor !== String(op.seq)) {
+    } else if (resolve(version)?.seq !== op.seq) {
+      out.push(`F1 ${uri} ended at rev ${resolve(version)?.rev ?? version.source_revision} (${version.operation}), expected ${op.op} rev ${op.rev}`);
+    } else if (version.source_revision !== null && version.source_cursor !== String(op.seq)) {
       out.push(`F1 ${uri} version cursor ${version.source_cursor}, expected ${op.seq}`);
     }
   }
@@ -596,6 +653,11 @@ function toIngestEvent(op: HistoryOp) {
 
 export interface RunOptions {
   mutant?: Mutant;
+  /** Ingest PDS pages the way backfill does, as an authoritative observation
+   * that skips the durable version comparison. Default true. */
+  snapshotAuthoritative?: boolean;
+  /** Database to run against. Defaults to a fresh test database. */
+  db?: Database;
 }
 
 /** Run one trace against a fresh database and report every violation. */
@@ -606,7 +668,7 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
   };
   const violations: string[] = [];
   const config = SIM_CONFIG;
-  const db = faultyDatabase(createTestDb(), coverage, options.mutant);
+  const db = faultyDatabase(options.db ?? createTestDb(), coverage, options.mutant);
   const history = [...trace.history].sort((a, b) => a.seq - b.seq);
   const bySeq = new Map(history.map((op) => [op.seq, op]));
 
@@ -625,6 +687,12 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     if (op.op === "delete") liveNow.delete(uri);
     else liveNow.add(uri);
   }
+
+  // Furthest operation handed to Contrail so far. A PDS is never behind it.
+  let furthest = 0;
+  const handed = (ops: HistoryOp[]) => {
+    for (const op of ops) furthest = Math.max(furthest, op.seq);
+  };
 
   let lastCursor = -1;
   const quiescent = async (label: string) => {
@@ -654,6 +722,7 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     if (step.replay > 0) bump("replayed", older.length);
     bump("delivered", newer.length);
     db.arm(step.faults);
+    handed(queue);
     let index = 0;
     return {
       cursor: from,
@@ -704,10 +773,51 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     const steps = trace.steps;
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i]!;
+      if (step.t === "snapshot") {
+        const position = history.filter((op) => op.seq <= furthest).length - 1;
+        const at = step.stale > 0
+          ? position - step.stale
+          : Math.min(history.length - 1, position + step.ahead);
+        if (at < 0) continue;
+        // The listing is observed just after operation `at`.
+        const observedUs = history[at]!.time_us + 500;
+        const page = [...lastOps(history, history[at]!.seq)].filter(
+          ([, op]) => op.op !== "delete" && op.did === step.did && op.collection === step.collection,
+        );
+        bump(step.stale > 0 ? "snapshotStale" : "snapshot");
+        bump("snapshotRecords", page.length);
+        if (step.stale === 0) handed(history.slice(0, at + 1));
+        if (step.fault) db.arm([{ at: 0, kind: step.fault }]);
+        try {
+          await ingestRecords(
+            db,
+            page.map(([, op]) =>
+              createIngestEvent({
+                did: op.did,
+                collection: op.collection!,
+                rkey: op.rkey!,
+                operation: "create",
+                cid: op.cid,
+                value: op.record,
+                timeUs: expectedTimeUs(op, observedUs),
+                source: { id: "pds-backfill", time_us: observedUs, revision: null, cursor: null },
+              }),
+            ),
+            config,
+            { skipFeedFanout: true, authoritativeSourceObservation: options.snapshotAuthoritative !== false },
+          );
+        } catch (error) {
+          if (!(error instanceof InjectedFault)) throw error;
+        }
+        db.disarm();
+        await quiescent(`step ${i} snapshot`);
+        continue;
+      }
       if (step.t === "oob") {
         const ops = step.seqs.map((seq) => bySeq.get(seq)).filter((op) => op?.kind === "commit") as HistoryOp[];
         bump("oobBatch");
         bump("oobEvents", ops.length);
+        handed(ops);
         if (step.fault) db.arm([{ at: 0, kind: step.fault }]);
         try {
           if (ops.length) await ingestRecords(db, ops.map(toIngestEvent), config);
@@ -736,7 +846,7 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     const commits = history.filter((op) => op.kind === "commit").reverse();
     if (commits.length) await ingestRecords(db, commits.map(toIngestEvent), config);
     const replayed = await quiescent("full replay");
-    if (JSON.stringify(replayed) !== JSON.stringify(drained)) {
+    if (canonical(replayed) !== canonical(drained)) {
       violations.push("I1 replaying the full history in reverse changed durable state");
     }
     const diagnostics = await db
@@ -786,7 +896,9 @@ export async function shrink(
     for (let i = 0; i < best.steps.length; i++) {
       const step = best.steps[i]!;
       const variants: Step[] =
-        step.t === "oob"
+        step.t === "snapshot"
+          ? [{ ...step, fault: null }, { ...step, ahead: 0 }, { ...step, stale: Math.max(1, step.stale - 1) * Math.sign(step.stale) }]
+          : step.t === "oob"
           ? [
               { ...step, fault: null },
               ...step.seqs.map((_, at) => ({ ...step, seqs: step.seqs.filter((__, j) => j !== at) })),
