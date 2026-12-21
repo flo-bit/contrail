@@ -1,0 +1,359 @@
+{
+  "format": "contrail.scale-baseline",
+  "version": 1,
+  "datasetVersion": 1,
+  "runs": [
+    {
+      "backend": "sqlite",
+      "records": 10000,
+      "seed": 42,
+      "datasetDigest": "b1cce098ad55eb1440759db507d34243",
+      "cases": {
+        "list.first-page": {
+          "fingerprint": "1eca4e8e85d23357",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.454
+        },
+        "list.cursor-walk": {
+          "fingerprint": "c3051388cb8e521a",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.434
+        },
+        "list.deep-page": {
+          "fingerprint": "8086f05f071b8780",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.491
+        },
+        "list.deepest-page": {
+          "fingerprint": "7add6f1de71df67f",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.488
+        },
+        "filter.common": {
+          "fingerprint": "645f4422f7f2af73",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.386
+        },
+        "filter.rare": {
+          "fingerprint": "8e78b1c409d37372",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 9,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.14
+        },
+        "filter.cursor-walk": {
+          "fingerprint": "aad5daee99eb3614",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 25,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.272
+        },
+        "filter.deep-page": {
+          "fingerprint": "78d3603b822b8c77",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 25,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.298
+        },
+        "filter.combined": {
+          "fingerprint": "2becfdfe17767690",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.599
+        },
+        "range.window": {
+          "fingerprint": "1eca4e8e85d23357",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 1.734
+        },
+        "actor.hot": {
+          "fingerprint": "a2afb542abc7a8dc",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 51,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.717
+        },
+        "actor.hot-filtered": {
+          "fingerprint": "275cdc09639c1d4e",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 24,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.28
+        },
+        "actor.cold": {
+          "fingerprint": "05fdfc8c35221bcd",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.141
+        },
+        "search.common": {
+          "fingerprint": "8bc297d084811aba",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 1.348
+        },
+        "search.rare": {
+          "fingerprint": "2b20be099fbc75a5",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 3,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.183
+        },
+        "search.filtered": {
+          "fingerprint": "cedfa1ef1fc79a87",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 1.354
+        },
+        "sort.relation-count": {
+          "fingerprint": "cfc4daef9141e16d",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.398
+        },
+        "preview.list": {
+          "fingerprint": "0bec23ad6a31b235",
+          "statementsPerRequest": 4,
+          "rowsReturnedPerRequest": 46,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.611
+        },
+        "relation.hot": {
+          "fingerprint": "09b85f1064ef82ae",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 41,
+          "rowsReadPerRequest": null,
+          "p50Ms": 3.513
+        },
+        "relation.cold": {
+          "fingerprint": "23b8fdd7e1036d10",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.187
+        },
+        "reference.list": {
+          "fingerprint": "b9b7d11b889037de",
+          "statementsPerRequest": 2,
+          "rowsReturnedPerRequest": 36,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.339
+        },
+        "feed.hot": {
+          "fingerprint": "4a77cf4caec862f2",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 26,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.832
+        },
+        "feed.cold": {
+          "fingerprint": "05fdfc8c35221bcd",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.121
+        },
+        "profile.get": {
+          "fingerprint": "b2cda24fb4849308",
+          "statementsPerRequest": 5,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": null,
+          "p50Ms": 0.139
+        }
+      }
+    },
+    {
+      "backend": "d1",
+      "records": 10000,
+      "seed": 42,
+      "datasetDigest": "b1cce098ad55eb1440759db507d34243",
+      "cases": {
+        "list.first-page": {
+          "fingerprint": "1eca4e8e85d23357",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 203,
+          "p50Ms": 4.318
+        },
+        "list.cursor-walk": {
+          "fingerprint": "c3051388cb8e521a",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 203.8,
+          "p50Ms": 4.682
+        },
+        "list.deep-page": {
+          "fingerprint": "8086f05f071b8780",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 204,
+          "p50Ms": 4.296
+        },
+        "list.deepest-page": {
+          "fingerprint": "7add6f1de71df67f",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 204,
+          "p50Ms": 4.363
+        },
+        "filter.common": {
+          "fingerprint": "645f4422f7f2af73",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 150,
+          "p50Ms": 4.247
+        },
+        "filter.rare": {
+          "fingerprint": "8e78b1c409d37372",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 9,
+          "rowsReadPerRequest": 27,
+          "p50Ms": 3.178
+        },
+        "filter.cursor-walk": {
+          "fingerprint": "aad5daee99eb3614",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 25,
+          "rowsReadPerRequest": 75.75,
+          "p50Ms": 3.774
+        },
+        "filter.deep-page": {
+          "fingerprint": "78d3603b822b8c77",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 25,
+          "rowsReadPerRequest": 75,
+          "p50Ms": 4.385
+        },
+        "filter.combined": {
+          "fingerprint": "2becfdfe17767690",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 490,
+          "p50Ms": 4.869
+        },
+        "range.window": {
+          "fingerprint": "1eca4e8e85d23357",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 3776,
+          "p50Ms": 6.095
+        },
+        "actor.hot": {
+          "fingerprint": "a2afb542abc7a8dc",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 51,
+          "rowsReadPerRequest": 927,
+          "p50Ms": 10.941
+        },
+        "actor.hot-filtered": {
+          "fingerprint": "275cdc09639c1d4e",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 24,
+          "rowsReadPerRequest": 303,
+          "p50Ms": 10.582
+        },
+        "actor.cold": {
+          "fingerprint": "05fdfc8c35221bcd",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": 6,
+          "p50Ms": 8.421
+        },
+        "search.common": {
+          "fingerprint": "8bc297d084811aba",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 3642,
+          "p50Ms": 5.55
+        },
+        "search.rare": {
+          "fingerprint": "2b20be099fbc75a5",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 3,
+          "rowsReadPerRequest": 18,
+          "p50Ms": 3.182
+        },
+        "search.filtered": {
+          "fingerprint": "cedfa1ef1fc79a87",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 2397,
+          "p50Ms": 5.76
+        },
+        "sort.relation-count": {
+          "fingerprint": "cfc4daef9141e16d",
+          "statementsPerRequest": 1,
+          "rowsReturnedPerRequest": 50,
+          "rowsReadPerRequest": 203,
+          "p50Ms": 4.766
+        },
+        "preview.list": {
+          "fingerprint": "0bec23ad6a31b235",
+          "statementsPerRequest": 4,
+          "rowsReturnedPerRequest": 46,
+          "rowsReadPerRequest": 259,
+          "p50Ms": 13.937
+        },
+        "relation.hot": {
+          "fingerprint": "09b85f1064ef82ae",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 41,
+          "rowsReadPerRequest": 6777,
+          "p50Ms": 13.51
+        },
+        "relation.cold": {
+          "fingerprint": "23b8fdd7e1036d10",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": 16,
+          "p50Ms": 8.858
+        },
+        "reference.list": {
+          "fingerprint": "b9b7d11b889037de",
+          "statementsPerRequest": 2,
+          "rowsReturnedPerRequest": 36,
+          "rowsReadPerRequest": 147,
+          "p50Ms": 7.172
+        },
+        "feed.hot": {
+          "fingerprint": "4a77cf4caec862f2",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 26,
+          "rowsReadPerRequest": 1785.5,
+          "p50Ms": 10.148
+        },
+        "feed.cold": {
+          "fingerprint": "05fdfc8c35221bcd",
+          "statementsPerRequest": 3,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": 7,
+          "p50Ms": 9.148
+        },
+        "profile.get": {
+          "fingerprint": "b2cda24fb4849308",
+          "statementsPerRequest": 5,
+          "rowsReturnedPerRequest": 2,
+          "rowsReadPerRequest": 10,
+          "p50Ms": 13.683
+        }
+      }
+    }
+  ]
+}
