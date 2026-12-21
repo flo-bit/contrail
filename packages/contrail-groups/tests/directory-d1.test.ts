@@ -100,6 +100,28 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
     expect((await dir.list({ groups: seen.slice(25, 125) }, now)).groups).toHaveLength(100);
     expect((await dir.pick({ limit: 1, force: true, now })).picked).toEqual([...seen].sort().slice(0, 1));
 
+    // The application's order: every fourth group ranked, higher for later
+    // ones, set in one call, also for groups with no profile here; then paged
+    // by rank, highest first.
+    calls = 0;
+    const rankedOnes = seen.filter((_, n) => n % 4 === 0);
+    await dir.ranks([
+      ...rankedOnes.map((did, i) => ({ did, rank: i / 10 - 1 })),
+      { did: didOf(800), rank: 1e300 },
+    ]);
+    await dir.ranks([{ did: didOf(800), rank: null }, { did: didOf(1), rank: null }]);
+    expect(calls).toBe(2);
+    calls = 0;
+    const byRank: string[] = [];
+    do {
+      const page = await dir.list({ limit: 40, order: "rank", ...(cursor ? { cursor } : {}) }, now);
+      byRank.push(...page.groups.map((group) => group.did));
+      cursor = page.cursor;
+    } while (cursor);
+    expect(calls).toBe(4);
+    expect(byRank).toEqual([...[...rankedOnes].reverse(), ...seen.filter((_, n) => n % 4 !== 0)]);
+    expect((await dir.list({ groups: seen.slice(0, 13), order: "rank", query: "50%" }, now)).groups.map((g) => g.did))
+      .toEqual([12, 0, 3, 6, 9].map((n) => seen[n]));
     // The most ranks one call takes: one batch on D1, 50 to a statement,
     // each at D1's limit of 100 bound parameters.
     calls = 0;
@@ -110,6 +132,25 @@ it.skipIf(process.env.NO_WORKERD)("lists, searches and pages on D1", async () =>
       .bind(JSON.stringify(most.map((item) => item.did))).all<{ group_did: string; rank: number }>();
     expect(kept.results).toHaveLength(500);
     for (const row of kept.results) expect(row.rank).toBe(most[Number(row.group_did.slice(-4)) - 2000]!.rank);
+    // D1 keeps a bound double exactly, and pages on it one at a time: equal,
+    // one bit apart, signed zero, the extremes.
+    const exact = [0.1 + 0.2, 0.3, 0.3, 1 / 3, -0, 0, 5e-324, -5e-324, Number.MAX_VALUE, -Number.MAX_VALUE, 2 ** 53 + 2, 1e21];
+    // Only these twelve ranked among the sixteen listed below; 12 to 15 not.
+    await dir.ranks([...exact.map((rank, i) => ({ did: seen[i]!, rank })), { did: seen[12]!, rank: null }]);
+    const stored = await d1.prepare("SELECT group_did, rank FROM groups_directory_rank WHERE group_did IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(seen.slice(0, exact.length))).all<{ group_did: string; rank: number }>();
+    for (const row of stored.results) expect(Object.is(row.rank, exact[seen.indexOf(row.group_did)]! || 0)).toBe(true);
+    const one: string[] = [];
+    do {
+      const page = await dir.list({ limit: 1, order: "rank", groups: seen.slice(0, 16), ...(cursor ? { cursor } : {}) }, now);
+      one.push(...page.groups.map((group) => group.did));
+      cursor = page.cursor;
+    } while (cursor);
+    expect(one).toEqual((await dir.list({ limit: 16, order: "rank", groups: seen.slice(0, 16) }, now)).groups.map((g) => g.did));
+    expect(one.slice(0, exact.length)).toEqual(
+      exact.map((rank, i) => ({ rank, i })).sort((a, b) => b.rank - a.rank || a.i - b.i).map(({ i }) => seen[i]),
+    );
+
     // Wildcards in the search are text, and the search is one query.
     calls = 0;
     expect((await dir.list({ query: "50% off_r", limit: 100 }, now)).groups).toHaveLength(50);

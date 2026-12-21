@@ -675,7 +675,8 @@ describe("listing and searching", () => {
   });
 });
 
-describe("the application's ranks", () => {
+describe("listing in the application's order", () => {
+  // The five of `many`, by name: Chess Club, Rider Club, Riders, zebras, Äpfel.
   async function many() {
     const w = await world();
     await riders(w);
@@ -687,6 +688,76 @@ describe("the application's ranks", () => {
     expect((await w.groups.refreshPublic({ groups, limit: 10 })).listed).toHaveLength(5);
     return w;
   }
+  type Input = Parameters<World["groups"]["listPublic"]>[0];
+  const BY_NAME = ["Chess Club", "Rider Club", "Riders", "zebras", "Äpfel"];
+  const names = async (w: World, input: Input = {}) =>
+    (await w.groups.listPublic(input)).groups.map((group) => group.name);
+  const ranked = (w: World, input: Input = {}) => names(w, { ...input, order: "rank" });
+  const decoded = (cursor: string | undefined) =>
+    JSON.parse(atob(cursor!.replaceAll("-", "+").replaceAll("_", "/"))) as unknown[];
+  const made = (text: string) => btoa(text).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  /** Every page of a walk, checking that none is longer than asked. */
+  const walk = async (w: World, input: Input & { limit: number }, field: "name" | "did" = "name") => {
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await w.groups.listPublic({ ...input, ...(cursor ? { cursor } : {}) });
+      expect(page.groups.length).toBeLessThanOrEqual(input.limit);
+      seen.push(...page.groups.map((group) => group[field]));
+      cursor = page.cursor;
+    } while (cursor);
+    return seen;
+  };
+
+  it("lists ranked groups first, highest first, then the rest by name; the default order is unchanged", async () => {
+    const w = await many();
+    await w.groups.updatePublicRanks([
+      { did: didOf("zebras"), rank: 67 },
+      { did: GROUP, rank: 42 },
+      { did: didOf("apples"), rank: 3.5 },
+    ]);
+    expect(await ranked(w)).toEqual(["zebras", "Riders", "Äpfel", "Chess Club", "Rider Club"]);
+    expect(await names(w)).toEqual(BY_NAME);
+    expect(await names(w, { order: "name" })).toEqual(BY_NAME);
+    // The default cursor is what it was: the last name and DID.
+    expect(decoded((await w.groups.listPublic({ limit: 1 })).cursor)).toEqual(["chess club", didOf("chessclub")]);
+    expect(decoded((await w.groups.listPublic({ limit: 1, order: "rank" })).cursor)).toEqual([67, "zebras", didOf("zebras")]);
+  });
+
+  it("orders and pages exactly through fractional, negative, zero, very large and equal ranks", async () => {
+    const w = await many();
+    const ranks = [
+      Number.MAX_VALUE, 2 ** 53 + 2, 1e20, 0.1 + 0.2, 0.3, 0.1, 0.1, Number.MIN_VALUE, 0, -0, -0.1,
+      -1e-300, -(2 ** 53 + 2), -Number.MAX_VALUE, 1 / 3, 2 / 3 - 1 / 3,
+    ];
+    const extra: string[] = [];
+    for (const [i, _] of ranks.entries()) extra.push(await addGroup(w, `rank${i}`, { displayName: `Rank ${i % 4}` }));
+    expect((await w.groups.refreshPublic({ groups: extra, limit: 50 })).listed).toHaveLength(ranks.length);
+    // Five groups unranked; the rest as above, some equal (0.1 twice, 0 and
+    // -0, 1/3 and 2/3 - 1/3), some one bit apart (0.1 + 0.2 and 0.3).
+    await w.groups.updatePublicRanks(extra.map((did, i) => ({ did, rank: ranks[i]! })));
+    const rows = await w.raw.prepare("SELECT group_did, rank FROM groups_directory_rank").all<{ group_did: string; rank: number }>();
+    for (const row of rows.results) expect(Object.is(row.rank, ranks[extra.indexOf(row.group_did)]! || 0)).toBe(true);
+    const name = (i: number) => `rank ${i % 4}`;
+    const expected = [
+      ...extra.map((did, i) => ({ did, i })).sort((a, b) =>
+        ranks[b.i]! - ranks[a.i]! || (name(a.i) < name(b.i) ? -1 : name(a.i) > name(b.i) ? 1 : 0) || (a.did < b.did ? -1 : 1)),
+    ].map(({ did }) => did);
+    const all = [...expected, didOf("chessclub"), didOf("riderclub"), GROUP, didOf("zebras"), didOf("apples")];
+    expect((await w.groups.listPublic({ order: "rank", limit: 100 })).groups.map((g) => g.did)).toEqual(all);
+    for (const limit of [1, 2, 3, 7]) expect(await walk(w, { order: "rank", limit }, "did")).toEqual(all);
+    // Every rank cursor holds the rank as stored, as a JSON number.
+    let cursor: string | undefined;
+    const held: unknown[] = [];
+    do {
+      const page = await w.groups.listPublic({ order: "rank", limit: 1, ...(cursor ? { cursor } : {}) });
+      cursor = page.cursor;
+      if (cursor) held.push(decoded(cursor)[0]);
+    } while (cursor);
+    expect(held.slice(0, ranks.length)).toEqual(expected.map((did) => ranks[extra.indexOf(did)]! || 0));
+    expect(held.slice(ranks.length)).toEqual([null, null, null, null]);
+  });
+
   it("stores every finite double as given, and orders them as JavaScript does", async () => {
     const w = await world();
     let seed = 7;
@@ -711,6 +782,144 @@ describe("the application's ranks", () => {
         .sort((a, b) => b.rank - a.rank || (a.did < b.did ? -1 : 1)).map(({ rank }) => rank),
     );
     for (const row of rows.results) expect(Object.is(row.rank, ranks[dids.indexOf(row.group_did)]! || 0)).toBe(true);
+  });
+
+  it("breaks ties by name, then DID, also across a cursor", async () => {
+    const w = await many();
+    const twin = await addGroup(w, "aaatwin", { displayName: "Riders" }); // sorts before GROUP's DID
+    expect((await w.groups.refreshPublic({ groups: [twin] })).listed).toEqual([twin]);
+    await w.groups.updatePublicRanks([
+      { did: didOf("zebras"), rank: 1 },
+      { did: didOf("chessclub"), rank: 1 },
+      { did: GROUP, rank: 1 },
+      { did: twin, rank: 1 },
+      { did: didOf("apples"), rank: 2 },
+    ]);
+    const order = [didOf("apples"), didOf("chessclub"), twin, GROUP, didOf("zebras"), didOf("riderclub")];
+    expect((await w.groups.listPublic({ order: "rank" })).groups.map((group) => group.did)).toEqual(order);
+    // One at a time: the cursor between the twins ties on rank and name, and
+    // the DID settles it.
+    expect(await walk(w, { order: "rank", limit: 1 }, "did")).toEqual(order);
+    // Without ranks, the same ties fall back to name, then DID.
+    await w.groups.updatePublicRanks([GROUP, twin].map((did) => ({ did, rank: null })));
+    expect(await walk(w, { order: "rank", limit: 1, groups: [GROUP, twin] }, "did")).toEqual([twin, GROUP]);
+  });
+
+  it("pages across the ranked and unranked groups without gaps or repeats", async () => {
+    const w = await many();
+    await w.groups.updatePublicRanks([
+      { did: didOf("zebras"), rank: 2 },
+      { did: GROUP, rank: 3 },
+      { did: didOf("apples"), rank: 2 },
+    ]);
+    const order = ["Riders", "zebras", "Äpfel", "Chess Club", "Rider Club"];
+    for (const limit of [1, 2, 3, 4, 5]) expect(await walk(w, { order: "rank", limit })).toEqual(order);
+    // A page that ends on the last ranked group, and one that ends past it.
+    const first = await w.groups.listPublic({ order: "rank", limit: 3 });
+    expect(decoded(first.cursor)[0]).toBe(2);
+    expect((await w.groups.listPublic({ order: "rank", limit: 3, cursor: first.cursor })).groups.map((g) => g.name))
+      .toEqual(["Chess Club", "Rider Club"]);
+    const past = await w.groups.listPublic({ order: "rank", limit: 4 });
+    expect(decoded(past.cursor)[0]).toBeNull();
+    expect((await w.groups.listPublic({ order: "rank", limit: 4, cursor: past.cursor })).groups.map((g) => g.name))
+      .toEqual(["Rider Club"]);
+    // A rank set between pages moves its group to where it now belongs, as a
+    // rename does: a later page of the old walk does not show it again.
+    await w.groups.updatePublicRanks([{ did: didOf("riderclub"), rank: 10 }]);
+    expect((await w.groups.listPublic({ order: "rank", limit: 4, cursor: past.cursor })).groups).toEqual([]);
+    expect(await walk(w, { order: "rank", limit: 2 })).toEqual(["Rider Club", ...order.slice(0, 4)]);
+  });
+
+  it("changes only the groups named, and clears a rank with null", async () => {
+    const w = await many();
+    await w.groups.updatePublicRanks([{ did: didOf("zebras"), rank: 2 }, { did: GROUP, rank: 1 }]);
+    expect(await ranked(w)).toEqual(["zebras", "Riders", "Chess Club", "Rider Club", "Äpfel"]);
+    // Another call keeps the ranks it does not name.
+    await w.groups.updatePublicRanks([{ did: didOf("apples"), rank: 5 }, { did: GROUP, rank: 3 }]);
+    expect(await ranked(w)).toEqual(["Äpfel", "Riders", "zebras", "Chess Club", "Rider Club"]);
+    await w.groups.updatePublicRanks([{ did: GROUP, rank: null }, { did: didOf("zebras"), rank: null }]);
+    expect(await ranked(w)).toEqual(["Äpfel", ...BY_NAME.slice(0, 4)]);
+    // Clearing a rank that is not there is not an error.
+    await w.groups.updatePublicRanks([{ did: GROUP, rank: null }]);
+    const rows = await w.raw.prepare("SELECT group_did, rank FROM groups_directory_rank").all();
+    expect(rows.results).toEqual([{ group_did: didOf("apples"), rank: 5 }]);
+  });
+
+  it("never lists a group for its rank: not public, unlisted, at another host, or unknown", async () => {
+    const w = await many();
+    const closed = await addGroup(w, "private", { displayName: "Secret" }, { public: false });
+    const elsewhere = await addGroup(w, "elsewhere", { displayName: "Elsewhere" });
+    expect((await w.groups.refreshPublic({ groups: [closed, elsewhere], limit: 2 })).closed).toEqual([closed]);
+    await w.store.pin(elsewhere, "https://elsewhere.example", true);
+    const unknown = didOf("nobody");
+    await w.groups.updatePublicRanks([closed, elsewhere, unknown, didOf("zebras")].map((did) => ({ did, rank: 100 })));
+    expect(await ranked(w)).toEqual(["zebras", ...BY_NAME.slice(0, 3), "Äpfel"]);
+    expect(await ranked(w, { groups: [closed, elsewhere, unknown] })).toEqual([]);
+    expect(await ranked(w, { query: "secret" })).toEqual([]);
+    // A group the application changed is not listed until it is read again,
+    // its rank neither.
+    await w.groups.updatePublicRanks([{ did: didOf("chessclub"), rank: 50 }]);
+    expect((await ranked(w))[1]).toBe("Chess Club");
+    await w.groups.changed({ group: didOf("chessclub"), space: metaOf(didOf("chessclub")) });
+    expect(await ranked(w)).toEqual(["zebras", "Rider Club", "Riders", "Äpfel"]);
+    vi.setSystemTime(Date.now() + 1);
+    expect((await w.groups.refreshPublic({ groups: [didOf("chessclub")] })).listed).toEqual([didOf("chessclub")]);
+    expect(await ranked(w)).toEqual(["zebras", "Chess Club", "Rider Club", "Riders", "Äpfel"]);
+    // An unlisted group keeps its rank, unused, until it is listed again.
+    await w.groups.unlistPublic({ group: didOf("zebras") });
+    expect(await ranked(w)).toEqual([...BY_NAME.slice(0, 3), "Äpfel"]);
+    vi.setSystemTime(Date.now() + 1);
+    expect((await w.groups.refreshPublic({ groups: [didOf("zebras")] })).listed).toEqual([didOf("zebras")]);
+    expect((await ranked(w))[0]).toBe("zebras");
+  });
+
+  it("searches and names groups in the application's order", async () => {
+    const w = await many();
+    await w.groups.updatePublicRanks([{ did: didOf("riderclub"), rank: 1 }, { did: didOf("zebras"), rank: 2 }]);
+    expect(await ranked(w, { query: "club" })).toEqual(["Rider Club", "Chess Club"]);
+    expect(await ranked(w, { query: "rider" })).toEqual(["Rider Club", "Riders"]);
+    expect(await ranked(w, { groups: [GROUP, didOf("zebras"), didOf("apples")] })).toEqual(["zebras", "Riders", "Äpfel"]);
+    expect(await ranked(w, { groups: [GROUP, didOf("riderclub")], query: "club" })).toEqual(["Rider Club"]);
+    // Every one of them has an "r" in its name or description.
+    expect(await walk(w, { order: "rank", query: "r", limit: 1 })).toEqual(["zebras", "Rider Club", "Chess Club", "Riders", "Äpfel"]);
+  });
+
+  it("refuses a cursor of the other order, and one it did not make", async () => {
+    const w = await many();
+    await w.groups.updatePublicRanks([{ did: GROUP, rank: 1 }]);
+    const byName = (await w.groups.listPublic({ limit: 1 })).cursor!;
+    const byRank = (await w.groups.listPublic({ limit: 1, order: "rank" })).cursor!;
+    const pastRanks = (await w.groups.listPublic({ limit: 2, order: "rank" })).cursor!;
+    await expect(w.groups.listPublic({ cursor: byName, order: "rank" })).rejects.toThrow("invalid directory cursor");
+    for (const cursor of [byRank, pastRanks]) {
+      await expect(w.groups.listPublic({ cursor })).rejects.toThrow("invalid directory cursor");
+      await expect(w.groups.listPublic({ cursor, order: "name" })).rejects.toThrow("invalid directory cursor");
+    }
+    const json = (value: unknown) => made(JSON.stringify(value));
+    for (const cursor of [
+      json(["1", "riders", GROUP]),
+      json([true, "riders", GROUP]),
+      json([{}, "riders", GROUP]),
+      json([[1], "riders", GROUP]),
+      json([null, null, GROUP]),
+      json([1, "riders", 5]),
+      json([null, "riders"]),
+      json([1, "riders", GROUP, "more"]),
+      made(`[1e400,"riders","${GROUP}"]`), // reads as Infinity
+      made(`[-1e400,"riders","${GROUP}"]`),
+      made(`[1.0,"riders","${GROUP}"]`), // not as it would be written
+      made(`[1e0,"riders","${GROUP}"]`),
+      made(`[-0,"riders","${GROUP}"]`),
+      made(`[NaN,"riders","${GROUP}"]`),
+    ])
+      await expect(w.groups.listPublic({ cursor, order: "rank" })).rejects.toThrow("invalid directory cursor");
+    // Only the cursors it makes, byte for byte.
+    expect((await w.groups.listPublic({ cursor: json([1, "riders", GROUP]), order: "rank" })).groups).toHaveLength(4);
+    expect((await w.groups.listPublic({ cursor: json([null, "riders", GROUP]), order: "rank" })).groups.map((g) => g.name))
+      .toEqual(["zebras", "Äpfel"]);
+    await expect(w.groups.listPublic({ cursor: `${json([1, "riders", GROUP])}=`, order: "rank" })).rejects.toThrow(TypeError);
+    for (const order of ["", "Rank", "key", 1, null])
+      await expect(w.groups.listPublic({ order: order as never })).rejects.toThrow("invalid order");
   });
 
   it("refuses ranks and groups it cannot take, and more than 500 at a time", async () => {
@@ -760,7 +969,7 @@ describe("what it costs the database", () => {
     within(first, 4, 11);
   });
 
-  it("sets the application's ranks in one call", async () => {
+  it("orders by the application's ranks in the same one query, and sets them in one call", async () => {
     const w = await world();
     await riders(w);
     const groups = [GROUP];
@@ -776,6 +985,9 @@ describe("what it costs the database", () => {
     within(await w.measure(() => w.groups.updatePublicRanks(most)), 1, 10);
     most[0]!.rank = null;
     within(await w.measure(() => w.groups.updatePublicRanks(most)), 1, 11);
+    for (const input of [{}, { limit: 100 }, { query: "group 1" }, { groups: groups.slice(0, 5) }]) {
+      within(await w.measure(() => w.groups.listPublic({ ...input, order: "rank" })), 1);
+    }
   });
 
   it("refreshes in one query to choose, the same reads for every group, and one batch to write", async () => {

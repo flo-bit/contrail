@@ -213,14 +213,16 @@ export interface GroupsRuntime {
    * group failed. A group that failed waits before it is asked again.
    * Needs the `directory` option. */
   refreshPublic(input?: PublicRefreshInput): Promise<PublicRefresh>;
-  /** Groups whose public profile was read lately, by name, in one query,
-   * with a plain text search over name and description. Needs the
-   * `directory` option. */
+  /** Groups whose public profile was read lately, by name (or, with
+   * `order: "rank"`, by the application's ranks first), in one query, with a
+   * plain text search over name and description. Needs the `directory`
+   * option. */
   listPublic(input?: PublicQuery): Promise<PublicPage>;
-  /** Set or clear (`rank: null`) the application's ranks for the public
-   * directory, up to 500 groups per call, in one call to the database. Only
-   * the groups named change. A rank is kept beside the directory, not in it.
-   * Needs the `directory` option. */
+  /** Set or clear (`rank: null`) the application's ranks for
+   * `listPublic({ order: "rank" })`, up to 500 groups per call, in one call
+   * to the database. Only the groups named change. A rank never lists a
+   * group: it orders only the groups listed anyway. Needs the `directory`
+   * option. */
   updatePublicRanks(ranks: readonly PublicRank[]): Promise<void>;
   /** A declaration disappeared or was moderated. Drop its profile until
    * explicitly nominated again in `refreshPublic({ groups })`. */
