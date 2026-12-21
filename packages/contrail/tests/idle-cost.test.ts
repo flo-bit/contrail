@@ -198,10 +198,14 @@ describe("steady-state cost of recurring background work", () => {
       const m = await measure(db, () => retryPendingBackfills(db, CONFIG));
       record("retry.backed_off", m.cost);
       expect(m.writes).toEqual([]);
-      expect(await getBackfillStatus(db, CONFIG)).toMatchObject({
-        state: "incomplete",
-        retries: { scheduled_accounts: 1, due_accounts: 0 },
+      expect((await getBackfillStatus(db, CONFIG)).retries).toMatchObject({
+        scheduled_accounts: 1,
+        due_accounts: 0,
       });
+      // Backoff is untouched: no attempt was recorded.
+      expect(
+        await db.prepare("SELECT retries, last_error FROM backfills WHERE did = 'did:plc:later'").first(),
+      ).toEqual({ retries: 1, last_error: "unavailable" });
     });
 
     it("active tick: a due account still runs under the lease", async () => {
@@ -238,6 +242,20 @@ describe("steady-state cost of recurring background work", () => {
       expect(next.writes).toEqual([]);
     });
 
+    it("still repairs an interrupted derived rebuild with an empty queue", async () => {
+      const db = await seededDb();
+      await db
+        .prepare("INSERT INTO _contrail_meta (key, value) VALUES ('backfill_derived_projections_dirty', '1') ON CONFLICT(key) DO UPDATE SET value = '1'")
+        .run();
+      const m = await measure(db, async () => {
+        expect(await retryPendingBackfills(db, CONFIG)).toMatchObject({ attempted: 0, skipped: false });
+      });
+      expect(m.writes.some((sql) => sql.startsWith("INSERT INTO backfill_state"))).toBe(true);
+      expect(
+        await db.prepare("SELECT value FROM _contrail_meta WHERE key = 'backfill_derived_projections_dirty'").first(),
+      ).toEqual({ value: "0" });
+    });
+
     it("stays fenced behind a live run, even with due work", async () => {
       const db = await seededDb();
       await db
@@ -250,6 +268,7 @@ describe("steady-state cost of recurring background work", () => {
       });
       record("retry.fenced_by_live_run", m.cost);
       expect(fetchSpy).not.toHaveBeenCalled();
+      expect(m.writes).toEqual([]);
       // The holder's lease is untouched.
       expect(
         await db.prepare("SELECT run_id, finished_at FROM backfill_state WHERE id = 1").first(),
@@ -302,7 +321,7 @@ describe("steady-state cost of recurring background work", () => {
       expect(statements).toHaveLength(1);
       const plan = await db
         .prepare(`EXPLAIN QUERY PLAN ${statements[0]}`)
-        .bind(Date.now(), Date.now())
+        .bind(Date.now(), "backfill_derived_projections_dirty", Date.now())
         .all<{ detail: string }>();
       const details = plan.results.map((row) => row.detail).join(" | ");
       expect(details).toContain("idx_backfills_pending");
@@ -373,6 +392,52 @@ describe("steady-state cost of recurring background work", () => {
       expect(m.cost).toEqual({ reads: 0, writes: 0, roundTrips: 0 });
     });
   });
+
+  // Wall-clock companion to the statement counts, on a file-backed database so
+  // each write pays a real commit. Opt in: IDLE_COST_BENCH=1.
+  it.runIf(process.env.IDLE_COST_BENCH === "1" && !TEST_POSTGRES)("bench: idle and active retry ticks", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { createSqliteDatabase } = await import("../src/adapters/sqlite");
+    const dir = mkdtempSync(join(tmpdir(), "contrail-idle-cost-"));
+    try {
+      const db = createSqliteDatabase(join(dir, "bench.db"));
+      await initSchema(db, CONFIG);
+      await seedCompleted(db, 2000);
+      const time = async (ticks: number, prepare?: (i: number) => Promise<void>) => {
+        const samples: number[] = [];
+        for (let round = 0; round < 5; round++) {
+          let elapsed = 0;
+          for (let i = 0; i < ticks; i++) {
+            await prepare?.(i);
+            const started = performance.now();
+            await retryPendingBackfills(db, CONFIG);
+            elapsed += performance.now() - started;
+          }
+          samples.push((elapsed / ticks) * 1000);
+        }
+        samples.sort((a, b) => a - b);
+        return { median_us: Math.round(samples[2]!), min_us: Math.round(samples[0]!), max_us: Math.round(samples[4]!) };
+      };
+      const idle = await time(2000);
+      // Active: one due account whose PDS lists nothing, re-queued each tick.
+      await db
+        .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
+        .bind("did:plc:due", "due.test", "https://pds.test", Date.now())
+        .run();
+      fetchSpy.mockImplementation(async () => Response.json({ records: [] }));
+      const active = await time(300, async () => {
+        await db
+          .prepare("INSERT INTO backfills (did, collection, completed) VALUES ('did:plc:due', ?, 0) ON CONFLICT(did, collection) DO UPDATE SET completed = 0")
+          .bind(EVENT)
+          .run();
+      });
+      process.stdout.write(`[idle-cost-bench] ${JSON.stringify({ idle, active })}\n`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   it("prints the measurement summary", () => {
     process.stdout.write(`[idle-cost] ${TEST_POSTGRES ? "postgres" : "sqlite"} ${JSON.stringify(summary)}\n`);

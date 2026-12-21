@@ -540,12 +540,14 @@ describe("scheduled backfill retries", () => {
     }
 
     expect(statements.filter((sql) => /SELECT DISTINCT did, collection FROM backfills/.test(sql))).toEqual([]);
-    const due = statements.find((sql) => /^SELECT did FROM backfills WHERE completed = 0/.test(sql))!;
-    expect(due).toBeTruthy();
+    // An idle tick is answered by the single work check; the due list is not read.
+    expect(statements).toHaveLength(1);
+    const due = statements[0]!;
+    expect(due).toMatch(/FROM backfills WHERE completed = 0 AND retry_exhausted = 0/);
     if (!TEST_POSTGRES) {
       const plan = await db
         .prepare(`EXPLAIN QUERY PLAN ${due}`)
-        .bind(Date.now(), 5)
+        .bind(Date.now(), "backfill_derived_projections_dirty", Date.now())
         .all<{ detail: string }>();
       const details = plan.results.map((row) => row.detail).join(" | ");
       expect(details).toContain("idx_backfills_pending");

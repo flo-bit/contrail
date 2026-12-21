@@ -74,6 +74,36 @@ export async function tryStartBackfillRun(
   return row?.run_id === runId ? runId : null;
 }
 
+/** One read deciding whether a scheduled retry tick has anything to do, so an
+ * idle tick does not take and release the run lease (two writes) only to find
+ * an empty queue. `running` reports a live lease held by another run. The
+ * lease itself is still acquired through {@link tryStartBackfillRun} before
+ * any work, so this read never fences or admits anything on its own. */
+export async function readBackfillRetryWork(
+  db: Database,
+  dirtyKey: string,
+): Promise<{ due: boolean; dirty: boolean; running: boolean }> {
+  const now = Date.now();
+  const row = await db
+    .prepare(
+      `SELECT
+        CASE WHEN EXISTS (SELECT 1 FROM backfills WHERE completed = 0 AND retry_exhausted = 0 AND (next_retry_at IS NULL OR next_retry_at <= ?)) THEN 1 ELSE 0 END AS due,
+        (SELECT value FROM _contrail_meta WHERE key = ?) AS dirty,
+        CASE WHEN EXISTS (SELECT 1 FROM backfill_state WHERE id = 1 AND run_id IS NOT NULL AND finished_at IS NULL AND heartbeat_at >= ?) THEN 1 ELSE 0 END AS running`
+    )
+    .bind(now, dirtyKey, now - BACKFILL_RUN_STALE_MS)
+    .first<{
+      due: number | string;
+      dirty: string | null;
+      running: number | string;
+    }>();
+  return {
+    due: Number(row?.due) === 1,
+    dirty: row?.dirty === "1",
+    running: Number(row?.running) === 1,
+  };
+}
+
 export async function heartbeatBackfillRun(
   db: Database,
   runId: string
