@@ -17,9 +17,9 @@ CONTRAIL_SIM_TRACE=path/to/trace.json pnpm test:sim   # replay a saved trace
 
 Knobs: `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_START`, `CONTRAIL_SIM_SIZE` (history
 length bound), `CONTRAIL_SIM_OUT` (failure directory, default
-`tests/sync-sim/.failures`, git-ignored), and two schedule flags that are off by
-default because they hit the open finding below:
-`CONTRAIL_SIM_STALE_SNAPSHOTS=1` and `CONTRAIL_SIM_ARRIVAL_LAG=1`.
+`tests/sync-sim/.failures`, git-ignored). Two backfill schedules are on by
+default and can be turned off to narrow down a failure:
+`CONTRAIL_SIM_STALE_SNAPSHOTS=0` and `CONTRAIL_SIM_ARRIVAL_LAG=0`.
 
 A failure prints the seed, the first violation, the full replay command and the
 path of a minimized JSON trace. A seed replay needs the same size and schedule
@@ -36,11 +36,12 @@ delivery schedule. `runTrace` plays the schedule against a fresh database:
 | --- | --- | --- |
 | session | `runPersistent` with `createSubscription` | resume from the durable cursor, overlap replay, duplicates, batch size, clean close or connection error, reconnect in process or restart, failed `db.batch` |
 | oob | `ingestRecords` | any subset of the history, any order, repeated |
-| snapshot | `backfillUser` with a fake `listRecords` client | a PDS listing of one repo collection, at or ahead of live, in pages of 1, 2 or 100 records, failed page transactions, a second backfill of a completed collection |
+| snapshot | `backfillUser` with a fake `listRecords` client | a PDS listing of one repo collection, at or ahead of live, in pages of 1, 2 or 100 records, failed page transactions, a second backfill of a completed collection, a page that commits after live ingestion passed it, a response that arrives after later commits |
 
-`Date` is faked and follows the furthest operation handed over, so backfill
-stamps each page with a deterministic response arrival time, as production
-does. By default the response arrives before the next operation on the PDS.
+`Date` is faked. A live event is received just after it happened, a backfill
+request is sent just after the operation its first page is read after, and its
+response arrives later. A later page is read from the PDS state at the time
+that page was requested.
 
 Transaction faults fail the n-th `db.batch` either before it runs (rollback) or
 after it commits (the caller sees an error for a durable write). The run ends
@@ -74,10 +75,7 @@ The CI run also asserts coverage counters are non-zero (each operation kind,
 re-create, duplicates, replays, both fault kinds, both disconnect kinds,
 reconnects, backfills, multi-page backfills, superseded drops, tombstones).
 
-What a green default run does not claim: it never lets a backfill response
-arrive after a later operation, and never commits a page after live ingestion
-passed it. Those two schedules are the open finding and sit behind the flags
-above, with fixed cases in `repros/` and `tests/sync-backfill-ordering.test.ts`.
+What a green run does not claim: clocks are exact and shared. See Limits.
 
 ## Shrinking
 
@@ -93,35 +91,29 @@ mutant. SQLite only, since they match statement text.
 
 ## Findings
 
-Open: PDS backfill pages lose ordering against live ingestion. `backfill.ts`
-stamps a page with the time the response arrived and ingests it with
-`authoritativeSourceObservation`, which skips the durable version comparison.
-Any commit made after the PDS read the listing is lost for that record: a
-deleted record comes back or stays, an update is reverted or never applied, and
-nothing redelivers it.
+Fixed: PDS backfill pages lost ordering against live ingestion. A page was
+stamped with the time its response arrived and replaced any durable version,
+so a commit made after the PDS read the listing was lost for that record: a
+deleted record came back or stayed, an update was reverted or never applied.
 
 - Concurrent form: live ingestion applies the newer operation, then the page
-  commits and overwrites it. `repros/stale-backfill-page-*.json`,
-  `CONTRAIL_SIM_STALE_SNAPSHOTS=1` (first failing seeds: 19, 75, 92, 99, 123; a run stops after five).
-- Serialized form, no overlapping writers: the page commits first, and the newer
-  operation that live ingestion then delivers in order is dropped as superseded,
-  because its source time is older than the arrival stamp.
-  `repros/arrival-stamp-*.json`, `CONTRAIL_SIM_ARRIVAL_LAG=1` (first failing seeds: 28, 51,
-  72, 85, 93).
-- `tests/sync-backfill-ordering.test.ts` pins both forms for delete and update
-  through `runPersistent` and a `fetch`-level PDS, plus the public
-  `listRecords` read-through and the leased `backfillPending` and
-  `retryPendingBackfills` paths.
+  commits. `repros/stale-backfill-page-*.json`.
+- Serialized form, no overlapping writers: the page commits first, then live
+  ingestion delivers the newer operation in order. `repros/arrival-stamp-*.json`.
+- `tests/sync-backfill-ordering.test.ts` covers both forms for delete and
+  update through `runPersistent` and a `fetch`-level PDS, the public
+  `listRecords` read-through, the leased `backfillPending` and
+  `retryPendingBackfills` paths, repair of older state, equal timestamps and
+  clock skew.
 
-How open findings are encoded, so the files state what is right:
+The fix: a page is stamped with the time its request was sent, and it replaces
+every version received before that moment but not a repository commit received
+since. All four repro traces and both schedules now run as plain regressions.
 
-- Each case has an ordinary test that fails on any setup error, unexpected
-  error, or violation outside the finding, and an `it.fails` test whose only
-  content is the correct expectation. It is reported as "expected fail" today
-  and turns the suite red once the bug is fixed.
-- A repro file lists `openInvariants`, the exact invariant codes the bug
-  violates. Codes are compared whole, never as substrings. After a fix, delete
-  `openInvariants` from the file and remove `.fails` in the ordering test.
+A finding that is still open is encoded so the file states what is right: an
+`it.fails` test whose only content is the correct expectation, next to an
+ordinary test that fails on setup errors. A repro file for an open finding
+lists `openInvariants`, the exact invariant codes it violates.
 
 ## Limits
 
@@ -139,7 +131,12 @@ How open findings are encoded, so the files state what is right:
 - Backfill goes through `backfillUser` with an injected client. Bulk
   scheduling, leases, retries and the HTTP client are covered only by the fixed
   cases in `sync-backfill-ordering.test.ts`.
-- Clock skew between Contrail and the stream is not modelled; the simulated
-  clock is exact.
+- Clock skew is not modelled; the simulated clock is exact and shared. One
+  skew case is still open and is pinned as `it.fails` in
+  `sync-backfill-ordering.test.ts`: in the serialized order, a commit made
+  after a backfill request is dropped when this index's clock is ahead of the
+  stream's by more than the time from that request to the commit.
+- Backfill and live ingestion are assumed to stamp with one local clock. A
+  backfill run from another host against the same database is not modelled.
 - PGlite mode is manual. It is not in any CI job or in `test:postgres`, runs 12
   sequences by default, and skips the coverage assertion and the mutants.

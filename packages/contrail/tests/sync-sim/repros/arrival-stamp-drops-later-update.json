@@ -1,25 +1,7 @@
 {
  "title": "Serialized writers. The PDS reads a listing, the record is then updated, and the listRecords response arrives after that. Backfill stamps the page with the arrival time, so the update that live ingestion delivers afterwards, in order, is dropped as superseded and the old version stays.",
  "base": "c588ecd",
- "openInvariants": [
-  "C1",
-  "F1",
-  "Q2",
-  "Q3",
-  "Q4"
- ],
- "violations": [
-  "[drain] C1 cursor=20 but at://did:plc:sim0/community.lexicon.calendar.event/ev0 is at rev 2222222222223, older than checkpointed seq 20 rev 2222222222224 (update)",
-  "F1 at://did:plc:sim0/community.lexicon.calendar.event/ev0 ended at rev 2222222222223 (create), expected update rev 2222222222224",
-  "Q2 filter mode=online returned [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"] expected []",
-  "Q2 filter mode=hybrid returned [] expected [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"]",
-  "Q3 range startsAt returned [] expected [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"]",
-  "Q4 search alpha returned [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"] expected []",
-  "Q4 search bravo returned [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"] expected []",
-  "Q4 search cedar returned [] expected [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"]",
-  "Q4 search delta returned [] expected [\"at://did:plc:sim0/community.lexicon.calendar.event/ev0\"]",
-  "[full replay] C1 cursor=20 but at://did:plc:sim0/community.lexicon.calendar.event/ev0 is at rev 2222222222223, older than checkpointed seq 20 rev 2222222222224 (update)"
- ],
+ "violations": [],
  "trace": {
   "version": 1,
   "seed": 0,
@@ -71,5 +53,6 @@
    }
   ],
   "drainBatch": 1
- }
+ },
+ "fixed": "backfill pages are stamped with request time and ordered against versions observed in flight"
 }

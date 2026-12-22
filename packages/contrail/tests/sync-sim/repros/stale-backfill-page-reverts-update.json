@@ -1,24 +1,7 @@
 {
  "title": "A PDS listing page that commits after live ingestion applied a newer update reverts the record to its older version.",
  "base": "c588ecd",
- "openInvariants": [
-  "C1",
-  "F1",
-  "Q2",
-  "Q4"
- ],
- "violations": [
-  "[step 1 snapshot] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)",
-  "[drain] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)",
-  "F1 at://did:plc:sim1/community.lexicon.calendar.event/ev0 ended at rev 222222222222i (create), expected update rev 222222222222r",
-  "Q2 filter mode=inperson returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
-  "Q2 filter mode=hybrid returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
-  "Q4 search alpha returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
-  "Q4 search bravo returned [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"] expected []",
-  "Q4 search cedar returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
-  "Q4 search delta returned [] expected [\"at://did:plc:sim1/community.lexicon.calendar.event/ev0\"]",
-  "[full replay] C1 cursor=210 but at://did:plc:sim1/community.lexicon.calendar.event/ev0 is at rev 222222222222i, older than checkpointed seq 210 rev 222222222222r (update)"
- ],
+ "violations": [],
  "trace": {
   "version": 1,
   "seed": 123,
@@ -79,5 +62,6 @@
    }
   ],
   "drainBatch": 1
- }
+ },
+ "fixed": "backfill pages are stamped with request time and ordered against versions observed in flight"
 }

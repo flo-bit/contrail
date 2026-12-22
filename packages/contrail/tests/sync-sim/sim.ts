@@ -171,12 +171,11 @@ const BASE_US = 1_700_000_000_000_000;
 export interface GenOptions {
   /** Upper bound on history length. */
   size?: number;
-  /** Also generate backfill pages that commit after live ingestion overtook
-   * them. Off by default: open finding, see repros/stale-backfill-page-*. */
+  /** Generate backfill pages that commit after live ingestion overtook them
+   * (repros/stale-backfill-page-*). Default true. */
   staleSnapshots?: boolean;
-  /** Also generate backfill responses that arrive after later operations were
-   * committed on the PDS. Off by default: open finding, see
-   * repros/arrival-stamp-*. */
+  /** Generate backfill responses that arrive after later operations were
+   * committed on the PDS (repros/arrival-stamp-*). Default true. */
   arrivalLag?: boolean;
 }
 
@@ -260,13 +259,13 @@ export function generateTrace(seed: number, options: GenOptions = {}): Trace {
         did: pick(dids),
         collection: pick([EVENT_NSID, RSVP_NSID]),
         ahead: int(6),
-        stale: options.staleSnapshots && r() < 0.5 ? 1 + int(6) : 0,
+        stale: options.staleSnapshots !== false && r() < 0.5 ? 1 + int(6) : 0,
         fault: r() < 0.2 ? pick(["before", "after"] as const) : null,
       });
       // Derived without drawing, so seeds keep producing the same schedules.
       const added = steps[steps.length - 1] as SnapshotStep;
       added.pageSize = [1, 2, 100][(added.ahead + i) % 3]!;
-      if (options.arrivalLag && r() < 0.6) added.lag = 1 + int(4);
+      if (options.arrivalLag !== false && r() < 0.6) added.lag = 1 + int(4);
       continue;
     }
     if (r() < 0.3) {
@@ -403,7 +402,12 @@ function checkConsistency(trace: Trace, snap: Snapshot, served: Served, out: str
     if (canonical(parse(row)) !== canonical(op.record)) {
       out.push(`V2 ${version.uri} stored record differs from rev ${op.rev}`);
     }
-    const wantTime = expectedTimeUs(op, Number(version.source_time_us));
+    // A listed record's time is clamped to the arrival of its response.
+    const observedUs =
+      version.source_revision !== null
+        ? Number(version.source_time_us)
+        : served.get(`${version.uri}\0${Number(version.source_time_us)}`)!.arrivedUs;
+    const wantTime = expectedTimeUs(op, observedUs);
     if (Number(row.time_us) !== wantTime) {
       out.push(`V2 ${version.uri} time_us=${row.time_us} expected=${wantTime}`);
     }
@@ -451,8 +455,9 @@ function checkConsistency(trace: Trace, snap: Snapshot, served: Served, out: str
 }
 
 /** What the PDS listings actually contained: `uri\0stamp` to the operation a
- * served record came from. Recorded by the fake PDS, not read from Contrail. */
-export type Served = Map<string, HistoryOp>;
+ * served record came from and when the response arrived. Recorded by the fake
+ * PDS, not read from Contrail. */
+export type Served = Map<string, { op: HistoryOp; arrivedUs: number }>;
 
 /** Map a stored version back to the repository operation it observed: by
  * revision for live commits, by listing for a PDS page. */
@@ -464,7 +469,7 @@ function versionResolver(trace: Trace, served: Served): (version: VersionRow) =>
   return (version) =>
     version.source_revision !== null
       ? byRev.get(`${version.uri}\0${version.source_revision}`)
-      : served.get(`${version.uri}\0${Number(version.source_time_us)}`);
+      : served.get(`${version.uri}\0${Number(version.source_time_us)}`)?.op;
 }
 
 /** Final convergence: durable state equals the repositories' own state. */
@@ -748,14 +753,17 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
     bump("delivered", newer.length);
     db.arm(step.faults);
     handed(queue);
-    for (const op of queue) clock(afterOp(op));
     let index = 0;
     return {
       cursor: from,
       [Symbol.asyncIterator]() {
         return {
           next: async (): Promise<IteratorResult<any>> => {
-            if (index < queue.length) return { value: toLiveEvent(queue[index++]!), done: false };
+            if (index < queue.length) {
+              // Each event is received just after it happened.
+              clock(afterOp(queue[index]!));
+              return { value: toLiveEvent(queue[index++]!), done: false };
+            }
             stop?.abort();
             if (step.end === "error") {
               bump("disconnectError");
@@ -810,20 +818,36 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
         // arrives later: never before what live ingestion already applied, and
         // after `lag` further operations when the response is slow.
         const arrival = step.stale > 0 ? position : Math.min(history.length - 1, at + (step.lag ?? 0));
-        const listing = [...lastOps(history, history[at]!.seq)]
-          .filter(([, op]) => op.op !== "delete" && op.did === step.did && op.collection === step.collection)
-          .map(([uri, op]) => ({ uri, cid: op.cid, value: op.record, rkey: op.rkey!, op }))
-          .sort((a, b) => (a.rkey < b.rkey ? -1 : 1));
+        const listingAt = (index: number) =>
+          [...lastOps(history, history[index]!.seq)]
+            .filter(([, op]) => op.op !== "delete" && op.did === step.did && op.collection === step.collection)
+            .map(([uri, op]) => ({ uri, cid: op.cid, value: op.record, rkey: op.rkey!, op }))
+            .sort((a, b) => (a.rkey < b.rkey ? -1 : 1));
         const size = step.pageSize ?? 100;
         let fetches = 0;
+        // Newest operation any page of this backfill was read after.
+        let readUpTo = at;
         const client = {
           get: async (_nsid: string, request: { params: { cursor?: string } }) => {
+            // Each page is its own request. The first is read just after
+            // operation `at`. A later page is requested once the previous
+            // response has arrived, and a PDS never answers from a state older
+            // than the request: it has every operation made before the send.
+            if (fetches > 0) {
+              const sentMs = Date.now();
+              readUpTo = Math.max(arrival, history.filter((op) => op.time_us / 1000 <= sentMs).length - 1);
+            }
+            const listing = listingAt(readUpTo);
             fetches++;
             const rest = listing.filter((record) => !request.params.cursor || record.rkey > request.params.cursor);
             const records = rest.slice(0, size);
             bump("snapshotRecords", records.length);
-            clock(afterOp(history[arrival]!));
-            for (const record of records) served.set(`${record.uri}\0${Date.now() * 1000}`, record.op);
+            // Backfill stamps a page with the time its request was sent.
+            const sentUs = Date.now() * 1000;
+            clock(afterOp(history[Math.max(arrival, readUpTo)]!));
+            for (const record of records) {
+              served.set(`${record.uri}\0${sentUs}`, { op: record.op, arrivedUs: Date.now() * 1000 });
+            }
             return {
               ok: true,
               status: 200,
@@ -836,8 +860,14 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
         };
         if (step.stale === 0) handed(history.slice(0, at + 1));
         if (step.fault) db.arm([{ at: 0, kind: step.fault }]);
+        // The request leaves just before the PDS reads, between operation `at`
+        // and the next one. For a stale page that is earlier than the live
+        // deliveries already simulated, so the wall clock steps back for the
+        // send; `clock` moves it forward again on arrival.
+        vi.setSystemTime(Math.max(BASE_US / 1000, afterOp(history[at]!) + 1));
         await backfillUser(db, step.did, step.collection, Infinity, config, { client: client as any, maxRetries: 0 });
         db.disarm();
+        clock(afterOp(history[arrival]!));
         // Backfill records its own failures instead of throwing them.
         const status = await db
           .prepare("SELECT last_error FROM backfills WHERE did = ? AND collection = ?")
@@ -846,6 +876,8 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
         if (status?.last_error && !status.last_error.includes("injected:")) {
           violations.push(`[step ${i} snapshot] X1 backfill failed: ${status.last_error}`);
         }
+        // Later pages showed Contrail the PDS state they were read from.
+        if (fetches > 1) handed(history.slice(0, readUpTo + 1));
         if (fetches === 0) bump("snapshotAlreadyComplete");
         else bump(step.stale > 0 ? "snapshotStale" : arrival > at ? "snapshotLagged" : "snapshot");
         if (fetches > 1) bump("snapshotMultiPage");
@@ -857,6 +889,8 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
         bump("oobBatch");
         bump("oobEvents", ops.length);
         handed(ops);
+        // Received now, so no earlier than the newest of them happened.
+        for (const op of ops) clock(afterOp(op));
         if (step.fault) db.arm([{ at: 0, kind: step.fault }]);
         try {
           if (ops.length) await ingestRecords(db, ops.map(toIngestEvent), config);
@@ -864,7 +898,6 @@ export async function runTrace(trace: Trace, options: RunOptions = {}): Promise<
           if (!(error instanceof InjectedFault)) throw error;
         }
         db.disarm();
-        for (const op of ops) clock(afterOp(op));
         await quiescent(`step ${i} oob`);
         continue;
       }
@@ -959,6 +992,11 @@ export async function shrink(
               { ...step, keepProcess: false },
               { ...step, end: "close" },
               { ...step, batchSize: 50 },
+              { ...step, batchSize: 1 },
+              // An earlier failing transaction needs fewer operations before it.
+              ...(step.faults.some((fault) => fault.at > 0)
+                ? [{ ...step, faults: step.faults.map((fault) => ({ ...fault, at: Math.max(0, fault.at - 1) })) }]
+                : []),
               { ...step, deliver: Math.max(1, Math.floor(step.deliver / 2)) },
             ];
       for (const variant of variants) {

@@ -42,15 +42,16 @@ const env = (name: string) => process.env[name];
 const SEEDS = Number(env("CONTRAIL_SIM_SEEDS") ?? (TEST_POSTGRES ? 12 : 250));
 const START = Number(env("CONTRAIL_SIM_START") ?? 1);
 const SIZE = Number(env("CONTRAIL_SIM_SIZE") ?? 60);
-// Schedules that hit the open backfill finding. Off by default.
+// Backfill schedules that race live ingestion are on by default; `=0` turns
+// one off to narrow down a failure.
 const GEN = {
   size: SIZE,
-  staleSnapshots: env("CONTRAIL_SIM_STALE_SNAPSHOTS") === "1",
-  arrivalLag: env("CONTRAIL_SIM_ARRIVAL_LAG") === "1",
+  staleSnapshots: env("CONTRAIL_SIM_STALE_SNAPSHOTS") !== "0",
+  arrivalLag: env("CONTRAIL_SIM_ARRIVAL_LAG") !== "0",
 };
 const FLAGS =
-  (GEN.staleSnapshots ? "CONTRAIL_SIM_STALE_SNAPSHOTS=1 " : "") +
-  (GEN.arrivalLag ? "CONTRAIL_SIM_ARRIVAL_LAG=1 " : "");
+  (GEN.staleSnapshots ? "" : "CONTRAIL_SIM_STALE_SNAPSHOTS=0 ") +
+  (GEN.arrivalLag ? "" : "CONTRAIL_SIM_ARRIVAL_LAG=0 ");
 const ONE_SEED = env("CONTRAIL_SIM_SEED");
 const TRACE_FILE = env("CONTRAIL_SIM_TRACE");
 const OUT_DIR = env("CONTRAIL_SIM_OUT") ?? join(here, "sync-sim", ".failures");
@@ -102,6 +103,7 @@ describe("sync simulator", () => {
         "op_create", "op_update", "op_delete", "identity", "recreateAfterDelete",
         "deleteUnseen", "childWithoutParent", "duplicate", "replayed", "oobBatch",
         "snapshot", "snapshotRecords", "snapshotMultiPage", "snapshotAlreadyComplete",
+        "snapshotStale", "snapshotLagged",
         "faultBefore", "faultAfter", "disconnectError", "disconnectClose",
         "reconnect", "process", "superseded", "tombstones",
       ]) {
@@ -167,13 +169,14 @@ describe("sync simulator", () => {
     expect((await runTrace(body.trace ?? body)).violations).toEqual([]);
   }, TIMEOUT);
 
-  // Minimized traces of genuine findings, kept as executable reproductions.
-  // A file with an `openInvariants` list documents an open bug. Its trace gets
-  // two tests: an ordinary one that fails on a broken file, an unexpected
-  // error or any violation outside that exact list, and an `it.fails` one
-  // holding the correct expectation (none of the listed invariants is
-  // violated). When the bug is fixed the `it.fails` test turns red; drop
-  // `openInvariants` from the file to promote it to a plain regression test.
+  // Minimized traces of genuine findings, kept as executable regressions: a
+  // fixed finding's trace must hold every invariant.
+  // A file with an `openInvariants` list documents a bug that is still open.
+  // Its trace gets two tests: an ordinary one that fails on a broken file, an
+  // unexpected error or any violation outside that exact list, and an
+  // `it.fails` one holding the correct expectation (none of the listed
+  // invariants is violated). When the bug is fixed the `it.fails` test turns
+  // red; drop `openInvariants` from the file to promote it.
   const repros = (() => {
     try {
       return readdirSync(REPRO_DIR).filter((name) => name.endsWith(".json")).sort();
@@ -186,13 +189,15 @@ describe("sync simulator", () => {
     const open: string[] = body.openInvariants ?? [];
     const codes = async () => (await runTrace(body.trace)).violations.map(violationCode);
 
-    it("runs with no violation outside its open invariants", async () => {
+    it(open.length ? "runs with no violation outside its open invariants" : "holds every invariant", async () => {
       expect(body.trace?.history?.length).toBeGreaterThan(0);
       expect((await codes()).filter((code) => !open.includes(code))).toEqual([]);
     });
 
-    (open.length ? it.fails : it.skip)(`open finding: holds ${open.join(", ")}`, async () => {
-      expect((await codes()).filter((code) => open.includes(code))).toEqual([]);
-    });
+    if (open.length) {
+      it.fails(`open finding: holds ${open.join(", ")}`, async () => {
+        expect((await codes()).filter((code) => open.includes(code))).toEqual([]);
+      });
+    }
   });
 });

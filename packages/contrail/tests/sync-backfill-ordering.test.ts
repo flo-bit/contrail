@@ -1,20 +1,21 @@
 /**
- * Open finding: PDS backfill pages are stamped with the time the response
- * ARRIVED and are applied without comparing against durable versions. A commit
- * made after the PDS read the listing therefore loses to the page, whether
- * live ingestion applied it before the page committed (A, C, D) or delivers
- * it afterwards, strictly in order, with no overlapping writers (B).
+ * PDS backfill pages against live ingestion (regression tests).
  *
- * Every case runs unmodified production code through real entry points
- * (`runPersistent` for live, a `fetch`-level PDS for backfill) on a fixed
- * simulated clock. Each case has two tests:
- *  - "scenario ran" is an ordinary test. It fails on any setup error and
- *    checks the facts that hold with or without the bug.
- *  - the `it.fails` test contains one assertion of the CORRECT outcome and
- *    nothing else. It is red today and turns the suite red once fixed, at
- *    which point `.fails` is removed.
+ * A `listRecords` page says what the repository held when the PDS read it, at
+ * some point after the request was sent. A commit made after that is missing
+ * from the page and must win over it, whether live ingestion applied it before
+ * the page committed (A, C, D) or delivers it afterwards, strictly in order,
+ * with no overlapping writers (B). Backfill used to stamp a page with the time
+ * its response arrived and apply it over any durable version, so both orders
+ * lost the commit for good.
  *
- * Cases adapted from the independent review of the simulator.
+ * Every case runs production code through real entry points (`runPersistent`
+ * for live, a `fetch`-level PDS for backfill) on a fixed simulated clock. Each
+ * case has a "scenario ran" test for the facts of the setup and a separate
+ * test for the outcome. The one `it.fails` case documents a limit that is
+ * still open (clock skew), with the correct outcome as its expectation.
+ *
+ * Cases A to D adapted from the independent review of the simulator.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -31,6 +32,8 @@ import {
   backfillPending,
   backfillUser,
   createApp,
+  createIngestEvent,
+  ingestRecords,
   getLastCursor,
   initSchema,
   retryPendingBackfills,
@@ -51,6 +54,7 @@ const REV_NEWER = "3ksim00000003";
 
 // Simulated timeline, in milliseconds.
 const T_CREATE = 1_800_000_000_000;
+const T_REQUEST = T_CREATE + 5_000; // backfill sends listRecords
 const T_PDS_READ = T_CREATE + 10_000; // the PDS reads the listing
 const T_NEWER = T_CREATE + 20_000; // the user deletes or updates the record
 const T_ARRIVAL = T_CREATE + 50_000; // the listRecords response arrives
@@ -151,15 +155,16 @@ async function fresh(): Promise<Database> {
   return db;
 }
 
-const listing = () =>
-  new Response(JSON.stringify({ records: [{ uri: URI, cid: "cid-v1", value: V1 }] }), {
+const listing = (value: unknown = V1, cid = "cid-v1") =>
+  new Response(JSON.stringify({ records: [{ uri: URI, cid, value }] }), {
     status: 200,
     headers: { "content-type": "application/json" },
   });
 
 /** Serve one listRecords page read at T_PDS_READ that arrives at T_ARRIVAL.
- * `inFlight` runs while the response is on its way. */
-function pds(inFlight: () => Promise<void>) {
+ * `inFlight` runs while the response is on its way. Callers set the clock to
+ * T_REQUEST before starting the backfill. */
+function pds(inFlight: () => Promise<void>, body: () => Response = listing) {
   const calls: string[] = [];
   const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
     const url = String(input instanceof Request ? input.url : input);
@@ -168,10 +173,10 @@ function pds(inFlight: () => Promise<void>) {
     }
     calls.push(url);
     vi.setSystemTime(T_PDS_READ);
-    const body = listing();
+    const response = body();
     await inFlight();
     vi.setSystemTime(T_ARRIVAL);
-    return body;
+    return response;
   });
   return { calls, restore: () => spy.mockRestore() };
 }
@@ -203,7 +208,7 @@ function scenario<T>(run: () => Promise<T>): () => T {
   };
 }
 
-describe("backfill page ordering against live ingestion (open finding)", () => {
+describe("backfill page ordering against live ingestion", () => {
   for (const kind of ["delete", "update"] as const) {
     describe(`A ${kind}: live ${kind} commits while the listRecords response is in flight`, () => {
       const get = scenario(async () => {
@@ -215,6 +220,7 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
           await live(db, [newer(kind)]);
           mid = await state(db);
         });
+        vi.setSystemTime(T_REQUEST);
         const records = await backfillUser(db, DID, EVENT_NSID, Infinity, SIM_CONFIG, { maxRetries: 0 });
         return { mid, records, fetches: server.calls.length, end: await state(db) };
       });
@@ -228,7 +234,7 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
         expect(end.cursor).toBe(20);
       });
 
-      it.fails(`the ${kind} survives the stale page`, () => {
+      it(`the ${kind} survives the stale page`, () => {
         expect(outcome(get().end)).toEqual(correct(kind));
       });
     });
@@ -238,6 +244,7 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
         const db = await fresh();
         // The record changes on the PDS after the read, before the arrival.
         const server = pds(async () => {});
+        vi.setSystemTime(T_REQUEST);
         await backfillUser(db, DID, EVENT_NSID, Infinity, SIM_CONFIG, { maxRetries: 0 });
         const afterPage = await state(db);
         vi.setSystemTime(T_LATER);
@@ -256,7 +263,7 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
         expect(end.cursor).toBe(20);
       });
 
-      it.fails(`the later live ${kind} is applied`, () => {
+      it(`the later live ${kind} is applied`, () => {
         expect(outcome(get().end)).toEqual(correct(kind));
       });
     });
@@ -272,6 +279,7 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
       });
       const app = createApp(db, SIM_CONFIG);
       const path = `/xrpc/com.example.event.listRecords?actor=${DID}`;
+      vi.setSystemTime(T_REQUEST);
       const first = await app.request(path);
       const firstBody: any = await first.json();
       const second = await app.request(path);
@@ -292,11 +300,11 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
       expect(end.cursor).toBe(20);
     });
 
-    it.fails("the deleted record is not served", () => {
+    it("the deleted record is not served", () => {
       expect(get().served).toEqual([[], []]);
     });
 
-    it.fails("the deleted record stays deleted", () => {
+    it("the deleted record stays deleted", () => {
       expect(outcome(get().end)).toEqual(correct("delete"));
     });
   });
@@ -313,6 +321,7 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
           vi.setSystemTime(T_NEWER);
           await live(db, [newer("delete")]);
         });
+        vi.setSystemTime(T_REQUEST);
         if (entry === "backfillPending") await backfillPending(db, SIM_CONFIG, { maxAttempts: 1 });
         else await retryPendingBackfills(db, SIM_CONFIG, {});
         return { lease: lease as any, fetches: server.calls.length, end: await state(db) };
@@ -327,9 +336,183 @@ describe("backfill page ordering against live ingestion (open finding)", () => {
         expect(end.cursor).toBe(20);
       });
 
-      it.fails("the delete survives the stale page", () => {
+      it("the delete survives the stale page", () => {
         expect(outcome(get().end)).toEqual(correct("delete"));
       });
     });
   }
+
+  // ---- what the fix must not break, and where its edges are ----
+
+  const backfill = async (db: Database) => {
+    vi.setSystemTime(T_REQUEST);
+    return backfillUser(db, DID, EVENT_NSID, Infinity, SIM_CONFIG, { maxRetries: 0 });
+  };
+  const versionRow = (db: Database) =>
+    db
+      .prepare("SELECT source_id, source_time_us, indexed_at FROM record_versions WHERE uri = ?")
+      .bind(URI)
+      .first<{ source_id: string; source_time_us: number; indexed_at: number }>();
+
+  describe("E: authoritative repair of state received before the request", () => {
+    // A tombstone whose source clock ran a minute ahead. Ordering by source
+    // time would keep it forever; the page was requested after it was
+    // received, so the page is the newer observation and replaces it.
+    const get = scenario(async () => {
+      const db = await fresh();
+      await live(db, [commit(10, T_ARRIVAL + 60_000, "delete", REV_CREATE)]);
+      const before = await state(db);
+      const server = pds(async () => {});
+      await backfill(db);
+      return { before, fetches: server.calls.length, end: await state(db), version: await versionRow(db) };
+    });
+
+    it("scenario ran: a future-stamped live tombstone was durable first", () => {
+      const { before, fetches } = get();
+      expect(outcome(before)).toEqual({ visible: false, name: null, operation: "delete", revision: REV_CREATE });
+      expect(fetches).toBe(1);
+    });
+
+    it("the page replaces it", () => {
+      const { end, version } = get();
+      expect(outcome(end)).toEqual({ visible: true, name: V1.name, operation: "create", revision: null });
+      expect(version?.source_id).toBe("pds-backfill");
+    });
+
+    it("the page is stamped with its request time, in microseconds", () => {
+      const { version } = get();
+      expect(Number(version?.source_time_us)).toBe(T_REQUEST * 1000);
+      expect(Number(version?.indexed_at)).toBe(T_ARRIVAL * 1000);
+    });
+  });
+
+  describe("F: equal timestamps", () => {
+    it("a live commit stamped exactly at the request time wins over the page", async () => {
+      const get = async () => {
+        const db = await fresh();
+        pds(async () => {});
+        await backfill(db);
+        vi.setSystemTime(T_LATER);
+        await live(db, [commit(20, T_REQUEST, "delete", REV_NEWER)]);
+        return outcome(await state(db));
+      };
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        expect(await get()).toEqual(correct("delete"));
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("a live commit received in the same millisecond the request was sent is kept", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(T_CREATE);
+        const db = await fresh();
+        await live(db, [created()]);
+        pds(async () => {
+          vi.setSystemTime(T_REQUEST);
+          await live(db, [commit(20, T_REQUEST, "update", REV_NEWER, V2, "cid-v2")]);
+        });
+        await backfill(db);
+        expect(outcome(await state(db))).toEqual(correct("update"));
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("G: source clocks", () => {
+    const run = async (body: (db: Database) => Promise<void>) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(T_CREATE);
+        const db = await fresh();
+        await body(db);
+        return outcome(await state(db));
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    };
+
+    it("overlap does not depend on the stream clock: a commit received in flight is kept even when stamped an hour early", async () => {
+      const end = await run(async (db) => {
+        await live(db, [commit(10, T_CREATE - 3_700_000, "create", REV_CREATE, V1, "cid-v1")]);
+        pds(async () => {
+          vi.setSystemTime(T_NEWER);
+          await live(db, [commit(20, T_NEWER - 3_600_000, "delete", REV_NEWER)]);
+        });
+        await backfill(db);
+      });
+      expect(end).toEqual(correct("delete"));
+    });
+
+    it("stream clock ahead: a commit the page already contains, delivered late, converges", async () => {
+      const end = await run(async (db) => {
+        pds(async () => {}, () => listing(V2, "cid-v2"));
+        await backfill(db);
+        vi.setSystemTime(T_LATER);
+        await live(db, [commit(20, T_REQUEST + 30_000, "update", REV_NEWER, V2, "cid-v2")]);
+      });
+      expect(end).toEqual(correct("update"));
+    });
+
+    // Still open. Serialized order only: the page commits first and the later
+    // commit is compared with it by source time, the page's from this index's
+    // clock and the commit's from the stream's. If this index's clock is ahead
+    // by more than the time from the request to the commit, the commit looks
+    // older than the page and is dropped. The same comparison already orders
+    // every other pair of sources; removing it here needs a shared clock, for
+    // example the repository revision read before the listing.
+    it.fails("known limit: a later commit is lost when this index's clock is ahead of the stream's by more than the request-to-commit gap", async () => {
+      const end = await run(async (db) => {
+        pds(async () => {});
+        await backfill(db);
+        vi.setSystemTime(T_LATER);
+        // Made 15 s after the request, stamped by a stream clock 30 s behind.
+        await live(db, [commit(20, T_NEWER - 30_000, "delete", REV_NEWER)]);
+      });
+      expect(end).toEqual(correct("delete"));
+    });
+  });
+
+  describe("H: another revisionless observation received in flight", () => {
+    it("is ordered against the page by source time, and the newer one stays", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(T_CREATE);
+        const db = await fresh();
+        await live(db, [created()]);
+        pds(async () => {
+          vi.setSystemTime(T_NEWER);
+          // What a notify that saw the record gone would store.
+          await ingestRecords(
+            db,
+            [
+              createIngestEvent({
+                did: DID,
+                collection: EVENT_NSID,
+                rkey: "ev0",
+                operation: "delete",
+                timeUs: T_NEWER * 1000,
+                source: { id: "pds-notify", time_us: T_NEWER * 1000, revision: null, cursor: null },
+              }),
+            ],
+            SIM_CONFIG,
+          );
+        });
+        await backfill(db);
+        const end = await state(db);
+        expect(end.visible).toBe(false);
+        expect(end.version).toMatchObject({ operation: "delete", source_id: "pds-notify" });
+        expect(end.backfillCompleted).toBe(1);
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+  });
 });

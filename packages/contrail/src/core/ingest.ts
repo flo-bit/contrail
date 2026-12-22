@@ -23,6 +23,7 @@ import {
   selectAuthoritativeMutations,
   selectMutationWinners,
   type ExistingRecordInfo,
+  type RecordVersionInfo,
 } from "./db/records";
 import {
   addIngestDiagnosticCounts,
@@ -155,6 +156,14 @@ export interface IngestRecordsOptions {
   /** The source response is a current authoritative snapshot, so it supersedes
    * durable observations without a redundant version lookup. */
   authoritativeSourceObservation?: boolean;
+  /** When the request behind an `authoritativeSourceObservation` was sent
+   * (local clock, microseconds). The response supersedes every version this
+   * index received before that moment, whatever its source time. A version
+   * received since then (`indexed_at`, also a local clock) may be newer than
+   * the response: a repository commit is kept, because the ordered source
+   * that delivered it also delivers whatever follows, and any other
+   * observation is ordered against the response as usual. */
+  sourceRequestedAtUs?: number;
   /** @internal Fast path strictly for fresh unpublished single-writer bulk
    * loads (such as Alluvium export bootstrap) whose URIs are unique and not
    * already present in the database. Skips pre-insert version/record SELECTs
@@ -509,9 +518,25 @@ export async function ingestRecords(
       ? accepted.filter((event) => !quietExclusions.has(event) ||
           ordinaryUris.has(event.uri) || predecessors.has(event.uri))
       : accepted;
+    const requestedAtUs =
+      options.authoritativeSourceObservation && !freshBulk && !options.projection
+        ? options.sourceRequestedAtUs
+        : undefined;
+    const since =
+      requestedAtUs === undefined
+        ? undefined
+        : versionsReceivedSince(predecessors, requestedAtUs);
+    const current = since?.size
+      ? projectable.filter(
+          (event) => since.get(event.uri)?.source_revision == null,
+        )
+      : projectable;
+    attemptDropped.superseded += projectable.length - current.length;
     const ordered =
       options.authoritativeSourceObservation || freshBulk
-        ? selectAuthoritativeMutations(projectable)
+        ? since?.size
+          ? selectMutationWinners(current, since)
+          : selectAuthoritativeMutations(current)
         : options.projection
           ? await options.projection.selectCurrent(db, projectable)
           : selectMutationWinners(projectable, predecessors);
@@ -621,6 +646,24 @@ export async function ingestRecords(
   }
 
   throw new Error("Projection conflict retry limit exhausted");
+}
+
+/** The durable versions this index received at or after `requestedAtUs`.
+ * `indexed_at` is set when an event is received, before it is buffered, so a
+ * version received before the request was sent describes a commit made before
+ * the source read its answer. Both values are local clocks and no source
+ * clock is compared; they are the same clock unless the writers run on
+ * different hosts. A tie counts as received since: the clock has millisecond
+ * resolution and keeping a version is the recoverable outcome. */
+function versionsReceivedSince(
+  durable: ReadonlyMap<string, RecordVersionInfo>,
+  requestedAtUs: number,
+): Map<string, RecordVersionInfo> {
+  const since = new Map<string, RecordVersionInfo>();
+  for (const [uri, version] of durable) {
+    if (Number(version.indexed_at) >= requestedAtUs) since.set(uri, version);
+  }
+  return since;
 }
 
 function incrementValidationDrop(
