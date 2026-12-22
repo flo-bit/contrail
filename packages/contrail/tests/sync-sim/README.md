@@ -107,8 +107,9 @@ deleted record came back or stayed, an update was reverted or never applied.
   clock skew.
 
 The fix: a page is stamped with the time its request was sent, and it replaces
-every version received before that moment but not a repository commit received
-since. All four repro traces and both schedules now run as plain regressions.
+every version received before that moment. Since that moment it keeps only a
+commit delivered by the ordered live source; any other observation (a
+`notifyOfUpdate` read, a backlink row) is replaced as before. All four repro traces and both schedules now run as plain regressions.
 
 A finding that is still open is encoded so the file states what is right: an
 `it.fails` test whose only content is the correct expectation, next to an
@@ -136,6 +137,12 @@ lists `openInvariants`, the exact invariant codes it violates.
   `sync-backfill-ordering.test.ts`: in the serialized order, a commit made
   after a backfill request is dropped when this index's clock is ahead of the
   stream's by more than the time from that request to the commit.
+- `notifyOfUpdate` is not modelled by the simulator. Its interplay with a
+  page is covered by fixed cases N1 to N5 in `sync-backfill-ordering.test.ts`,
+  three of them pinned as `it.fails` limits that predate the fix.
+- A live commit kept over a page may itself be older than the page's content
+  when live ingestion lags the PDS. The index is then behind until live
+  delivers the newer commit; the simulator's invariants accept that state.
 - Backfill and live ingestion are assumed to stamp with one local clock. A
   backfill run from another host against the same database is not modelled.
 - PGlite mode is manual. It is not in any CI job or in `test:postgres`, runs 12

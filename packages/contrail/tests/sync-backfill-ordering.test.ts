@@ -480,16 +480,75 @@ describe("backfill page ordering against live ingestion", () => {
     });
   });
 
-  describe("H: another revisionless observation received in flight", () => {
-    it("is ordered against the page by source time, and the newer one stays", async () => {
+  describe("H: a non-live observation received in flight", () => {
+    // What a notify that saw the record gone would store, while a page read
+    // before the delete is in flight. Only commits from the ordered live
+    // source are kept over a page; see N1 to N5 for why.
+    const get = scenario(async () => {
+      const db = await fresh();
+      await live(db, [created()]);
+      let mid: State | undefined;
+      pds(async () => {
+        vi.setSystemTime(T_NEWER);
+        await ingestRecords(
+          db,
+          [
+            createIngestEvent({
+              did: DID,
+              collection: EVENT_NSID,
+              rkey: "ev0",
+              operation: "delete",
+              timeUs: T_NEWER * 1000,
+              source: { id: "pds-notify", time_us: T_NEWER * 1000, revision: null, cursor: null },
+            }),
+          ],
+          SIM_CONFIG,
+        );
+        mid = await state(db);
+      });
+      vi.setSystemTime(T_REQUEST);
+      await backfillUser(db, DID, EVENT_NSID, Infinity, SIM_CONFIG, { maxRetries: 0 });
+      const afterPage = await state(db);
+      vi.setSystemTime(T_LATER);
+      await live(db, [newer("delete")]);
+      return { mid, afterPage, end: await state(db) };
+    });
+
+    it("scenario ran: the tombstone was durable while the page was in flight", () => {
+      const { mid, afterPage } = get();
+      expect(mid!.version).toMatchObject({ operation: "delete", source_id: "pds-notify" });
+      expect(afterPage.backfillCompleted).toBe(1);
+      expect(afterPage.version?.source_id).toBe("pds-backfill");
+    });
+
+    // Known limit, the same as before the ordering fix: the page replaces it.
+    it.fails("known limit: the tombstone outlives the older page", () => {
+      expect(get().afterPage.visible).toBe(false);
+    });
+
+    it("the live delete that follows removes the record again", () => {
+      expect(outcome(get().end)).toEqual(correct("delete"));
+    });
+  });
+
+  describe("I: which in-flight versions count as live commits", () => {
+    const run = async <T>(body: () => Promise<T>): Promise<T> => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
         vi.setSystemTime(T_CREATE);
+        return await body();
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    };
+
+    it("a revision alone is not enough: a synthetic-revision observation from another source is replaced", async () => {
+      const end = await run(async () => {
         const db = await fresh();
-        await live(db, [created()]);
         pds(async () => {
           vi.setSystemTime(T_NEWER);
-          // What a notify that saw the record gone would store.
+          // Shaped like a backlink row: no CID, the record key as revision.
           await ingestRecords(
             db,
             [
@@ -497,32 +556,54 @@ describe("backfill page ordering against live ingestion", () => {
                 did: DID,
                 collection: EVENT_NSID,
                 rkey: "ev0",
-                operation: "delete",
+                operation: "create",
+                cid: null,
+                value: { ...V1, name: "synthetic" },
                 timeUs: T_NEWER * 1000,
-                source: { id: "pds-notify", time_us: T_NEWER * 1000, revision: null, cursor: null },
+                source: { id: "constellation", time_us: T_NEWER * 1000, revision: "ev0", cursor: "ev0" },
               }),
             ],
             SIM_CONFIG,
           );
         });
-        await backfill(db);
-        const end = await state(db);
-        expect(end.visible).toBe(false);
-        expect(end.version).toMatchObject({ operation: "delete", source_id: "pds-notify" });
-        expect(end.backfillCompleted).toBe(1);
-      } finally {
-        vi.restoreAllMocks();
-        vi.useRealTimers();
-      }
+        vi.setSystemTime(T_REQUEST);
+        await backfillUser(db, DID, EVENT_NSID, Infinity, SIM_CONFIG, { maxRetries: 0 });
+        return state(db);
+      });
+      expect(end.name).toBe(V1.name);
+      expect(end.version?.source_id).toBe("pds-backfill");
+    });
+
+    it("a configured ordered source id is recognised as live", async () => {
+      const config = resolveConfig({
+        ...(SIM_CONFIG as any),
+        orderedSource: { source: "custom-stream", epoch: "e1" },
+        _resolved: undefined,
+      });
+      const end = await run(async () => {
+        const db = await fresh(config);
+        await live(db, [created()], config);
+        pds(async () => {
+          vi.setSystemTime(T_NEWER);
+          await live(db, [newer("delete")], config);
+        });
+        vi.setSystemTime(T_REQUEST);
+        await backfillUser(db, DID, EVENT_NSID, Infinity, config, { maxRetries: 0 });
+        return state(db);
+      });
+      expect(outcome(end)).toEqual(correct("delete"));
+      expect(end.version?.source_id).toBe("custom-stream");
     });
   });
 
   // ---- notifyOfUpdate (a second revisionless PDS read) against a page ----
   //
   // Neither `getRecord` nor `listRecords` returns a repository revision, so
-  // two overlapping reads of one record cannot be put in order. A page
-  // therefore replaces a notify observation it finds, as it always has, and a
-  // notify that lands later replaces the page. Times are offsets from T0.
+  // two overlapping reads of one record cannot be put in order, and nothing
+  // redelivers a notify. A page therefore replaces a notify observation it
+  // finds, as it always has, and a notify that lands later replaces the page.
+  // Only commits from the ordered live source are kept over a page. Times are
+  // offsets from T0.
 
   const NOTIFY_CONFIG = resolveConfig({ ...(SIM_CONFIG as any), notify: true, _resolved: undefined });
   const T0 = T_CREATE;
@@ -612,8 +693,12 @@ describe("backfill page ordering against live ingestion", () => {
       expect(seen(get().afterPage)).toEqual({ visible: true, name: V2.name, source: "pds-backfill" });
     });
 
-    it("the live commit that follows is applied", () => {
-      expect(outcome(get().end)).toEqual(correct("update"));
+    // The page was read after the commit and is stamped after it, so the
+    // commit is a replay of what the page already holds.
+    it("the live commit that follows leaves the newer value in place", () => {
+      const { end } = get();
+      expect(seen(end)).toEqual({ visible: true, name: V2.name, source: "pds-backfill" });
+      expect(end.cursor).toBe(20);
     });
   });
 
