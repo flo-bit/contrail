@@ -36,10 +36,11 @@ import {
   ingestRecords,
   getLastCursor,
   initSchema,
+  resolveConfig,
   retryPendingBackfills,
   runPersistent,
 } from "../src/index";
-import type { Database } from "../src/index";
+import type { Database, ResolvedContrailConfig } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { createTestDb } from "./helpers";
 import { EVENT_NSID, SIM_CONFIG } from "./sync-sim/sim";
@@ -76,10 +77,10 @@ const newer = (kind: Kind) =>
     : commit(20, T_NEWER, "update", REV_NEWER, V2, "cid-v2");
 
 /** One live connection that delivers `events` and shuts down cleanly. */
-async function live(db: Database, events: unknown[]): Promise<void> {
+async function live(db: Database, events: unknown[], config: ResolvedContrailConfig = SIM_CONFIG): Promise<void> {
   const stop = new AbortController();
   let made = false;
-  await runPersistent(db, SIM_CONFIG, {
+  await runPersistent(db, config, {
     signal: stop.signal,
     logger: quiet,
     batchSize: 50,
@@ -144,10 +145,10 @@ const outcome = (s: State) => ({
   revision: s.version?.source_revision,
 });
 
-async function fresh(): Promise<Database> {
+async function fresh(config: ResolvedContrailConfig = SIM_CONFIG): Promise<Database> {
   __resetPdsCachesForTests();
   const db = createTestDb();
-  await initSchema(db, SIM_CONFIG);
+  await initSchema(db, config);
   await db
     .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
     .bind(DID, "ordering.test", "https://pds.test", Date.now())
@@ -509,6 +510,305 @@ describe("backfill page ordering against live ingestion", () => {
         expect(end.visible).toBe(false);
         expect(end.version).toMatchObject({ operation: "delete", source_id: "pds-notify" });
         expect(end.backfillCompleted).toBe(1);
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  // ---- notifyOfUpdate (a second revisionless PDS read) against a page ----
+  //
+  // Neither `getRecord` nor `listRecords` returns a repository revision, so
+  // two overlapping reads of one record cannot be put in order. A page
+  // therefore replaces a notify observation it finds, as it always has, and a
+  // notify that lands later replaces the page. Times are offsets from T0.
+
+  const NOTIFY_CONFIG = resolveConfig({ ...(SIM_CONFIG as any), notify: true, _resolved: undefined });
+  const T0 = T_CREATE;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const pageOf = (value: unknown, cid: string) => json({ records: [{ uri: URI, cid, value }] });
+  const recordOf = (value: unknown, cid: string) => json({ uri: URI, cid, value });
+  const notFound = () => json({ error: "RecordNotFound" }, 400);
+  /** A PDS whose two endpoints are scripted separately. Each handler runs at
+   * the moment the PDS reads and returns when the response arrives. */
+  const twoReads = (handlers: { getRecord: () => Promise<Response>; listRecords: () => Promise<Response> }) => {
+    const calls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: any) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const method = url.pathname.split(".").pop() as "getRecord" | "listRecords";
+      if (url.hostname !== "pds.test" || !handlers[method]) throw new Error(`unexpected network request in test: ${url}`);
+      calls.push(method);
+      return handlers[method]();
+    });
+    return calls;
+  };
+  const notify = async (db: Database) => {
+    const response = await createApp(db, NOTIFY_CONFIG).request("/xrpc/com.example.notifyOfUpdate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uri: URI }),
+    });
+    return { status: response.status, body: (await response.json()) as any };
+  };
+  const backfillAt = (db: Database, ms: number) => {
+    vi.setSystemTime(T0 + ms);
+    return backfillUser(db, DID, EVENT_NSID, Infinity, NOTIFY_CONFIG, { maxRetries: 0 });
+  };
+  const updateAt = (ms: number) => commit(20, T0 + ms, "update", REV_NEWER, V2, "cid-v2");
+  const yieldTwice = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  const seen = (s: State) => ({ visible: s.visible, name: s.name, source: s.version?.source_id });
+
+  describe("N1: a stale notify lands while a fresher page is in flight", () => {
+    // +1000 notify reads V1. +1100 the record is updated to V2. +1150 backfill
+    // requests the page, which reads V2. +1200 the notify response arrives and
+    // commits V1. +1300 the page arrives. +3000 live delivers the update.
+    const get = scenario(async () => {
+      const db = await fresh(NOTIFY_CONFIG);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let pending!: Promise<{ status: number; body: any }>;
+      let mid: State | undefined;
+      const calls = twoReads({
+        getRecord: async () => {
+          const response = recordOf(V1, "cid-v1");
+          await gate;
+          vi.setSystemTime(T0 + 1200);
+          return response;
+        },
+        listRecords: async () => {
+          const response = pageOf(V2, "cid-v2");
+          release();
+          await pending;
+          mid = await state(db);
+          vi.setSystemTime(T0 + 1300);
+          return response;
+        },
+      });
+      vi.setSystemTime(T0 + 1000);
+      pending = notify(db);
+      await yieldTwice();
+      await backfillAt(db, 1150);
+      const afterPage = await state(db);
+      vi.setSystemTime(T0 + 3000);
+      await live(db, [updateAt(1100)], NOTIFY_CONFIG);
+      return { calls, notified: await pending, mid, afterPage, end: await state(db) };
+    });
+
+    it("scenario ran: the notify committed the older value while the page was in flight", () => {
+      const { calls, notified, mid, afterPage, end } = get();
+      expect(calls).toEqual(["getRecord", "listRecords"]);
+      expect(notified.status).toBe(200);
+      expect(seen(mid!)).toEqual({ visible: true, name: V1.name, source: "pds-notify" });
+      expect(afterPage.backfillCompleted).toBe(1);
+      expect(end.cursor).toBe(20);
+    });
+
+    it("the page replaces it", () => {
+      expect(seen(get().afterPage)).toEqual({ visible: true, name: V2.name, source: "pds-backfill" });
+    });
+
+    it("the live commit that follows is applied", () => {
+      expect(outcome(get().end)).toEqual(correct("update"));
+    });
+  });
+
+  describe("N2: a newer notify after the page committed", () => {
+    // +1000 page requested, reads V1, arrives +1100. +1200 update to V2.
+    // +1300 notify reads V2, arrives +1400. +3000 live delivers the update.
+    const get = scenario(async () => {
+      const db = await fresh(NOTIFY_CONFIG);
+      twoReads({
+        listRecords: async () => {
+          const response = pageOf(V1, "cid-v1");
+          vi.setSystemTime(T0 + 1100);
+          return response;
+        },
+        getRecord: async () => {
+          const response = recordOf(V2, "cid-v2");
+          vi.setSystemTime(T0 + 1400);
+          return response;
+        },
+      });
+      await backfillAt(db, 1000);
+      const afterPage = await state(db);
+      vi.setSystemTime(T0 + 1300);
+      const notified = await notify(db);
+      const afterNotify = await state(db);
+      vi.setSystemTime(T0 + 3000);
+      await live(db, [updateAt(1200)], NOTIFY_CONFIG);
+      return { afterPage, notified, afterNotify, end: await state(db) };
+    });
+
+    it("scenario ran: the page committed the older value first", () => {
+      const { afterPage, notified } = get();
+      expect(seen(afterPage)).toEqual({ visible: true, name: V1.name, source: "pds-backfill" });
+      expect(notified.status).toBe(200);
+    });
+
+    it("the notify replaces the page, and the same commit from live changes nothing", () => {
+      const { afterNotify, end } = get();
+      expect(seen(afterNotify)).toEqual({ visible: true, name: V2.name, source: "pds-notify" });
+      expect(end.name).toBe(V2.name);
+      expect(end.cursor).toBe(20);
+    });
+  });
+
+  describe("N3: a newer notify lands while an older page is in flight", () => {
+    // +1000 page requested, reads V1. +1100 update to V2. +1150 notify reads
+    // V2, arrives +1200. +1300 the page arrives. +3000 live delivers the update.
+    const get = scenario(async () => {
+      const db = await fresh(NOTIFY_CONFIG);
+      let mid: State | undefined;
+      twoReads({
+        getRecord: async () => {
+          const response = recordOf(V2, "cid-v2");
+          vi.setSystemTime(T0 + 1200);
+          return response;
+        },
+        listRecords: async () => {
+          const response = pageOf(V1, "cid-v1");
+          vi.setSystemTime(T0 + 1150);
+          await notify(db);
+          mid = await state(db);
+          vi.setSystemTime(T0 + 1300);
+          return response;
+        },
+      });
+      await backfillAt(db, 1000);
+      const afterPage = await state(db);
+      vi.setSystemTime(T0 + 3000);
+      await live(db, [updateAt(1100)], NOTIFY_CONFIG);
+      return { mid, afterPage, end: await state(db) };
+    });
+
+    it("scenario ran: the notify committed the newer value while the page was in flight", () => {
+      const { mid, afterPage } = get();
+      expect(seen(mid!)).toEqual({ visible: true, name: V2.name, source: "pds-notify" });
+      expect(afterPage.backfillCompleted).toBe(1);
+    });
+
+    // Known limit, unchanged from before the ordering fix. The page cannot
+    // tell this notify from the stale one in N1, and replaces both.
+    it.fails("known limit: the newer value stays until live delivers the commit", () => {
+      expect(get().afterPage.name).toBe(V2.name);
+    });
+
+    it("the live commit that follows restores the newer value", () => {
+      expect(outcome(get().end)).toEqual(correct("update"));
+    });
+  });
+
+  describe("N4: a stale notify arrives after a fresher page committed", () => {
+    // +1000 notify reads V1. +1100 update to V2. +1150 page requested, reads
+    // V2, arrives +1300. +1400 the notify response arrives. +3000 live
+    // delivers the update.
+    const get = scenario(async () => {
+      const db = await fresh(NOTIFY_CONFIG);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      twoReads({
+        getRecord: async () => {
+          const response = recordOf(V1, "cid-v1");
+          await gate;
+          vi.setSystemTime(T0 + 1400);
+          return response;
+        },
+        listRecords: async () => {
+          const response = pageOf(V2, "cid-v2");
+          vi.setSystemTime(T0 + 1300);
+          return response;
+        },
+      });
+      vi.setSystemTime(T0 + 1000);
+      const pending = notify(db);
+      await yieldTwice();
+      await backfillAt(db, 1150);
+      const afterPage = await state(db);
+      release();
+      const notified = await pending;
+      const afterNotify = await state(db);
+      vi.setSystemTime(T0 + 3000);
+      await live(db, [updateAt(1100)], NOTIFY_CONFIG);
+      return { afterPage, notified, afterNotify, end: await state(db) };
+    });
+
+    it("scenario ran: the page committed the newer value before the notify response arrived", () => {
+      const { afterPage, notified, end } = get();
+      expect(seen(afterPage)).toEqual({ visible: true, name: V2.name, source: "pds-backfill" });
+      expect(notified.status).toBe(200);
+      expect(end.cursor).toBe(20);
+    });
+
+    // Known limit of the notify route, unchanged from before the ordering
+    // fix and not caused by backfill: a notify is stamped with the time its
+    // response arrived, so a slow one outranks the page and the live commit.
+    it.fails("known limit (notify route): the stale notify does not replace the page", () => {
+      expect(get().afterNotify.name).toBe(V2.name);
+    });
+
+    it.fails("known limit (notify route): the live commit that follows is applied", () => {
+      expect(outcome(get().end)).toEqual(correct("update"));
+    });
+  });
+
+  describe("N5: notify tombstones and a page", () => {
+    it("a page requested after a notify tombstone was stored replaces it (repair)", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(T0);
+        const db = await fresh(NOTIFY_CONFIG);
+        await live(db, [created()], NOTIFY_CONFIG);
+        twoReads({
+          getRecord: async () => {
+            vi.setSystemTime(T0 + 1100);
+            return notFound();
+          },
+          // The record was created again before this read.
+          listRecords: async () => {
+            const response = pageOf(V2, "cid-v2");
+            vi.setSystemTime(T0 + 2100);
+            return response;
+          },
+        });
+        vi.setSystemTime(T0 + 1000);
+        expect((await notify(db)).body.deleted).toBe(1);
+        expect((await state(db)).version).toMatchObject({ operation: "delete", source_id: "pds-notify" });
+        await backfillAt(db, 2000);
+        expect(seen(await state(db))).toEqual({ visible: true, name: V2.name, source: "pds-backfill" });
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("a notify that finds the record gone after the page committed removes it", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(T0);
+        const db = await fresh(NOTIFY_CONFIG);
+        twoReads({
+          listRecords: async () => {
+            const response = pageOf(V1, "cid-v1");
+            vi.setSystemTime(T0 + 1100);
+            return response;
+          },
+          getRecord: async () => {
+            vi.setSystemTime(T0 + 1400);
+            return notFound();
+          },
+        });
+        await backfillAt(db, 1000);
+        expect((await state(db)).visible).toBe(true);
+        vi.setSystemTime(T0 + 1300);
+        expect((await notify(db)).body.deleted).toBe(1);
+        const end = await state(db);
+        expect(end.visible).toBe(false);
+        expect(end.version).toMatchObject({ operation: "delete", source_id: "pds-notify" });
       } finally {
         vi.restoreAllMocks();
         vi.useRealTimers();
