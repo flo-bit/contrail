@@ -10,3 +10,10 @@ onlyBuiltDependencies:
 
 trustPolicyExclude:
   - chokidar@4.0.3
+
+# GHSA-37g9-w4hg-h9qr: these miniflare releases pin an affected ws exactly.
+# Drop each line when its wrangler pin moves to a miniflare that ships ws >= 8.23.0.
+overrides:
+  'miniflare@4.20260421.0>ws': 8.23.4
+  'miniflare@5.20260730.0-alpha>ws': 8.23.4
+  'miniflare@5.20260811.1-alpha>ws': 8.23.4
