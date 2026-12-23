@@ -1,6 +1,6 @@
 # Contrail benchmarks
 
-Deterministic D1 row-cost workloads and live-network discovery/backfill throughput benchmarks. Commands below run from the repository root.
+Deterministic D1 row-cost workloads, a scalable synthetic performance suite, and live-network discovery/backfill throughput benchmarks. Commands below run from the repository root.
 
 ## D1 row costs
 
@@ -95,6 +95,70 @@ pnpm bench:cost --sizes 10000 \
 Projection files provide `days` and `dailyUnits` keyed by workload phase name. The report computes measured rows/unit × requested units/day × days for each fixture. Omitted phases contribute zero; setup/verification cannot be projected as daily activity. The example is illustrative, not a complete app traffic model. No USD prices or plan allowances are hardcoded: apply current, dated D1 pricing to the row estimates separately.
 
 These are **local emulator counters**, useful for deterministic regression checks. **Remote billing equivalence has not been calibrated**; that requires a separately approved disposable remote-D1 experiment. Projections assume the measured data shape and are not billing guarantees, pre-execution budgets or production circuit breakers. This work changes no production admission/moderation behavior.
+
+## Scale suite
+
+A repeatable local harness that seeds a deterministic, skewed corpus through normal ingestion and then drives the real XRPC routes (`listRecords`, `getRecord`, `getFeed`, `getProfile`) through the framework's Hono app. It changes no runtime code.
+
+```bash
+pnpm test:scale                                    # unit tests plus a small end-to-end SQLite run (about 3s)
+pnpm bench:scale                                   # 10k records on native SQLite
+pnpm bench:scale --sizes 10000,100000              # several corpus sizes
+pnpm bench:scale --backends sqlite,d1,pglite       # every supported local backend
+pnpm bench:scale --sizes 1000000 --batch-size 250 --max-seconds 1800
+pnpm bench:scale --sizes 10000 --backends sqlite,d1 \
+  --baseline apps/benchmark/baselines/scale-10k.json
+pnpm bench:scale --help
+```
+
+`--sizes` is the **total record count** (profiles, follows, posts, comments and reactions together). The corpus is a pure function of `(seed, size)` and is streamed from a generator, so memory does not grow with corpus size. Each report carries a corpus digest; two runs with the same seed and size must produce the same digest.
+
+Skew that the workloads rely on:
+
+- Authorship is Zipf-like: actor 0 writes a large share of posts, most actors write one or none.
+- 15% of all comments and reactions attach to one hot post; the rest favour recent posts, leaving a tail of posts with no children.
+- Categories are 55% / 30% / 10% / 4.5% / 0.5%, so filters have common and rare cases.
+- One search term appears in about 30% of posts and one in about 0.1%.
+- Every actor follows one neighbour; a bounded set also follows the hot author, giving a hot and a cold feed.
+
+### Workloads
+
+- **Seed**: every record goes through `ingestRecords` plus a cursor checkpoint per batch. This is the live projection path (indexes, FTS, relation counts, feed fan-out), not the optimized bulk loader, so seed throughput is a live-ingest number.
+- **Queries** (24 cases): first, cursor-walked, deep and deepest chronological pages; common, rare, cursor-walked, deep and combined filters; a range window; hot and cold authors; common, rare and filtered search; relation-count sort; list previews with profiles; hot and cold relation previews; reference hydration; hot and cold feeds; profile lookup.
+- **Ingestion and replay**: creates, updates to cold posts, exact replay of the newest seed events (must be fully superseded), reactions on the hot post, reactions spread over cold posts, and deletes.
+
+Each query case runs once for validation and SQL capture, then `--warmups` unmeasured and `--iterations` measured iterations. Mutation workloads run last so query results stay reproducible.
+
+### What the report contains
+
+`results/scale-latest.json` (or `--output`) has, per backend and size: environment, git commit, seed, corpus plan and digest, seed throughput per phase with progress samples, row counts, database size and largest objects, and for every case the first-call time, min/p50/p95/max/mean, per-request statement counts, the result shape, a result fingerprint and the query plan of every SELECT the route issued (`EXPLAIN QUERY PLAN` on SQLite and D1, `EXPLAIN` on PGlite).
+
+Every case validates its results against an oracle computed from the generator, independent of the database: page sizes, ordering, cursor pages that do not overlap, filters that survive cursors, exact hot and cold relation counts, exact rare-term match counts, feed membership. A run that fails validation, hits `--max-seconds`, grows past `--max-db-gb` or leaves less than `--min-free-gb` free is recorded as `completed: false` with its reason, contributes nothing to a baseline, and makes the command exit non-zero. Fixture databases live in a temporary directory and are always deleted.
+
+### Counters are labelled, never mixed
+
+| Backend | `rowsRead` / `rowsWritten` | Other counters |
+| --- | --- | --- |
+| `d1` (local workerd emulator) | From result metadata of every statement | statements, rows returned, changes |
+| `sqlite` (native `node:sqlite`) | `null`: the backend has no such counter | statements, rows returned, driver changes (a proxy that excludes index, FTS and trigger maintenance) |
+| `pglite` (in-process Postgres) | `null` | statements, rows returned, driver row count |
+
+**Local emulator counters are not billed Cloudflare D1 usage.** Remote billing equivalence has not been calibrated, and native SQLite or PGlite numbers must never be presented as D1 rows. PGlite timings include WASM overhead and say little about a Postgres server; use them for plans and relative shape. Search ranking differs between FTS5 and Postgres, so search fingerprints are comparable only within one backend.
+
+### Baselines
+
+`--write-baseline FILE` stores, per completed run, each case's result fingerprint, statements per request, rows returned per request, `rowsRead` per request where the backend reports it, and p50. `--baseline FILE` then fails when the corpus digest or a fingerprint changes, or when a per-request counter grows by more than 10%. Timings are machine-dependent and only checked when `--time-factor N` is given. A baseline run that the current invocation did not execute is skipped; an invocation that matches no baseline run fails.
+
+`baselines/scale-10k.json` is a 10k-record baseline for native SQLite and local D1.
+
+### Limits
+
+- One connection, sequential requests: no concurrency, lock contention or network latency.
+- The routes are invoked in-process through Hono; HTTP server overhead is excluded.
+- Identities and backfill markers are preloaded and `fetch` is blocked (and counted) on SQLite and PGlite, so acquisition and enrichment cost nothing here.
+- Synthetic CIDs and no Lexicon validation: validation CPU is not measured.
+- No labels or moderation state; the cost suite above covers those.
+- The live-ingest seed slows as the database grows, so 1M-record runs need a larger `--batch-size` and time budget. Treat throughput at different batch sizes as different measurements.
 
 ## Historical backfill throughput
 
