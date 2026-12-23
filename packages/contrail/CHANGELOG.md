@@ -1,5 +1,12 @@
 # @atmo-dev/contrail
 
+## 0.42.4
+
+### Patch Changes
+
+- a0ff35c: PDS backfill no longer brings back a record that was deleted, or reverts one that was updated, while its `listRecords` response was in flight. A page is now ordered by when it was requested, and it leaves alone any commit received since then.
+- 45988a0: Scheduled backfill retries no longer write on idle ticks. A tick with nothing due and no interrupted rebuild is answered by one indexed read instead of acquiring and releasing the run lease (two writes, three reads).
+
 ## 0.42.3
 
 ### Patch Changes
