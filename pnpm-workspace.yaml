@@ -10,3 +10,15 @@ onlyBuiltDependencies:
 
 trustPolicyExclude:
   - chokidar@4.0.3
+
+# ws 8.x below 8.23.4 is affected by GHSA-37g9-w4hg-h9qr (< 8.23.0),
+# GHSA-rx28-c24h-x234 and GHSA-w7p6-25gg-jppr (< 8.23.2), and
+# GHSA-8862-65x6-997w and GHSA-25qv-j4h4-x525 (< 8.23.4).
+# Each parent below pins such a ws exactly. Drop a line when its parent
+# leaves the lock or ships ws >= 8.23.4.
+overrides:
+  '@cloudflare/vite-plugin@1.72.1>ws': 8.23.4
+  'miniflare@4.20260421.0>ws': 8.23.4
+  'miniflare@5.20260730.0-alpha>ws': 8.23.4
+  'miniflare@5.20260811.1-alpha>ws': 8.23.4
+  'miniflare@5.20261201.0-beta>ws': 8.23.4
