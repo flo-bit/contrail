@@ -1,0 +1,78 @@
+{
+ "title": "A PDS listing page that commits after live ingestion applied a newer delete resurrects the deleted record.",
+ "base": "c588ecd",
+ "violations": [],
+ "trace": {
+  "version": 1,
+  "seed": 99,
+  "history": [
+   {
+    "seq": 70,
+    "kind": "commit",
+    "did": "did:plc:sim2",
+    "time_us": 1700000000070000,
+    "collection": "community.lexicon.calendar.event",
+    "rkey": "ev3",
+    "op": "create",
+    "rev": "222222222222e",
+    "record": {
+     "$type": "community.lexicon.calendar.event",
+     "name": "delta ember",
+     "mode": "hybrid",
+     "startsAt": "2026-02-03T09:00:00.000Z"
+    },
+    "cid": "bafysim1jfnwgv1pv864l"
+   },
+   {
+    "seq": 100,
+    "kind": "commit",
+    "did": "did:plc:sim2",
+    "time_us": 1700000000100000,
+    "collection": "community.lexicon.calendar.event",
+    "rkey": "ev3",
+    "op": "delete",
+    "rev": "222222222222g"
+   },
+   {
+    "seq": 110,
+    "kind": "commit",
+    "did": "did:plc:sim2",
+    "time_us": 1700000000110000,
+    "collection": "community.lexicon.calendar.rsvp",
+    "rkey": "rs1",
+    "op": "update",
+    "rev": "222222222222h",
+    "record": {
+     "$type": "community.lexicon.calendar.rsvp",
+     "subject": {
+      "uri": "at://did:plc:sim2/community.lexicon.calendar.event/ev3"
+     },
+     "status": "community.lexicon.calendar.rsvp#going"
+    },
+    "cid": "bafysim153cnq91aha2ys"
+   }
+  ],
+  "steps": [
+   {
+    "t": "session",
+    "deliver": 4,
+    "replay": 0,
+    "dupEvery": 1,
+    "end": "error",
+    "batchSize": 50,
+    "keepProcess": false,
+    "faults": []
+   },
+   {
+    "t": "snapshot",
+    "did": "did:plc:sim2",
+    "collection": "community.lexicon.calendar.event",
+    "ahead": 0,
+    "stale": 2,
+    "fault": null
+   }
+  ],
+  "drainBatch": 1
+ },
+ "fixed": "backfill pages are stamped with request time and ordered against versions observed in flight"
+}

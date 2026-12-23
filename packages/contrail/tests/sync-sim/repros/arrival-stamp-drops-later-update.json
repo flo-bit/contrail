@@ -1,0 +1,58 @@
+{
+ "title": "Serialized writers. The PDS reads a listing, the record is then updated, and the listRecords response arrives after that. Backfill stamps the page with the arrival time, so the update that live ingestion delivers afterwards, in order, is dropped as superseded and the old version stays.",
+ "base": "c588ecd",
+ "violations": [],
+ "trace": {
+  "version": 1,
+  "seed": 0,
+  "history": [
+   {
+    "seq": 10,
+    "kind": "commit",
+    "did": "did:plc:sim0",
+    "time_us": 1700000000010000,
+    "collection": "community.lexicon.calendar.event",
+    "rkey": "ev0",
+    "op": "create",
+    "rev": "2222222222223",
+    "record": {
+     "$type": "community.lexicon.calendar.event",
+     "name": "alpha bravo",
+     "mode": "online",
+     "startsAt": "2026-01-01T00:00:00.000Z"
+    },
+    "cid": "bafysimv1"
+   },
+   {
+    "seq": 20,
+    "kind": "commit",
+    "did": "did:plc:sim0",
+    "time_us": 1700000000020000,
+    "collection": "community.lexicon.calendar.event",
+    "rkey": "ev0",
+    "op": "update",
+    "rev": "2222222222224",
+    "record": {
+     "$type": "community.lexicon.calendar.event",
+     "name": "cedar delta",
+     "mode": "hybrid",
+     "startsAt": "2026-09-01T00:00:00.000Z"
+    },
+    "cid": "bafysimv2"
+   }
+  ],
+  "steps": [
+   {
+    "t": "snapshot",
+    "did": "did:plc:sim0",
+    "collection": "community.lexicon.calendar.event",
+    "ahead": 1,
+    "stale": 0,
+    "lag": 1,
+    "fault": null
+   }
+  ],
+  "drainBatch": 1
+ },
+ "fixed": "backfill pages are stamped with request time and ordered against versions observed in flight"
+}

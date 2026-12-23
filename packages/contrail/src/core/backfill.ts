@@ -423,10 +423,15 @@ async function backfillUserAttempt(
 
   try {
     while (Date.now() < deadline) {
+      // When the successful attempt was sent. The PDS read its state no
+      // earlier than this, so the page is an observation "as of" this moment:
+      // a commit made while the response was in flight may be absent from it.
+      let requestedAtUs = 0;
       const response = await withRetry(
         async (signal) => {
           const started = performance.now();
           if (metrics) metrics.requests++;
+          requestedAtUs = Date.now() * 1000;
           try {
             return await client!.get("com.atproto.repo.listRecords", {
               params: {
@@ -490,7 +495,10 @@ async function backfillUserAttempt(
           indexedAt: nowUs,
           source: {
             id: "pds-backfill",
-            time_us: nowUs,
+            // Not the arrival time: a commit made while the response was in
+            // flight is newer than this page, so live ingestion delivering it
+            // later must still win.
+            time_us: requestedAtUs,
             revision: null,
             cursor: nextCursor ?? null,
           },
@@ -514,9 +522,11 @@ async function backfillUserAttempt(
         skipFeedFanout: true,
         knownDids: options?.knownDids,
         skipDerivedProjections: options?.skipDerivedProjections,
-        // listRecords is an authoritative current-source observation. It wins
-        // durable older state, so another record_versions read is redundant.
+        // listRecords is an authoritative current-source observation and
+        // wins durable state, except a version received since the request
+        // was sent: that commit may be missing from the page.
         authoritativeSourceObservation: true,
+        sourceRequestedAtUs: requestedAtUs,
         aggregateDiagnostics: options?.aggregateDiagnostics,
         // Canonical projection and cursor acknowledgement commit atomically.
         trailingStatements: [checkpoint],

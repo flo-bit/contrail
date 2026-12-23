@@ -1,0 +1,149 @@
+# Sync correctness simulator
+
+Test harness only. It drives real Contrail ingestion and storage with seeded
+synthetic repository histories and compares durable state with a small
+independent reference. No network, no real records.
+
+## Run
+
+```sh
+pnpm test:sim                # CI size: 250 sequences, about 6 s
+pnpm test:sim:extended       # 4000 longer sequences, about 2.5 min
+CONTRAIL_TEST_DIALECT=postgres pnpm test:sim   # PGlite, 12 sequences
+
+CONTRAIL_SIM_SEED=1234 pnpm test:sim           # replay one seed, minimize on failure
+CONTRAIL_SIM_TRACE=path/to/trace.json pnpm test:sim   # replay a saved trace
+```
+
+Knobs: `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_START`, `CONTRAIL_SIM_SIZE` (history
+length bound), `CONTRAIL_SIM_OUT` (failure directory, default
+`tests/sync-sim/.failures`, git-ignored). Two backfill schedules are on by
+default and can be turned off to narrow down a failure:
+`CONTRAIL_SIM_STALE_SNAPSHOTS=0` and `CONTRAIL_SIM_ARRIVAL_LAG=0`.
+
+A failure prints the seed, the first violation, the full replay command and the
+path of a minimized JSON trace. A seed replay needs the same size and schedule
+flags (the printed command carries them). A trace file is self-contained.
+
+## What it does
+
+`generateTrace(seed)` builds a history of commits for a few repositories
+(event and rsvp records: create, update, delete, re-create, delete of a record
+never seen, update without create, child before parent, identity events) and a
+delivery schedule. `runTrace` plays the schedule against a fresh database:
+
+| Step | Entry point | Variation |
+| --- | --- | --- |
+| session | `runPersistent` with `createSubscription` | resume from the durable cursor, overlap replay, duplicates, batch size, clean close or connection error, reconnect in process or restart, failed `db.batch` |
+| oob | `ingestRecords` | any subset of the history, any order, repeated |
+| snapshot | `backfillUser` with a fake `listRecords` client | a PDS listing of one repo collection, at or ahead of live, in pages of 1, 2 or 100 records, failed page transactions, a second backfill of a completed collection, a page that commits after live ingestion passed it, a response that arrives after later commits |
+
+`Date` is faked. A live event is received just after it happened, a backfill
+request is sent just after the operation its first page is read after, and its
+response arrives later. A later page is read from the PDS state at the time
+that page was requested.
+
+Transaction faults fail the n-th `db.batch` either before it runs (rollback) or
+after it commits (the caller sees an error for a durable write). The run ends
+with one clean catch-up connection and a full reverse replay.
+
+## Reference and ordering guarantees
+
+The reference assumes only: revisions strictly increase within a repository; a
+connection resumed from cursor C delivers every event with seq above C in order,
+at least once; everything else may arrive in any order, any number of times.
+Expected state is therefore the last operation per URI in repository order.
+
+## Invariants
+
+Checked after every step:
+
+- V1 every stored version is a real repository operation
+- V2 visible row and version agree (cid, record, time, did, rkey; no row for a delete; no row without a version)
+- C1 nothing at or below the durable cursor is missing or older than checkpointed
+- C2 the cursor never moves backwards
+- N1 relation counts equal a recount of visible children
+
+Checked at the end:
+
+- F1 each URI ends at its last revision and source cursor, F2 live set matches, F3 cursor is the last seq
+- Q0 to Q5 listing with pagination, equality filter, range filter and full-text search return exactly the live records; the search index has no leftover rows
+- I1 replaying the whole history in reverse changes nothing
+- X1 no unexpected error
+
+The CI run also asserts coverage counters are non-zero (each operation kind,
+re-create, duplicates, replays, both fault kinds, both disconnect kinds,
+reconnects, backfills, multi-page backfills, superseded drops, tombstones).
+
+What a green run does not claim: clocks are exact and shared. See Limits.
+
+## Shrinking
+
+`shrink` removes steps and history in halving chunks, then simplifies each
+remaining step, keeping a change only if the same invariant still fails.
+
+## Deliberate faults
+
+Four mutants live in the test database wrapper (`lost-delete`, `stale-counts`,
+`torn-checkpoint`, `stale-search`). Each must be detected and reduced to at
+most 6 operations and 3 steps, and the reduced trace must pass without the
+mutant. SQLite only, since they match statement text.
+
+## Findings
+
+Fixed: PDS backfill pages lost ordering against live ingestion. A page was
+stamped with the time its response arrived and replaced any durable version,
+so a commit made after the PDS read the listing was lost for that record: a
+deleted record came back or stayed, an update was reverted or never applied.
+
+- Concurrent form: live ingestion applies the newer operation, then the page
+  commits. `repros/stale-backfill-page-*.json`.
+- Serialized form, no overlapping writers: the page commits first, then live
+  ingestion delivers the newer operation in order. `repros/arrival-stamp-*.json`.
+- `tests/sync-backfill-ordering.test.ts` covers both forms for delete and
+  update through `runPersistent` and a `fetch`-level PDS, the public
+  `listRecords` read-through, the leased `backfillPending` and
+  `retryPendingBackfills` paths, repair of older state, equal timestamps and
+  clock skew.
+
+The fix: a page is stamped with the time its request was sent, and it replaces
+every version received before that moment. Since that moment it keeps only a
+commit delivered by the ordered live source; any other observation (a
+`notifyOfUpdate` read, a backlink row) is replaced as before. All four repro traces and both schedules now run as plain regressions.
+
+A finding that is still open is encoded so the file states what is right: an
+`it.fails` test whose only content is the correct expectation, next to an
+ordinary test that fails on setup errors. A repro file for an open finding
+lists `openInvariants`, the exact invariant codes it violates.
+
+## Limits
+
+- Single writer per database, no concurrent projectors. The concurrent form of
+  the finding is modelled as an interleaving, not as real concurrency.
+- Feeds, moderation, labels, account events, validation, and the scheduled
+  (`runIngestCycle`) path are not modelled.
+- No dependent collections, so known-actor buffering in `runPersistent` is
+  never exercised.
+- `flushIntervalMs` is effectively infinite: the timer flush path never runs.
+  Flushes happen on batch size and on connection end only.
+- A process has one batch size. In a group of in-process reconnects only the
+  first session's `batchSize` applies.
+- Faults are injected at `db.batch` only, not at reads or at the PDS client.
+- Backfill goes through `backfillUser` with an injected client. Bulk
+  scheduling, leases, retries and the HTTP client are covered only by the fixed
+  cases in `sync-backfill-ordering.test.ts`.
+- Clock skew is not modelled; the simulated clock is exact and shared. One
+  skew case is still open and is pinned as `it.fails` in
+  `sync-backfill-ordering.test.ts`: in the serialized order, a commit made
+  after a backfill request is dropped when this index's clock is ahead of the
+  stream's by more than the time from that request to the commit.
+- `notifyOfUpdate` is not modelled by the simulator. Its interplay with a
+  page is covered by fixed cases N1 to N5 in `sync-backfill-ordering.test.ts`,
+  three of them pinned as `it.fails` limits that predate the fix.
+- A live commit kept over a page may itself be older than the page's content
+  when live ingestion lags the PDS. The index is then behind until live
+  delivers the newer commit; the simulator's invariants accept that state.
+- Backfill and live ingestion are assumed to stamp with one local clock. A
+  backfill run from another host against the same database is not modelled.
+- PGlite mode is manual. It is not in any CI job or in `test:postgres`, runs 12
+  sequences by default, and skips the coverage assertion and the mutants.
