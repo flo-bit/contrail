@@ -31,6 +31,7 @@ import { createPdsClient, getPDSUnchecked } from "./client";
 import {
   finishBackfillRun,
   heartbeatBackfillRun,
+  readBackfillRetryWork,
   tryStartBackfillRun,
 } from "./status";
 import { createStreamingHostScheduler, drainQueue } from "./scheduling";
@@ -889,6 +890,16 @@ export async function retryPendingBackfills(
   config: ContrailConfig,
   options?: BackfillRetryOptions
 ): Promise<BackfillRetryResult> {
+  // Most scheduled ticks have no due work and no interrupted rebuild. Answer
+  // those with one read instead of acquiring and releasing the run lease.
+  // Anything due, or a dirty projection flag, goes through the lease below.
+  const work = await readBackfillRetryWork(db, DERIVED_PROJECTIONS_DIRTY_KEY);
+  // A live lease held by another run skips this tick either way; the lease
+  // upsert below would only confirm it with a write that changes nothing.
+  if (work.running || (!work.due && !work.dirty)) {
+    return { attempted: 0, completed: 0, failed: 0, records: 0, skipped: work.running };
+  }
+
   const runId = await tryStartBackfillRun(db);
   if (!runId) {
     return { attempted: 0, completed: 0, failed: 0, records: 0, skipped: true };
