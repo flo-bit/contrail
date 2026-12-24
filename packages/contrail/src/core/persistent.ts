@@ -31,7 +31,7 @@ import {
   runFeedPruneSlice,
   runGrownFeedPrune,
 } from "./maintenance";
-import { findTakeover, resumeSession, type LiveSession } from "./failover";
+import { findTakeover, isIdleTimeout, resumeSession, type LiveSession } from "./failover";
 import {
   accountTimeUs,
   commitToIngestEvent,
@@ -143,21 +143,24 @@ export async function runPersistent(
       if (signal?.aborted) break;
       if (!pooled && err instanceof JetstreamLiveHistoryExpiredError) throw err;
       log.error(`Jetstream connection error: ${err}`);
-      if (pooled) {
-        // Silence arrives here too: the client ends a connection that delivered
-        // nothing for a minute. Read again, as the stream may have saved more.
-        takeover = await findTakeover(config, services, await getLivePosition(db, services), {
-          silent: err instanceof Error && err.name === "IdleTimeoutError",
-          reason: String(err),
-          log,
-          signal,
-        });
-        if (takeover) continue;
-      }
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
       log.log(`Reconnecting in ${delay}ms (attempt ${reconnectAttempts})...`);
       await sleepAbortable(delay, signal);
+      if (pooled && !signal?.aborted) {
+        // Silence arrives here too: the client ends a connection that delivered
+        // nothing for a minute. Read again, as the stream may have saved more.
+        try {
+          takeover = await findTakeover(config, services, await getLivePosition(db, services), {
+            silent: isIdleTimeout(err),
+            reason: String(err),
+            log,
+            signal,
+          });
+        } catch (error) {
+          log.error(`Could not look for another Jetstream service: ${error}`);
+        }
+      }
     }
   }
 
@@ -191,7 +194,8 @@ async function streamAndFlush(
   opts: StreamOptions,
 ): Promise<void> {
   const { batchSize, flushIntervalMs, signal, collections, knownDids, feedState, log } = opts;
-  const { cursor, fence } = session;
+  const { cursor } = session;
+  let fence = session.fence;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
 
   const subscription = opts.createSubscription
@@ -330,6 +334,8 @@ async function streamAndFlush(
         pendingCursor = Math.max(pendingCursor ?? 0, lastCursor);
         throw error;
       }
+      // A takeover is durable with its first checkpoint.
+      fence = { namespace: fence.namespace };
       const { accepted, discoveredDids } = ingestResult;
 
       if (knownDids) {
@@ -401,6 +407,7 @@ async function streamAndFlush(
         const early = takeExcludedDiagnostics();
         try {
           await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint, position, fence)]);
+          fence = { namespace: fence.namespace };
         } catch (error) {
           pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
           pendingExcluded += early.count;

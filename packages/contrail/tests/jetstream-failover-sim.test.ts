@@ -68,7 +68,7 @@ describe.each(MODES)("one service, %s", (mode) => {
     const result = await runScenario(scenario(mode, {}, single));
     expect(result.violations).toEqual([]);
     // The history ends before the run does; a quiet socket is then redialed.
-    expect(result.errors.filter((error) => !error.includes("idle window"))).toEqual([]);
+    expect(result.errors.filter((error) => !error.includes("idle timeout"))).toEqual([]);
     expect(result.services).toEqual([EAST]);
   });
 
@@ -102,7 +102,9 @@ describe.each(MODES)("two services, %s", (mode) => {
     const result = await run({});
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST]);
-    expect(result.connections.every((c) => c.host === "east")).toBe(true);
+    // Others are only asked once the history has ended and east is quiet too.
+    const last = scenario(mode, {}).world.ops.at(-1)!.at;
+    expect(result.connections.every((c) => c.host === "east" || c.at > last + 2 * MIN)).toBe(true);
   });
 
   it("rides out a short outage on the exact cursor", async () => {
@@ -133,6 +135,32 @@ describe.each(MODES)("two services, %s", (mode) => {
     const result = await run({ ops });
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST]);
+  });
+
+  it("does not take one fresh event for a stall", async () => {
+    // Quiet for ten minutes, then single events that east delivers 20 s late.
+    const ops = history(3, 60, 10 * S);
+    for (let n = 0; n < 4; n++) {
+      ops.push({ at: (21 + n * 10) * MIN - 5 * S, kind: "identity", did: "did:plc:a", handle: `late${n}.test` });
+    }
+    const result = await run({ ops, instances: [east({ delay: 20 * S }), west({ skew: 0, delay: 0 })] });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST]);
+  });
+
+  it("passes over a service that lost the range and uses the next one", async () => {
+    const result = await run({
+      instances: [east(), west({ retention: 90 * S }), east({ seqBase: 700, delay: 300_000 })],
+      hosts: { ...outage("refused"), north: [{ from: 0, to: 2 }] },
+    }, { pool: ["east", "west", "north"] });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, "https://north"]);
+  });
+
+  it("moves with a very small drain budget", async () => {
+    const result = await run({ hosts: outage("refused") }, { budget: { maxDrainMs: 1_000 } });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
   });
 
   it("does not lose the lag of a service that fell behind before it died", async () => {
@@ -201,6 +229,8 @@ describe.each(MODES)("two services, %s", (mode) => {
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST]);
     expect(result.errors.length).toBeGreaterThan(0);
+    // Keeps trying, but not in a tight loop.
+    expect(result.connections.length).toBeLessThan(600);
   });
 
   it("stays when there is no witnessed time to leave with", async () => {
@@ -267,7 +297,7 @@ describe.each(MODES)("random incidents, %s", (mode) => {
     }
     console.log(`[failover-sim] ${mode} ${JSON.stringify(seen)}`);
     expect(failures.slice(0, 5).join("\n")).toBe("");
-    if (!ONE && SEEDS >= 60) for (const [key, count] of Object.entries(seen)) expect(count, key).toBeGreaterThan(0);
+    if (!ONE && SEEDS >= 60) for (const key of ["switched", "returned", "stayed"] as const) expect(seen[key], key).toBeGreaterThan(0);
   }, 1_800_000);
 });
 

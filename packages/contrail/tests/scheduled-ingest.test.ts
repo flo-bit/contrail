@@ -332,17 +332,24 @@ describe("bounded scheduled ingest cycles", () => {
     expect(source.requestedCursors).toHaveLength(opened);
   });
 
-  it("rejects endpoint pools for scheduled ingestion before rollback can starve the cap", async () => {
+  it("rejects the same service twice, and a pool without the durable service", async () => {
     const db = createTestDb();
     const output = logger();
     const configured = resolveConfig({
       ...config(output.value),
-      jetstreams: ["wss://one.test", "wss://two.test"],
+      jetstreams: ["wss://one.test", "https://one.test/"],
     });
 
     await expect(runIngestCycle(db, configured, budget)).rejects.toThrow(
-      "Jetstream v2 ingestion requires exactly one pinned service",
+      "one or more different services",
     );
+    await initSchema(db, configured);
+    await db
+      .prepare("INSERT INTO _contrail_meta (key, value) VALUES ('jetstream_v2_service', 'https://three.test')")
+      .run();
+    await expect(
+      runIngestCycle(db, { ...configured, jetstreams: ["https://one.test", "https://two.test"] }, budget),
+    ).rejects.toThrow("does not match durable service https://three.test");
     expect(source.requestedCursors).toHaveLength(0);
   });
 
