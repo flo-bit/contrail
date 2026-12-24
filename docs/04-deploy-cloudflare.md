@@ -108,3 +108,4 @@ For long-lived Node servers, use `createHandler(contrail)` with `contrail.runPer
 - [Labels](./advanced/labels.md) — labeler subscriptions and author self-labels
 - [Moderation](./advanced/moderation.md) — hides, takedowns, account lifecycle, and private reports
 - [Remote D1](./advanced/remote-d1.md) — remote D1 backfill, Alluvium cutover, and safe config upgrades
+- [Several Jetstream services](./advanced/jetstream-failover.md): moving live ingestion when one is down or stalled

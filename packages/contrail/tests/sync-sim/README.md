@@ -154,7 +154,8 @@ lists `openInvariants`, the exact invariant codes it violates.
 (`pnpm test:sim:failover`, `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_SEED`). One
 upstream history is witnessed by up to four fake instances. Each has its own seq
 base and step, clock error, delivery delay and retention. Host names point at
-instances and can refuse, answer 503, go silent while connected, or be repointed.
+instances and can refuse, answer 503, close every connection, go silent while connected, or be
+repointed.
 
 The real `runIngestCycle` and `runPersistent` run on a simulated clock through
 the installed `@bsky/jetstream` client. Only `fetch` and the socket are fake;
@@ -170,4 +171,6 @@ At the end: records, revisions, account state, hidden subjects, handles and
 relation counts equal the upstream history (F1 to F5, N1).
 
 Limits: instances never lose events they witnessed, all of them see the same
-upstream order, and clocks have a constant error.
+upstream order, and clocks have a constant error. Handles are compared only in
+runs without injected faults, since their writes are best effort. Each generated
+history ends in steady events: a stall is only recognized by later ones.

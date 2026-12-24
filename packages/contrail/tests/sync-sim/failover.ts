@@ -576,9 +576,9 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     }
     armed = false;
     await observe();
-    // Scheduled cycles write handles in their own best-effort batches: a failed
-    // one loses them, with one service as with several.
-    const handles = scenario.mode === "persistent" || !scenario.faults?.length;
+    // Handles are written in their own best-effort batches: a failed one loses
+    // them, with one service as with several.
+    const handles = !scenario.faults?.length;
     if (!scenario.partial) await checkFinal(inner, world, config, handles, outcome.violations);
   } catch (error) {
     outcome.violations.push(`X1 ${error instanceof Error ? error.stack : error}`);
@@ -678,13 +678,16 @@ export function generateScenario(seed: number, mode: Scenario["mode"]): Scenario
   for (let at = ops.at(-1)!.at + 40 * S, n = 0; at < 110 * MIN; at += 70 * S, n++) {
     ops.push({ at, kind: "identity", did: "did:plc:a", handle: `later${n}.test` });
   }
+  // Four records every two minutes would not get through the history in time.
+  const every = pick([MIN, MIN, 2 * MIN]);
+  const maxCandidates = Math.max(pick([4, 10, 250]), every > MIN ? 10 : 0);
   return {
     world: { ops, instances, hosts },
     pool: r() < 0.5 ? ["east", "west"] : ["east", "west", "north"],
     mode,
     until: 120 * MIN,
-    every: pick([MIN, MIN, 2 * MIN]),
-    budget: { maxCandidates: pick([4, 10, 250]), maxAccountUpdates: pick([5, 500]) },
+    every,
+    budget: { maxCandidates, maxAccountUpdates: pick([5, 500]) },
     batchSize: pick([1, 5, 50]),
     faults: Array.from({ length: int(4) }, () => ({ at: int(60), kind: pick(["before", "after"] as const) })),
     overlaps: Array.from({ length: int(4) }, () => int(90) * MIN),
