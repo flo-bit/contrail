@@ -60,6 +60,8 @@ export interface Instance {
   /** Time from the event to this instance witnessing it. */
   delay: number;
   retention?: number;
+  /** A fresh archive: holds nothing before this index of the history. */
+  firstOp?: number;
   /** Older servers do not send `witnessedAt`. */
   noWitnessedAt?: boolean;
   /** Connections stay open but nothing is witnessed; the backlog arrives at `to`. */
@@ -98,7 +100,7 @@ function rowsOf(world: World, instance: Instance): Row[] {
   });
   stamped.sort((a, b) => a.arrival - b.arrival || a.index - b.index);
   let last = 0;
-  return stamped.map(({ op, index, arrival }, n) => {
+  return stamped.filter((row) => row.index >= (instance.firstOp ?? 0)).map(({ op, index, arrival }, n) => {
     // Strictly increasing with seq, as upstream guarantees.
     last = Math.max(last + 1, arrival + instance.skew);
     return { op, index, arrival, witnessed: last, seq: instance.seqBase + n * instance.seqStep };
@@ -187,6 +189,8 @@ function resolveCursor(index: number, cursor: number) {
   const at = cursor - BASE;
   if (at > now() + instance.skew) return { from: next };
   const from = visible.find((row) => row.witnessed >= at)?.seq ?? next;
+  // NoticeBeforeArchive: nothing says what an archive held before its start.
+  if (instance.firstOp && visible.length && at <= visible[0]!.witnessed) return { from, info: "OutdatedCursor" };
   return from < floor ? { from: floor, info: "OutdatedCursor" } : { from, since: at };
 }
 

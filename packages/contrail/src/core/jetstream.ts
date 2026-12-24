@@ -1,7 +1,5 @@
 import {
-  JetstreamLiveHistoryExpiredError,
   JetstreamLiveSubscription,
-  JetstreamPositionError,
   advanceJetstreamCursor,
   isJetstreamTimestampCursor,
 } from "./jetstream-live";
@@ -37,7 +35,7 @@ import {
   maybeOptimize,
   runGatedFeedPrune,
 } from "./maintenance";
-import { findTakeover, progressOverdue, resumeSession, type LiveSession } from "./failover";
+import { findTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
 import {
   accountTimeUs,
   commitToIngestEvent,
@@ -375,6 +373,8 @@ export async function ingestEvents(
   knownActors?: (dids: string[]) => Promise<Set<string>>,
   /** @internal The namespace this drain reads in. */
   session?: LiveSession,
+  /** @internal End the drain this early when nothing was received by then. */
+  maxSilenceMs?: number,
 ): Promise<{
   events: IngestEvent[];
   lastCursor: number | null;
@@ -386,6 +386,8 @@ export async function ingestEvents(
 }> {
   const budget = resolveScheduledIngestBudget(budgetInput);
   const deadline = Date.now() + budget.maxDrainMs;
+  const silenceDeadline = Date.now() + (maxSilenceMs ?? budget.maxDrainMs);
+  let received = false;
   const collected: IngestEvent[] = [];
 
   const collections = getCollectionNsids(config);
@@ -673,7 +675,7 @@ export async function ingestEvents(
     for (;;) {
       // Check the deadline before requesting another item. A hot iterator must
       // not get one extra next() after any threshold has been reached.
-      const remainingMs = deadline - Date.now();
+      const remainingMs = (received ? deadline : silenceDeadline) - Date.now();
       if (remainingMs <= 0) {
         stats.stopReason = "drain-time";
         break;
@@ -689,6 +691,7 @@ export async function ingestEvents(
         break;
       }
       const event = step.value;
+      received = true;
       const lookup = needsActorLookup(event);
       if (
         lookup &&
@@ -791,38 +794,36 @@ async function drainPool(
   drain: (
     session: LiveSession,
     maxDrainMs: number,
+    maxSilenceMs?: number,
   ) => ReturnType<typeof ingestEvents>,
 ) {
   const deadline = Date.now() + maxDrainMs;
   const left = () => Math.max(1, deadline - Date.now());
   const overdue = progressOverdue(position);
-  // Once progress is overdue, half the time is kept for looking elsewhere.
+  // Once progress is overdue, half the time is kept for looking elsewhere,
+  // unless the service delivers after all.
   const reserve = overdue ? Math.floor(maxDrainMs / 2) : 0;
   let failure: unknown;
   for (let attempt = 0; ; attempt++) {
     try {
-      const drained = await drain(current, Math.max(1, left() - reserve));
+      const drained = await drain(current, left(), Math.max(1, left() - reserve));
       if (drained.stats.observedSourceItems > 0 || !overdue) return { session: current, drained };
-      const next = await takeOver(true, "connected but silent");
+      const next = await takeOver("silent");
       return next === undefined ? { session: current, drained } : next;
     } catch (error) {
       failure = error;
       const delay = RECONNECT_DELAYS_MS[attempt];
-      const permanent =
-        error instanceof JetstreamLiveHistoryExpiredError ||
-        error instanceof JetstreamPositionError;
-      if (permanent || delay === undefined || left() - reserve <= delay) break;
+      if (isPositionLost(error) || delay === undefined || left() - reserve <= delay) break;
       await sleepAbortable(delay);
     }
   }
-  const next = await takeOver(false, String(failure));
+  const next = await takeOver(failure);
   if (next === undefined) throw failure;
   return next;
 
-  async function takeOver(silent: boolean, reason: string) {
+  async function takeOver(cause: unknown) {
     const session = await findTakeover(config, services, position, {
-      silent,
-      reason,
+      failure: cause,
       log: getLogger(config),
     });
     if (!session) return undefined;
@@ -895,7 +896,11 @@ async function ingestCycle(
       }
     : undefined;
 
-  const drain = (session: LiveSession, maxDrainMs = budget.maxDrainMs) =>
+  const drain = (
+    session: LiveSession,
+    maxDrainMs = budget.maxDrainMs,
+    maxSilenceMs?: number,
+  ) =>
     ingestEvents(
       config,
       session.cursor,
@@ -904,6 +909,7 @@ async function ingestCycle(
       (dids) => knownAccountDids(db, config, dids),
       knownActors,
       session,
+      maxSilenceMs,
     );
   let session = resumeSession(position, pooled);
   let drained: Awaited<ReturnType<typeof ingestEvents>>;

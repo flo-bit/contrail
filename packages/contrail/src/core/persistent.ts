@@ -31,7 +31,7 @@ import {
   runFeedPruneSlice,
   runGrownFeedPrune,
 } from "./maintenance";
-import { findTakeover, isIdleTimeout, resumeSession, type LiveSession } from "./failover";
+import { findTakeover, resumeSession, type LiveSession } from "./failover";
 import {
   accountTimeUs,
   commitToIngestEvent,
@@ -157,8 +157,7 @@ export async function runPersistent(
         // nothing for a minute. Read again, as the stream may have saved more.
         try {
           takeover = await findTakeover(config, services, await getLivePosition(db, services), {
-            silent: isIdleTimeout(err),
-            reason: String(err),
+            failure: err,
             log,
             signal,
           });

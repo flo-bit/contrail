@@ -35,6 +35,9 @@ vi.mock("../src/core/client", async (importOriginal) => ({
   getPDS: vi.fn().mockResolvedValue(undefined),
 }));
 
+// A run replays an hour or more of simulated time.
+vi.setConfig({ testTimeout: 120_000 });
+
 beforeEach(() => {
   vi.stubGlobal("fetch", simFetch);
 });
@@ -157,6 +160,19 @@ describe.each(MODES)("two services, %s", (mode) => {
     expect(result.services).toEqual([EAST, "https://north"]);
   });
 
+  it("passes over a service whose archive starts after the resume point", async () => {
+    // West holds newer events, so it looks fine, but not the missing minute.
+    const ops = history(3, 200, 12 * S);
+    const first = ops.findIndex((op) => op.at > 10 * MIN + 30 * S);
+    const result = await run({
+      ops,
+      instances: [east(), west({ firstOp: first }), east({ seqBase: 700, delay: 300_000 })],
+      hosts: { ...outage("refused"), north: [{ from: 0, to: 2 }] },
+    }, { pool: ["east", "west", "north"] });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, "https://north"]);
+  });
+
   it("moves with a very small drain budget", async () => {
     const result = await run({ hosts: outage("refused") }, { budget: { maxDrainMs: 1_000 } });
     expect(result.violations).toEqual([]);
@@ -186,6 +202,18 @@ describe.each(MODES)("two services, %s", (mode) => {
     }, { budget: { maxCandidates: 60 }, batchSize: 1 });
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it("resumes the exact seq when the service is back before another one has more", async () => {
+    // West is down too, so after the outage east is the only candidate.
+    const result = await run({
+      hosts: {
+        east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "refused" }, { from: 20 * MIN + 3 * S, to: 0 }],
+        west: [{ from: 0, to: "refused" }],
+      },
+    });
+    expect(result.violations).toEqual([]);
+    expect(new Set(result.checkpoints.map((c) => c.epoch))).toEqual(new Set(["sim"]));
   });
 
   it("leaves a service that accepts and closes every connection", async () => {
@@ -303,6 +331,23 @@ describe.each(MODES)("two services, %s", (mode) => {
 
 const ONE = process.env.CONTRAIL_SIM_SEED;
 const SEEDS = Number(process.env.CONTRAIL_SIM_SEEDS ?? (TEST_POSTGRES ? 4 : 60));
+describe("two services, slow cron", () => {
+  it("still uses the whole drain time while the service delivers", async () => {
+    // Every tick is more than two minutes after the last one.
+    const result = await runScenario(scenario("scheduled", { ops: history(3, 1_200, 2 * S) }, {
+      every: 5 * MIN,
+      deliveryMs: 120,
+      budget: { maxDrainMs: 25_000, maxCandidates: 10_000, maxAccountUpdates: 10_000 },
+      partial: true,
+      until: 21 * MIN,
+    }));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST]);
+    // About 140 events arrive per tick and take 17 s to deliver.
+    expect(result.checkpoints.at(-1)!.time_us).toBeGreaterThan(5_000 + 580);
+  });
+});
+
 describe.each(MODES)("random incidents, %s", (mode) => {
   it(`holds every invariant over ${ONE ? 1 : SEEDS} sequences`, async () => {
     const failures: string[] = [];

@@ -1,8 +1,11 @@
 import {
   JETSTREAM_V1_BRIDGE_OVERLAP_US,
+  JetstreamLiveHistoryExpiredError,
+  JetstreamPositionError,
   JetstreamLiveSubscription,
   isJetstreamTimestampCursor,
 } from "./jetstream-live";
+import type { JetstreamLiveEvent } from "./jetstream-live";
 import { upstreamTimeUs } from "./live-ingest";
 import type { CursorFence, LivePosition } from "./db";
 import type { ContrailConfig, Logger } from "./types";
@@ -45,10 +48,59 @@ export function progressOverdue(position: LivePosition): boolean {
   return Date.now() - (position.savedAt ?? 0) >= FAILOVER_AFTER_MS;
 }
 
+/** The service answered, but does not hold our position. */
+export function isPositionLost(error: unknown): boolean {
+  return (
+    error instanceof JetstreamLiveHistoryExpiredError ||
+    error instanceof JetstreamPositionError
+  );
+}
+
 /** The client ended a connection that delivered nothing for a while. Matched by
  * message: the class is not exported to us and minifiers rename it. */
 export function isIdleTimeout(error: unknown): boolean {
   return error instanceof Error && /idle timeout/i.test(error.message);
+}
+
+/** Read events from `cursor` until `done` says so. False when the service does
+ * not start there, fails, or takes too long. */
+async function probe(
+  config: ContrailConfig,
+  service: string,
+  cursor: number,
+  done: (event: JetstreamLiveEvent) => boolean,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  const timer = setTimeout(stop, PROBE_MS);
+  signal?.addEventListener("abort", stop, { once: true });
+  const read = async () => {
+    const events = new JetstreamLiveSubscription({
+      url: service,
+      cursor,
+      wantedCollections: getCollectionNsids(config),
+      verify: "timestamp",
+      signal: abort.signal,
+    });
+    for await (const event of events) if (done(event)) return true;
+    return false;
+  };
+  try {
+    // A socket that never opens must not hold the caller past the probe time.
+    return await Promise.race([
+      read(),
+      new Promise<boolean>((resolve) =>
+        abort.signal.addEventListener("abort", () => resolve(false), { once: true }),
+      ),
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+    stop();
+  }
 }
 
 /** Whether `service` has events between `sinceUs` and `untilUs`, by its own clock
@@ -61,51 +113,26 @@ async function hasNewerEvents(
   untilUs: number,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const abort = new AbortController();
-  const stop = () => abort.abort();
-  const timer = setTimeout(stop, PROBE_MS);
-  signal?.addEventListener("abort", stop, { once: true });
   const behind: number[] = [];
   let newer = false;
-  const read = async () => {
-    const events = new JetstreamLiveSubscription({
-      url: service,
-      // The subscription starts a timestamp cursor this much earlier. On a busy
-      // stream the probe would then see nothing but events from before it.
-      cursor: sinceUs + JETSTREAM_V1_BRIDGE_OVERLAP_US,
-      wantedCollections: getCollectionNsids(config),
-      verify: "timestamp",
-      signal: abort.signal,
-    });
-    for await (const event of events) {
+  await probe(
+    config,
+    service,
+    // The subscription starts a timestamp cursor this much earlier. On a busy
+    // stream the probe would then see nothing but events from before it.
+    sinceUs + JETSTREAM_V1_BRIDGE_OVERLAP_US,
+    (event) => {
       const upstreamUs = upstreamTimeUs(event);
-      if (event.witnessed_us === undefined || upstreamUs === null) continue;
+      if (event.witnessed_us === undefined || upstreamUs === null) return false;
       behind.push(upstreamUs - event.witnessed_us);
-      if (
+      newer ||=
         Math.min(upstreamUs, event.witnessed_us) > sinceUs &&
-        Math.max(upstreamUs, event.witnessed_us) <= untilUs
-      ) {
-        newer = true;
-      }
-      if (newer && behind.length >= PROBE_EVENTS) return;
-    }
-  };
-  try {
-    // A socket that never opens must not hold the caller past the probe time.
-    await Promise.race([
-      read(),
-      new Promise<void>((resolve) =>
-        abort.signal.addEventListener("abort", () => resolve(), { once: true }),
-      ),
-    ]);
-  } catch {
-    // Judged by what arrived before the failure, if anything.
-    if (!abort.signal.aborted) return false;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", stop);
-    stop();
-  }
+        Math.max(upstreamUs, event.witnessed_us) <= untilUs;
+      return newer && behind.length >= PROBE_EVENTS;
+    },
+    signal,
+  );
+  // Fewer events than asked for are judged as they are.
   behind.sort((a, b) => a - b);
   return newer && behind[behind.length >> 1]! <= MAX_CLOCK_BEHIND_US;
 }
@@ -114,21 +141,23 @@ async function hasNewerEvents(
  *
  * The durable position is only read here. The returned session changes the
  * namespace with its first checkpoint, so an attempt that delivers nothing
- * leaves everything as it was. The current service comes last: its host name
- * may have been pointed at another instance, or its instance renumbered. */
+ * leaves everything as it was. The current service comes last, and only when it
+ * answered without our position or stayed silent: its host name may have been
+ * pointed at another instance. After a mere outage its own seq is still exact. */
 export async function findTakeover(
   config: ContrailConfig,
   services: string[],
   position: LivePosition,
   options: {
-    /** The current service is connected but silent. */
-    silent: boolean;
-    reason: string;
+    /** Why the current service made no progress; "silent" when connected. */
+    failure: unknown;
     log: Logger;
     signal?: AbortSignal;
   },
 ): Promise<LiveSession | null> {
   const { cursor } = position;
+  const { failure } = options;
+  const silent = failure === "silent" || isIdleTimeout(failure);
   if (cursor === null || !progressOverdue(position)) return null;
   const fromTime = isJetstreamTimestampCursor(cursor);
   const witnessedUs = fromTime ? cursor : position.witnessedUs;
@@ -140,25 +169,30 @@ export async function findTakeover(
     return null;
   }
   // Silence can only be judged against the last event itself.
-  if (options.silent && !fromTime && position.witnessedSeq !== cursor) return null;
+  if (silent && !fromTime && position.witnessedSeq !== cursor) return null;
   const sinceUs = witnessedUs + FAILOVER_OVERLAP_US;
+  const resumeUs = portableUs - FAILOVER_OVERLAP_US;
   const nowUs = Date.now() * 1_000;
   // Against a silent service only events count that it had time to deliver. The
   // same event is found again by a later attempt, so nothing has to be saved.
-  const untilUs = options.silent ? nowUs - FAILOVER_OVERLAP_US : Infinity;
+  const untilUs = silent ? nowUs - FAILOVER_OVERLAP_US : Infinity;
   if (sinceUs >= Math.min(nowUs, untilUs)) return null;
 
   const others = services.filter((service) => service !== position.service);
-  for (const service of [...others, position.service]) {
+  const candidates =
+    silent || isPositionLost(failure) ? [...others, position.service] : others;
+  for (const service of candidates) {
     if (options.signal?.aborted) return null;
     if (!(await hasNewerEvents(config, service, sinceUs, untilUs, options.signal))) continue;
+    // It may still have lost, or never had, the range we are missing.
+    if (!(await probe(config, service, resumeUs, () => true, options.signal))) continue;
     options.log.warn(
-      `[ingest] leaving the position of ${position.service} (${options.reason}); ` +
+      `[ingest] leaving the position of ${position.service} (${failure}); ` +
         `continuing at ${service} by time`,
     );
     return {
       service,
-      cursor: portableUs - FAILOVER_OVERLAP_US,
+      cursor: resumeUs,
       verify: "timestamp",
       fence: {
         namespace: crypto.randomUUID().slice(0, 8),
