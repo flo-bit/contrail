@@ -160,6 +160,7 @@ interface Running {
   /** Database calls in flight. The clock stands still while there are any. */
   pending: number;
   deliveryMs?: number;
+  slowClose?: boolean;
   random: () => number;
 }
 let active: Running | null = null;
@@ -253,26 +254,31 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
       const collections = url.searchParams.getAll("collections");
       let next = start.from!;
       let quietMs = 0;
-      while (!signal.aborted) {
-        if (resolveHost(url) !== index) throw new Error("connection reset");
-        const row = run.rows[index]!.find((r) => r.seq >= next && r.arrival <= now());
-        if (row) {
-          next = row.seq + 1;
-          if (start.since !== undefined && row.witnessed < start.since) continue;
-          if (row.op.kind === "commit" && !collections.includes(row.op.collection!)) continue;
-          quietMs = 0;
-          run.delivered.set(`${url.hostname}|${row.seq}`, index);
-          yield frame(run.world.instances[index]!, row);
-          // Delivery takes time, so replay competes with the drain deadline.
-          if (run.deliveryMs) await sleep(run.deliveryMs, signal);
-          else if (run.random() < 0.05) await sleep(20, signal);
-          continue;
+      try {
+        while (!signal.aborted) {
+          if (resolveHost(url) !== index) throw new Error("connection reset");
+          const row = run.rows[index]!.find((r) => r.seq >= next && r.arrival <= now());
+          if (row) {
+            next = row.seq + 1;
+            if (start.since !== undefined && row.witnessed < start.since) continue;
+            if (row.op.kind === "commit" && !collections.includes(row.op.collection!)) continue;
+            quietMs = 0;
+            run.delivered.set(`${url.hostname}|${row.seq}`, index);
+            yield frame(run.world.instances[index]!, row);
+            // Delivery takes time, so replay competes with the drain deadline.
+            if (run.deliveryMs) await sleep(run.deliveryMs, signal);
+            else if (run.random() < 0.05) await sleep(20, signal);
+            continue;
+          }
+          if (quietMs >= IDLE_TIMEOUT_MS) {
+            throw new Error("WebSocket idle timeout elapsed with no message");
+          }
+          await sleep(1_000, signal);
+          quietMs += 1_000;
         }
-        if (quietMs >= IDLE_TIMEOUT_MS) {
-          throw new Error("WebSocket idle timeout elapsed with no message");
-        }
-        await sleep(1_000, signal);
-        quietMs += 1_000;
+      } finally {
+        // The client settles its iteration only once the socket has closed.
+        if (run.slowClose) await sleep(5_000);
       }
     },
   };
@@ -321,6 +327,8 @@ export interface Scenario {
   overlaps?: number[];
   /** Do not require convergence; the caller asserts the outcome itself. */
   partial?: boolean;
+  /** Services take five seconds to complete a closing handshake. */
+  slowClose?: boolean;
   /** Time each delivered event takes. */
   deliveryMs?: number;
   seed?: number;
@@ -450,6 +458,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     connections: [],
     pending: 0,
     deliveryMs: scenario.deliveryMs,
+    slowClose: scenario.slowClose,
     random,
   };
   const outcome: Outcome = {

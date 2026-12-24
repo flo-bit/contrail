@@ -53,8 +53,8 @@ async function startJetstream(seqOf) {
         payload: {
           $type: `${NSID}#commit`, seq, did: "did:plc:workerdfailover0000000000",
           time: iso(us), witnessedAt: iso(us), rev: createTid(us, 1), operation: "create",
-          collection: "app.bsky.feed.post", rkey: `p${n}`, cid: `bafyreib${n}`,
-          record: { $type: "app.bsky.feed.post", text: `post ${n}`, createdAt: iso(us) },
+          collection: "com.example.post", rkey: `p${n}`, cid: `bafyreib${n}`,
+          record: { $type: "com.example.post", text: `post ${n}`, createdAt: iso(us) },
         },
       })));
     }
@@ -149,7 +149,7 @@ try {
   await until("the exact resume", () => west.state.cursors.at(-1) === after.time_us);
   console.log("workerd failover passed: seq 5007 on one service, by time to seq 147 on the other, stale writer rolled back");
 } catch (error) {
-  console.error(output.slice(-6_000));
+  console.error(output.split("\n").filter((line) => !line.includes("GET /state")).join("\n").slice(-6_000));
   throw error;
 } finally {
   child.kill("SIGTERM");

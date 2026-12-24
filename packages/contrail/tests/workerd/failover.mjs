@@ -7,7 +7,7 @@ const config = (env) => ({
   constellation: false,
   jetstreams: [env.EAST, env.WEST],
   orderedSource: { source: "jetstream", epoch: "smoke" },
-  collections: { post: { collection: "app.bsky.feed.post" } },
+  collections: { post: { collection: "com.example.post" } },
 });
 let worker;
 const getWorker = (env) =>

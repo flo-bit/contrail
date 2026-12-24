@@ -75,6 +75,7 @@ async function probe(
   const stop = () => abort.abort();
   const timer = setTimeout(stop, PROBE_MS);
   signal?.addEventListener("abort", stop, { once: true });
+  let found = false;
   const read = async () => {
     const events = new JetstreamLiveSubscription({
       url: service,
@@ -83,24 +84,32 @@ async function probe(
       verify: "timestamp",
       signal: abort.signal,
     });
-    for await (const event of events) if (done(event)) return true;
-    return false;
+    for await (const event of events) {
+      if (!done(event)) continue;
+      // Do not wait for the closing handshake, which leaving the loop does.
+      found = true;
+      stop();
+      return;
+    }
   };
   try {
     // A socket that never opens must not hold the caller past the probe time.
-    return await Promise.race([
-      read(),
-      new Promise<boolean>((resolve) =>
-        abort.signal.addEventListener("abort", () => resolve(false), { once: true }),
+    const reading = read();
+    reading.catch(() => {});
+    await Promise.race([
+      reading,
+      new Promise<void>((resolve) =>
+        abort.signal.addEventListener("abort", () => resolve(), { once: true }),
       ),
     ]);
   } catch {
-    return false;
+    // Judged by what arrived before.
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", stop);
     stop();
   }
+  return found;
 }
 
 /** Whether `service` has events between `sinceUs` and `untilUs`, by its own clock

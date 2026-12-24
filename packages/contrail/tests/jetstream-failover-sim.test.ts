@@ -173,6 +173,12 @@ describe.each(MODES)("two services, %s", (mode) => {
     expect(result.services).toEqual([EAST, "https://north"]);
   });
 
+  it("moves to a service that is slow to close connections", async () => {
+    const result = await run({ hosts: outage("refused") }, { slowClose: true });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
   it("moves with a very small drain budget", async () => {
     const result = await run({ hosts: outage("refused") }, { budget: { maxDrainMs: 1_000 } });
     expect(result.violations).toEqual([]);
