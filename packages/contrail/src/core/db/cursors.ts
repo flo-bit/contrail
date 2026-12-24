@@ -86,8 +86,10 @@ export interface LivePosition {
   cursor: number | null;
   witnessedSeq: number | null;
   witnessedUs: number | null;
-  portableUs: number | null;
+  anchors: CommitAnchor[];
   savedAt: number | null;
+  /** When the service was first seen failing since the last checkpoint. */
+  failingSince: number | null;
   namespace: string | null;
 }
 
@@ -97,20 +99,39 @@ export async function getLivePosition(
 ): Promise<LivePosition> {
   const row = await db
     .prepare(
-      `SELECT time_us, witnessed_seq, witnessed_us, portable_us, saved_at, namespace,
+      // The binding exists before the first cursor does, so it must not depend
+      // on that row.
+      `SELECT c.time_us, c.witnessed_seq, c.witnessed_us, c.anchors, c.saved_at,
+         c.failing_since, c.namespace, c.written_cursor,
+         (SELECT epoch FROM source_position WHERE id = 1) AS epoch,
          (SELECT value FROM _contrail_meta WHERE key = ?) AS service
-       FROM cursor WHERE id = 1`,
+       FROM (SELECT 1 AS id) one LEFT JOIN cursor c ON c.id = one.id`,
     )
     .bind(JETSTREAM_V2_SERVICE_META_KEY)
     .first<{
-      time_us: number;
+      time_us: number | null;
       witnessed_seq: number | null;
       witnessed_us: number | null;
-      portable_us: number | null;
+      anchors: string | null;
       saved_at: number | null;
+      failing_since: number | null;
       namespace: string | null;
+      written_cursor: number | null;
+      epoch: string | null;
       service: string | null;
     }>();
+  // Releases without namespaces move the cursor without `written_cursor`. After
+  // a move to another service that seq may be the old service's.
+  if (
+    row?.namespace &&
+    row.time_us !== row.written_cursor &&
+    !row.epoch?.endsWith(`~${row.namespace}`)
+  ) {
+    throw new Error(
+      `an older release saved cursor ${row.time_us} after ingestion had moved to ${row.service}; ` +
+        "it may belong to another service. Stop the older release and see docs/advanced/jetstream-failover.md",
+    );
+  }
   const service = row?.service ?? services[0]!;
   if (!services.includes(service)) throw serviceMismatch(services, service);
   return {
@@ -118,8 +139,9 @@ export async function getLivePosition(
     cursor: row?.time_us ?? null,
     witnessedSeq: row?.witnessed_seq ?? null,
     witnessedUs: row?.witnessed_us ?? null,
-    portableUs: row?.portable_us ?? null,
+    anchors: row?.anchors ? (JSON.parse(row.anchors) as CommitAnchor[]) : [],
     savedAt: row?.saved_at ?? null,
+    failingSince: row?.failing_since ?? null,
     namespace: row?.namespace ?? null,
   };
 }
@@ -372,9 +394,19 @@ export interface WitnessedPosition {
    * one. The pair identifies the row on the instance that assigned the seq. */
   witnessedSeq: number;
   witnessedUs: number;
-  /** Where another instance could take over, before any overlap. Null when it
-   * could not be derived; the previous value is then kept. */
-  portableUs: number | null;
+  /** The newest accounted commits, newest first. Empty keeps the saved ones. */
+  anchors: CommitAnchor[];
+}
+
+/** A commit every instance shows under the same repository revision, whatever
+ * its own seq and clock are. */
+export interface CommitAnchor {
+  did: string;
+  collection: string;
+  rkey: string;
+  rev: string;
+  /** Witnessed time on the service that delivered it, to know where to look. */
+  witnessedUs: number;
 }
 
 /** The seq namespace a checkpoint belongs to. */
@@ -384,6 +416,8 @@ export interface CursorFence {
    * position it was decided from, and the service it moves to. */
   replaces?: { namespace: string | null; cursor: number; service: string };
 }
+
+const PREDECESSOR_SQL = "(COALESCE(cursor.namespace, '') = ? AND cursor.time_us = ?)";
 
 function buildCursorUpsertStatement(
   db: Database,
@@ -404,20 +438,22 @@ function buildCursorUpsertStatement(
   // whole transaction.
   const own = "COALESCE(cursor.namespace, '') = COALESCE(excluded.namespace, '')";
   const from = fence?.replaces;
-  const replaces = from ? "(COALESCE(cursor.namespace, '') = ? AND cursor.time_us = ?)" : null;
+  const replaces = from ? PREDECESSOR_SQL : null;
   const allowed = replaces ? `(${own} OR ${replaces})` : own;
   const replaceValues = from ? [from.namespace ?? "", from.cursor] : [];
   // The row changes only when the cursor advances, so an overlapping slower
   // writer can never pair a newer seq with an older witnessed position.
   return db
     .prepare(
-      `INSERT INTO cursor (id, time_us, witnessed_seq, witnessed_us, portable_us, saved_at, namespace)
-       VALUES (1, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO cursor (id, time_us, witnessed_seq, witnessed_us, anchors, saved_at, namespace, written_cursor)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          time_us = ${fence ? `CASE WHEN ${allowed} THEN excluded.time_us END` : "excluded.time_us"},
          witnessed_seq = COALESCE(excluded.witnessed_seq, cursor.witnessed_seq),
          witnessed_us = COALESCE(excluded.witnessed_us, cursor.witnessed_us),
-         portable_us = COALESCE(excluded.portable_us, cursor.portable_us),
+         anchors = COALESCE(excluded.anchors, cursor.anchors),
+         failing_since = NULL,
+         written_cursor = excluded.time_us,
          saved_at = excluded.saved_at${fence ? ",\n         namespace = excluded.namespace" : ""}
        WHERE ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
     )
@@ -425,11 +461,61 @@ function buildCursorUpsertStatement(
       cursor,
       position?.witnessedSeq ?? null,
       position?.witnessedUs ?? null,
-      position?.portableUs ?? null,
+      position?.anchors.length ? JSON.stringify(position.anchors) : null,
       Date.now(),
       fence?.namespace ?? null,
+      cursor,
       ...(fence ? replaceValues : []),
     );
+}
+
+/** Put last in every transaction that writes stream data without moving the
+ * cursor. Rolls it back when another writer replaced the namespace, by the same
+ * constraint as the checkpoint. Writes nothing otherwise. */
+export function namespaceGuardStatements(db: Database, fence: CursorFence): Statement[] {
+  const from = fence.replaces;
+  const lost =
+    `NOT (COALESCE(cursor.namespace, '') = ?${from ? ` OR ${PREDECESSOR_SQL}` : ""})`;
+  return [
+    // SQLite and D1 serialize write batches. PostgreSQL needs the row held
+    // until commit; checkpoints also reach it after the projection lock.
+    ...(isPostgresDialect(getDialect(db))
+      ? [db.prepare("SELECT 1 FROM cursor WHERE id = 1 FOR SHARE")]
+      : []),
+    db
+      .prepare(`UPDATE cursor SET time_us = NULL WHERE id = 1 AND ${lost}`)
+      .bind(
+        fence.namespace ?? "",
+        ...(from ? [from.namespace ?? "", from.cursor] : []),
+      ),
+  ];
+}
+
+/** Remember since when the service of this exact position has been failing, or
+ * forget it. The next checkpoint also forgets it. */
+export async function saveFailingSince(
+  db: Database,
+  position: LivePosition,
+  failingSince: number | null,
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE cursor SET failing_since = ?
+       WHERE id = 1 AND time_us = ? AND COALESCE(namespace, '') = ?`,
+    )
+    .bind(failingSince, position.cursor, position.namespace ?? "")
+    .run();
+}
+
+/** Fix where a new database starts before the first connection, so that failed
+ * attempts cannot move the start later. The first writer wins. */
+export async function saveInitialCursor(db: Database, timeUs: number): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO cursor (id, time_us, written_cursor, saved_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(timeUs, timeUs, Date.now())
+    .run();
 }
 
 /** Raised by the database when another writer changed the namespace. */

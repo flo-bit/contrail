@@ -70,6 +70,22 @@ export function jetstreamDatetimeToMicroseconds(value: string): number {
   return result;
 }
 
+/** As above, but refuses dates that do not exist, which `Date.parse` moves into
+ * the next month. For times that decide where to resume or what is newer. */
+export function strictDatetimeToMicroseconds(value: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  const [year, month, day, hour, minute, second] = (match ?? []).slice(1).map(Number);
+  if (
+    !match ||
+    month! < 1 || month! > 12 ||
+    day! < 1 || day! > new Date(Date.UTC(year!, month!, 0)).getUTCDate() ||
+    hour! > 23 || minute! > 59 || second! > 59
+  ) {
+    throw new TypeError(`Invalid Jetstream datetime: ${value}`);
+  }
+  return jetstreamDatetimeToMicroseconds(value);
+}
+
 /** `time_us` is the service's display time, which an operator import can
  * override. `witnessed_us` is the wire `witnessedAt`: when this instance saw
  * the event, the only value a timestamp cursor resolves against. It is absent
@@ -128,6 +144,37 @@ export type JetstreamLiveEvent =
     };
 
 const SUBSCRIBE_EVENTS_NSID = "network.bsky.jetstream.subscribeEvents";
+/** For answers a working service gives at once. `fetch` has no timeout of its
+ * own on some runtimes, and five minutes on Node. */
+const ANSWER_TIMEOUT_MS = 10_000;
+
+/** Run `work` with a signal that ends after the time limit or with `parent`.
+ * Does not wait for work that ignores it. */
+async function withTimeout<T>(
+  what: string,
+  parent: AbortSignal | undefined,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const limit = new AbortController();
+  let end!: (error: unknown) => void;
+  const ended = new Promise<never>((_, reject) => (end = reject));
+  const timer = setTimeout(
+    () => end(new Error(`${what} timed out after ${ANSWER_TIMEOUT_MS} ms`)),
+    ANSWER_TIMEOUT_MS,
+  );
+  const onAbort = () => end(parent!.reason);
+  if (parent?.aborted) onAbort();
+  else parent?.addEventListener("abort", onAbort, { once: true });
+  const running = work(limit.signal);
+  running.catch(() => {});
+  try {
+    return await Promise.race([running, ended]);
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener("abort", onAbort);
+    limit.abort();
+  }
+}
 
 /** A normal HTTP request reaches the same pre-upgrade validation as a
  * WebSocket dial. Hosted v2 services return 426 for an accepted cursor and a
@@ -148,14 +195,20 @@ async function assertSeqCursorAvailable(options: {
   // validation is source-global; one valid kind is enough to reach it.
   url.searchParams.set("kinds", "commit");
 
-  const response = await options.fetchImpl.call(globalThis, url, {
-    cache: "no-store",
-    // Workerd does not implement `redirect: "error"`. Manual redirects remain
-    // fail-closed because only the expected 426 response is accepted below.
-    redirect: "manual",
-    signal: options.signal,
-  });
-  const body = (await response.text()).slice(0, 2_000);
+  const [response, body] = await withTimeout(
+    `Jetstream live cursor preflight of ${service.origin}`,
+    options.signal,
+    async (signal) => {
+      const answer = await options.fetchImpl.call(globalThis, url, {
+        cache: "no-store",
+        // Workerd does not implement `redirect: "error"`. Manual redirects remain
+        // fail-closed because only the expected 426 response is accepted below.
+        redirect: "manual",
+        signal,
+      });
+      return [answer, (await answer.text()).slice(0, 2_000)] as const;
+    },
+  );
   let errorName: unknown;
   let message: unknown;
   try {
@@ -189,7 +242,7 @@ function parseWitnessedAt(value: unknown): number | undefined {
   if (typeof value !== "string") return undefined;
   let us: number;
   try {
-    us = jetstreamDatetimeToMicroseconds(value);
+    us = strictDatetimeToMicroseconds(value);
   } catch {
     return undefined;
   }
@@ -224,18 +277,61 @@ function readWireEnvelope(frame: Uint8Array | string): WireEnvelope | null {
   }
 }
 
+function isFutureCursorFrame(frame: Uint8Array | string): boolean {
+  try {
+    const payload = JSON.parse(
+      typeof frame === "string" ? frame : frameDecoder.decode(frame),
+    )?.payload;
+    return payload?.$type === `${SUBSCRIBE_EVENTS_NSID}#info` && payload.name === "FutureCursor";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the service still has the event we left at: asked for its seq
+ * without a collection filter, it must send that event first. */
+async function holdsEvent(options: {
+  service: string;
+  expected: { seq: number; witnessedUs: number };
+  transport: LiveTransport;
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  const url = new URL(`/xrpc/${SUBSCRIBE_EVENTS_NSID}`, options.service);
+  url.protocol = /^(https|wss):$/.test(url.protocol) ? "wss:" : "ws:";
+  url.searchParams.set("cursor", String(options.expected.seq));
+  for (const kind of ["commit", "identity", "account"]) url.searchParams.append("kinds", kind);
+  return withTimeout(`Reading seq ${options.expected.seq} of ${options.service}`, options.signal, (signal) =>
+    // Settled by hand: leaving the loop first waits for the closing handshake.
+    new Promise<boolean>((resolve, reject) => {
+      void (async () => {
+        for await (const frame of options.transport.stream(() => url.toString(), signal)) {
+          if (isFutureCursorFrame(frame)) return resolve(false);
+          const first = readWireEnvelope(frame);
+          if (!first) continue;
+          return resolve(
+            first.seq === options.expected.seq &&
+              first.witnessedUs === options.expected.witnessedUs,
+          );
+        }
+        throw new Error(`${options.service} closed before sending an event`);
+      })().catch(reject);
+    }),
+  );
+}
+
 /** Show each raw frame to `onFrame` before the client decodes it.
  * `@bsky/jetstream` 1.0 drops `witnessedAt`, and drops frames at or below the
  * resume seq without a word. Its transport option is the supported place to
  * see both. */
 function tapTransport(
   transport: LiveTransport,
-  onFrame: (frame: Uint8Array | string) => void,
+  onFrame: (frame: Uint8Array | string) => void | Promise<void>,
 ): LiveTransport {
   return {
     async *stream(getUrl, signal, streamOptions) {
       for await (const frame of transport.stream(getUrl, signal, streamOptions)) {
-        onFrame(frame);
+        const pending = onFrame(frame);
+        if (pending) await pending;
         yield frame;
       }
     },
@@ -292,12 +388,15 @@ export interface JetstreamLiveSubscriptionOptions {
   url: string;
   cursor?: number;
   wantedCollections?: string[];
+  /** Default: every kind with projection semantics. */
+  kinds?: Array<"commit" | "identity" | "account">;
   signal?: AbortSignal;
   /** Fail with `JetstreamPositionError` before the first event when the service
-   * does not start where asked. With a seq, it must first send that event again
-   * with the same witnessed time, as resuming is inclusive: a host name pointed
-   * at another instance does not. With "timestamp", the first event must have
-   * been witnessed at or after the cursor. */
+   * does not start where asked. With an event, the service must still have it
+   * under the same seq and witnessed time: a host name pointed at another
+   * instance does not. It may be older than the cursor, and the filter may no
+   * longer select it. With "timestamp", the first event must have been witnessed
+   * at or after the cursor. */
   verify?: { seq: number; witnessedUs: number } | "timestamp";
   /** Override fetch or the live transport for tests/custom runtimes. */
   fetchImpl?: typeof fetch;
@@ -356,20 +455,34 @@ export class JetstreamLiveSubscription
     // slot is enough. The seq check keeps a skipped frame from lending its time.
     let envelope: WireEnvelope | null = null;
     let verify = options.verify;
-    const verifyStart = (wire: WireEnvelope) => {
+    const lost = (detail: string) =>
+      new JetstreamPositionError(
+        `${options.url} does not continue at cursor ${this.#wireCursor}; ${detail}`,
+      );
+    const checkHeld = async (expected: { seq: number; witnessedUs: number }) => {
+      const held = await holdsEvent({
+        service: options.url,
+        expected,
+        transport,
+        signal: options.signal,
+      });
+      if (!held) throw lost(`it does not have the event we saw at seq ${expected.seq}`);
+    };
+    const verifyStart = async (wire: WireEnvelope) => {
       const expected = verify;
       verify = undefined;
       if (expected === undefined) return;
-      const kept =
-        expected === "timestamp"
-          ? wire.witnessedUs !== undefined && wire.witnessedUs >= this.#wireCursor
-          : wire.seq === expected.seq && wire.witnessedUs === expected.witnessedUs;
-      if (!kept) {
-        throw new JetstreamPositionError(
-          `${options.url} does not continue at cursor ${this.#wireCursor}; ` +
-            `it started at seq ${wire.seq}`,
-        );
+      if (expected === "timestamp") {
+        if (wire.witnessedUs !== undefined && wire.witnessedUs >= this.#wireCursor) return;
+      } else if (wire.seq > expected.seq) {
+        // Also what a healthy service does once the filter excludes that event.
+        return checkHeld(expected);
+      } else if (wire.seq === expected.seq && wire.witnessedUs === expected.witnessedUs) {
+        return;
       }
+      throw lost(
+        `it started at seq ${wire.seq}${wire.witnessedUs === undefined ? " without a witnessedAt" : ""}`,
+      );
     };
     const liveOptions: LiveOpts & { raw: true } = {
       raw: true,
@@ -377,11 +490,11 @@ export class JetstreamLiveSubscription
       collections: options.wantedCollections as CollectionFilter[] | undefined,
       // Account lifecycle is enforced by both scheduled and persistent ingest.
       // Sync events still have no projection semantics here.
-      kinds: ["commit", "identity", "account"],
+      kinds: options.kinds ?? ["commit", "identity", "account"],
       signal: options.signal,
       liveTransport: tapTransport(transport, (frame) => {
         envelope = readWireEnvelope(frame);
-        if (envelope) verifyStart(envelope);
+        if (envelope && verify) return verifyStart(envelope);
       }),
       onError: (error) => options.onConnectionError?.({ error }),
       onInfo: (info) => {
@@ -390,7 +503,12 @@ export class JetstreamLiveSubscription
             `Jetstream timestamp cursor is older than the live retention window${info.message ? `: ${info.message}` : ""}`,
           );
         }
-        if (info.name === "FutureCursor" && options.verify) {
+        // An instance never says this about a seq it assigned. It would go on
+        // from its tip, and everything in between would be lost.
+        if (
+          info.name === "FutureCursor" &&
+          (options.verify || !isJetstreamTimestampCursor(this.#wireCursor))
+        ) {
           throw new JetstreamPositionError(
             `${options.url} has not reached cursor ${this.#wireCursor}` +
               (info.message ? `: ${info.message}` : ""),
@@ -408,6 +526,18 @@ export class JetstreamLiveSubscription
           fetchImpl: options.fetchImpl ?? fetch,
           signal: options.signal,
         });
+        // The last event with a witnessed time is older than the cursor.
+        if (verify && verify !== "timestamp" && verify.seq !== this.#wireCursor) {
+          const expected = verify;
+          verify = undefined;
+          await assertSeqCursorAvailable({
+            service: options.url,
+            cursor: expected.seq,
+            fetchImpl: options.fetchImpl ?? fetch,
+            signal: options.signal,
+          });
+          await checkHeld(expected);
+        }
       }
       preflightComplete = true;
       for await (const event of client.live(liveOptions)) {
@@ -419,7 +549,12 @@ export class JetstreamLiveSubscription
         );
       }
     } catch (error) {
-      if (error instanceof JetstreamLiveHistoryExpiredError) throw error;
+      if (
+        error instanceof JetstreamLiveHistoryExpiredError ||
+        error instanceof JetstreamPositionError
+      ) {
+        throw error;
+      }
       // Close the race where a cursor crosses the retention floor between the
       // initial HTTP probe and a browser WebSocket handshake. A second probe
       // can promote the otherwise opaque SocketError to the fatal typed error.

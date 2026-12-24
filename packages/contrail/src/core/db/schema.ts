@@ -121,9 +121,11 @@ CREATE TABLE IF NOT EXISTS cursor (
   time_us ${dialect.bigintType} NOT NULL,
   witnessed_seq ${dialect.bigintType},
   witnessed_us ${dialect.bigintType},
-  portable_us ${dialect.bigintType},
+  anchors TEXT,
   saved_at ${dialect.bigintType},
-  namespace TEXT
+  failing_since ${dialect.bigintType},
+  namespace TEXT,
+  written_cursor ${dialect.bigintType}
 );
 CREATE TABLE IF NOT EXISTS source_position (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -741,9 +743,13 @@ const MIGRATIONS: MigrationOp[] = [
   // NULL until the next checkpoint of a service that sends `witnessedAt`.
   { table: "cursor", column: "witnessed_seq", columnDef: "BIGINT" },
   { table: "cursor", column: "witnessed_us", columnDef: "BIGINT" },
-  { table: "cursor", column: "portable_us", columnDef: "BIGINT" },
+  { table: "cursor", column: "anchors", columnDef: "TEXT" },
   { table: "cursor", column: "saved_at", columnDef: "BIGINT" },
+  { table: "cursor", column: "failing_since", columnDef: "BIGINT" },
   { table: "cursor", column: "namespace", columnDef: "TEXT" },
+  { table: "cursor", column: "written_cursor", columnDef: "BIGINT" },
+  // NULL on rows written before the origin time was kept apart from `time_us`.
+  { table: "account_state", column: "origin_us", columnDef: "BIGINT" },
   // NULL on legacy rows: both clocks fall back to resolved_at until first update.
   { table: "identities", column: "attempted_at", columnDef: "BIGINT" },
   { table: "identities", column: "pds_resolved_at", columnDef: "BIGINT" },

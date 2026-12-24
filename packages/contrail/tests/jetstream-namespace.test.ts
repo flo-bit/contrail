@@ -18,7 +18,7 @@ import {
   isNamespaceReplacedError,
   type CursorFence,
 } from "../src/core/db";
-import { accountTimeUs, jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { accountOriginUs, jetstreamCheckpointStatements } from "../src/core/live-ingest";
 import { JetstreamLiveSubscription, JetstreamPositionError } from "../src/core/jetstream-live";
 import { createTestDbWithSchema } from "./helpers";
 
@@ -34,7 +34,7 @@ let db: Database;
 const save = (cursor: number, fence: CursorFence) =>
   db.batch([
     db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 0) ON CONFLICT(did) DO NOTHING").bind(`did:plc:${cursor}`),
-    ...jetstreamCheckpointStatements(db, CONFIG, cursor, { witnessedSeq: cursor, witnessedUs: 1.7e15 + cursor, portableUs: 1.7e15 }, fence),
+    ...jetstreamCheckpointStatements(db, CONFIG, cursor, { witnessedSeq: cursor, witnessedUs: 1.7e15 + cursor, anchors: [] }, fence),
   ]);
 const stored = async (cursor: number) =>
   Boolean(await db.prepare("SELECT 1 AS n FROM identities WHERE did = ?").bind(`did:plc:${cursor}`).first());
@@ -137,21 +137,21 @@ it("recognizes the installed client's idle timeout on a real socket", async () =
   }
 });
 
-describe("account time across services", () => {
+describe("account origin time", () => {
   const T = 1_788_000_000_000_000;
   const seen = (originUs: number, clockUs: number) =>
-    accountTimeUs({
+    accountOriginUs({
       kind: "account", did: "did:plc:a", seq: 1, time_us: originUs + clockUs,
       account: { did: "did:plc:a", active: true, time: new Date(originUs / 1000).toISOString() },
     });
 
-  it("is the same on every service, so a later event wins under a slower clock", () => {
-    expect(seen(T, 20_000_000)).toBe(seen(T, -25_000_000));
-    expect(seen(T + 5_000_000, -25_000_000)).toBeGreaterThan(seen(T, 1_000_000));
+  it("is the same on every service, whatever their clocks", () => {
+    expect(seen(T, 20_000_000)).toBe(T);
+    expect(seen(T, 0)).toBe(T);
   });
 
-  it("does not believe an origin far ahead of the service", () => {
-    expect(seen(T, -3_600_000_000)).toBe(T - 3_600_000_000);
+  it("is not believed when it is later than the service saw the event", () => {
+    expect(seen(T, -1_000_000)).toBeNull();
   });
 });
 

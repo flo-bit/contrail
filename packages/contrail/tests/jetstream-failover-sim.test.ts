@@ -289,13 +289,11 @@ describe.each(MODES)("two services, %s", (mode) => {
     expect(result.connections.length).toBeLessThan(600);
   });
 
-  it("stays when there is no witnessed time to leave with", async () => {
-    const result = await run({
-      instances: [east({ noWitnessedAt: true }), west()],
-      hosts: outage("refused", 10 * MIN, 30 * MIN),
-    });
+  it("does not start on a service that sends no witnessed time", async () => {
+    const result = await run({ instances: [east({ noWitnessedAt: true }), west()] });
     expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST]);
+    expect(result.services.at(-1)).toBe(WEST);
+    expect(result.checkpoints.every((c) => c.time_us > 1e15 || c.service === WEST)).toBe(true);
   });
 
   it("does not move to a service it could not leave again", async () => {
@@ -307,13 +305,13 @@ describe.each(MODES)("two services, %s", (mode) => {
     expect(result.services).toEqual([EAST]);
   });
 
-  it("notices a service that would start at the tip because its clock is behind", async () => {
+  it.each([-20, 4])("moves to a service whose clock is %s minutes off, and stays there", async (minutes) => {
     const result = await run({
-      instances: [east(), west({ skew: -20 * MIN })],
+      instances: [east(), west({ skew: minutes * MIN })],
       hosts: outage("refused", 10 * MIN, 30 * MIN),
     });
     expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST]);
+    expect(result.services).toEqual([EAST, WEST]);
   });
 
   it.each(["before", "after"] as const)("survives transactions that fail %s commit during the switch", async (kind) => {

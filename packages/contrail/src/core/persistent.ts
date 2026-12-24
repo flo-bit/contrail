@@ -1,5 +1,4 @@
 import {
-  JetstreamLiveHistoryExpiredError,
   JetstreamLiveSubscription,
   type JetstreamLiveEvent,
 } from "./jetstream-live";
@@ -18,6 +17,7 @@ import {
   isNamespaceReplacedError,
   loadKnownActorDids,
   namespacedEpoch,
+  saveFailingSince,
 } from "./db";
 import { ingestRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
@@ -31,9 +31,15 @@ import {
   runFeedPruneSlice,
   runGrownFeedPrune,
 } from "./maintenance";
-import { findTakeover, resumeSession, type LiveSession } from "./failover";
 import {
-  accountTimeUs,
+  findTakeover,
+  isPositionLost,
+  rangeHeld,
+  resumeSession,
+  type LiveSession,
+} from "./failover";
+import {
+  accountOriginUs,
   commitToIngestEvent,
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
@@ -126,8 +132,10 @@ export async function runPersistent(
     const { cursor } = session;
     log.log(`Starting persistent ingestion. Cursor: ${cursor ?? "none"}, Collections: ${collections.join(", ")}`);
 
+    // Failures of the service, as opposed to those of the database.
+    let failure: unknown;
     try {
-      const received = await streamAndFlush(db, config, session, {
+      const stream = await streamAndFlush(db, config, session, {
         batchSize,
         flushIntervalMs,
         signal,
@@ -140,26 +148,36 @@ export async function runPersistent(
       });
       // Otherwise a service that closes every connection is redialed in a tight
       // loop, and never counts as failing.
-      if (pooled && !received && !signal?.aborted) {
-        throw new Error(`${session.service} closed the connection without sending anything`);
+      if (pooled && !stream.failure && !stream.received && !signal?.aborted) {
+        stream.failure = new Error(`${session.service} closed the connection without sending anything`);
+      }
+      if (stream.failure) {
+        failure = stream.failure;
+        throw failure;
       }
       reconnectAttempts = 0;
     } catch (err) {
       if (signal?.aborted) break;
-      if (!pooled && err instanceof JetstreamLiveHistoryExpiredError) throw err;
-      log.error(`Jetstream connection error: ${err}`);
+      // Retrying a lost position until the service accepts the number again, at
+      // another event, would turn this error into silent loss.
+      if (!pooled && isPositionLost(err)) {
+        if (position.failingSince === null) await saveFailingSince(db, position, Date.now());
+        throw err;
+      }
+      log.error(`${failure ? "Jetstream connection" : "Persistent ingestion"} error: ${err}`);
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
       log.log(`Reconnecting in ${delay}ms (attempt ${reconnectAttempts})...`);
       await sleepAbortable(delay, signal);
-      if (pooled && !signal?.aborted) {
+      if (pooled && failure && !signal?.aborted) {
         // Silence arrives here too: the client ends a connection that delivered
         // nothing for a minute. Read again, as the stream may have saved more.
         try {
-          takeover = await findTakeover(config, services, await getLivePosition(db, services), {
-            failure: err,
+          takeover = await findTakeover(db, config, services, await getLivePosition(db, services), {
+            failure,
             log,
             signal,
+            accept: (next) => rangeHeld(config, next, signal),
           });
         } catch (error) {
           log.error(`Could not look for another Jetstream service: ${error}`);
@@ -196,12 +214,16 @@ async function streamAndFlush(
   config: ContrailConfig,
   session: LiveSession,
   opts: StreamOptions,
-): Promise<number> {
+): Promise<{ received: number; failure?: unknown }> {
   const { batchSize, flushIntervalMs, signal, collections, knownDids, feedState, log } = opts;
   const { cursor } = session;
   let fence = session.fence;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
 
+  // Ends the read when the caller stops, or when another process moved to a
+  // different service: nothing this stream reads can be saved any more then.
+  const streamAbort = new AbortController();
+  let replaced: unknown;
   const subscription = opts.createSubscription
     ? opts.createSubscription(cursor, signal)
     : new JetstreamLiveSubscription({
@@ -209,7 +231,7 @@ async function streamAndFlush(
         verify: session.verify,
         wantedCollections: collections,
         ...(cursor !== null ? { cursor } : {}),
-        signal,
+        signal: streamAbort.signal,
         onConnectionOpen() { log.log("Connected to Jetstream v2"); },
         onConnectionClose(event) { log.log(`Disconnected: ${event.code ?? ""} ${event.reason ?? ""}`); },
         onConnectionError(event) { log.error("Jetstream v2 error:", event.error); },
@@ -284,7 +306,7 @@ async function streamAndFlush(
   let flushPending: Promise<void> = Promise.resolve();
 
   const flushIdentities = async (entries: Array<[string, string]>) => {
-    await flushIdentityUpdates(db, entries, batchSize, (chunk, err) => {
+    await flushIdentityUpdates(db, entries, batchSize, fence, (chunk, err) => {
       log.warn(`Identity update batch failed (${chunk.length}): ${err}`);
     });
   };
@@ -465,42 +487,48 @@ async function streamAndFlush(
   // idle, which is the whole point — without it, buffered events strand until
   // the next event or abort. Errors log and retry next interval rather than
   // propagate, so transient DB hiccups don't force a reconnect.
-  // Except when another process took over on a different service: nothing this
-  // stream reads can be saved any more, so it has to end.
-  let endStream!: (error: unknown) => void;
-  const replaced = new Promise<never>((_, reject) => (endStream = reject));
-  replaced.catch(() => {});
   const flushTimer = setInterval(() => {
     flush().catch((err) => {
       log.error(`Timer flush failed: ${err}`);
-      if (isNamespaceReplacedError(err)) endStream(err);
+      if (isNamespaceReplacedError(err)) {
+        replaced = err;
+        streamAbort.abort();
+      }
     });
   }, flushIntervalMs);
 
   const onAbort = () => {
     clearInterval(flushTimer);
+    streamAbort.abort();
   };
-  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
 
   const iterator = subscription[Symbol.asyncIterator]();
   let received = 0;
+  let failure: unknown;
 
   try {
-    while (!signal?.aborted) {
+    while (!streamAbort.signal.aborted) {
       // Per-iteration abort race so the handler can be removed synchronously
       // after the race settles — otherwise addEventListener calls accumulate on
       // the signal across the streamAndFlush lifetime.
       let abortHandler!: () => void;
       const abortPromise = new Promise<IteratorResult<any>>((resolve) => {
         abortHandler = () => resolve({ value: undefined, done: true });
-        signal?.addEventListener("abort", abortHandler, { once: true });
+        streamAbort.signal.addEventListener("abort", abortHandler, { once: true });
       });
 
       let result: IteratorResult<any>;
       try {
-        result = await Promise.race([iterator.next(), abortPromise, replaced]);
+        // Only promises of this iteration: one that outlives it would keep a
+        // reaction for every event of the stream.
+        result = await Promise.race([iterator.next(), abortPromise]);
+      } catch (error) {
+        failure = error ?? new Error("the subscription failed");
+        break;
       } finally {
-        signal?.removeEventListener("abort", abortHandler);
+        streamAbort.signal.removeEventListener("abort", abortHandler);
       }
 
       if (result.done) break;
@@ -552,7 +580,8 @@ async function streamAndFlush(
           did: event.did,
           active: event.account.active,
           status: event.account.status,
-          timeUs: accountTimeUs(event),
+          timeUs: event.time_us,
+          originUs: accountOriginUs(event),
           cursor: event.seq,
         });
       } else if (
@@ -578,10 +607,14 @@ async function streamAndFlush(
     clearInterval(flushTimer);
     signal?.removeEventListener("abort", onAbort);
     try {
-      await iterator.return?.({ value: undefined, done: true });
+      const closing = iterator.return?.({ value: undefined, done: true });
+      // A custom source may still be waiting for its next event.
+      if (replaced) Promise.resolve(closing).catch(() => {});
+      else await closing;
     } finally {
       await flush();
     }
   }
-  return received;
+  if (replaced) throw replaced;
+  return { received, failure };
 }

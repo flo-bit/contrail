@@ -33,8 +33,10 @@ export interface AccountUpdate {
   did: string;
   active: boolean;
   status?: string;
-  /** Orders updates from different epochs, see `accountTimeUs`. */
+  /** Display time of the service, as every release stored it. */
   timeUs: number;
+  /** Time the event carries from its origin, see `accountOriginUs`. */
+  originUs?: number | null;
   cursor: number;
 }
 
@@ -542,7 +544,13 @@ export async function knownAccountDids(
  * Only actors this instance holds data for are stored. Both active and inactive
  * events for known DIDs retain ordering checkpoints, so a delayed inactive
  * event cannot reverse a newer initial active event. Existing rows continue
- * updating; network-wide account traffic for unknown DIDs is a no-op. */
+ * updating; network-wide account traffic for unknown DIDs is a no-op.
+ *
+ * Within an epoch the cursor orders events. After a move to another service it
+ * cannot, and neither can their clocks. The new stream starts before the old
+ * one ended and is in order, so its last event per actor is the current state:
+ * it is applied. Only a replayed event that is older by its origin time does not
+ * show an actor again, not even until the newer event is replayed too. */
 export function accountUpdateStatements(
   db: Database,
   updates: AccountUpdate[],
@@ -564,14 +572,18 @@ export function accountUpdateStatements(
   stmts.push(...updates.map((u) =>
     db
       .prepare(
-        `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us)
-    SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+        `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us)
+    SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT)
     WHERE EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}
     ON CONFLICT(did) DO UPDATE SET active = excluded.active, status = excluded.status,
-      source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us
+      source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us,
+      origin_us = excluded.origin_us
     WHERE CASE WHEN account_state.source = excluded.source
       AND COALESCE(account_state.epoch, '') = COALESCE(excluded.epoch, '')
-      THEN excluded.cursor > account_state.cursor ELSE excluded.time_us > account_state.time_us END`,
+      THEN excluded.cursor > account_state.cursor
+      ELSE NOT (excluded.active = 1 AND account_state.active = 0
+        AND excluded.origin_us IS NOT NULL AND account_state.origin_us IS NOT NULL
+        AND excluded.origin_us < account_state.origin_us) END`,
       )
       .bind(
         u.did,
@@ -581,6 +593,7 @@ export function accountUpdateStatements(
         epoch,
         u.cursor,
         u.timeUs,
+        u.originUs ?? null,
         u.did,
         ...knownChecks.map(() => u.did),
       ),

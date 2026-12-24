@@ -1,6 +1,6 @@
 import { parse as parseTid } from "@atcute/tid";
 import {
-  jetstreamDatetimeToMicroseconds,
+  strictDatetimeToMicroseconds,
   type JetstreamLiveEvent,
 } from "./jetstream-live";
 import type {
@@ -17,6 +17,9 @@ import {
   namespacedEpoch,
   saveJetstreamServiceStatement,
   saveOrderedSourcePositionStatement,
+  isNamespaceReplacedError,
+  namespaceGuardStatements,
+  type CommitAnchor,
   type CursorFence,
   type WitnessedPosition,
 } from "./db";
@@ -85,12 +88,6 @@ export function commitToIngestEvent(
   });
 }
 
-/** Recent upstream times the portable position is taken from. */
-const UPSTREAM_SAMPLES = 15;
-/** Services keep about 36 hours, so an older time is an old commit sent again,
- * not lag anyone could recover from. */
-const MAX_UPSTREAM_AGE_US = 36 * 60 * 60 * 1_000_000;
-
 /** When the event happened according to its origin: the commit's revision, or
  * the time the relay sent with an identity or account event. */
 export function upstreamTimeUs(event: JetstreamLiveEvent): number | null {
@@ -102,58 +99,45 @@ export function upstreamTimeUs(event: JetstreamLiveEvent): number | null {
         : event.kind === "account"
           ? event.account.time
           : event.sync.time;
-    return time === undefined ? null : jetstreamDatetimeToMicroseconds(time);
+    return time === undefined ? null : strictDatetimeToMicroseconds(time);
   } catch {
     return null;
   }
 }
 
-const MAX_ORIGIN_AHEAD_US = 5 * 60 * 1_000_000;
-
-/** Account events have no revision, so across epochs only time orders them.
- * Two services stamp the same event by different clocks; the time it carries
- * from its origin is the same on both. An origin far ahead of the service is
- * not believed, or it would block later events. */
-export function accountTimeUs(event: JetstreamLiveEvent): number {
+/** Origin time of an account event, or null when it is missing or later than
+ * the service saw the event, which no real origin can be. */
+export function accountOriginUs(event: JetstreamLiveEvent): number | null {
   const originUs = upstreamTimeUs(event);
-  return originUs !== null && originUs <= event.time_us + MAX_ORIGIN_AHEAD_US
-    ? originUs
-    : event.time_us;
+  return originUs !== null && originUs <= event.time_us ? originUs : null;
 }
 
-/** Follows the witnessed position of accounted events within one connection.
- *
- * A service that has fallen behind witnesses events late. Its `witnessedAt`
- * then names a moment by which a healthy service had long moved on, and
- * resuming there would skip everything in between. The portable position is
- * therefore the median upstream time of the last few events, never later than
- * the witnessed time. The median is a few events old on purpose: that costs a
- * little replay, and one wrong clock cannot move it. */
+/** Several, because a service may drop a commit from its archive once a later
+ * one replaced it. */
+const ANCHORS = 5;
+
+/** Follows the witnessed position of accounted events within one connection. */
 export class WitnessedPositionTracker {
   #last: { seq: number; us: number } | null = null;
-  readonly #upstream: number[] = [];
+  #anchors: CommitAnchor[] = [];
 
   /** Call once an event is fully accounted for, filtered events included. */
   account(event: JetstreamLiveEvent): void {
     const us = event.witnessed_us;
     if (us === undefined || (this.#last && event.seq <= this.#last.seq)) return;
     this.#last = { seq: event.seq, us };
-    const upstreamUs = upstreamTimeUs(event);
-    if (upstreamUs === null || us - upstreamUs > MAX_UPSTREAM_AGE_US) return;
-    this.#upstream.push(upstreamUs);
-    if (this.#upstream.length > UPSTREAM_SAMPLES) this.#upstream.shift();
+    if (event.kind !== "commit") return;
+    const { collection, rkey, rev } = event.commit;
+    this.#anchors = [
+      { did: event.did, collection, rkey, rev, witnessedUs: us },
+      ...this.#anchors.slice(0, ANCHORS - 1),
+    ];
   }
 
   position(): WitnessedPosition | null {
-    if (!this.#last) return null;
-    const times = [...this.#upstream].sort((a, b) => a - b);
-    return {
-      witnessedSeq: this.#last.seq,
-      witnessedUs: this.#last.us,
-      portableUs: times.length
-        ? Math.min(this.#last.us, times[(times.length - 1) >> 1]!)
-        : null,
-    };
+    return this.#last
+      ? { witnessedSeq: this.#last.seq, witnessedUs: this.#last.us, anchors: this.#anchors }
+      : null;
   }
 }
 
@@ -178,11 +162,13 @@ export function jetstreamCheckpointStatements(
 
 /** Flush buffered handle updates in bounded `db.batch()` chunks. Returns how
  * many chunks committed cleanly; per-chunk errors are forwarded to `onError`
- * rather than aborting forward progress. */
+ * rather than aborting forward progress, except that a writer whose namespace
+ * was replaced has to stop. */
 export async function flushIdentityUpdates(
   db: Database,
   entries: ReadonlyArray<[string, string]>,
   batchSize: number,
+  fence: CursorFence,
   onError: (chunk: ReadonlyArray<[string, string]>, error: unknown) => void,
 ): Promise<number> {
   let committed = 0;
@@ -190,13 +176,15 @@ export async function flushIdentityUpdates(
     const chunk = entries.slice(index, index + batchSize);
     try {
       const updatedAt = Date.now();
-      await db.batch(
-        chunk.map(([did, handle]) =>
+      await db.batch([
+        ...chunk.map(([did, handle]) =>
           applyIdentityEventStatement(db, did, handle, updatedAt),
         ),
-      );
+        ...namespaceGuardStatements(db, fence),
+      ]);
       committed++;
     } catch (error) {
+      if (isNamespaceReplacedError(error)) throw error;
       onError(chunk, error);
     }
   }

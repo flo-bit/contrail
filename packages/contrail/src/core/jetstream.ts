@@ -1,4 +1,5 @@
 import {
+  JETSTREAM_V1_BRIDGE_OVERLAP_US,
   JetstreamLiveSubscription,
   advanceJetstreamCursor,
   isJetstreamTimestampCursor,
@@ -16,6 +17,9 @@ import {
 import {
   getLivePosition,
   isNamespaceReplacedError,
+  namespaceGuardStatements,
+  saveFailingSince,
+  saveInitialCursor,
   lookupKnownActorDids,
   namespacedEpoch,
   type LivePosition,
@@ -37,7 +41,7 @@ import {
 } from "./maintenance";
 import { findTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
 import {
-  accountTimeUs,
+  accountOriginUs,
   commitToIngestEvent,
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
@@ -590,7 +594,7 @@ export async function ingestEvents(
       }
     } else if (event.kind === "account") {
       if (accountSourceItem(event)) return;
-      const update: AccountUpdate = { did: event.did, active: event.account.active, status: event.account.status, timeUs: accountTimeUs(event), cursor: event.seq };
+      const update: AccountUpdate = { did: event.did, active: event.account.active, status: event.account.status, timeUs: event.time_us, originUs: accountOriginUs(event), cursor: event.seq };
       if (
         !knownAccounts ||
         accountUpdates.has(event.did) ||
@@ -681,7 +685,10 @@ export async function ingestEvents(
         break;
       }
 
-      const step = await nextWithDeadline(iterator, remainingMs);
+      const step = await nextWithDeadline(iterator, remainingMs).catch((error) => {
+        if (session) session.sourceFailed = true;
+        throw error;
+      });
       if (step === INGEST_TIMEOUT) {
         stats.stopReason = "drain-time";
         break;
@@ -783,9 +790,9 @@ function admissionFilteredCount(dropped: IngestDropCounts): number {
 /** Pauses before the connection is tried again within one cycle. */
 const RECONNECT_DELAYS_MS = [1_000, 3_000];
 
-/** Drain the current service of several, or another one that can take over.
- * Returns null when a takeover attempt delivered nothing. */
+/** Drain the current service of several, or another one that can take over. */
 async function drainPool(
+  db: Database,
   config: ContrailConfig,
   services: string[],
   position: LivePosition,
@@ -800,7 +807,7 @@ async function drainPool(
   const deadline = Date.now() + maxDrainMs;
   const left = () => Math.max(1, deadline - Date.now());
   const overdue = progressOverdue(position);
-  // Once progress is overdue, half the time is kept for looking elsewhere,
+  // Once nothing was saved for a while, half the time is kept for looking elsewhere,
   // unless the service delivers after all.
   const reserve = overdue ? Math.floor(maxDrainMs / 2) : 0;
   let failure: unknown;
@@ -808,9 +815,11 @@ async function drainPool(
     try {
       const drained = await drain(current, left(), Math.max(1, left() - reserve));
       if (drained.stats.observedSourceItems > 0 || !overdue) return { session: current, drained };
-      const next = await takeOver("silent");
-      return next === undefined ? { session: current, drained } : next;
+      return (await takeOver("silent")) ?? { session: current, drained };
     } catch (error) {
+      // A database that fails says nothing about the service.
+      if (!current.sourceFailed) throw error;
+      current.sourceFailed = false;
       failure = error;
       const delay = RECONNECT_DELAYS_MS[attempt];
       if (isPositionLost(error) || delay === undefined || left() - reserve <= delay) break;
@@ -818,17 +827,24 @@ async function drainPool(
     }
   }
   const next = await takeOver(failure);
-  if (next === undefined) throw failure;
+  if (!next) throw failure;
   return next;
 
-  async function takeOver(cause: unknown) {
-    const session = await findTakeover(config, services, position, {
+  function takeOver(cause: unknown) {
+    return findTakeover(db, config, services, position, {
       failure: cause,
       log: getLogger(config),
+      deadline,
+      async accept(session) {
+        try {
+          const drained = await drain(session, left());
+          return drained.stats.observedSourceItems > 0 ? { session, drained } : null;
+        } catch (error) {
+          if (!session.sourceFailed) throw error;
+          return null;
+        }
+      },
     });
-    if (!session) return undefined;
-    const drained = await drain(session, left());
-    return drained.stats.observedSourceItems > 0 ? { session, drained } : null;
   }
 }
 
@@ -875,7 +891,12 @@ async function ingestCycle(
 
   await prepareLiveIngestSession(db, config, services, s);
 
-  const position = await getLivePosition(db, services);
+  let position = await getLivePosition(db, services);
+  if (pooled && position.cursor === null) {
+    // Otherwise a first service that is down could never be left.
+    await saveInitialCursor(db, Date.now() * 1_000 - JETSTREAM_V1_BRIDGE_OVERLAP_US);
+    position = await getLivePosition(db, services);
+  }
 
   // Known actors for filtering dependent collections
   const dependentCollections = getDependentNsids(config);
@@ -914,11 +935,18 @@ async function ingestCycle(
   let session = resumeSession(position, pooled);
   let drained: Awaited<ReturnType<typeof ingestEvents>>;
   if (pooled) {
-    const result = await drainPool(config, services, position, session, budget.maxDrainMs, drain);
-    if (!result) return;
-    ({ session, drained } = result);
+    ({ session, drained } = await drainPool(
+      db, config, services, position, session, budget.maxDrainMs, drain,
+    ));
   } else {
-    drained = await drain(session);
+    try {
+      drained = await drain(session);
+    } catch (error) {
+      if (isPositionLost(error) && position.failingSince === null) {
+        await saveFailingSince(db, position, Date.now());
+      }
+      throw error;
+    }
   }
   const { cursor, fence } = session;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
@@ -952,43 +980,16 @@ async function ingestCycle(
     samples: stats.diagnosticSamples,
     omitted: stats.diagnosticSamplesOmitted,
   };
-  for (let i = 0; i < events.length; i += BATCH_SIZE) {
-    const batch = events.slice(i, i + BATCH_SIZE);
-    const isFinalBatch = i + BATCH_SIZE >= events.length;
-    const result = await ingestRecords(db, batch, config, {
-      knownActorCache: knownDids,
-      warningSamples,
-      exclusionLookup,
-      // Earlier batches may commit without moving the cursor. A crash replays
-      // them safely; the final batch atomically commits the exact source cursor.
-      trailingStatements:
-        isFinalBatch && lastCursor !== null
-          ? [
-              ...earlyDiagnostics(),
-              ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
-              ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
-            ]
-          : undefined,
-    });
-    databaseSubBatchesCommitted++;
-    accepted.push(...result.accepted);
-    addDropCounts(dropped, result.dropped);
-    if (knownDids) {
-      for (const did of result.discoveredDids) {
-        knownDids.add(did);
-        newlyKnownDids.push(did);
-      }
-    }
-  }
-
   // Apply the independently capped handle changes in bounded database batches.
   // UPDATE-only statements make unknown DIDs no-ops without spending one D1
   // round-trip apiece. Failures are sampled into the bounded cycle summary.
+  // Before the checkpoint, so that a cycle that dies replays them.
   let identityUpdateFailures = 0;
   databaseSubBatchesCommitted += await flushIdentityUpdates(
     db,
     [...identityUpdates],
     BATCH_SIZE,
+    fence,
     (chunk, error) => {
       identityUpdateFailures += chunk.length;
       if (warningSamples.samples.length < warningSamples.maxSamples) {
@@ -1003,6 +1004,36 @@ async function ingestCycle(
       }
     },
   );
+
+  for (let i = 0; i < events.length; i += BATCH_SIZE) {
+    const batch = events.slice(i, i + BATCH_SIZE);
+    const isFinalBatch = i + BATCH_SIZE >= events.length;
+    const result = await ingestRecords(db, batch, config, {
+      knownActorCache: knownDids,
+      warningSamples,
+      exclusionLookup,
+      // Earlier batches may commit without moving the cursor. A crash replays
+      // them safely; the final batch atomically commits the exact source cursor.
+      // None commits once another writer has moved to a different service.
+      trailingStatements:
+        isFinalBatch && lastCursor !== null
+          ? [
+              ...earlyDiagnostics(),
+              ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
+              ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
+            ]
+          : namespaceGuardStatements(db, fence),
+    });
+    databaseSubBatchesCommitted++;
+    accepted.push(...result.accepted);
+    addDropCounts(dropped, result.dropped);
+    if (knownDids) {
+      for (const did of result.discoveredDids) {
+        knownDids.add(did);
+        newlyKnownDids.push(did);
+      }
+    }
+  }
 
   // A commit batch saves its source cursor in the projection transaction above.
   // Identity-only, filtered-only, or otherwise candidate-free accounted ranges

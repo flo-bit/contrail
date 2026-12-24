@@ -1,6 +1,6 @@
 /**
  * Portable recovery position: the real `witnessedAt` of the last fully
- * accounted event, saved in the same statement as the seq cursor.
+ * accounted event and the last commits before it, saved in the same statement as the seq cursor.
  *
  * Frames go through the installed `@bsky/jetstream` client. Only its socket is
  * replaced, so these tests also pin what the client does to a frame.
@@ -98,8 +98,8 @@ const identity = (seq: number, witnessedUs: number) =>
 
 const position = (db: Database) =>
   db
-    .prepare("SELECT time_us, witnessed_seq, witnessed_us, portable_us FROM cursor WHERE id = 1")
-    .first<{ time_us: number; witnessed_seq: number | null; witnessed_us: number | null; portable_us: number | null }>();
+    .prepare("SELECT time_us, witnessed_seq, witnessed_us, anchors FROM cursor WHERE id = 1")
+    .first<{ time_us: number; witnessed_seq: number | null; witnessed_us: number | null; anchors: string | null }>();
 
 beforeEach(() => {
   wire.frames = [];
@@ -190,24 +190,15 @@ describe.each(["scheduled", "persistent"] as const)("portable position, %s", (mo
     expect(await position(db)).toMatchObject({ time_us: 11, witnessed_seq: 10, witnessed_us: BASE_US });
   });
 
-  it("moves the portable position back by how far the service is behind", async () => {
+  it("keeps the last five commits by revision, newest first", async () => {
     const db = createTestDb();
-    const lag = 1_800_000_000;
-    await ingest(db, [1, 2, 3].map((n) => commit(n + 9, BASE_US + n, { lagUs: lag })));
-    // Witnessed half an hour late: a healthy service had these events back then.
-    expect(await position(db)).toMatchObject({ witnessed_us: BASE_US + 3, portable_us: BASE_US + 2 - lag });
-  });
-
-  it("is never later than the newest events when the service falls further behind", async () => {
-    const db = createTestDb();
-    // One event a minute, each witnessed another minute later than the last.
-    const minute = 60_000_000;
-    await ingest(db, Array.from({ length: 40 }, (_, n) =>
-      commit(n + 10, BASE_US - 80 * minute + 2 * n * minute, { lagUs: n * minute })));
-    const saved = (await position(db))!;
-    const newestUpstream = BASE_US - 80 * minute + 39 * minute;
-    expect(saved.portable_us).toBeLessThanOrEqual(newestUpstream);
-    expect(saved.portable_us).toBeGreaterThan(newestUpstream - 10 * minute);
+    await ingest(db, [...[1, 2, 3, 4, 5, 6].map((n) => commit(n + 9, BASE_US + n)), identity(20, BASE_US + 7)]);
+    const anchors = JSON.parse((await position(db))!.anchors!);
+    expect(anchors.map((anchor: any) => anchor.rkey)).toEqual(["r15", "r14", "r13", "r12", "r11"]);
+    expect(anchors[0]).toEqual({ did: DID, collection: EVENT, rkey: "r15", rev: createTid(BASE_US + 6, 0), witnessedUs: BASE_US + 6 });
+    // A stretch without commits does not forget them.
+    await ingest(db, [identity(21, BASE_US + 8)]);
+    expect(JSON.parse((await position(db))!.anchors!)).toEqual(anchors);
   });
 
   it("does not move when the checkpoint transaction fails", async () => {
@@ -247,7 +238,7 @@ describe("existing databases", () => {
       db.prepare("UPDATE _contrail_meta SET value = 'older' WHERE key = 'schema_fingerprint'"),
     ]);
     await initSchema(db, CONFIG);
-    expect(await position(db)).toEqual({ time_us: 77, witnessed_seq: null, witnessed_us: null, portable_us: null });
+    expect(await position(db)).toEqual({ time_us: 77, witnessed_seq: null, witnessed_us: null, anchors: null });
 
     wire.frames = [commit(77, BASE_US), commit(78, BASE_US + 1)];
     await runIngestCycle(db, CONFIG, { maxDrainMs: 2_000 });

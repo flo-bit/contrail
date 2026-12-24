@@ -50,6 +50,8 @@ export interface Op {
   record?: Record<string, unknown>;
   active?: boolean;
   handle?: string;
+  /** Error of the origin's clock: commit revision or relay time. */
+  originSkew?: number;
 }
 
 export interface Instance {
@@ -64,6 +66,8 @@ export interface Instance {
   firstOp?: number;
   /** Older servers do not send `witnessedAt`. */
   noWitnessedAt?: boolean;
+  /** Seqs sent with this value instead, or without one. */
+  witnessedAtOf?: Record<number, string | null>;
   /** Connections stay open but nothing is witnessed; the backlog arrives at `to`. */
   stalls?: Array<{ from: number; to: number }>;
 }
@@ -71,7 +75,7 @@ export interface Instance {
 export interface HostState {
   from: number;
   /** Instance index, or how connecting fails. */
-  to: number | "refused" | "unavailable" | "closes";
+  to: number | "refused" | "unavailable" | "closes" | "hangs";
 }
 
 export interface World {
@@ -112,11 +116,13 @@ const iso = (us: number) => {
   return `${new Date(Math.floor(at / 1000)).toISOString().slice(0, -1)}${String(at % 1000).padStart(3, "0")}Z`;
 };
 const uriOf = (op: Op) => `at://${op.did}/${op.collection}/${op.rkey}`;
-const revOf = (op: Op) => createTid(BASE + op.at, 1);
+const revOf = (op: Op) => createTid(BASE + op.at + (op.originSkew ?? 0), 1);
 
 function frame(instance: Instance, row: Row): string {
   const { op } = row;
   const time = iso(row.witnessed);
+  const override = instance.witnessedAtOf?.[row.seq];
+  const witnessedAt = instance.noWitnessedAt || override === null ? undefined : (override ?? time);
   const body =
     op.kind === "commit"
       ? {
@@ -127,13 +133,13 @@ function frame(instance: Instance, row: Row): string {
           ...(op.op === "delete" ? {} : { cid: `bafy${row.index}`, record: op.record }),
         }
       : op.kind === "identity"
-        ? { identity: { did: op.did, handle: op.handle, time: iso(op.at) } }
+        ? { identity: { did: op.did, handle: op.handle, time: iso(op.at + (op.originSkew ?? 0)) } }
         : {
             account: {
               did: op.did,
               active: op.active,
               ...(op.active ? {} : { status: "takendown" }),
-              time: iso(op.at),
+              time: iso(op.at + (op.originSkew ?? 0)),
             },
           };
   return JSON.stringify({
@@ -143,7 +149,7 @@ function frame(instance: Instance, row: Row): string {
       seq: row.seq,
       did: op.did,
       time,
-      ...(instance.noWitnessedAt ? {} : { witnessedAt: time }),
+      ...(witnessedAt === undefined ? {} : { witnessedAt }),
       ...body,
     },
   });
@@ -161,6 +167,7 @@ interface Running {
   pending: number;
   deliveryMs?: number;
   slowClose?: boolean;
+  dialMs?: number;
   random: () => number;
 }
 let active: Running | null = null;
@@ -198,6 +205,8 @@ function resolveCursor(index: number, cursor: number) {
 export async function simFetch(input: URL | string): Promise<Response> {
   const url = new URL(String(input));
   const target = resolveHost(url);
+  // Like a runtime whose fetch has no timeout of its own.
+  if (target === "hangs") return new Promise<Response>(() => {});
   if (target === "refused") throw new TypeError("fetch failed");
   if (target === "unavailable") {
     return Response.json({ error: "ServiceUnavailable", message: "service not ready" }, { status: 503 });
@@ -242,6 +251,11 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
       const target = resolveHost(url);
       const index = typeof target === "number" ? target : null;
       run.connections.push({ host: url.hostname, at: now(), cursor, instance: index });
+      if (run.dialMs) await sleep(run.dialMs, signal);
+      if (target === "hangs") {
+        await sleep(24 * 60 * 60_000, signal);
+        return;
+      }
       // A normal close: the client ends the stream without an error.
       if (target === "closes") return;
       if (index === null) throw new Error("connection refused");
@@ -261,7 +275,7 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
           if (row) {
             next = row.seq + 1;
             if (start.since !== undefined && row.witnessed < start.since) continue;
-            if (row.op.kind === "commit" && !collections.includes(row.op.collection!)) continue;
+            if (row.op.kind === "commit" && collections.length && !collections.includes(row.op.collection!)) continue;
             quietMs = 0;
             run.delivered.set(`${url.hostname}|${row.seq}`, index);
             yield frame(run.world.instances[index]!, row);
@@ -288,7 +302,7 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
 
 const quiet = { log() {}, warn() {}, error() {} };
 
-export function failoverConfig(hosts: string[]) {
+export function failoverConfig(hosts: string[], rsvp = true) {
   return resolveConfig({
     namespace: "com.example",
     profiles: [],
@@ -300,12 +314,16 @@ export function failoverConfig(hosts: string[]) {
     collections: {
       event: {
         collection: EVENT_NSID,
-        relations: { rsvps: { collection: "rsvp" } },
+        ...(rsvp ? { relations: { rsvps: { collection: "rsvp" } } } : {}),
       },
-      rsvp: {
-        collection: RSVP_NSID,
-        references: { event: { collection: "event", field: "subject.uri" } },
-      },
+      ...(rsvp
+        ? {
+            rsvp: {
+              collection: RSVP_NSID,
+              references: { event: { collection: "event", field: "subject.uri" } },
+            },
+          }
+        : {}),
     },
   });
 }
@@ -329,6 +347,14 @@ export interface Scenario {
   partial?: boolean;
   /** Services take five seconds to complete a closing handshake. */
   slowClose?: boolean;
+  /** Time to open a socket. */
+  dialMs?: number;
+  /** The database rejects every write transaction in these windows. */
+  writesDown?: Array<{ from: number; to: number }>;
+  /** From then on runs are configured without the rsvp collection. */
+  dropRsvpAt?: number;
+  /** Start with an empty database instead of a saved starting time. */
+  fresh?: boolean;
   /** Time each delivered event takes. */
   deliveryMs?: number;
   seed?: number;
@@ -398,7 +424,7 @@ async function checkCheckpoint(db: Database, run: Running, durable: Durable, out
   }
 }
 
-async function checkFinal(db: Database, world: World, config: ReturnType<typeof failoverConfig>, handles: boolean, out: string[]) {
+async function checkFinal(db: Database, world: World, config: ReturnType<typeof failoverConfig>, lostHandles: Set<string>, out: string[]) {
   const all = async <T>(sql: string) => (await db.prepare(sql).all<T>()).results;
   for (let pass = 0; pass < 20; pass++) await runModerationCycle(db, config, Date.now() + 10_000);
 
@@ -435,7 +461,8 @@ async function checkFinal(db: Database, world: World, config: ReturnType<typeof 
   if (JSON.stringify([...have].sort()) !== JSON.stringify([...hidden].sort())) {
     out.push(`F4 hidden ${JSON.stringify([...have].sort())} expected ${JSON.stringify([...hidden].sort())}`);
   }
-  if (handles) for (const [did, op] of latest(world.ops, "identity", (o) => o.did)) {
+  for (const [did, op] of latest(world.ops, "identity", (o) => o.did)) {
+    if (lostHandles.has(did)) continue;
     const row = await db.prepare("SELECT handle FROM identities WHERE did = ?").bind(did).first<{ handle: string }>();
     if (row?.handle !== op.handle) out.push(`F5 handle of ${did} is ${row?.handle}, expected ${op.handle}`);
   }
@@ -459,6 +486,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     pending: 0,
     deliveryMs: scenario.deliveryMs,
     slowClose: scenario.slowClose,
+    dialMs: scenario.dialMs,
     random,
   };
   const outcome: Outcome = {
@@ -502,9 +530,17 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     }
   };
   const originals = new WeakMap<object, Statement>();
-  const wrap = (statement: Statement): Statement => {
+  // Handles are written best effort in their own batches: one that fails loses
+  // them, with one service as with several. Nothing else may.
+  const lostHandles = new Set<string>();
+  const handleOf = new WeakMap<object, string>();
+  const wrap = (statement: Statement, sql: string): Statement => {
     const wrapped: Statement = {
-      bind: (...values: any[]) => wrap(statement.bind(...values)),
+      bind: (...values: any[]) => {
+        const bound = wrap(statement.bind(...values), sql);
+        if (sql.startsWith("UPDATE identities SET handle")) handleOf.set(originals.get(bound)!, values[3]);
+        return bound;
+      },
       run: () => tracked(() => statement.run()),
       all: <T,>() => tracked(() => statement.all<T>()),
       first: <T,>() => tracked(() => statement.first<T>()),
@@ -514,13 +550,19 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   };
   const db: Database = {
     dialect: inner.dialect,
-    prepare: (sql) => wrap(inner.prepare(sql)),
+    prepare: (sql) => wrap(inner.prepare(sql), sql),
     batch: (statements) => tracked(() => commit(statements.map((statement) => originals.get(statement)!))),
   };
   async function commit(statements: Statement[]) {
       const fault = armed ? scenario.faults?.find((f) => f.at === batches) : undefined;
       if (armed) batches++;
-      if (fault?.kind === "before") throw new Error("injected: failed before commit");
+      const down = armed && scenario.writesDown?.some((w) => now() >= w.from && now() < w.to);
+      const failsBefore = down || fault?.kind === "before";
+      for (const statement of statements) {
+        const did = handleOf.get(statement);
+        if (did !== undefined) lostHandles[failsBefore ? "add" : "delete"](did);
+      }
+      if (failsBefore) throw new Error("injected: failed before commit");
       const result = await inner.batch(statements);
       await observe();
       if (fault) throw new Error("injected: connection lost after commit");
@@ -534,7 +576,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   active = run;
   try {
     await initSchema(inner, config);
-    await saveCursor(inner, BASE, config.orderedSource);
+    if (!scenario.fresh) await saveCursor(inner, BASE, config.orderedSource);
     for (const did of new Set(world.ops.map((op) => op.did))) {
       await inner
         .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'initial', NULL, ?)")
@@ -545,10 +587,12 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     const failed = (error: unknown) => {
       outcome.errors.push(`${Math.round(now() / S)}s ${error instanceof Error ? `${error.name}: ${error.message}` : error}`);
     };
+    const narrowed = failoverConfig(scenario.pool, false);
+    const current = () => (now() >= (scenario.dropRsvpAt ?? Infinity) ? narrowed : config);
     if (scenario.mode === "scheduled") {
       const every = scenario.every ?? MIN;
       const tick = () =>
-        runIngestCycle(db, config, { maxDrainMs: 25_000, ...scenario.budget }).catch(failed);
+        runIngestCycle(db, current(), { maxDrainMs: 25_000, ...scenario.budget }).catch(failed);
       await drive((async () => {
         for (let at = every; at < scenario.until; at += every) {
           if (now() < at) await sleep((at - now()) / 1000);
@@ -564,7 +608,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
         const stop = new AbortController();
         const timer = setTimeout(() => stop.abort(), (end - now()) / 1000);
         await drive(
-          runPersistent(db, config, {
+          runPersistent(db, current(), {
             signal: stop.signal,
             batchSize: scenario.batchSize ?? 5,
             flushIntervalMs: 5_000,
@@ -576,10 +620,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     }
     armed = false;
     await observe();
-    // Handles are written in their own best-effort batches: a failed one loses
-    // them, with one service as with several.
-    const handles = !scenario.faults?.length;
-    if (!scenario.partial) await checkFinal(inner, world, config, handles, outcome.violations);
+    if (!scenario.partial) await checkFinal(inner, world, config, lostHandles, outcome.violations);
   } catch (error) {
     outcome.violations.push(`X1 ${error instanceof Error ? error.stack : error}`);
   } finally {
@@ -678,14 +719,16 @@ export function generateScenario(seed: number, mode: Scenario["mode"]): Scenario
   for (let at = ops.at(-1)!.at + 40 * S, n = 0; at < 110 * MIN; at += 70 * S, n++) {
     ops.push({ at, kind: "identity", did: "did:plc:a", handle: `later${n}.test` });
   }
-  // Four records every two minutes would not get through the history in time.
+  // Drawn in this order so that a seed keeps its incident.
+  const pool = r() < 0.5 ? ["east", "west"] : ["east", "west", "north"];
   const every = pick([MIN, MIN, 2 * MIN]);
-  const maxCandidates = Math.max(pick([4, 10, 250]), every > MIN ? 10 : 0);
+  const maxCandidates = pick([4, 10, 250]);
   return {
     world: { ops, instances, hosts },
-    pool: r() < 0.5 ? ["east", "west"] : ["east", "west", "north"],
+    pool,
     mode,
-    until: 120 * MIN,
+    // Four records every two minutes need longer to get through the history.
+    until: (maxCandidates === 4 && every > MIN ? 220 : 120) * MIN,
     every,
     budget: { maxCandidates, maxAccountUpdates: pick([5, 500]) },
     batchSize: pick([1, 5, 50]),
