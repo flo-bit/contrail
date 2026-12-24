@@ -93,7 +93,7 @@ describe.each(MODES)("one service, %s", (mode) => {
 
 describe.each(MODES)("two services, %s", (mode) => {
   const run = async (world: Partial<World>, extra: Partial<Scenario> = {}) => runScenario(scenario(mode, world, extra));
-  const outage = (to: "refused" | "unavailable" | number, from = 10 * MIN, until?: number): World["hosts"] => ({
+  const outage = (to: "refused" | "unavailable" | "closes" | number, from = 10 * MIN, until?: number): World["hosts"] => ({
     east: [{ from: 0, to: 0 }, { from, to }, ...(until ? [{ from: until, to: 0 }] : [])],
     west: [{ from: 0, to: 1 }],
   });
@@ -164,13 +164,35 @@ describe.each(MODES)("two services, %s", (mode) => {
   });
 
   it("does not lose the lag of a service that fell behind before it died", async () => {
-    // East witnesses minutes 11 to 13 late, stamps them with 13:00, then dies.
+    // East witnesses minutes 11 to 20 at 20:00 and dies while delivering them.
+    // Its witnessed time is then nine minutes past the events it stands for.
     const result = await run({
-      instances: [east({ stalls: [{ from: 11 * MIN, to: 13 * MIN }] }), west()],
-      hosts: outage("refused", 13 * MIN + 2 * S),
-    }, { budget: { maxCandidates: 4, maxAccountUpdates: 5 }, batchSize: 1 });
+      ops: history(3, 900, 2 * S),
+      instances: [east({ stalls: [{ from: 11 * MIN, to: 20 * MIN }] }), west()],
+      hosts: {
+        east: [{ from: 0, to: 0 }, { from: 20 * MIN + 2 * S, to: "refused" }],
+        west: [{ from: 0, to: "refused" }, { from: 21 * MIN, to: 1 }],
+      },
+    }, { budget: { maxCandidates: 20, maxAccountUpdates: 5 }, batchSize: 1, deliveryMs: 20 });
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it("absorbs a clock that is 25 seconds behind", async () => {
+    const result = await run({
+      ops: history(3, 1_500, S),
+      instances: [east(), west({ skew: -25 * S, delay: 0 })],
+      hosts: outage("refused"),
+    }, { budget: { maxCandidates: 60 }, batchSize: 1 });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it("leaves a service that accepts and closes every connection", async () => {
+    const result = await run({ hosts: outage("closes") });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.connections.length).toBeLessThan(600);
   });
 
   it.each<[string, Partial<Instance>]>([

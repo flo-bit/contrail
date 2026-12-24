@@ -69,7 +69,7 @@ export interface Instance {
 export interface HostState {
   from: number;
   /** Instance index, or how connecting fails. */
-  to: number | "refused" | "unavailable";
+  to: number | "refused" | "unavailable" | "closes";
 }
 
 export interface World {
@@ -157,12 +157,13 @@ interface Running {
   connections: Array<{ host: string; at: number; cursor: number; instance: number | null }>;
   /** Database calls in flight. The clock stands still while there are any. */
   pending: number;
+  deliveryMs?: number;
   random: () => number;
 }
 let active: Running | null = null;
 const now = () => Date.now() * 1000 - BASE;
 
-function resolveHost(url: URL): number | "refused" | "unavailable" {
+function resolveHost(url: URL): HostState["to"] {
   const states = active!.world.hosts[url.hostname];
   if (!states) throw new Error(`unknown simulated host ${url.hostname}`);
   let current: HostState["to"] = states[0]!.to;
@@ -196,6 +197,7 @@ export async function simFetch(input: URL | string): Promise<Response> {
   if (target === "unavailable") {
     return Response.json({ error: "ServiceUnavailable", message: "service not ready" }, { status: 503 });
   }
+  if (target === "closes") return new Response("Upgrade Required", { status: 426 });
   const start = resolveCursor(target, Number(url.searchParams.get("cursor")));
   return start.tooOld
     ? Response.json({ error: "CursorTooOld", message: start.tooOld }, { status: 400 })
@@ -235,6 +237,8 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
       const target = resolveHost(url);
       const index = typeof target === "number" ? target : null;
       run.connections.push({ host: url.hostname, at: now(), cursor, instance: index });
+      // A normal close: the client ends the stream without an error.
+      if (target === "closes") return;
       if (index === null) throw new Error("connection refused");
       const start = resolveCursor(index, cursor);
       if (start.tooOld) throw new Error("Unexpected server response: 400");
@@ -256,7 +260,8 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
           run.delivered.set(`${url.hostname}|${row.seq}`, index);
           yield frame(run.world.instances[index]!, row);
           // Delivery takes time, so replay competes with the drain deadline.
-          if (run.random() < 0.05) await sleep(20, signal);
+          if (run.deliveryMs) await sleep(run.deliveryMs, signal);
+          else if (run.random() < 0.05) await sleep(20, signal);
           continue;
         }
         if (quietMs >= IDLE_TIMEOUT_MS) {
@@ -312,6 +317,8 @@ export interface Scenario {
   overlaps?: number[];
   /** Do not require convergence; the caller asserts the outcome itself. */
   partial?: boolean;
+  /** Time each delivered event takes. */
+  deliveryMs?: number;
   seed?: number;
 }
 
@@ -438,6 +445,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     delivered: new Map(),
     connections: [],
     pending: 0,
+    deliveryMs: scenario.deliveryMs,
     random,
   };
   const outcome: Outcome = {

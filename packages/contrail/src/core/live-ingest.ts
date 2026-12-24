@@ -108,12 +108,17 @@ export function upstreamTimeUs(event: JetstreamLiveEvent): number | null {
   }
 }
 
+const MAX_ORIGIN_AHEAD_US = 5 * 60 * 1_000_000;
+
 /** Account events have no revision, so across epochs only time orders them.
  * Two services stamp the same event by different clocks; the time it carries
- * from its origin is the same on both. A clock ahead of the service is not
- * believed. */
+ * from its origin is the same on both. An origin far ahead of the service is
+ * not believed, or it would block later events. */
 export function accountTimeUs(event: JetstreamLiveEvent): number {
-  return Math.min(upstreamTimeUs(event) ?? event.time_us, event.time_us);
+  const originUs = upstreamTimeUs(event);
+  return originUs !== null && originUs <= event.time_us + MAX_ORIGIN_AHEAD_US
+    ? originUs
+    : event.time_us;
 }
 
 /** Follows the witnessed position of accounted events within one connection.

@@ -18,7 +18,8 @@ import {
   isNamespaceReplacedError,
   type CursorFence,
 } from "../src/core/db";
-import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { accountTimeUs, jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { JetstreamLiveSubscription, JetstreamPositionError } from "../src/core/jetstream-live";
 import { createTestDbWithSchema } from "./helpers";
 
 const EAST = "https://east.test";
@@ -134,4 +135,58 @@ it("recognizes the installed client's idle timeout on a real socket", async () =
     server.closeAllConnections();
     server.close();
   }
+});
+
+describe("account time across services", () => {
+  const T = 1_788_000_000_000_000;
+  const seen = (originUs: number, clockUs: number) =>
+    accountTimeUs({
+      kind: "account", did: "did:plc:a", seq: 1, time_us: originUs + clockUs,
+      account: { did: "did:plc:a", active: true, time: new Date(originUs / 1000).toISOString() },
+    });
+
+  it("is the same on every service, so a later event wins under a slower clock", () => {
+    expect(seen(T, 20_000_000)).toBe(seen(T, -25_000_000));
+    expect(seen(T + 5_000_000, -25_000_000)).toBeGreaterThan(seen(T, 1_000_000));
+  });
+
+  it("does not believe an origin far ahead of the service", () => {
+    expect(seen(T, -3_600_000_000)).toBe(T - 3_600_000_000);
+  });
+});
+
+describe("start of a verified connection", () => {
+  const W = 1_788_000_000_000_000;
+  const at = (us: number) => `${new Date(us / 1000).toISOString().slice(0, -1)}000Z`;
+  const read = async (verify: any, cursor: number, seq: number, witnessedUs: number | null) => {
+    const subscription = new JetstreamLiveSubscription({
+      url: "https://one.test", cursor, verify,
+      fetchImpl: (async () => new Response("", { status: 426 })) as typeof fetch,
+      liveTransport: {
+        async *stream() {
+          yield JSON.stringify({ $type: "message", payload: {
+            $type: "network.bsky.jetstream.subscribeEvents#identity", seq, did: "did:plc:a", time: at(W),
+            ...(witnessedUs === null ? {} : { witnessedAt: at(witnessedUs) }), identity: { did: "did:plc:a" },
+          } });
+        },
+      },
+    });
+    for await (const _ of subscription);
+  };
+  const expected = { seq: 9, witnessedUs: W };
+
+  it("accepts the event it left at, and a time start at or after the cursor", async () => {
+    await read(expected, 9, 9, W);
+    await read("timestamp", W, 4, W);
+  });
+
+  it.each<[string, any, number, number, number | null]>([
+    ["another seq", expected, 9, 10, W],
+    ["the same seq for another event", expected, 9, 9, W + 1000],
+    ["the same seq without a time", expected, 9, 9, null],
+    ["an event from before the time asked for", "timestamp", W, 4, W - 60_000_000],
+    ["no witnessed time", "timestamp", W, 4, null],
+  ])("refuses %s", async (_name, verify, cursor, seq, witnessedUs) => {
+    await expect(read(verify, cursor, seq, witnessedUs)).rejects.toBeInstanceOf(JetstreamPositionError);
+  });
 });

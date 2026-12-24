@@ -127,7 +127,7 @@ export async function runPersistent(
     log.log(`Starting persistent ingestion. Cursor: ${cursor ?? "none"}, Collections: ${collections.join(", ")}`);
 
     try {
-      await streamAndFlush(db, config, session, {
+      const received = await streamAndFlush(db, config, session, {
         batchSize,
         flushIntervalMs,
         signal,
@@ -138,6 +138,11 @@ export async function runPersistent(
         log,
         createSubscription: options?.createSubscription,
       });
+      // Otherwise a service that closes every connection is redialed in a tight
+      // loop, and never counts as failing.
+      if (pooled && !received && !signal?.aborted) {
+        throw new Error(`${session.service} closed the connection without sending anything`);
+      }
       reconnectAttempts = 0;
     } catch (err) {
       if (signal?.aborted) break;
@@ -192,7 +197,7 @@ async function streamAndFlush(
   config: ContrailConfig,
   session: LiveSession,
   opts: StreamOptions,
-): Promise<void> {
+): Promise<number> {
   const { batchSize, flushIntervalMs, signal, collections, knownDids, feedState, log } = opts;
   const { cursor } = session;
   let fence = session.fence;
@@ -479,6 +484,7 @@ async function streamAndFlush(
   signal?.addEventListener("abort", onAbort, { once: true });
 
   const iterator = subscription[Symbol.asyncIterator]();
+  let received = 0;
 
   try {
     while (!signal?.aborted) {
@@ -500,6 +506,7 @@ async function streamAndFlush(
 
       if (result.done) break;
       const event = result.value;
+      received++;
 
       if (event.kind === "commit" && repositoryExcludedByDid(config, event.did)) {
         pendingExcluded++;
@@ -577,4 +584,5 @@ async function streamAndFlush(
       await flush();
     }
   }
+  return received;
 }
