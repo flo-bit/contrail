@@ -35,6 +35,7 @@ import {
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
   upsertAccountUpdate,
+  WitnessedPositionTracker,
 } from "./live-ingest";
 import {
   accountUpdateStatements,
@@ -230,6 +231,12 @@ async function streamAndFlush(
   // events, so a commit-quiet stream still advances and does not replay global
   // identity traffic forever after restart.
   let pendingCursor: number | null = null;
+  // Moves with `pendingCursor`: both describe the last accounted event.
+  const tracker = new WitnessedPositionTracker();
+  const accounted = (event: JetstreamLiveEvent) => {
+    pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
+    tracker.account(event);
+  };
   // Commits from `excludeRepos.dids` dropped before buffering, counted in the
   // diagnostics with the next checkpoint.
   let pendingExcluded = 0;
@@ -253,6 +260,9 @@ async function streamAndFlush(
   const flushWork = async () => {
     const checkpoint = pendingCursor;
     if (checkpoint !== null) pendingCursor = null;
+    // Read with the checkpoint: events accounted during the writes below belong
+    // to the next one. A failed flush reads the then current position again.
+    const position = tracker.position();
     const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
     identityBuffer.clear();
     if (buffer.length > 0 || accountBuffer.size > 0) {
@@ -277,7 +287,7 @@ async function streamAndFlush(
           trailingStatements: [
             ...early.statements,
             ...accountUpdateStatements(db, accounts, config),
-            ...jetstreamCheckpointStatements(db, config, lastCursor),
+            ...jetstreamCheckpointStatements(db, config, lastCursor, position),
           ],
         });
       } catch (error) {
@@ -366,7 +376,7 @@ async function streamAndFlush(
       if (checkpoint !== null) {
         const early = takeExcludedDiagnostics();
         try {
-          await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint)]);
+          await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint, position)]);
         } catch (error) {
           pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
           pendingExcluded += early.count;
@@ -460,7 +470,7 @@ async function streamAndFlush(
           commit.collection === MODERATION_ACTION_NSID &&
           !config.moderation?.moderators.includes(event.did)
         ) {
-          pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
+          accounted(event);
           continue;
         }
         if (
@@ -480,7 +490,7 @@ async function streamAndFlush(
           !pendingKnownDids?.has(event.did) &&
           !inFlightKnownDids?.has(event.did)
         ) {
-          pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
+          accounted(event);
           continue;
         }
 
@@ -507,7 +517,7 @@ async function streamAndFlush(
         identityBuffer.set(event.did, event.identity.handle);
       }
 
-      pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
+      accounted(event);
 
       // Account and identity events are mostly unrelated network traffic;
       // flush them on the timer unless enough distinct actors accumulate.

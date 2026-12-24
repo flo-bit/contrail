@@ -15,6 +15,7 @@ import {
 import {
   getLastCursor,
   lookupKnownActorDids,
+  type WitnessedPosition,
 } from "./db";
 import {
   ingestRecords,
@@ -35,6 +36,7 @@ import {
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
   upsertAccountUpdate,
+  WitnessedPositionTracker,
 } from "./live-ingest";
 
 export {
@@ -367,6 +369,8 @@ export async function ingestEvents(
   lastCursor: number | null;
   identityUpdates: Map<string, string>;
   accountUpdates: AccountUpdate[];
+  /** Witnessed position of the last accounted event, when the service sent one. */
+  position: WitnessedPosition | null;
   stats: ScheduledIngestCollectionStats;
 }> {
   const budget = resolveScheduledIngestBudget(budgetInput);
@@ -437,6 +441,7 @@ export async function ingestEvents(
     diagnosticSamplesOmitted: 0,
   };
 
+  const tracker = new WitnessedPositionTracker();
   const requestedCursor = cursor;
   const subscriptionAbort = new AbortController();
   const subscription = new JetstreamLiveSubscription({
@@ -595,6 +600,7 @@ export async function ingestEvents(
       stats.lastAccountedCursor,
       event.seq,
     );
+    if (!isResumeOverlap(event)) tracker.account(event);
 
     if (
       stats.retainedCandidates >= budget.maxCandidates ||
@@ -722,6 +728,7 @@ export async function ingestEvents(
     lastCursor,
     identityUpdates,
     accountUpdates: [...accountUpdates.values()],
+    position: tracker.position(),
     stats,
   };
 }
@@ -805,6 +812,7 @@ export async function runIngestCycle(
     lastCursor,
     identityUpdates,
     accountUpdates,
+    position,
     stats,
   } = await ingestEvents(
     config,
@@ -850,7 +858,7 @@ export async function runIngestCycle(
           ? [
               ...earlyDiagnostics(),
               ...accountUpdateStatements(db, accountUpdates, config),
-              ...jetstreamCheckpointStatements(db, config, lastCursor),
+              ...jetstreamCheckpointStatements(db, config, lastCursor, position),
             ]
           : undefined,
     });
@@ -902,7 +910,7 @@ export async function runIngestCycle(
     await db.batch([
       ...earlyDiagnostics(),
       ...accountUpdateStatements(db, accountUpdates, config),
-      ...jetstreamCheckpointStatements(db, config, lastCursor),
+      ...jetstreamCheckpointStatements(db, config, lastCursor, position),
     ]);
     databaseSubBatchesCommitted++;
   }

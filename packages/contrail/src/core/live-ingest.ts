@@ -1,4 +1,8 @@
-import type { JetstreamLiveEvent } from "./jetstream-live";
+import { parse as parseTid } from "@atcute/tid";
+import {
+  jetstreamDatetimeToMicroseconds,
+  type JetstreamLiveEvent,
+} from "./jetstream-live";
 import type {
   ContrailConfig,
   Database,
@@ -11,6 +15,7 @@ import {
   initSchema,
   saveJetstreamCursorStatement,
   saveOrderedSourcePositionStatement,
+  type WitnessedPosition,
 } from "./db";
 import { createIngestEvent, recordTimeUs } from "./ingest";
 import { applyIdentityEventStatement } from "./identity";
@@ -77,15 +82,75 @@ export function commitToIngestEvent(
   });
 }
 
+/** Recent upstream times the portable position is taken from. */
+const UPSTREAM_SAMPLES = 15;
+/** Services keep about 36 hours, so an older time is an old commit sent again,
+ * not lag anyone could recover from. */
+const MAX_UPSTREAM_AGE_US = 36 * 60 * 60 * 1_000_000;
+
+/** When the event happened according to its origin: the commit's revision, or
+ * the time the relay sent with an identity or account event. */
+export function upstreamTimeUs(event: JetstreamLiveEvent): number | null {
+  try {
+    if (event.kind === "commit") return parseTid(event.commit.rev).timestamp;
+    const time =
+      event.kind === "identity"
+        ? event.identity.time
+        : event.kind === "account"
+          ? event.account.time
+          : event.sync.time;
+    return time === undefined ? null : jetstreamDatetimeToMicroseconds(time);
+  } catch {
+    return null;
+  }
+}
+
+/** Follows the witnessed position of accounted events within one connection.
+ *
+ * A service that has fallen behind witnesses events late. Its `witnessedAt`
+ * then names a moment by which a healthy service had long moved on, and
+ * resuming there would skip everything in between. The portable position is
+ * therefore the median upstream time of the last few events, never later than
+ * the witnessed time. The median is a few events old on purpose: that costs a
+ * little replay, and one wrong clock cannot move it. */
+export class WitnessedPositionTracker {
+  #last: { seq: number; us: number } | null = null;
+  readonly #upstream: number[] = [];
+
+  /** Call once an event is fully accounted for, filtered events included. */
+  account(event: JetstreamLiveEvent): void {
+    const us = event.witnessed_us;
+    if (us === undefined || (this.#last && event.seq <= this.#last.seq)) return;
+    this.#last = { seq: event.seq, us };
+    const upstreamUs = upstreamTimeUs(event);
+    if (upstreamUs === null || us - upstreamUs > MAX_UPSTREAM_AGE_US) return;
+    this.#upstream.push(upstreamUs);
+    if (this.#upstream.length > UPSTREAM_SAMPLES) this.#upstream.shift();
+  }
+
+  position(): WitnessedPosition | null {
+    if (!this.#last) return null;
+    const times = [...this.#upstream].sort((a, b) => a - b);
+    return {
+      witnessedSeq: this.#last.seq,
+      witnessedUs: this.#last.us,
+      portableUs: times.length
+        ? Math.min(this.#last.us, times[(times.length - 1) >> 1]!)
+        : null,
+    };
+  }
+}
+
 /** Statements that atomically advance the Jetstream v2 cursor and optional
  * `orderedSource` position in a single batch. */
 export function jetstreamCheckpointStatements(
   db: Database,
   config: ContrailConfig,
   cursor: number,
+  position?: WitnessedPosition | null,
 ): Statement[] {
   return [
-    saveJetstreamCursorStatement(db, cursor),
+    saveJetstreamCursorStatement(db, cursor, position),
     ...(config.orderedSource
       ? [saveOrderedSourcePositionStatement(db, config.orderedSource, cursor)]
       : []),

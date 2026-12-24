@@ -281,29 +281,48 @@ export async function lookupKnownActorDids(
   return known;
 }
 
+/** What a checkpoint knows about the last event it accounted for. */
+export interface WitnessedPosition {
+  /** Seq and wire `witnessedAt` of the newest accounted event that carried
+   * one. The pair identifies the row on the instance that assigned the seq. */
+  witnessedSeq: number;
+  witnessedUs: number;
+  /** Where another instance could take over, before any overlap. Null when it
+   * could not be derived; the previous value is then kept. */
+  portableUs: number | null;
+}
+
 function buildCursorUpsertStatement(
   db: Database,
   cursor: number,
   allowDomainTransition: boolean,
+  position?: WitnessedPosition | null,
 ): Statement {
-  const transitionClause = allowDomainTransition
-    ? `WHEN cursor.time_us >= ${JETSTREAM_V2_SEQ_THRESHOLD}
-          AND excluded.time_us < ${JETSTREAM_V2_SEQ_THRESHOLD}
-           THEN excluded.time_us
-         `
-    : "";
+  const seq = (column: string) => `${column} < ${JETSTREAM_V2_SEQ_THRESHOLD}`;
+  const sameDomain = `(${seq("cursor.time_us")}) = (${seq("excluded.time_us")})`;
+  // The row changes only when the cursor advances, so an overlapping slower
+  // writer can never pair a newer seq with an older witnessed position.
   return db
     .prepare(
-      `INSERT INTO cursor (id, time_us) VALUES (1, ?)
-       ON CONFLICT(id) DO UPDATE SET time_us = CASE
-         ${transitionClause}WHEN cursor.time_us < ${JETSTREAM_V2_SEQ_THRESHOLD}
-          AND excluded.time_us >= ${JETSTREAM_V2_SEQ_THRESHOLD}
-           THEN cursor.time_us
-         WHEN excluded.time_us > cursor.time_us THEN excluded.time_us
-         ELSE cursor.time_us
-       END`,
+      `INSERT INTO cursor (id, time_us, witnessed_seq, witnessed_us, portable_us)
+       VALUES (1, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         time_us = excluded.time_us,
+         witnessed_seq = COALESCE(excluded.witnessed_seq, cursor.witnessed_seq),
+         witnessed_us = COALESCE(excluded.witnessed_us, cursor.witnessed_us),
+         portable_us = COALESCE(excluded.portable_us, cursor.portable_us)
+       WHERE (excluded.time_us > cursor.time_us AND ${sameDomain})${
+         allowDomainTransition
+           ? ` OR (NOT (${seq("cursor.time_us")}) AND ${seq("excluded.time_us")})`
+           : ""
+       }`,
     )
-    .bind(cursor);
+    .bind(
+      cursor,
+      position?.witnessedSeq ?? null,
+      position?.witnessedUs ?? null,
+      position?.portableUs ?? null,
+    );
 }
 
 /** Save a legacy timestamp cursor monotonically without allowing an old
@@ -319,8 +338,9 @@ export function saveCursorStatement(db: Database, timeUs: number): Statement {
 export function saveJetstreamCursorStatement(
   db: Database,
   cursor: number,
+  position?: WitnessedPosition | null,
 ): Statement {
-  return buildCursorUpsertStatement(db, cursor, true);
+  return buildCursorUpsertStatement(db, cursor, true, position);
 }
 
 async function commitCursorBatch(

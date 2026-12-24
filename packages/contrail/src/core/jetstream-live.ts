@@ -62,12 +62,17 @@ export function jetstreamDatetimeToMicroseconds(value: string): number {
   return result;
 }
 
+/** `time_us` is the service's display time, which an operator import can
+ * override. `witnessed_us` is the wire `witnessedAt`: when this instance saw
+ * the event, the only value a timestamp cursor resolves against. It is absent
+ * when the service did not send a usable one, never substituted. */
 export type JetstreamLiveEvent =
   | {
       kind: "commit";
       did: string;
       seq: number;
       time_us: number;
+      witnessed_us?: number;
       commit:
         | {
             operation: "create" | "update";
@@ -89,6 +94,7 @@ export type JetstreamLiveEvent =
       did: string;
       seq: number;
       time_us: number;
+      witnessed_us?: number;
       identity: { did: string; handle?: string; time?: string };
     }
   | {
@@ -96,6 +102,7 @@ export type JetstreamLiveEvent =
       did: string;
       seq: number;
       time_us: number;
+      witnessed_us?: number;
       account: {
         did: string;
         active: boolean;
@@ -108,6 +115,7 @@ export type JetstreamLiveEvent =
       did: string;
       seq: number;
       time_us: number;
+      witnessed_us?: number;
       sync: { did: string; rev: string; time?: string };
     };
 
@@ -166,13 +174,75 @@ async function assertSeqCursorAvailable(options: {
   }
 }
 
+/** Bound on how far ahead of this host's clock a witnessed time may be. */
+const MAX_WITNESSED_AHEAD_US = 5 * 60 * 1_000_000;
+
+function parseWitnessedAt(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  let us: number;
+  try {
+    us = jetstreamDatetimeToMicroseconds(value);
+  } catch {
+    return undefined;
+  }
+  return us >= JETSTREAM_V2_SEQ_THRESHOLD &&
+    us <= Date.now() * 1_000 + MAX_WITNESSED_AHEAD_US
+    ? us
+    : undefined;
+}
+
+/** The two envelope fields the official client does not pass on. */
+interface WireEnvelope {
+  seq: number;
+  witnessedUs?: number;
+}
+
+const frameDecoder = new TextDecoder();
+
+function readWireEnvelope(frame: Uint8Array | string): WireEnvelope | null {
+  try {
+    const payload = JSON.parse(
+      typeof frame === "string" ? frame : frameDecoder.decode(frame),
+    )?.payload;
+    if (!Number.isSafeInteger(payload?.seq)) return null;
+    const witnessedUs = parseWitnessedAt(payload.witnessedAt);
+    return {
+      seq: payload.seq,
+      ...(witnessedUs === undefined ? {} : { witnessedUs }),
+    };
+  } catch {
+    // The client reports malformed frames itself.
+    return null;
+  }
+}
+
+/** Show each raw frame to `onFrame` before the client decodes it.
+ * `@bsky/jetstream` 1.0 drops `witnessedAt`, and drops frames at or below the
+ * resume seq without a word. Its transport option is the supported place to
+ * see both. */
+function tapTransport(
+  transport: LiveTransport,
+  onFrame: (frame: Uint8Array | string) => void,
+): LiveTransport {
+  return {
+    async *stream(getUrl, signal, streamOptions) {
+      for await (const frame of transport.stream(getUrl, signal, streamOptions)) {
+        onFrame(frame);
+        yield frame;
+      }
+    },
+  };
+}
+
 function normalizeLiveEvent(
   event: RawEvent<RawRecordJson>,
+  witnessedUs?: number,
 ): JetstreamLiveEvent {
   const base = {
     did: event.did,
     seq: event.seq,
     time_us: jetstreamDatetimeToMicroseconds(event.time),
+    ...(witnessedUs === undefined ? {} : { witnessed_us: witnessedUs }),
   };
   if (event.kind === "commit") {
     const commit = event.commit;
@@ -268,6 +338,9 @@ export class JetstreamLiveSubscription
         onError: (error) => options.onConnectionError?.({ error }),
       });
 
+    // The client decodes and yields one frame before it pulls the next, so one
+    // slot is enough. The seq check keeps a skipped frame from lending its time.
+    let envelope: WireEnvelope | null = null;
     const liveOptions: LiveOpts & { raw: true } = {
       raw: true,
       cursor,
@@ -276,7 +349,9 @@ export class JetstreamLiveSubscription
       // Sync events still have no projection semantics here.
       kinds: ["commit", "identity", "account"],
       signal: options.signal,
-      liveTransport: transport,
+      liveTransport: tapTransport(transport, (frame) => {
+        envelope = readWireEnvelope(frame);
+      }),
       onError: (error) => options.onConnectionError?.({ error }),
       onInfo: (info) => {
         if (info.name === "OutdatedCursor") {
@@ -300,7 +375,11 @@ export class JetstreamLiveSubscription
       preflightComplete = true;
       for await (const event of client.live(liveOptions)) {
         this.cursor = advanceJetstreamCursor(this.cursor, event.seq);
-        yield normalizeLiveEvent(event);
+        const wire = envelope as WireEnvelope | null;
+        yield normalizeLiveEvent(
+          event,
+          wire?.seq === event.seq ? wire.witnessedUs : undefined,
+        );
       }
     } catch (error) {
       if (error instanceof JetstreamLiveHistoryExpiredError) throw error;

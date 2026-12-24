@@ -27,6 +27,7 @@ export {
   saveOrderedSourcePositionStatement,
   saveServingSourcePositionStatement,
   type ServingSourcePosition,
+  type WitnessedPosition,
 } from "./cursors";
 export {
   compareRecordVersions,

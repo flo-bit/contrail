@@ -118,7 +118,10 @@ CREATE TABLE IF NOT EXISTS discovery (
 );
 CREATE TABLE IF NOT EXISTS cursor (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  time_us ${dialect.bigintType} NOT NULL
+  time_us ${dialect.bigintType} NOT NULL,
+  witnessed_seq ${dialect.bigintType},
+  witnessed_us ${dialect.bigintType},
+  portable_us ${dialect.bigintType}
 );
 CREATE TABLE IF NOT EXISTS source_position (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -733,6 +736,10 @@ interface MigrationOp {
 }
 
 const MIGRATIONS: MigrationOp[] = [
+  // NULL until the next checkpoint of a service that sends `witnessedAt`.
+  { table: "cursor", column: "witnessed_seq", columnDef: "BIGINT" },
+  { table: "cursor", column: "witnessed_us", columnDef: "BIGINT" },
+  { table: "cursor", column: "portable_us", columnDef: "BIGINT" },
   // NULL on legacy rows: both clocks fall back to resolved_at until first update.
   { table: "identities", column: "attempted_at", columnDef: "BIGINT" },
   { table: "identities", column: "pds_resolved_at", columnDef: "BIGINT" },
