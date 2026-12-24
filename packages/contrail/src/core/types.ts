@@ -370,9 +370,9 @@ export interface ContrailConfig {
   relays?: string[];
   /** Jetstream v2 services used for live ingestion (defaults to
    * {@link DEFAULT_JETSTREAMS}). With one entry, ingestion stays on it. With
-   * more, it moves to another one when the current service made no progress for
-   * two minutes and the other one demonstrably has newer events, resuming by
-   * witnessed time with some overlap. Every host name must stand for one
+   * more, it moves to another one when the current service has been failing for
+   * two minutes and the other one has our last commits and newer events,
+   * resuming from such a commit with some overlap. Every host name must stand for one
    * instance. See docs/advanced/jetstream-failover.md. */
   jetstreams?: string[];
   /** Identity of the ordered source consumed by live ingestion. Its opaque

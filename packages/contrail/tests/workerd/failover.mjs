@@ -33,7 +33,7 @@ export default {
     await getWorker(env).fetch(new Request(new URL("/health", request.url)), env, ctx);
     const { pathname } = new URL(request.url);
     if (pathname === "/age") {
-      await env.DB.prepare("UPDATE cursor SET saved_at = saved_at - 300000").run();
+      await env.DB.prepare("UPDATE cursor SET saved_at = saved_at - 300000, failing_since = failing_since - 300000").run();
     }
     if (pathname === "/stale") {
       let error = null;

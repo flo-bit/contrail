@@ -128,7 +128,10 @@ try {
   assert(before.witnessed_us === START + 7 * 60_000_000, "witnessedAt was not saved");
 
   east.state.up = false;
-  // Two minutes without progress, without waiting for them.
+  // One failed run is not an outage. Then two minutes of it, without waiting.
+  await tick();
+  await until("the first failure", async () => (await read()).failing_since !== null);
+  assert((await read()).service === east.url, "moved after one failed run");
   await read("/age");
   await tick();
   const after = await until("the switch", async () => {

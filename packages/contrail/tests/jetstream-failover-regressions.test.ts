@@ -140,6 +140,22 @@ describe.each(MODES)("when to move, %s", (mode) => {
     expect(result.services).toEqual([EAST, WEST]);
   });
 
+  it("does not take old lag for newer events elsewhere when everything is quiet", async () => {
+    // East saw its last commit eight minutes late, then caught up. All is quiet
+    // from minute 20 on. (Found by the simulator, scheduled seed 166.)
+    const ops: Op[] = [op(20), op(8 * 60 + 5)];
+    for (let n = 0; n < 60; n++) ops.push({ at: 8 * MIN + (10 + n * 12) * S, kind: "identity", did: A, handle: `h${n}.test` });
+    const scenario = sparse(mode, [], { until: 60 * MIN });
+    scenario.world.ops = ops;
+    scenario.world.instances[0]!.stalls = [{ from: 8 * MIN, to: 16 * MIN }];
+    scenario.world.hosts.east = steady(0);
+    // West only becomes reachable once east has caught up.
+    scenario.world.hosts.west = [{ from: 0, to: "refused" }, { from: 18 * MIN, to: 1 }];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST]);
+  });
+
   it("moves away from a host that accepts requests and never answers", async () => {
     const result = await runScenario(busy(mode, { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "hangs" }], west: steady(1) } }));
     expect(result.violations).toEqual([]);

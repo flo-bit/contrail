@@ -170,7 +170,13 @@ served epoch (P1), and a served position never goes back within an epoch (P2, P3
 At the end: records, revisions, account state, hidden subjects, handles and
 relation counts equal the upstream history (F1 to F5, N1).
 
+Handles are written best effort in their own transactions. The simulator knows
+which of those failed and skips only the accounts whose last write did.
+
+`tests/jetstream-failover-regressions.test.ts` holds the findings of two
+independent reviews as fixed cases on the same simulator. An `it.fails` there is
+an open limit.
+
 Limits: instances never lose events they witnessed, all of them see the same
-upstream order, and clocks have a constant error. Handles are compared only in
-runs without injected faults, since their writes are best effort. Each generated
-history ends in steady events: a stall is only recognized by later ones.
+upstream order, and clocks have a constant error. Each generated history ends in
+steady events: a stall is only recognized by later ones.

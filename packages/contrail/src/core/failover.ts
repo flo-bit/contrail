@@ -247,19 +247,21 @@ export async function findTakeover<T>(
       log.warn(`[ingest] none of our last commits was found on ${service}`);
       continue;
     }
-    // Its times are compared with ours only after removing the difference both
-    // showed for the same commit.
+    // Its times are compared with ours after removing the difference both showed
+    // for the same commit. That difference may also be an old delay of either
+    // service, so against a silent one an event must be newer with and without it.
     const newer = await probe(
       service,
       // The subscription starts this much earlier; see `JetstreamLiveSubscription`.
-      sinceUs + anchor.offsetUs + JETSTREAM_V1_BRIDGE_OVERLAP_US,
+      sinceUs + (silent ? Math.max(0, anchor.offsetUs) : anchor.offsetUs) + JETSTREAM_V1_BRIDGE_OVERLAP_US,
       limitMs(),
       {
         collections: getCollectionNsids(config),
         done(event) {
           if (event.witnessed_us === undefined) return false;
           const seenUs = event.witnessed_us - anchor.offsetUs;
-          return seenUs > sinceUs && seenUs <= untilUs;
+          const otherUs = silent ? event.witnessed_us : seenUs;
+          return Math.min(seenUs, otherUs) > sinceUs && Math.max(seenUs, otherUs) <= untilUs;
         },
         signal,
       },
