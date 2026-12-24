@@ -147,3 +147,27 @@ lists `openInvariants`, the exact invariant codes it violates.
   backfill run from another host against the same database is not modelled.
 - PGlite mode is manual. It is not in any CI job or in `test:postgres`, runs 12
   sequences by default, and skips the coverage assertion and the mutants.
+
+## Several Jetstream instances
+
+`failover.ts`, run by `tests/jetstream-failover-sim.test.ts`
+(`pnpm test:sim:failover`, `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_SEED`). One
+upstream history is witnessed by up to four fake instances. Each has its own seq
+base and step, clock error, delivery delay and retention. Host names point at
+instances and can refuse, answer 503, go silent while connected, or be repointed.
+
+The real `runIngestCycle` and `runPersistent` run on a simulated clock through
+the installed `@bsky/jetstream` client. Only `fetch` and the socket are fake;
+cursor resolution follows `ResolveCursor` in bluesky-social/jetstream at
+`d895b9d`. The history has commits, deletes, handle changes, account status
+changes and moderator actions.
+
+After every transaction: the durable seq was delivered by the durable service
+(C0), nothing that service holds at or below it is missing (C1), the cursor never
+goes back within one service and epoch (C2), a service change also changes the
+served epoch (P1), and a served position never goes back within an epoch (P2, P3).
+At the end: records, revisions, account state, hidden subjects, handles and
+relation counts equal the upstream history (F1 to F5, N1).
+
+Limits: instances never lose events they witnessed, all of them see the same
+upstream order, and clocks have a constant error.

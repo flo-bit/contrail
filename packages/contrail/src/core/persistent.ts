@@ -10,12 +10,14 @@ import {
   getDiscoverableNsids,
   repositoryAllowed,
   buildFeedTargetCaps,
-  jetstreamService,
+  jetstreamServices,
   resolveConfig,
 } from "./types";
 import {
-  getLastCursor,
+  getLivePosition,
+  isNamespaceReplacedError,
   loadKnownActorDids,
+  namespacedEpoch,
 } from "./db";
 import { ingestRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
@@ -29,7 +31,9 @@ import {
   runFeedPruneSlice,
   runGrownFeedPrune,
 } from "./maintenance";
+import { findTakeover, resumeSession, type LiveSession } from "./failover";
 import {
+  accountTimeUs,
   commitToIngestEvent,
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
@@ -94,9 +98,13 @@ export async function runPersistent(
     lastFullFeedPassMs: 0,
     feedDirty: false,
   };
-  const service = jetstreamService(config.jetstreams ?? []);
+  const services = jetstreamServices(config.jetstreams ?? []);
+  const pooled = services.length > 1;
+  if (pooled && options?.createSubscription) {
+    throw new TypeError("createSubscription reads one source; configure a single Jetstream service with it");
+  }
 
-  await prepareLiveIngestSession(db, config, service, state);
+  await prepareLiveIngestSession(db, config, services, state);
 
   // Load known DIDs for dependent collection filtering
   const dependentCollections: Set<string> = new Set(getDependentNsids(config));
@@ -109,13 +117,17 @@ export async function runPersistent(
 
   const collections = getCollectionNsids(config);
   let reconnectAttempts = 0;
+  let takeover: LiveSession | null = null;
 
   while (!signal?.aborted) {
-    const cursor = await getLastCursor(db);
+    const position = await getLivePosition(db, services);
+    const session: LiveSession = takeover ?? resumeSession(position, pooled);
+    takeover = null;
+    const { cursor } = session;
     log.log(`Starting persistent ingestion. Cursor: ${cursor ?? "none"}, Collections: ${collections.join(", ")}`);
 
     try {
-      await streamAndFlush(db, config, cursor, {
+      await streamAndFlush(db, config, session, {
         batchSize,
         flushIntervalMs,
         signal,
@@ -124,14 +136,24 @@ export async function runPersistent(
         newlyKnownDids: new Set<string>(),
         feedState,
         log,
-        service,
         createSubscription: options?.createSubscription,
       });
       reconnectAttempts = 0;
     } catch (err) {
       if (signal?.aborted) break;
-      if (err instanceof JetstreamLiveHistoryExpiredError) throw err;
+      if (!pooled && err instanceof JetstreamLiveHistoryExpiredError) throw err;
       log.error(`Jetstream connection error: ${err}`);
+      if (pooled) {
+        // Silence arrives here too: the client ends a connection that delivered
+        // nothing for a minute. Read again, as the stream may have saved more.
+        takeover = await findTakeover(config, services, await getLivePosition(db, services), {
+          silent: err instanceof Error && err.name === "IdleTimeoutError",
+          reason: String(err),
+          log,
+          signal,
+        });
+        if (takeover) continue;
+      }
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
       log.log(`Reconnecting in ${delay}ms (attempt ${reconnectAttempts})...`);
@@ -152,7 +174,6 @@ interface StreamOptions {
   batchSize: number;
   flushIntervalMs: number;
   signal?: AbortSignal;
-  service: string;
   collections: string[];
   knownDids?: Set<string>;
   /** DIDs that crossed from unknown→known during this stream's lifetime.
@@ -166,15 +187,18 @@ interface StreamOptions {
 async function streamAndFlush(
   db: Database,
   config: ContrailConfig,
-  cursor: number | null,
+  session: LiveSession,
   opts: StreamOptions,
 ): Promise<void> {
   const { batchSize, flushIntervalMs, signal, collections, knownDids, feedState, log } = opts;
+  const { cursor, fence } = session;
+  const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
 
   const subscription = opts.createSubscription
     ? opts.createSubscription(cursor, signal)
     : new JetstreamLiveSubscription({
-        url: opts.service,
+        url: session.service,
+        verify: session.verify,
         wantedCollections: collections,
         ...(cursor !== null ? { cursor } : {}),
         signal,
@@ -193,7 +217,7 @@ async function streamAndFlush(
         "persistent Jetstream subscription cursor must be a non-negative safe integer",
       );
     }
-    await db.batch(jetstreamCheckpointStatements(db, config, initialCursor));
+    await db.batch(jetstreamCheckpointStatements(db, config, initialCursor, null, fence));
   }
 
   const dependentCollections = new Set(getDependentNsids(config));
@@ -286,8 +310,8 @@ async function streamAndFlush(
           knownDids,
           trailingStatements: [
             ...early.statements,
-            ...accountUpdateStatements(db, accounts, config),
-            ...jetstreamCheckpointStatements(db, config, lastCursor, position),
+            ...accountUpdateStatements(db, accounts, config, sourceEpoch),
+            ...jetstreamCheckpointStatements(db, config, lastCursor, position, fence),
           ],
         });
       } catch (error) {
@@ -376,7 +400,7 @@ async function streamAndFlush(
       if (checkpoint !== null) {
         const early = takeExcludedDiagnostics();
         try {
-          await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint, position)]);
+          await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint, position, fence)]);
         } catch (error) {
           pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
           pendingExcluded += early.count;
@@ -430,8 +454,16 @@ async function streamAndFlush(
   // idle, which is the whole point — without it, buffered events strand until
   // the next event or abort. Errors log and retry next interval rather than
   // propagate, so transient DB hiccups don't force a reconnect.
+  // Except when another process took over on a different service: nothing this
+  // stream reads can be saved any more, so it has to end.
+  let endStream!: (error: unknown) => void;
+  const replaced = new Promise<never>((_, reject) => (endStream = reject));
+  replaced.catch(() => {});
   const flushTimer = setInterval(() => {
-    flush().catch((err) => log.error(`Timer flush failed: ${err}`));
+    flush().catch((err) => {
+      log.error(`Timer flush failed: ${err}`);
+      if (isNamespaceReplacedError(err)) endStream(err);
+    });
   }, flushIntervalMs);
 
   const onAbort = () => {
@@ -454,7 +486,7 @@ async function streamAndFlush(
 
       let result: IteratorResult<any>;
       try {
-        result = await Promise.race([iterator.next(), abortPromise]);
+        result = await Promise.race([iterator.next(), abortPromise, replaced]);
       } finally {
         signal?.removeEventListener("abort", abortHandler);
       }
@@ -499,7 +531,7 @@ async function streamAndFlush(
             event,
             config,
             config.orderedSource?.source ?? "jetstream",
-            config.orderedSource?.epoch ?? null,
+            sourceEpoch,
           ),
         );
       } else if (event.kind === "account") {
@@ -507,7 +539,7 @@ async function streamAndFlush(
           did: event.did,
           active: event.account.active,
           status: event.account.status,
-          timeUs: event.time_us,
+          timeUs: accountTimeUs(event),
           cursor: event.seq,
         });
       } else if (

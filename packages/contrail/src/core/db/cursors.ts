@@ -66,13 +66,80 @@ export function saveServingSourcePositionStatement(
 
 export const JETSTREAM_V2_SERVICE_META_KEY = "jetstream_v2_service";
 
-/** Bind instance-local v2 seqs to one normalized service origin. A legacy
- * timestamp bridge may acquire its binding before transition; an unbound seq
- * cursor is rejected because its originating instance cannot be recovered. */
+/** The epoch positions are served and compared under. Taking over on another
+ * service starts a new seq namespace, and cursors of different namespaces must
+ * never be compared, so its token becomes part of the epoch. Without a takeover
+ * this is the configured epoch. */
+export function namespacedEpoch(
+  epoch: string | null | undefined,
+  namespace: string | null,
+): string | null {
+  if (!namespace) return epoch ?? null;
+  const suffix = `~${namespace}`;
+  return epoch?.endsWith(suffix) ? epoch : `${epoch ?? ""}${suffix}`;
+}
+
+/** The durable live position, read in one statement so that the seq always
+ * comes with the service and namespace it belongs to. */
+export interface LivePosition {
+  service: string;
+  cursor: number | null;
+  witnessedSeq: number | null;
+  witnessedUs: number | null;
+  portableUs: number | null;
+  savedAt: number | null;
+  namespace: string | null;
+}
+
+export async function getLivePosition(
+  db: Database,
+  services: string[],
+): Promise<LivePosition> {
+  const row = await db
+    .prepare(
+      `SELECT time_us, witnessed_seq, witnessed_us, portable_us, saved_at, namespace,
+         (SELECT value FROM _contrail_meta WHERE key = ?) AS service
+       FROM cursor WHERE id = 1`,
+    )
+    .bind(JETSTREAM_V2_SERVICE_META_KEY)
+    .first<{
+      time_us: number;
+      witnessed_seq: number | null;
+      witnessed_us: number | null;
+      portable_us: number | null;
+      saved_at: number | null;
+      namespace: string | null;
+      service: string | null;
+    }>();
+  const service = row?.service ?? services[0]!;
+  if (!services.includes(service)) throw serviceMismatch(services, service);
+  return {
+    service,
+    cursor: row?.time_us ?? null,
+    witnessedSeq: row?.witnessed_seq ?? null,
+    witnessedUs: row?.witnessed_us ?? null,
+    portableUs: row?.portable_us ?? null,
+    savedAt: row?.saved_at ?? null,
+    namespace: row?.namespace ?? null,
+  };
+}
+
+function serviceMismatch(services: string[], durable: string | undefined): Error {
+  return new Error(
+    `configured Jetstream v2 service ${services.join(", ")} does not match durable service ` +
+      `${durable ?? "<missing>"}; seq cursors are instance-local`,
+  );
+}
+
+/** Bind instance-local v2 seqs to one normalized service origin, the first
+ * configured one on a new database. A legacy timestamp bridge may acquire its
+ * binding before transition; an unbound seq cursor is rejected because its
+ * originating instance cannot be recovered. */
 export async function assertJetstreamServiceCompatibility(
   db: Database,
-  service: string,
+  services: string | string[],
 ): Promise<void> {
+  const allowed = Array.isArray(services) ? services : [services];
   let existing = await db
     .prepare("SELECT value FROM _contrail_meta WHERE key = ?")
     .bind(JETSTREAM_V2_SERVICE_META_KEY)
@@ -90,7 +157,7 @@ export async function assertJetstreamServiceCompatibility(
       .prepare(
         "INSERT INTO _contrail_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
       )
-      .bind(JETSTREAM_V2_SERVICE_META_KEY, service)
+      .bind(JETSTREAM_V2_SERVICE_META_KEY, allowed[0]!)
       .run();
     existing = await db
       .prepare("SELECT value FROM _contrail_meta WHERE key = ?")
@@ -98,12 +165,16 @@ export async function assertJetstreamServiceCompatibility(
       .first<{ value: string }>();
   }
 
-  if (existing?.value !== service) {
-    throw new Error(
-      `configured Jetstream v2 service ${service} does not match durable service ` +
-        `${existing?.value ?? "<missing>"}; seq cursors are instance-local`,
-    );
+  if (!existing || !allowed.includes(existing.value)) {
+    throw serviceMismatch(allowed, existing?.value);
   }
+}
+
+async function getCursorNamespace(db: Database): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT namespace FROM cursor WHERE id = 1")
+    .first<{ namespace: string | null }>();
+  return row?.namespace ?? null;
 }
 
 export async function assertServingSourceCompatibility(
@@ -119,7 +190,11 @@ export async function assertServingSourceCompatibility(
          SELECT 1, ?, ?, CAST(time_us AS TEXT), ? FROM cursor WHERE id = 1
          ON CONFLICT(id) DO NOTHING`,
       )
-      .bind(orderedSource.source, orderedSource.epoch, Date.now())
+      .bind(
+        orderedSource.source,
+        namespacedEpoch(orderedSource.epoch, await getCursorNamespace(db))!,
+        Date.now(),
+      )
       .run();
     existing = await getServingSourcePosition(db);
     if (!existing) return;
@@ -128,6 +203,16 @@ export async function assertServingSourceCompatibility(
     existing.position.source !== orderedSource.source ||
     existing.position.epoch !== orderedSource.epoch
   ) {
+    // After a takeover the durable epoch is the configured one plus the token
+    // of the current namespace.
+    if (
+      existing.position.source === orderedSource.source &&
+      existing.position.epoch.startsWith(`${orderedSource.epoch}~`) &&
+      existing.position.epoch ===
+        namespacedEpoch(orderedSource.epoch, await getCursorNamespace(db))
+    ) {
+      return;
+    }
     const sourcePositionCursor = Number(existing.position.cursor);
     const liveCursor = await getLastCursor(db);
     const pendingV2Transition =
@@ -292,37 +377,68 @@ export interface WitnessedPosition {
   portableUs: number | null;
 }
 
+/** The seq namespace a checkpoint belongs to. */
+export interface CursorFence {
+  namespace: string | null;
+  /** Set until the first checkpoint of a takeover is durable: the exact
+   * position it was decided from, and the service it moves to. */
+  replaces?: { namespace: string | null; cursor: number; service: string };
+}
+
 function buildCursorUpsertStatement(
   db: Database,
   cursor: number,
   allowDomainTransition: boolean,
   position?: WitnessedPosition | null,
+  fence?: CursorFence,
 ): Statement {
   const seq = (column: string) => `${column} < ${JETSTREAM_V2_SEQ_THRESHOLD}`;
-  const sameDomain = `(${seq("cursor.time_us")}) = (${seq("excluded.time_us")})`;
+  const advances =
+    `(excluded.time_us > cursor.time_us AND (${seq("cursor.time_us")}) = (${seq("excluded.time_us")}))` +
+    (allowDomainTransition
+      ? ` OR (NOT (${seq("cursor.time_us")}) AND ${seq("excluded.time_us")})`
+      : "");
+  // Seqs of different namespaces cannot be compared. A writer whose namespace
+  // was replaced meanwhile must not save its seq, and must not go on reading
+  // either: storing NULL violates the column constraint, which rolls back its
+  // whole transaction.
+  const own = "COALESCE(cursor.namespace, '') = COALESCE(excluded.namespace, '')";
+  const from = fence?.replaces;
+  const replaces = from ? "(COALESCE(cursor.namespace, '') = ? AND cursor.time_us = ?)" : null;
+  const allowed = replaces ? `(${own} OR ${replaces})` : own;
+  const replaceValues = from ? [from.namespace ?? "", from.cursor] : [];
   // The row changes only when the cursor advances, so an overlapping slower
   // writer can never pair a newer seq with an older witnessed position.
   return db
     .prepare(
-      `INSERT INTO cursor (id, time_us, witnessed_seq, witnessed_us, portable_us)
-       VALUES (1, ?, ?, ?, ?)
+      `INSERT INTO cursor (id, time_us, witnessed_seq, witnessed_us, portable_us, saved_at, namespace)
+       VALUES (1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
-         time_us = excluded.time_us,
+         time_us = ${fence ? `CASE WHEN ${allowed} THEN excluded.time_us END` : "excluded.time_us"},
          witnessed_seq = COALESCE(excluded.witnessed_seq, cursor.witnessed_seq),
          witnessed_us = COALESCE(excluded.witnessed_us, cursor.witnessed_us),
-         portable_us = COALESCE(excluded.portable_us, cursor.portable_us)
-       WHERE (excluded.time_us > cursor.time_us AND ${sameDomain})${
-         allowDomainTransition
-           ? ` OR (NOT (${seq("cursor.time_us")}) AND ${seq("excluded.time_us")})`
-           : ""
-       }`,
+         portable_us = COALESCE(excluded.portable_us, cursor.portable_us),
+         saved_at = excluded.saved_at${fence ? ",\n         namespace = excluded.namespace" : ""}
+       WHERE ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
     )
     .bind(
       cursor,
       position?.witnessedSeq ?? null,
       position?.witnessedUs ?? null,
       position?.portableUs ?? null,
+      Date.now(),
+      fence?.namespace ?? null,
+      ...(fence ? replaceValues : []),
     );
+}
+
+/** Raised by the database when another writer changed the namespace. */
+export function isNamespaceReplacedError(error: unknown): boolean {
+  const { code, table, column, message } = (error ?? {}) as Record<string, unknown>;
+  return (
+    (code === "23502" && table === "cursor" && column === "time_us") ||
+    /NOT NULL constraint failed: cursor\.time_us/.test(String(message ?? ""))
+  );
 }
 
 /** Save a legacy timestamp cursor monotonically without allowing an old
@@ -339,8 +455,17 @@ export function saveJetstreamCursorStatement(
   db: Database,
   cursor: number,
   position?: WitnessedPosition | null,
+  fence?: CursorFence,
 ): Statement {
-  return buildCursorUpsertStatement(db, cursor, true, position);
+  return buildCursorUpsertStatement(db, cursor, true, position, fence);
+}
+
+/** Moves the service binding. Only valid in the same batch after the fenced
+ * cursor statement, which fails the batch when the takeover lost a race. */
+export function saveJetstreamServiceStatement(db: Database, service: string): Statement {
+  return db
+    .prepare("UPDATE _contrail_meta SET value = ? WHERE key = ?")
+    .bind(service, JETSTREAM_V2_SERVICE_META_KEY);
 }
 
 async function commitCursorBatch(

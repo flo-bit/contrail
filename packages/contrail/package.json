@@ -90,6 +90,7 @@
     "test:workerd": "node tests/workerd-profiles.mjs && node tests/workerd-smoke.mjs && node tests/workerd-alluvium.mjs",
     "test:workerd:profiles": "node tests/workerd-profiles.mjs",
     "test:sim": "vitest run tests/sync-simulator.test.ts",
+    "test:sim:failover": "vitest run tests/jetstream-failover-sim.test.ts",
     "test:sim:extended": "CONTRAIL_SIM_SEEDS=4000 CONTRAIL_SIM_SIZE=140 CONTRAIL_SIM_START=1000 CONTRAIL_SIM_TIMEOUT_MS=3600000 vitest run tests/sync-simulator.test.ts",
     "test:watch": "vitest"
   },

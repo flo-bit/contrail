@@ -33,6 +33,7 @@ export interface AccountUpdate {
   did: string;
   active: boolean;
   status?: string;
+  /** Orders updates from different epochs, see `accountTimeUs`. */
   timeUs: number;
   cursor: number;
 }
@@ -546,6 +547,7 @@ export function accountUpdateStatements(
   db: Database,
   updates: AccountUpdate[],
   config: ContrailConfig,
+  epoch: string | null = config.orderedSource?.epoch ?? null,
 ): Statement[] {
   if (!updates.length) return [];
   const knownChecks = [
@@ -576,7 +578,7 @@ export function accountUpdateStatements(
         u.active ? 1 : 0,
         u.active ? null : (u.status ?? "inactive"),
         config.orderedSource?.source ?? "jetstream",
-        config.orderedSource?.epoch ?? null,
+        epoch,
         u.cursor,
         u.timeUs,
         u.did,

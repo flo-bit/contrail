@@ -34,6 +34,10 @@ const PG_INT8_OID = 20;
 const BIGINT_COLUMNS = new Set([
   "time_us",
   "source_time_us",
+  "witnessed_seq",
+  "witnessed_us",
+  "portable_us",
+  "saved_at",
   "indexed_at",
   "last_seen_at",
   "resolved_at",

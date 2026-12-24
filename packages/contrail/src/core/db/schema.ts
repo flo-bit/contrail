@@ -121,7 +121,9 @@ CREATE TABLE IF NOT EXISTS cursor (
   time_us ${dialect.bigintType} NOT NULL,
   witnessed_seq ${dialect.bigintType},
   witnessed_us ${dialect.bigintType},
-  portable_us ${dialect.bigintType}
+  portable_us ${dialect.bigintType},
+  saved_at ${dialect.bigintType},
+  namespace TEXT
 );
 CREATE TABLE IF NOT EXISTS source_position (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -740,6 +742,8 @@ const MIGRATIONS: MigrationOp[] = [
   { table: "cursor", column: "witnessed_seq", columnDef: "BIGINT" },
   { table: "cursor", column: "witnessed_us", columnDef: "BIGINT" },
   { table: "cursor", column: "portable_us", columnDef: "BIGINT" },
+  { table: "cursor", column: "saved_at", columnDef: "BIGINT" },
+  { table: "cursor", column: "namespace", columnDef: "TEXT" },
   // NULL on legacy rows: both clocks fall back to resolved_at until first update.
   { table: "identities", column: "attempted_at", columnDef: "BIGINT" },
   { table: "identities", column: "pds_resolved_at", columnDef: "BIGINT" },

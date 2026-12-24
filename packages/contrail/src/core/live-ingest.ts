@@ -14,7 +14,10 @@ import {
   assertServingSourceCompatibility,
   initSchema,
   saveJetstreamCursorStatement,
+  namespacedEpoch,
+  saveJetstreamServiceStatement,
   saveOrderedSourcePositionStatement,
+  type CursorFence,
   type WitnessedPosition,
 } from "./db";
 import { createIngestEvent, recordTimeUs } from "./ingest";
@@ -27,7 +30,7 @@ type JetstreamCommitEvent = Extract<JetstreamLiveEvent, { kind: "commit" }>;
 export async function prepareLiveIngestSession(
   db: Database,
   config: ContrailConfig,
-  service: string,
+  services: string[],
   state: { schemaInitialized: boolean },
 ): Promise<void> {
   if (!state.schemaInitialized) {
@@ -35,7 +38,7 @@ export async function prepareLiveIngestSession(
     state.schemaInitialized = true;
   }
   await assertServingSourceCompatibility(db, config.orderedSource);
-  await assertJetstreamServiceCompatibility(db, service);
+  await assertJetstreamServiceCompatibility(db, services);
 }
 
 /** Keep only the newest account lifecycle update per actor by cursor.
@@ -105,6 +108,14 @@ export function upstreamTimeUs(event: JetstreamLiveEvent): number | null {
   }
 }
 
+/** Account events have no revision, so across epochs only time orders them.
+ * Two services stamp the same event by different clocks; the time it carries
+ * from its origin is the same on both. A clock ahead of the service is not
+ * believed. */
+export function accountTimeUs(event: JetstreamLiveEvent): number {
+  return Math.min(upstreamTimeUs(event) ?? event.time_us, event.time_us);
+}
+
 /** Follows the witnessed position of accounted events within one connection.
  *
  * A service that has fallen behind witnesses events late. Its `witnessedAt`
@@ -148,11 +159,14 @@ export function jetstreamCheckpointStatements(
   config: ContrailConfig,
   cursor: number,
   position?: WitnessedPosition | null,
+  fence?: CursorFence,
 ): Statement[] {
+  const epoch = namespacedEpoch(config.orderedSource?.epoch, fence?.namespace ?? null);
   return [
-    saveJetstreamCursorStatement(db, cursor, position),
+    saveJetstreamCursorStatement(db, cursor, position, fence),
+    ...(fence?.replaces ? [saveJetstreamServiceStatement(db, fence.replaces.service)] : []),
     ...(config.orderedSource
-      ? [saveOrderedSourcePositionStatement(db, config.orderedSource, cursor)]
+      ? [saveOrderedSourcePositionStatement(db, { ...config.orderedSource, epoch: epoch! }, cursor)]
       : []),
   ];
 }

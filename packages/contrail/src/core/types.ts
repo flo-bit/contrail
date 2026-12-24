@@ -256,8 +256,17 @@ export function normalizeJetstreamService(service: string): string {
   return url.origin;
 }
 
-/** Return the one pinned Jetstream v2 service used by live ingestion.
- * Sequence cursors are instance-local and cannot fail over between services. */
+/** The configured services in order of preference, normalized. */
+export function jetstreamServices(jetstreams: string[]): string[] {
+  const services = jetstreams.map(normalizeJetstreamService);
+  if (services.length === 0 || new Set(services).size !== services.length) {
+    throw new TypeError("jetstreams requires one or more different services");
+  }
+  return services;
+}
+
+/** Return the one Jetstream v2 service a single connection reads from.
+ * Sequence cursors are instance-local, so a connection never spans two. */
 export function jetstreamService(jetstreams: string[]): string {
   if (jetstreams.length !== 1 || !jetstreams[0]) {
     throw new TypeError(
@@ -359,11 +368,12 @@ export interface ContrailConfig {
   validation?: IngestValidationConfig;
   profiles?: (string | ProfileConfig)[];
   relays?: string[];
-  /** Jetstream v2 service used for live ingestion (defaults to
-   * {@link DEFAULT_JETSTREAMS}). Exactly one service is required: v2 sequence
-   * cursors are instance-local and cannot fail over between servers. The array
-   * shape is retained for configuration compatibility and will be simplified in
-   * a later API cleanup. */
+  /** Jetstream v2 services used for live ingestion (defaults to
+   * {@link DEFAULT_JETSTREAMS}). With one entry, ingestion stays on it. With
+   * more, it moves to another one when the current service made no progress for
+   * two minutes and the other one demonstrably has newer events, resuming by
+   * witnessed time with some overlap. Every host name must stand for one
+   * instance. See docs/advanced/jetstream-failover.md. */
   jetstreams?: string[];
   /** Identity of the ordered source consumed by live ingestion. Its opaque
    * cursor is persisted atomically with projected mutations and may be exposed

@@ -1,5 +1,7 @@
 import {
+  JetstreamLiveHistoryExpiredError,
   JetstreamLiveSubscription,
+  JetstreamPositionError,
   advanceJetstreamCursor,
   isJetstreamTimestampCursor,
 } from "./jetstream-live";
@@ -11,10 +13,14 @@ import {
   getDiscoverableNsids,
   repositoryAllowed,
   jetstreamService,
+  jetstreamServices,
 } from "./types";
 import {
-  getLastCursor,
+  getLivePosition,
+  isNamespaceReplacedError,
   lookupKnownActorDids,
+  namespacedEpoch,
+  type LivePosition,
   type WitnessedPosition,
 } from "./db";
 import {
@@ -25,12 +31,15 @@ import {
 import { refreshStaleIdentities } from "./identity";
 import { repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
+import { sleepAbortable } from "./scheduling";
 import { backfillFollowersFromConstellation } from "./constellation";
 import {
   maybeOptimize,
   runGatedFeedPrune,
 } from "./maintenance";
+import { findTakeover, progressOverdue, resumeSession, type LiveSession } from "./failover";
 import {
+  accountTimeUs,
   commitToIngestEvent,
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
@@ -364,6 +373,8 @@ export async function ingestEvents(
    * are looked up in batches during the drain, before they can spend the
    * candidate budget. */
   knownActors?: (dids: string[]) => Promise<Set<string>>,
+  /** @internal The namespace this drain reads in. */
+  session?: LiveSession,
 ): Promise<{
   events: IngestEvent[];
   lastCursor: number | null;
@@ -389,7 +400,10 @@ export async function ingestEvents(
   const unknownActors = new Set<string>();
   const urls = config.jetstreams ?? DEFAULT_JETSTREAMS;
   const sourceId = config.orderedSource?.source ?? "jetstream";
-  const sourceEpoch = config.orderedSource?.epoch ?? null;
+  const sourceEpoch = namespacedEpoch(
+    config.orderedSource?.epoch,
+    session?.fence.namespace ?? null,
+  );
 
   const seenObservations = new Map<string, Set<string>>();
   const identityUpdates = new Map<string, string>();
@@ -445,7 +459,8 @@ export async function ingestEvents(
   const requestedCursor = cursor;
   const subscriptionAbort = new AbortController();
   const subscription = new JetstreamLiveSubscription({
-    url: jetstreamService(urls),
+    url: session?.service ?? jetstreamService(urls),
+    verify: session?.verify,
     wantedCollections: collections,
     ...(requestedCursor !== null ? { cursor: requestedCursor } : {}),
     signal: subscriptionAbort.signal,
@@ -573,7 +588,7 @@ export async function ingestEvents(
       }
     } else if (event.kind === "account") {
       if (accountSourceItem(event)) return;
-      const update: AccountUpdate = { did: event.did, active: event.account.active, status: event.account.status, timeUs: event.time_us, cursor: event.seq };
+      const update: AccountUpdate = { did: event.did, active: event.account.active, status: event.account.status, timeUs: accountTimeUs(event), cursor: event.seq };
       if (
         !knownAccounts ||
         accountUpdates.has(event.did) ||
@@ -762,8 +777,80 @@ function admissionFilteredCount(dropped: IngestDropCounts): number {
   );
 }
 
+/** Pauses before the connection is tried again within one cycle. */
+const RECONNECT_DELAYS_MS = [1_000, 3_000];
+
+/** Drain the current service of several, or another one that can take over.
+ * Returns null when a takeover attempt delivered nothing. */
+async function drainPool(
+  config: ContrailConfig,
+  services: string[],
+  position: LivePosition,
+  current: LiveSession,
+  maxDrainMs: number,
+  drain: (
+    session: LiveSession,
+    maxDrainMs: number,
+  ) => ReturnType<typeof ingestEvents>,
+) {
+  const deadline = Date.now() + maxDrainMs;
+  const left = () => Math.max(1, deadline - Date.now());
+  const overdue = progressOverdue(position);
+  // Once progress is overdue, half the time is kept for looking elsewhere.
+  const reserve = overdue ? Math.floor(maxDrainMs / 2) : 0;
+  let failure: unknown;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const drained = await drain(current, Math.max(1, left() - reserve));
+      if (drained.stats.observedSourceItems > 0 || !overdue) return { session: current, drained };
+      const next = await takeOver(true, "connected but silent");
+      return next === undefined ? { session: current, drained } : next;
+    } catch (error) {
+      failure = error;
+      const delay = RECONNECT_DELAYS_MS[attempt];
+      const permanent =
+        error instanceof JetstreamLiveHistoryExpiredError ||
+        error instanceof JetstreamPositionError;
+      if (permanent || delay === undefined || left() - reserve <= delay) break;
+      await sleepAbortable(delay);
+    }
+  }
+  const next = await takeOver(false, String(failure));
+  if (next === undefined) throw failure;
+  return next;
+
+  async function takeOver(silent: boolean, reason: string) {
+    const session = await findTakeover(config, services, position, {
+      silent,
+      reason,
+      log: getLogger(config),
+    });
+    if (!session) return undefined;
+    const drained = await drain(session, left());
+    return drained.stats.observedSourceItems > 0 ? { session, drained } : null;
+  }
+}
+
 // Run a full ingest cycle: init schema, load cursor, ingest, apply, save cursor
 export async function runIngestCycle(
+  db: Database,
+  config: ContrailConfig,
+  budgetInput: ScheduledIngestOptions | ScheduledIngestBudget | number =
+    DEFAULT_SCHEDULED_INGEST_BUDGET,
+  state?: IngestState,
+): Promise<void> {
+  try {
+    await ingestCycle(db, config, budgetInput, state);
+  } catch (error) {
+    if (!isNamespaceReplacedError(error)) throw error;
+    // Nothing is lost: the other cycle saved the position everyone resumes from.
+    getLogger(config).warn(
+      "[ingest] an overlapping cycle moved ingestion to another Jetstream service; this one was discarded",
+    );
+  }
+}
+
+async function ingestCycle(
   db: Database,
   config: ContrailConfig,
   budgetInput: ScheduledIngestOptions | ScheduledIngestBudget | number =
@@ -773,7 +860,8 @@ export async function runIngestCycle(
   const log = getLogger(config);
   const budget = resolveScheduledIngestBudget(budgetInput);
   const scheduledUrls = config.jetstreams ?? DEFAULT_JETSTREAMS;
-  const service = jetstreamService(scheduledUrls);
+  const services = jetstreamServices(scheduledUrls);
+  const pooled = services.length > 1;
   const wallStartedAt = Date.now();
   const finishCpuUsage = runtimeCpuUsage(
     (
@@ -784,9 +872,9 @@ export async function runIngestCycle(
   );
   const s = state ?? createIngestState();
 
-  await prepareLiveIngestSession(db, config, service, s);
+  await prepareLiveIngestSession(db, config, services, s);
 
-  const cursor = await getLastCursor(db);
+  const position = await getLivePosition(db, services);
 
   // Known actors for filtering dependent collections
   const dependentCollections = getDependentNsids(config);
@@ -807,21 +895,35 @@ export async function runIngestCycle(
       }
     : undefined;
 
+  const drain = (session: LiveSession, maxDrainMs = budget.maxDrainMs) =>
+    ingestEvents(
+      config,
+      session.cursor,
+      { ...budget, maxDrainMs },
+      knownDids,
+      (dids) => knownAccountDids(db, config, dids),
+      knownActors,
+      session,
+    );
+  let session = resumeSession(position, pooled);
+  let drained: Awaited<ReturnType<typeof ingestEvents>>;
+  if (pooled) {
+    const result = await drainPool(config, services, position, session, budget.maxDrainMs, drain);
+    if (!result) return;
+    ({ session, drained } = result);
+  } else {
+    drained = await drain(session);
+  }
+  const { cursor, fence } = session;
+  const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
   const {
     events,
     lastCursor,
     identityUpdates,
     accountUpdates,
-    position,
+    position: witnessed,
     stats,
-  } = await ingestEvents(
-    config,
-    cursor,
-    budget,
-    knownDids,
-    (dids) => knownAccountDids(db, config, dids),
-    knownActors,
-  );
+  } = drained;
 
   const accepted: IngestEvent[] = [];
   const newlyKnownDids: string[] = [];
@@ -857,8 +959,8 @@ export async function runIngestCycle(
         isFinalBatch && lastCursor !== null
           ? [
               ...earlyDiagnostics(),
-              ...accountUpdateStatements(db, accountUpdates, config),
-              ...jetstreamCheckpointStatements(db, config, lastCursor, position),
+              ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
+              ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
             ]
           : undefined,
     });
@@ -909,8 +1011,8 @@ export async function runIngestCycle(
   ) {
     await db.batch([
       ...earlyDiagnostics(),
-      ...accountUpdateStatements(db, accountUpdates, config),
-      ...jetstreamCheckpointStatements(db, config, lastCursor, position),
+      ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
+      ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
     ]);
     databaseSubBatchesCommitted++;
   }
@@ -1032,6 +1134,7 @@ export async function runIngestCycle(
     connections: stats.connections,
     connection_closes: stats.connectionCloses,
     connection_errors: stats.connectionErrors,
+    ...(pooled ? { service: session.service } : {}),
     wall_ms: Date.now() - wallStartedAt,
     cpu_ms: finishCpuUsage?.() ?? null,
     diagnostic_samples: warningSamples.samples,

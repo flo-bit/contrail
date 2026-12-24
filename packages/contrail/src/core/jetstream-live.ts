@@ -24,6 +24,14 @@ export class JetstreamLiveHistoryExpiredError extends Error {
   }
 }
 
+/** The service does not have our position where we left it. */
+export class JetstreamPositionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JetstreamPositionError";
+  }
+}
+
 export function isJetstreamTimestampCursor(cursor: number): boolean {
   return cursor >= JETSTREAM_V2_SEQ_THRESHOLD;
 }
@@ -285,6 +293,12 @@ export interface JetstreamLiveSubscriptionOptions {
   cursor?: number;
   wantedCollections?: string[];
   signal?: AbortSignal;
+  /** Fail with `JetstreamPositionError` before the first event when the service
+   * does not start where asked. With a seq, it must first send that event again
+   * with the same witnessed time, as resuming is inclusive: a host name pointed
+   * at another instance does not. With "timestamp", the first event must have
+   * been witnessed at or after the cursor. */
+  verify?: { seq: number; witnessedUs: number } | "timestamp";
   /** Override fetch or the live transport for tests/custom runtimes. */
   fetchImpl?: typeof fetch;
   liveTransport?: LiveTransport;
@@ -341,6 +355,22 @@ export class JetstreamLiveSubscription
     // The client decodes and yields one frame before it pulls the next, so one
     // slot is enough. The seq check keeps a skipped frame from lending its time.
     let envelope: WireEnvelope | null = null;
+    let verify = options.verify;
+    const verifyStart = (wire: WireEnvelope) => {
+      const expected = verify;
+      verify = undefined;
+      if (expected === undefined) return;
+      const kept =
+        expected === "timestamp"
+          ? wire.witnessedUs !== undefined && wire.witnessedUs >= this.#wireCursor
+          : wire.seq === expected.seq && wire.witnessedUs === expected.witnessedUs;
+      if (!kept) {
+        throw new JetstreamPositionError(
+          `${options.url} does not continue at cursor ${this.#wireCursor}; ` +
+            `it started at seq ${wire.seq}`,
+        );
+      }
+    };
     const liveOptions: LiveOpts & { raw: true } = {
       raw: true,
       cursor,
@@ -351,12 +381,19 @@ export class JetstreamLiveSubscription
       signal: options.signal,
       liveTransport: tapTransport(transport, (frame) => {
         envelope = readWireEnvelope(frame);
+        if (envelope) verifyStart(envelope);
       }),
       onError: (error) => options.onConnectionError?.({ error }),
       onInfo: (info) => {
         if (info.name === "OutdatedCursor") {
           throw new JetstreamLiveHistoryExpiredError(
             `Jetstream timestamp cursor is older than the live retention window${info.message ? `: ${info.message}` : ""}`,
+          );
+        }
+        if (info.name === "FutureCursor" && options.verify) {
+          throw new JetstreamPositionError(
+            `${options.url} has not reached cursor ${this.#wireCursor}` +
+              (info.message ? `: ${info.message}` : ""),
           );
         }
         options.onInfo?.(info);
