@@ -201,7 +201,8 @@ export function buildModerationSchema(d: SqlDialect): string[] {
     `CREATE TABLE IF NOT EXISTS account_state (
       did TEXT PRIMARY KEY, active INTEGER NOT NULL, status TEXT,
       source TEXT NOT NULL, epoch TEXT, cursor ${d.bigintType} NOT NULL,
-      time_us ${d.bigintType} NOT NULL
+      time_us ${d.bigintType} NOT NULL, origin_us ${d.bigintType},
+      held INTEGER NOT NULL DEFAULT 0, inactive_us ${d.bigintType}
     )`,
     `CREATE TABLE IF NOT EXISTS moderation_sources (
       did TEXT PRIMARY KEY, moderator INTEGER NOT NULL, enforced INTEGER NOT NULL
