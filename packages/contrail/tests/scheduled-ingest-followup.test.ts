@@ -43,6 +43,7 @@ import {
 } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { refreshStaleIdentities } from "../src/core/identity";
+import { DEFAULT_SCHEDULED_INGEST_REQUESTS } from "../src/core/jetstream";
 import { TEST_POSTGRES, createTestDb } from "./helpers";
 
 const EVENT = "com.example.event";
@@ -170,6 +171,8 @@ interface Tick {
   stop?: string;
   lookups?: number;
   skipped?: number;
+  /** What the cycle counted against its budget of requests. */
+  requests?: number;
   error?: string;
 }
 
@@ -212,6 +215,7 @@ async function cycles(options: {
       stop: logged?.stop_reason,
       lookups: logged?.identity_lookups,
       skipped: logged?.identity_lookups_skipped,
+      requests: logged?.requests,
       ...(error ? { error } : {}),
     });
     if (ticks.at(-1)!.cursor === end) break;
@@ -239,48 +243,55 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
     ["feeds off", false],
     ["feeds on", true],
   ] as const)("2,000 records by 2,000 new authors, %s", (name, feeds) => {
-    it("a lookup of 100 ms: 250 authors a cycle, all looked up, inside the deadline", async () => {
+    it("a lookup of 100 ms: the requests bound a cycle, and everyone saved is looked up", async () => {
       const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), fetchMs: 100, pace: { dbMs: 5 } });
       report(`new authors, ${name}, fetch 100 ms, database call 5 ms`, ticks);
-      expect(ticks).toHaveLength(8);
+      // A part of 50 new authors costs about 105 requests, with feeds 155. A
+      // cycle starts one while its 800 would cover another like the last.
+      const perCycle = feeds ? 250 : 350;
+      expect(ticks).toHaveLength(Math.ceil(2_000 / perCycle));
       for (const [index, tick] of ticks.entries()) {
         expect(tick.error).toBeUndefined();
+        const cursor = Math.min(2_000, perCycle * (index + 1));
         expect(tick).toMatchObject({
-          cursor: 250 * (index + 1),
-          stored: 250 * (index + 1),
+          cursor,
+          stored: cursor,
           // Nobody whose record is saved is left without a lookup.
-          identities: 250 * (index + 1),
-          lookups: 250,
+          identities: cursor,
           skipped: 0,
-          fetches: feeds ? 500 : 250,
-          stop: index < 7 ? "follow-up" : "idle",
+          stop: cursor < 2_000 ? "requests" : "idle",
         });
-        // Nothing is left to read here, so the whole 55 s are there to save:
-        // 25 s to read and 30 s more is the default deadline.
+        // What the cycle counted is what was made: database calls, fetches,
+        // and two for the connection.
+        expect(tick.requests).toBe(tick.dbCalls + tick.fetches + 2);
+        expect(tick.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
         expect(tick.seconds).toBeLessThan(55);
-        // Database calls and fetches together stay under 1,000.
-        expect(tick.dbCalls + tick.fetches).toBeLessThan(1_000);
       }
     });
 
-    it("lookups that answer at once: still 250 authors a cycle, not 2,000", async () => {
-      const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000) });
-      report(`new authors, ${name}, no latency`, ticks);
-      expect(ticks).toHaveLength(8);
-      for (const tick of ticks) {
-        expect(tick.error).toBeUndefined();
-        expect(tick.lookups).toBe(250);
-        expect(tick.fetches).toBe(feeds ? 500 : 250);
-        expect(tick.identities).toBe(tick.stored);
-      }
+    it("it is the requests, not a number of authors: with more of them a cycle saves more", async () => {
+      const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), budget: { maxRequests: 10_000 } });
+      report(`new authors, ${name}, no latency, 10,000 requests`, ticks);
+      // All 2,000 in one cycle, each looked up.
+      expect(ticks).toEqual([
+        expect.objectContaining({
+          cursor: 2_000, stored: 2_000, identities: 2_000, lookups: 2_000, skipped: 0,
+          fetches: feeds ? 4_000 : 2_000, stop: "idle",
+        }),
+      ]);
+      expect(ticks[0]!.requests).toBe(ticks[0]!.dbCalls + ticks[0]!.fetches + 2 * 2);
     });
 
-    it("1,000 database calls a cycle are never reached", async () => {
-      const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), pace: { dbLimit: 1_000 } });
-      report(`new authors, ${name}, 1,000 database calls a cycle`, ticks);
-      expect(ticks).toHaveLength(8);
+    it("lookups that answer at once do not make a cycle take more than its requests", async () => {
+      const { ticks } = await cycles({
+        feeds,
+        events: byNewAuthors(2_000),
+        pace: { dbLimit: DEFAULT_SCHEDULED_INGEST_REQUESTS },
+      });
+      report(`new authors, ${name}, no latency, as many database calls allowed as requests`, ticks);
       for (const tick of ticks) {
         expect(tick.error).toBeUndefined();
+        expect(tick.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
         expect(tick.identities).toBe(tick.stored);
       }
     });
@@ -433,20 +444,34 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
     const events = Array.from({ length: 2_000 }, (_, index) => commit(index + 1, author(index % 30)));
     const { ticks } = await cycles({ inner, events });
     report("2,000 records by 30 known authors", ticks);
+    // The second read finds the source at its end.
     expect(ticks).toEqual([
-      expect.objectContaining({ cursor: 2_000, stored: 2_000, fetches: 0, lookups: 0, identitySelects: 1, stop: "count" }),
+      expect.objectContaining({ cursor: 2_000, stored: 2_000, fetches: 0, lookups: 0, identitySelects: 1, stop: "idle" }),
     ]);
   });
 
   it.each([
-    [250, 250],
-    // The limit on authors comes first: an explicit 2,000 saves 250 a cycle
-    // while every author is new.
-    [2_000, 250],
-  ])("an explicit cap of %i with new authors saves %i a cycle", async (maxCandidates, perCycle) => {
+    [250, [250, 500, 600]],
+    [2_000, [600]],
+  ])("an explicit cap of %i is a ceiling: with requests for it a cycle saves that many new authors", async (maxCandidates, cursors) => {
+    const { ticks } = await cycles({
+      events: byNewAuthors(600),
+      budget: { maxDrainMs: 20_000, maxCandidates, maxRequests: 10_000 },
+    });
+    report(`600 new authors, explicit cap ${maxCandidates}, 10,000 requests`, ticks);
+    expect(ticks.map((tick) => tick.cursor)).toEqual(cursors);
+    for (const tick of ticks) expect(tick.identities).toBe(tick.stored);
+  });
+
+  it.each([
+    // 250 new authors are within the default requests, as they were before.
+    [250, [250, 500, 600]],
+    // 2,000 are not: the requests end the cycle after 350.
+    [2_000, [350, 600]],
+  ])("an explicit cap of %i with the default requests", async (maxCandidates, cursors) => {
     const { ticks } = await cycles({ events: byNewAuthors(600), budget: { maxDrainMs: 20_000, maxCandidates } });
     report(`600 new authors, explicit cap ${maxCandidates}`, ticks);
-    expect(ticks.map((tick) => tick.cursor)).toEqual([perCycle, 2 * perCycle, 600]);
+    expect(ticks.map((tick) => tick.cursor)).toEqual(cursors);
     for (const tick of ticks) expect(tick.identities).toBe(tick.stored);
   });
 

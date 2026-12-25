@@ -15,6 +15,8 @@ const source = vi.hoisted(() => ({
   events: [] as Array<Record<string, unknown> & { seq: number }>,
   /** When the event with this seq happens, and when the socket is closed. */
   live: null as null | { at: (seq: number) => number; end: () => number },
+  /** Connections made. */
+  connections: 0,
 }));
 
 vi.mock("../src/core/jetstream-live", async (importOriginal) => {
@@ -25,6 +27,7 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
     constructor(options: { cursor?: number }) {
       this.start = options.cursor ?? 0;
       this.cursor = this.start;
+      source.connections++;
     }
     async *[Symbol.asyncIterator]() {
       for (const event of source.events) {
@@ -62,6 +65,9 @@ const EVENT = "com.example.event";
 const FOLLOW = "app.bsky.graph.follow";
 const T0 = Date.parse("2026-12-25T00:00:00Z");
 const MINUTE = 60_000;
+/** `DEFAULT_SCHEDULED_INGEST_REQUESTS`, as a number so that this file also runs
+ * on commits from before there was one. */
+const DEFAULT_REQUESTS = 800;
 const DRAIN_MS = 25_000;
 
 function setup(feeds: boolean) {
@@ -173,6 +179,7 @@ interface Scenario {
   identityMs: number | "hangs";
   feeds?: boolean;
   maxCandidates?: number;
+  maxRequests?: number;
   ticks?: number;
 }
 
@@ -184,6 +191,10 @@ interface Result {
   max_cycle_seconds: number;
   max_db_calls_a_cycle: number;
   max_fetches_a_cycle: number;
+  /** The most a cycle counted against its budget of requests. */
+  max_requests_a_cycle: number;
+  /** The most connections to the source one cycle made. */
+  max_reads_a_cycle: number;
   /** Saved records whose author has no identity at the end. */
   authors_without_identity: number;
   lookups_skipped: number;
@@ -191,7 +202,7 @@ interface Result {
 }
 
 async function live(scenario: Scenario): Promise<Result> {
-  const { rate, identityMs, feeds = false, maxCandidates, ticks = 30 } = scenario;
+  const { rate, identityMs, feeds = false, maxCandidates, maxRequests, ticks = 30 } = scenario;
   const { config, summary } = setup(feeds);
   const inner = createTestDb();
   await initSchema(inner, config);
@@ -206,6 +217,8 @@ async function live(scenario: Scenario): Promise<Result> {
   const seconds: number[] = [];
   let maxDb = 0;
   let maxFetches = 0;
+  let maxRequestsUsed = 0;
+  let maxReads = 0;
   let skipped = 0;
   for (let tick = 1; tick <= ticks; tick++) {
     // The next cycle starts on the minute, or when the last one has ended.
@@ -213,11 +226,12 @@ async function live(scenario: Scenario): Promise<Result> {
     vi.setSystemTime(start);
     end = start + DRAIN_MS;
     const tally = { db: 0 };
+    const connectionsBefore = source.connections;
     const fetchesBefore = seen.identity + seen.constellation;
     await runIngestCycle(
       paced(inner, 5, tally),
       config,
-      maxCandidates ? { maxCandidates } : undefined,
+      { ...(maxCandidates ? { maxCandidates } : {}), ...(maxRequests ? { maxRequests } : {}) },
       { ...createIngestState(), schemaInitialized: true },
     );
     const cursor = Number((await getLastCursor(inner)) ?? 0);
@@ -226,6 +240,8 @@ async function live(scenario: Scenario): Promise<Result> {
     behind.push(Math.max(0, Math.floor(((now - T0) / MINUTE) * rate) - cursor));
     maxDb = Math.max(maxDb, tally.db);
     maxFetches = Math.max(maxFetches, seen.identity + seen.constellation - fetchesBefore);
+    maxRequestsUsed = Math.max(maxRequestsUsed, summary()?.requests ?? 0);
+    maxReads = Math.max(maxReads, source.connections - connectionsBefore);
     skipped += summary()?.identity_lookups_skipped ?? 0;
   }
   const count = async (sql: string) =>
@@ -238,6 +254,8 @@ async function live(scenario: Scenario): Promise<Result> {
     max_cycle_seconds: Math.max(...seconds),
     max_db_calls_a_cycle: maxDb,
     max_fetches_a_cycle: maxFetches,
+    max_requests_a_cycle: maxRequestsUsed,
+    max_reads_a_cycle: maxReads,
     authors_without_identity:
       (await count("SELECT COUNT(*) AS n FROM records_event")) -
       (await count("SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL")),
@@ -252,6 +270,7 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
   beforeEach(() => {
     source.events = [];
     source.live = null;
+    source.connections = 0;
     __resetPdsCachesForTests();
     vi.useFakeTimers({ toFake: ["Date"], now: T0 });
   });
@@ -267,6 +286,9 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
 
   // Ingestion keeps up: the backlog after the 30th cycle is what it was after
   // the 5th, every cycle ends within its minute, and every author is looked up.
+  // A new author costs two requests, with feeds three. With the default of 800
+  // a cycle follows up on 350 of them, and with feeds on the 200 that 30 s are
+  // enough for.
   it.each<[string, Scenario]>([
     ["60 a minute, lookup 100 ms", { rate: 60, identityMs: 100 }],
     ["150 a minute, lookup 100 ms", { rate: 150, identityMs: 100 }],
@@ -274,6 +296,8 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
     ["150 a minute, lookup 100 ms, explicit cap 250", { rate: 150, identityMs: 100, maxCandidates: 250 }],
     ["100 a minute, lookup 100 ms, feeds", { rate: 100, identityMs: 100, feeds: true }],
     ["150 a minute, lookup 100 ms, feeds", { rate: 150, identityMs: 100, feeds: true }],
+    ["300 a minute, lookup 100 ms", { rate: 300, identityMs: 100 }],
+    ["200 a minute, lookup 100 ms, feeds", { rate: 200, identityMs: 100, feeds: true }],
   ])("%s: keeps up", async (name, scenario) => {
     const result = (measured[name] = await live(scenario));
     const [fifth, , thirtieth] = result.behind_after_cycle_5_15_30;
@@ -281,8 +305,29 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
     expect(result.max_behind).toBeLessThan(scenario.rate);
     expect(result.max_cycle_seconds).toBeLessThan(60);
     expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0 });
-    // A cycle follows up on no more than 250 authors, plus the rest of a part.
-    expect(result.max_fetches_a_cycle).toBeLessThan((scenario.feeds ? 2 : 1) * 300);
+    // No cycle goes over its requests.
+    expect(result.max_requests_a_cycle).toBeLessThanOrEqual(scenario.maxRequests ?? DEFAULT_REQUESTS);
+    // At the live edge a cycle is one connection: no read follows one that
+    // ended with the time to read.
+    expect(result.max_reads_a_cycle).toBe(1);
+  }, 120_000);
+
+  it("450 a minute: more new authors than the default requests cover, so records wait", async () => {
+    const name = "450 a minute, lookup 100 ms";
+    const result = (measured[name] = await live({ rate: 450, identityMs: 100, ticks: 60 }));
+    // It is the requests that end every cycle, at 350 authors, so the backlog
+    // grows by about 100 a minute. No cycle goes over them, and whoever is
+    // saved is looked up.
+    expect(result.last_stop).toBe("requests");
+    expect(result.max_cycle_seconds).toBeLessThan(60);
+    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0 });
+    expect(result.max_requests_a_cycle).toBeLessThanOrEqual(DEFAULT_REQUESTS);
+
+    // With requests for them the same stream is kept up with.
+    vi.setSystemTime(T0);
+    const more = (measured[`${name}, 2,000 requests`] = await live({ rate: 450, identityMs: 100, maxRequests: 2_000 }));
+    expect(more.max_behind).toBeLessThan(450);
+    expect(more.behind_after_cycle_5_15_30[2]).toBeLessThanOrEqual(more.behind_after_cycle_5_15_30[0]! + 10);
   }, 120_000);
 
   it("100 a minute, the resolver hangs: records are saved, lookups are left for later", async () => {

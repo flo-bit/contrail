@@ -164,29 +164,27 @@ afterEach(() => {
 });
 
 describe("default budget under a backlog", () => {
-  it("takes 2,000 candidates a cycle instead of 250", async () => {
+  it("has no fixed number of records: it reads 2,000 at a time, and on from there", async () => {
+    // What one read holds, not what a cycle takes.
     expect(DEFAULT_SCHEDULED_INGEST_BUDGET.maxCandidates).toBe(2_000);
     const db = createTestDb();
     const { config, summaries } = setup();
     source.events = backlog(2_300);
 
     await runIngestCycle(db, config);
-    expect(await getLastCursor(db)).toBe(2_000);
-    expect(await rkeys(db)).toEqual(expected(1, 2_000));
-    expect(summaries()[0]).toMatchObject({
-      stop_reason: "count",
-      retained_candidates: 2_000,
-      max_candidates: 2_000,
-      database_sub_batches_committed: 40,
-      projected_mutations_accepted: 2_000,
-      candidates_deferred: 0,
-      safe_ending_cursor: 2_000,
-    });
-
-    await runIngestCycle(db, config);
     expect(await getLastCursor(db)).toBe(2_300);
     expect(await rkeys(db)).toEqual(expected(1, 2_300));
-    expect(summaries()[1]).toMatchObject({ stop_reason: "idle", retained_candidates: 300 });
+    expect(summaries()[0]).toMatchObject({
+      stop_reason: "idle",
+      reads: 2,
+      retained_candidates: 2_300,
+      max_candidates: null,
+      database_sub_batches_committed: 46,
+      projected_mutations_accepted: 2_300,
+      candidates_deferred: 0,
+      safe_ending_cursor: 2_300,
+    });
+    // The second read starts at the position the first was saved at.
     expect(source.requestedCursors).toEqual([0, 2_000]);
   });
 

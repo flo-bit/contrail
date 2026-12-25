@@ -189,6 +189,80 @@ describe("cycles of several parts", () => {
     expect(result.services).toEqual([EAST, WEST]);
   });
 
+  // The same kind of history with 150 KB a record. A read holds 4 MiB, so it
+  // is cut after about 27 records and a tick takes several reads, each on a new
+  // connection from the position the one before was saved at.
+  const PAD = "x".repeat(150_000);
+  const HEAVY = history(11, 600, S).map((op) =>
+    // Not the moderator's actions: their record has a fixed shape.
+    op.kind === "commit" && op.record && op.record.action === undefined
+      ? { ...op, record: { ...op.record, pad: PAD } }
+      : op,
+  );
+  /** Connections to the services per tick, those of a search for another service included. */
+  const readsPerTick = (result: Awaited<ReturnType<typeof runScenario>>, every: number) => {
+    const perTick = new Map<number, number>();
+    for (const { at } of result.connections) {
+      const tick = Math.floor(at / every);
+      perTick.set(tick, (perTick.get(tick) ?? 0) + 1);
+    }
+    return perTick;
+  };
+
+  it("one service: a tick reads on in several reads, each position with its data stored", async () => {
+    const every = 5 * MIN;
+    const { result, perTick } = await runRecorded(scenario({ ops: HEAVY }, { pool: ["east"], every, until: 25 * MIN }));
+    expect(result.violations).toEqual([]);
+    expect(result.errors.filter((error) => !error.includes("idle timeout"))).toEqual([]);
+    const reads = readsPerTick(result, every);
+    process.stdout.write(
+      `[chunks-failover] heavy records, one service: [tick, reads] ${JSON.stringify([...reads])}, ` +
+        `[tick, positions saved] ${JSON.stringify([...perTick])}\n`,
+    );
+    // The two ticks with five minutes of records each take several reads.
+    expect(reads.get(1)).toBeGreaterThanOrEqual(4);
+    expect(reads.get(2)).toBeGreaterThanOrEqual(4);
+    // Once caught up, a tick is one connection.
+    expect(reads.get(4)).toBe(1);
+  });
+
+  it.each(["before", "after"] as const)("one service, several reads a tick: transactions that fail %s commit", async (kind) => {
+    for (let at = 3; at < 30; at += 6) {
+      const result = await runScenario(scenario({ ops: HEAVY }, {
+        pool: ["east"],
+        every: 5 * MIN,
+        until: 30 * MIN,
+        faults: [{ at, kind }, { at: at + 2, kind }, { at: at + 3, kind }],
+      }));
+      expect(result.violations, `faults from ${at}`).toEqual([]);
+    }
+  });
+
+  it("moves to another service and reads on there in several reads", async () => {
+    const result = await runScenario(scenario({ ops: HEAVY, hosts: outage(4 * MIN) }, { until: 30 * MIN }));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    const west = result.connections.filter((connection) => connection.host === "west");
+    process.stdout.write(
+      `[chunks-failover] heavy records, a move: [tick, connections] ${JSON.stringify([...readsPerTick(result, MIN)])}\n`,
+    );
+    expect(west.length).toBeGreaterThan(3);
+  });
+
+  it("several reads a tick, with a stretch without witnessedAt: no further read from an unproven position", async () => {
+    const stretch = east({
+      witnessedAtOf: Object.fromEntries(Array.from({ length: 200 }, (_, n) => [5_150 + n, null])),
+    });
+    const result = await runScenario(scenario(
+      { ops: HEAVY, instances: [stretch, west()], hosts: { east: [{ from: 0, to: 0 }], west: [{ from: 0, to: "refused" }] } },
+      { every: 5 * MIN, until: 40 * MIN },
+    ));
+    // W1 to W3 of the simulator: the proof is never after the saved number, was
+    // really sent, and saving past it does not count as progress.
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST]);
+  });
+
   it("moves while ticks overlap", async () => {
     const result = await runScenario(scenario({ hosts: outage(8 * MIN) }, {
       overlaps: Array.from({ length: 10 }, (_, n) => (8 + n) * MIN + 30 * S),

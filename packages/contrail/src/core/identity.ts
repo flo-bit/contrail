@@ -32,8 +32,9 @@ async function fetchAndSave(
   cached?: CachedIdentity | null,
   config?: ContrailConfig,
   signal?: AbortSignal,
+  requests?: { used: number },
 ): Promise<Identity> {
-  const { identity: resolved, at } = await resolveIdentityOnce(identifier, config, signal);
+  const { identity: resolved, at } = await resolveIdentityOnce(identifier, config, signal, requests);
   const observed = cached ? cached.attempted_at ?? cached.resolved_at : null;
   await saveIdentity(db, identifier, resolved, at, observed, config);
   return {
@@ -236,9 +237,13 @@ const BOUNDED_LOOKUP_CONCURRENCY = 4;
 export interface IdentityLookups {
   /** Epoch ms after which no lookup starts; a running one is cut off. */
   deadline: number;
+  /** The requests of the cycle. Those of a lookup are counted here as they
+   * are made, and no lookup starts once they are used up. */
+  requests?: { used: number; max: number };
   /** Lookups started. */
   made: number;
-  /** Lookups not started: the deadline had passed, or the resolver is slow. */
+  /** Lookups not started: the deadline had passed, the requests were used up,
+   * or the resolver is slow. */
   skipped: number;
   /** Lookups that were cut off, or whose result could not be saved. */
   failed: number;
@@ -249,7 +254,7 @@ export interface IdentityLookups {
 
 /** Look up the identities among `dids` that are missing or stale, one after the
  * other. With `lookups`, a few at a time: each is limited in time, and none
- * starts after the deadline or once one was cut off. For a lookup that is
+ * starts after the deadline, without requests left or once one was cut off. For a lookup that is
  * skipped or cut off nothing is saved, so the author's next record or profile
  * read looks again. */
 export async function refreshStaleIdentities(
@@ -289,14 +294,15 @@ export async function refreshStaleIdentities(
     while (next < toRefresh.length) {
       const [did, cached] = toRefresh[next++]!;
       const left = lookups ? lookups.deadline - Date.now() : Infinity;
-      if (lookups && (left <= 0 || lookups.resolverSlow)) {
+      const spent = lookups?.requests && lookups.requests.used >= lookups.requests.max;
+      if (lookups && (left <= 0 || spent || lookups.resolverSlow)) {
         lookups.skipped++;
         continue;
       }
       if (lookups) lookups.made++;
       const signal = lookups && AbortSignal.timeout(Math.min(BOUNDED_LOOKUP_TIMEOUT_MS, left));
       try {
-        await fetchAndSave(db, did, cached, config, signal);
+        await fetchAndSave(db, did, cached, config, signal, lookups?.requests);
       } catch {
         // Silently skip unresolvable identities
         if (!lookups) continue;

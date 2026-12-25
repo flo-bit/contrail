@@ -131,9 +131,11 @@ async function read(
     kinds?: Array<"commit">;
     limitMs: number;
     signal?: AbortSignal;
+    onConnect?: () => void;
   },
   onEvent: (event: JetstreamLiveEvent & { witnessed_us: number }) => boolean,
 ): Promise<ReadEnd> {
+  options.onConnect?.();
   const abort = new AbortController();
   let end: ReadEnd | undefined;
   const finish = (how: ReadEnd) => {
@@ -254,10 +256,12 @@ export async function findTakeover(
     signal?: AbortSignal;
     /** Time for the search. */
     limitMs: number;
+    /** Called before every connection of the search, for a caller that counts them. */
+    onConnect?: () => void;
   },
 ): Promise<LiveSession | null> {
   const { cursor, failingSince, witnessedUs: lastUs } = position;
-  const { failure, log, signal, limitMs } = options;
+  const { failure, log, signal, limitMs, onConnect } = options;
   if (cursor === null) return null;
   const silent = failure === "silent" || isIdleTimeout(failure);
   const longEnough = failingSince !== null && Date.now() - failingSince >= FAILOVER_AFTER_MS;
@@ -309,7 +313,7 @@ export async function findTakeover(
     for (;;) {
       const stepMs = Math.min(PROBE_MS, until - Date.now());
       if (stepMs <= 0 || signal?.aborted) return "later";
-      const step = { service, collections, limitMs: stepMs, signal };
+      const step = { service, collections, limitMs: stepMs, signal, onConnect };
       const full = stepMs >= fullMs;
 
       if (!state.anchor) {

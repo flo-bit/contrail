@@ -323,11 +323,11 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
     const burst = 21_800;
     const modeled = Object.fromEntries(
       Object.entries(measured)
-        .filter(([key]) => key.startsWith("4,000,"))
+        .filter(([key]) => key.startsWith("20,000,"))
         .map(([key, cost]) => {
           const records = (cost as Cost).firstCycle;
           return [
-            key.slice("4,000, ".length),
+            key.slice("20,000, ".length),
             {
               records_per_full_cycle: records,
               minutes_to_clear_a_burst_of_21800: Math.ceil(burst / records),
@@ -344,7 +344,8 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
   for (const [authors, lookups, counts] of [
     ["new authors", false, [700, 1_200, 4_000]],
     ["new authors", true, [700, 4_000]],
-    ["one author", true, [700, 4_000]],
+    // The last one is a publisher's burst: far more than one read holds.
+    ["one author", true, [700, 4_000, 20_000]],
   ] as const) {
     for (const count of counts) {
       for (const [name, budget] of BUDGETS) {
@@ -359,16 +360,13 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
 
   const of = (key: string) => measured[key] as Cost;
 
-  it("guards, storage only: the default catches up as an explicit 2,000 does", () => {
+  it("guards, storage only: the default has no number of records, explicit caps hold", () => {
     for (const count of ["700", "1,200", "4,000"]) {
       const records = total(Number(count.replace(",", "")));
       const key = (budget: string) => `${count}, new authors, storage only, ${budget}`;
-      expect(of(key("default")).cycles).toBe(Math.ceil(records / 2_000));
-      expect(of(key("cap 2,000"))).toMatchObject({
-        cycles: of(key("default")).cycles,
-        roundTrips: of(key("default")).roundTrips,
-        statements: of(key("default")).statements,
-      });
+      // One cycle, in as many reads as it takes.
+      expect(of(key("default")).cycles).toBe(1);
+      expect(of(key("cap 2,000")).cycles).toBe(Math.ceil(records / 2_000));
       expect(of(key("cap 250")).cycles).toBe(Math.ceil(records / 250));
     }
     // Saving the position with every part adds no round trip: its statements
@@ -376,25 +374,38 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
     // before. 373 and 501 are what these two cost before the change.
     expect(of("4,000, new authors, storage only, cap 2,000").roundTrips).toBeLessThanOrEqual(373);
     expect(of("4,000, new authors, storage only, cap 250").roundTrips).toBeLessThanOrEqual(501);
+    // Reading on in one cycle costs less than the same in three.
+    expect(of("4,000, new authors, storage only, default").roundTrips).toBeLessThan(
+      of("4,000, new authors, storage only, cap 2,000").roundTrips,
+    );
   });
 
-  it("guards, with lookups: one author is as fast as storing alone, new authors go 250 a cycle", () => {
+  it("guards, with lookups: one author goes as far as the requests, new authors cost two each", () => {
     for (const count of ["700", "4,000"]) {
       const records = total(Number(count.replace(",", "")));
       const one = (budget: string) => of(`${count}, one author, with lookups, ${budget}`);
       const fresh = (budget: string) => of(`${count}, new authors, with lookups, ${budget}`);
-      expect(one("default").cycles).toBe(Math.ceil(records / 2_000));
+      expect(one("default").cycles).toBe(1);
       expect(one("cap 2,000").cycles).toBe(Math.ceil(records / 2_000));
       expect(one("cap 250").cycles).toBe(Math.ceil(records / 250));
-      // Whatever the cap, a cycle follows up on 250 new authors and then stops
-      // saving. Before, an explicit 2,000 looked up 2,000 after it had saved.
-      for (const budget of ["default", "cap 250", "cap 2,000"]) {
-        expect(fresh(budget).cycles).toBe(Math.ceil(records / 250));
+      // A new author costs a lookup and a write, so the 800 requests of a cycle
+      // cover seven parts of 50. An explicit 250 is below that and holds. Before,
+      // an explicit 2,000 looked up 2,000 after it had saved.
+      expect(fresh("cap 250").cycles).toBe(Math.ceil(records / 250));
+      for (const budget of ["default", "cap 2,000"]) {
+        expect(fresh(budget).cycles).toBe(Math.ceil(records / 350));
       }
-      // The larger default does not multiply the calls of a cycle.
-      const perCycle = (cost: Cost) => (cost.roundTrips + cost.fetches) / cost.cycles;
-      expect(perCycle(fresh("default"))).toBeLessThan(1.1 * perCycle(fresh("cap 250")));
+      for (const budget of ["default", "cap 250", "cap 2,000"]) {
+        // No cycle goes over its requests: database calls and fetches together.
+        expect((fresh(budget).roundTrips + fresh(budget).fetches) / fresh(budget).cycles).toBeLessThanOrEqual(800);
+      }
     }
+    // The burst: 81 cycles at 250 a cycle before, 11 at 2,000.
+    const burst = of("20,000, one author, with lookups, default");
+    expect(burst.cycles).toBe(2);
+    expect(burst.firstCycle).toBeGreaterThan(10_000);
+    expect(of("20,000, one author, with lookups, cap 2,000").cycles).toBe(11);
+    expect(of("20,000, one author, with lookups, cap 250").cycles).toBe(81);
   });
 
   it("a failed transaction costs the next cycle one part, not the cycle", async () => {

@@ -79,24 +79,40 @@ When changing config later: re-run `contrail lexicons generate --public`, redepl
 
 ### What one scheduled run does
 
-Each run opens one connection to Jetstream at the saved position. It reads until the connection ends, 25 seconds have passed (`maxDrainMs`) or a limit is reached: 2,000 records (`maxCandidates`), 4 MiB of record JSON (`maxSerializedBytes`), 500 account events or 20 known-account lookups. A connection that is up to date stays open, so such a run reads for the whole 25 seconds. The connection is closed before anything is written.
+A run has no fixed number of records. It reads, saves, and reads again while there is a backlog, time and requests.
 
-What was read is saved in parts of 50 records. Each part is one transaction that also saves the handle changes and account events up to there and the position it reaches. Right after it the authors of that part are followed up on: an author without an identity from the last 24 hours is looked up, four at a time, and with feeds a newly known actor gets its followers from Constellation. A run that fails or is stopped keeps every part before, and the next run reads on from there.
+**A read.** A run opens a connection to Jetstream at the saved position and reads until the connection ends, the time to read is over, or the read is full: 2,000 records, 4 MiB of record JSON, 500 account events or 20 known-account lookups. A connection that is up to date stays open, so such a read lasts until the time to read is over. The connection is closed before anything is written, so nothing is held in memory while the database works.
 
-A run saves no further part once
+**Saving.** What was read is saved in parts of 50 records. Each part is one transaction that also saves the handle changes and account events up to there and the position it reaches. Right after it the authors of that part are followed up on: an author without an identity from the last 24 hours is looked up, four at a time, and with feeds a newly known actor gets its followers from Constellation. A run that fails or is stopped keeps every part before, and the next run reads on from there.
 
-- a part as long as the last one would end more than 30 seconds after the 25 seconds of reading, or
-- it has followed up on 250 authors.
+**Reading again.** If the read was full, more is waiting. The run then opens a new connection at the position it just saved and reads again. It does not when the read ended for another reason (the connection closed, or the time to read was over, which is how a read at the live edge ends), when not everything was saved, when the position did not move, or when the read brought only events without a `witnessedAt` with several services configured. If the source fails such a further read, the run ends with what it saved, and the next run meets the failure.
 
-The first part is always saved. The rest is read again in the next run. So `maxCandidates` is a ceiling, not a promise: a run takes 2,000 records while their authors are known, and about 250 while every record has a new author, whatever `maxCandidates` is. With the defaults a run ends within 55 seconds, before the next one of a cron that runs every minute.
+**One budget for all of it.** Neither is renewed for a further read.
 
-Measured on a local database with two collections and one relation count: 2,000 records by known authors take about 190 calls to D1. Every author that is looked up adds one call to D1 and at least one request to the resolver, and with feeds one to Constellation. With 250 new authors a run makes about 275 calls to D1 and 250 requests, with feeds 290 and 500. If your plan allows fewer calls per invocation, set a lower `maxCandidates`. A run that reaches such a limit fails, and keeps the parts it saved.
+- Time: a run reads during the first 25 seconds (`maxDrainMs`), in as many reads as fit, and saves until 30 seconds after that. With the defaults it ends within 55 seconds, before the next run of a cron that runs every minute.
+- Requests: every database call, identity lookup, Constellation request and connection to Jetstream is counted as it is made, 800 by default (`maxRequests`). A run cannot ask the platform how many it has left, so tell it: set `maxRequests` to what your plan leaves for ingestion in one invocation. The default is what a run could already use before it read on.
+- Memory: one read is held at a time, and released before the next.
 
-Simulated with a lookup of 100 ms and a D1 call of 5 ms, one run a minute, every record by a new author: a run keeps up with 200 records a minute, and with feeds with 150. The limit is about 250, with feeds about 200. Above it, or with a much slower resolver, records wait: up to about 2,000, the size of one read, after which a run no longer waits on the connection and saves for the whole 55 seconds.
+A further part is saved only if one that takes as long and as many requests as the last would stay within both. The first part of a run is always saved. What is not saved is read again in the next run.
 
-One lookup is cut off after 5 seconds, and none starts after the deadline. When a `did:plc` lookup is cut off, the run starts no further lookup, so a resolver that hangs costs a run 5 seconds and not its records. Nothing is saved for an author that was not looked up, so the next record or profile read looks again. Constellation requests of a part that has started are not cut off, because a skipped backfill is not repeated: at most 50 actors, 10 seconds a request.
+**Limits you set.** `maxCandidates`, `maxSerializedBytes`, `maxAccountUpdates`, `maxActorLookups` and `maxIdentityUpdates` have no default for the run. One that you set holds for the whole run, across its reads: it is never exceeded, and a run may save less. A single read holds at most what is listed above, whatever you set. Pass them as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`.
 
-Pass other limits as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`.
+**What that comes to.** Measured on a local database, with a simulated clock where a time is given:
+
+| In one run | Records | Requests |
+|---|---|---|
+| Authors that are known, one collection | 12,700 | 800 |
+| The same with two collections and a relation count | about 11,000 | 800 |
+| Every record by a new author | 350 | about 740 |
+| The same with feeds | 250 | about 790 |
+
+A new author costs a lookup and a write, with feeds also a Constellation request. So a run keeps up with about 350 new authors a minute, and with feeds with about 200, where the 30 seconds are the limit at 100 ms a request. More than that waits. With `maxRequests: 2000`, 450 a minute are kept up with.
+
+CPU time is not part of the budget: Workers do not report it. At the 0.4 to 1.5 ms a record that were measured for ingestion, the 12,700 records above are 5 to 19 seconds. Keep that in mind when you raise `maxRequests`.
+
+A run that reaches a limit of the platform before its own fails, and keeps the parts it saved. The label and moderation cycles that `contrail.ingest()` runs beside the records, and the backfill retries after them, are not counted.
+
+One lookup is cut off after 5 seconds, and none starts after the deadline or without requests left. When a `did:plc` lookup is cut off, the run starts no further lookup, so a resolver that hangs costs a run 5 seconds and not its records. Nothing is saved for an author that was not looked up, so the next record or profile read looks again. Constellation requests of a part that has started are not cut off, because a skipped backfill is not repeated: at most 50 actors, 10 seconds a request.
 
 ## Embedding in SvelteKit (Cloudflare Workers)
 

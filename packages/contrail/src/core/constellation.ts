@@ -122,7 +122,9 @@ async function fetchBacklinksPage(
 export async function backfillFollowersFromConstellation(
   db: Database,
   config: ContrailConfig,
-  subjectDid: string
+  subjectDid: string,
+  /** Called before every request to Constellation, for a caller that counts them. */
+  onRequest?: () => void,
 ): Promise<number> {
   const settings = getConstellationSettings(config);
   if (!settings) return 0;
@@ -136,6 +138,7 @@ export async function backfillFollowersFromConstellation(
   let pages = 0;
 
   while (true) {
+    onRequest?.();
     const page = await fetchBacklinksPage(
       settings.url,
       settings.userAgent,
