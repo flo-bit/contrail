@@ -54,7 +54,10 @@ import {
   type Database,
   type Statement,
 } from "../src/index";
+import { queryRecords } from "../src/index";
 import { DEFAULT_SCHEDULED_INGEST_BUDGET } from "../src/core/jetstream";
+import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { assertJetstreamServiceCompatibility } from "../src/core/db";
 import { TEST_POSTGRES, createTestDb } from "./helpers";
 
 const EVENT = "com.example.event";
@@ -507,15 +510,244 @@ describe("what a part carries besides records", () => {
   });
 });
 
+describe("an account event before the actor's first record", () => {
+  const NEW = "did:plc:new";
+  // 40 records, the deactivation of an actor nobody knows yet, 20 records, then
+  // that actor's first record: the event is in the first part, the record in
+  // the second.
+  const stream = () => [
+    ...backlog(40),
+    account(41, NEW, false),
+    ...backlog(20, 42),
+    commit(62, { did: NEW }),
+  ];
+  const state = (db: Database) =>
+    db
+      .prepare("SELECT active, cursor FROM account_state WHERE did = ?")
+      .bind(NEW)
+      .first<{ active: number; cursor: number }>()
+      .then((row) => row && { active: Number(row.active), cursor: Number(row.cursor) });
+  const visible = async (db: Database, config: ReturnType<typeof setup>["config"]) =>
+    (await queryRecords(db, config, { collection: "event", limit: 100 })).records.length;
+
+  it("is stored with its part, so the record that follows in a later part is hidden", async () => {
+    const db = createTestDb();
+    const { config } = setup();
+    source.events = stream();
+    // Nobody is known to the lookup: only the later record keeps the event.
+    const drained = await ingestEvents(config, 0, undefined, undefined, async () => new Set());
+    expect(drained.chunks.map((chunk) => chunk.accountUpdates)).toEqual([
+      [expect.objectContaining({ did: NEW, cursor: 41, arriving: true })],
+      [],
+    ]);
+
+    await runIngestCycle(db, config);
+    expect(await state(db)).toEqual({ active: 0, cursor: 41 });
+    expect(await rkeys(db)).toHaveLength(61);
+    expect(await visible(db, config)).toBe(60);
+  });
+
+  it("is still there when the cycle is cut between the two parts", async () => {
+    const inner = createTestDb();
+    const { config } = setup();
+    source.events = stream();
+
+    await expect(
+      runIngestCycle(faulty(inner, { fail: { at: 2, kind: "before" } }), config),
+    ).rejects.toThrow("injected");
+    // The position is past the account event, and its state is saved.
+    expect(await getLastCursor(inner)).toBe(51);
+    expect(await state(inner)).toEqual({ active: 0, cursor: 41 });
+
+    await runIngestCycle(inner, config);
+    expect(await rkeys(inner)).toHaveLength(61);
+    expect(await visible(inner, config)).toBe(60);
+  });
+
+  it("is not stored when the record only follows in a later cycle, as before", async () => {
+    const db = createTestDb();
+    const { config } = setup();
+    source.events = stream().slice(0, -1);
+    await runIngestCycle(db, config);
+    expect(await state(db)).toBeNull();
+
+    source.events = stream();
+    await runIngestCycle(db, config);
+    expect(await state(db)).toBeNull();
+    expect(await visible(db, config)).toBe(61);
+  });
+});
+
+describe("several services, events without a witnessedAt", () => {
+  const SERVICES = ["https://east.test", "https://west.test"];
+  const T0 = Date.parse("2026-12-25T00:00:00Z");
+  const US = 1_700_000_000_000_000;
+  const stretch = (from: number, to: number, witnessed: (seq: number) => boolean = () => false) =>
+    Array.from({ length: to - from + 1 }, (_, index) => {
+      const seq = from + index;
+      return { ...commit(seq), ...(witnessed(seq) ? { witnessed_us: US + seq } : {}) };
+    });
+  /** A database whose position was last proven at seq 100. */
+  async function proven() {
+    const inner = createTestDb();
+    const { config, summaries, lines } = setup();
+    const pooled = { ...config, jetstreams: SERVICES };
+    await initSchema(inner, pooled);
+    await assertJetstreamServiceCompatibility(inner, SERVICES);
+    await inner.batch(
+      jetstreamCheckpointStatements(
+        inner,
+        pooled,
+        100,
+        { witnessedSeq: 100, witnessedUs: US + 100, anchors: [] },
+        { namespace: null },
+      ),
+    );
+    return { inner, config: pooled, summaries, lines };
+  }
+  type Position = Record<"time_us" | "witnessed_seq" | "saved_at" | "failing_since", number | null>;
+  const position = (db: Database) =>
+    db
+      .prepare("SELECT time_us, witnessed_seq, saved_at, failing_since FROM cursor WHERE id = 1")
+      .first<Position>()
+      .then(
+        (row) =>
+          Object.fromEntries(
+            Object.entries(row!).map(([k, v]) => [k, v === null ? null : Number(v)]),
+          ) as Position,
+      );
+  type Pace = { readMs?: number; writeMs?: number; limit?: number };
+  /** Every database call takes its time on the clock, or fails over a limit. */
+  function paced(inner: Database, pace: Pace): Database {
+    const raw = new WeakMap<object, Statement>();
+    let calls = 0;
+    const call = (ms = 0) => {
+      if (++calls > (pace.limit ?? Infinity)) {
+        throw new Error("Too many API requests by single worker invocation.");
+      }
+      vi.setSystemTime(Date.now() + ms);
+    };
+    const wrap = (statement: Statement): Statement => {
+      const wrapped: Statement = {
+        bind: (...values: unknown[]) => wrap(statement.bind(...values)),
+        run: async () => (call(pace.writeMs), statement.run()),
+        all: async <T,>() => (call(pace.readMs), statement.all<T>()),
+        first: async <T,>() => (call(pace.readMs), statement.first<T>()),
+      };
+      raw.set(wrapped, statement);
+      return wrapped;
+    };
+    return {
+      dialect: inner.dialect,
+      prepare: (sql) => wrap(inner.prepare(sql)),
+      batch: async (statements) => (call(pace.writeMs), inner.batch(statements.map((s) => raw.get(s)!))),
+    };
+  }
+  /** One cycle a minute until the stream is stored. Returns the position after each. */
+  async function cycles(
+    inner: Database,
+    config: Parameters<typeof runIngestCycle>[1],
+    end: number,
+    pace: Pace,
+  ) {
+    const after: Array<Position & { failed: boolean }> = [];
+    for (let run = 0; run < 30; run++) {
+      vi.setSystemTime(Math.max(Date.now(), T0 + (run + 1) * 60_000));
+      const failed = await runIngestCycle(paced(inner, pace), config, { maxDrainMs: 5_000 }, {
+        ...createIngestState(),
+        schemaInitialized: true,
+      }).then(() => false, () => true);
+      after.push({ ...(await position(inner)), failed });
+      if (after.at(-1)!.time_us === end) break;
+    }
+    return after;
+  }
+  beforeEach(() => {
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each<[string, Pace]>([
+    ["a slow database", { readMs: 200, writeMs: 900 }],
+    ["50 database calls a cycle", { limit: 50 }],
+  ])("%s: every cycle moves the position, and none of it counts as progress", async (_name, pace) => {
+    const { inner, config } = await proven();
+    const start = await position(inner);
+    source.events = stretch(101, 2_100);
+
+    const after = await cycles(inner, config, 2_100, pace);
+    // Cut every time, by the deadline or by the limit, until the last one.
+    expect(after.length).toBeGreaterThan(2);
+    expect(after.at(-1)!.time_us).toBe(2_100);
+    let previous = 100;
+    for (const row of after) {
+      expect(row.time_us).toBeGreaterThan(previous);
+      previous = row.time_us!;
+      // The proof stays, and another service may still take over after two minutes.
+      expect(row).toMatchObject({
+        witnessed_seq: 100,
+        saved_at: start.saved_at,
+        failing_since: start.failing_since,
+      });
+    }
+    if (pace.limit) expect(after.slice(0, -1).every((row) => row.failed)).toBe(true);
+    expect(await rkeys(inner)).toEqual(expected(101, 2_100));
+  });
+
+  it("stretches with and without: the position follows the proof once there is one", async () => {
+    const { inner, config } = await proven();
+    const witnessed = (seq: number) => seq === 221 || seq === 352;
+    source.events = stretch(101, 432, witnessed);
+    const saved: Array<[number, number]> = [];
+    const db = faulty(inner, {
+      async onCommit() {
+        const row = await position(inner);
+        saved.push([row.time_us!, row.witnessed_seq!]);
+        // Never a position ahead of the records, proven or not.
+        expect(await rkeys(inner)).toEqual(expected(101, Math.min(432, 100 + 50 * saved.length)));
+      },
+    });
+
+    await runIngestCycle(db, config);
+    // Parts of 50: two before the first proof, then the proof is the position
+    // until the next one. Events after it are stored and read again.
+    expect(saved).toEqual([
+      [150, 100], [200, 100], [221, 221], [221, 221], [221, 221], [352, 352], [352, 352],
+    ]);
+    expect((await position(inner)).saved_at).toBe(T0);
+
+    // The rest came without a proof: it moves the position, unproven.
+    vi.setSystemTime(T0 + 60_000);
+    await runIngestCycle(db, config);
+    expect(await position(inner)).toMatchObject({ time_us: 432, witnessed_seq: 352, saved_at: T0 });
+    expect(await rkeys(inner)).toEqual(expected(101, 432));
+  });
+
+  it("stretches with and without, cut after two parts every time", async () => {
+    const { inner, config } = await proven();
+    source.events = stretch(101, 432, (seq) => seq === 221 || seq === 352);
+
+    // A part takes eight seconds, so two fit before the deadline.
+    const after = await cycles(inner, config, 432, { writeMs: 8_000 });
+    expect(after.map((row) => [row.time_us, row.witnessed_seq])).toEqual([
+      [200, 100], [221, 221], [321, 221], [352, 352], [432, 352],
+    ]);
+    expect(await rkeys(inner)).toEqual(expected(101, 432));
+  });
+});
+
 describe("a slow database", () => {
-  it("stops saving at the deadline, keeps what is saved and reads the rest again", async () => {
+  it("stops saving before the deadline, keeps what is saved and reads the rest again", async () => {
     const inner = createTestDb();
     const { config, summaries } = setup();
     await initSchema(inner, config);
     source.events = backlog(420);
     vi.useFakeTimers({ toFake: ["Date"] });
     // Every transaction with records takes eight seconds. The drain may take
-    // five and saving fifteen more, so the fourth part is not started.
+    // five and saving fifteen more, so a third part would end after that.
     const slow = faulty(inner, {
       onCommit: () => void vi.setSystemTime(Date.now() + 8_000),
     });
@@ -525,23 +757,23 @@ describe("a slow database", () => {
     expect(summaries()[0]).toMatchObject({
       stop_reason: "save-time",
       retained_candidates: 420,
-      candidates_deferred: 270,
-      database_sub_batches_committed: 3,
-      safe_ending_cursor: 150,
+      candidates_deferred: 320,
+      database_sub_batches_committed: 2,
+      safe_ending_cursor: 100,
     });
-    expect(await getLastCursor(inner)).toBe(150);
-    expect(await rkeys(inner)).toEqual(expected(1, 150));
+    expect(await getLastCursor(inner)).toBe(100);
+    expect(await rkeys(inner)).toEqual(expected(1, 100));
 
     // However slow, a cycle saves its first part.
     const slower = faulty(inner, {
       onCommit: () => void vi.setSystemTime(Date.now() + 60_000),
     });
     await runIngestCycle(slower, config, { maxDrainMs: 5_000 }, state);
-    expect(await getLastCursor(inner)).toBe(200);
+    expect(await getLastCursor(inner)).toBe(150);
 
     vi.useRealTimers();
     await runIngestCycle(inner, config);
-    expect(source.requestedCursors).toEqual([0, 150, 200]);
+    expect(source.requestedCursors).toEqual([0, 100, 150]);
     expect(await getLastCursor(inner)).toBe(420);
     expect(await rkeys(inner)).toEqual(expected(1, 420));
   });

@@ -69,6 +69,12 @@ const BATCH_SIZE = 50;
  * further part is started; what is left is read again in the next cycle. */
 const SAVE_GRACE_MS = 15_000;
 
+/** Most authors one cycle follows up on (identity lookup, Constellation
+ * backfill): what a cycle of the former default of 250 records came to. Each
+ * costs network requests and database calls beside its records, so after this
+ * many no further part is started. */
+const MAX_FOLLOW_UP_AUTHORS = 250;
+
 /** Fixed estimate for the URI, source position, revision, CID, and other
  * metadata retained beside each serialized record body. Deletes consume only
  * this allowance. The byte budget is intentionally an admission threshold: the
@@ -113,8 +119,9 @@ export interface ScheduledIngestBudget {
 
 export interface ScheduledIngestOptions {
   /** Maximum wall time spent requesting source items. Default: 25 seconds.
-   * Saving what was read may take 15 seconds more before the rest is left to
-   * the next cycle. */
+   * Saving what was read, with the identity lookups and Constellation backfill
+   * of its authors, may take 15 seconds more before the rest is left to the
+   * next cycle. */
   maxDrainMs?: number;
   /** Maximum unique commit candidates retained by one drain. Default: 2,000. */
   maxCandidates?: number;
@@ -469,7 +476,9 @@ export async function ingestEvents(
     const known = await knownAccounts!([...dids]);
     for (const { unresolved, retained } of waiting) {
       for (const update of unresolved.values()) {
-        if (known.has(update.did) || commitDids.has(update.did)) retainAccount(update, retained);
+        if (known.has(update.did)) retainAccount(update, retained);
+        // The actor's first record follows in this drain, maybe in a later part.
+        else if (commitDids.has(update.did)) retainAccount({ ...update, arriving: true }, retained);
         else stats.accountUpdatesFiltered++;
       }
     }
@@ -674,10 +683,20 @@ export async function ingestEvents(
   /** End a part at the last accounted event. It takes the account events up to
    * there with it, also those still waiting for their lookup: one that arrives
    * later never merges into them, so none is left behind its position. */
-  const closeChunk = (position = tracker.position()) => {
+  const closeChunk = () => {
+    const position = tracker.position();
+    // Without a proof so far the part moves the position as unproven, see
+    // `storedThrough`. A cycle that is cut while saving would otherwise start
+    // over every time.
+    const unproven =
+      session?.start !== undefined && position !== null &&
+      stats.lastAccountedCursor === null && storedThrough !== null;
+    if (unproven) position.unproven = true;
     parts.push({
       events: collected.slice(chunkedEvents),
-      lastCursor: accountedCursor(),
+      lastCursor: unproven
+        ? advanceJetstreamCursor(effectiveStartCursor, storedThrough!)
+        : accountedCursor(),
       position,
       accounts: accountUpdates,
       excludedRepository: stats.excludedRepository - chunkedExcluded,
@@ -834,11 +853,6 @@ export async function ingestEvents(
   // no-op before the drain's cursor can be saved.
   await resolveAccounts();
 
-  const position = tracker.position();
-  if (session?.start && position && stats.lastAccountedCursor === null && storedThrough !== null) {
-    stats.lastAccountedCursor = storedThrough;
-    position.unproven = true;
-  }
   // A quiet stream leaves time after the saved number, more than the events before
   // it took to arrive. Reaching that number is not enough: what is stored grows
   // until reading it again fills the run, so a run that is stuck often just does.
@@ -851,12 +865,13 @@ export async function ingestEvents(
       // The saved event itself may not be sent any more, after a change of filters.
       Math.max(2 * pace, reread.through >= effectiveStartCursor! ? 0 : budget.maxDrainMs / 10);
 
-  closeChunk(position);
+  closeChunk();
   const chunks = parts.map(({ accounts, ...part }) => ({
     ...part,
     accountUpdates: [...accounts.values()],
   }));
-  const lastCursor = accountedCursor();
+  const { lastCursor, position } = chunks.at(-1)!;
+  if (position?.unproven) stats.lastAccountedCursor = lastCursor;
   stats.safeEndingCursor = lastCursor;
   return {
     events: collected,
@@ -1095,7 +1110,6 @@ async function ingestCycle(
   const saveDeadline = wallStartedAt + budget.maxDrainMs + SAVE_GRACE_MS;
 
   const accepted: IngestEvent[] = [];
-  const newlyKnownDids: string[] = [];
   const dropped = emptyDropCounts();
   dropped.excludedRepository = stats.excludedRepository;
   const exclusionLookup = {
@@ -1133,13 +1147,60 @@ async function ingestCycle(
     },
   );
 
+  const sample = (message: string) => {
+    if (warningSamples.samples.length < warningSamples.maxSamples) {
+      warningSamples.samples.push(message.slice(0, MAX_DIAGNOSTIC_SAMPLE_LENGTH));
+    } else {
+      warningSamples.omitted++;
+    }
+  };
+  // What the authors of a part need beyond their records: a missing or stale
+  // identity is looked up, and with feeds a newly known actor gets its followers
+  // from Constellation. Best effort, as before. It runs for each part right
+  // after that part commits, so that it counts against the same deadline and a
+  // failure costs the follow-up of one part.
+  const lookups = { deadline: saveDeadline, made: 0, skipped: 0, failed: 0 };
+  const lookedUp = new Set<string>();
+  let followedUpAuthors = 0;
+  let identityRefreshFailures = 0;
+  let constellationFailures = 0;
+  let constellationInserted = 0;
+  const followUp = async (partAccepted: IngestEvent[], newlyKnownDids: string[]) => {
+    const authors = [...new Set(partAccepted.map((e) => e.did))].filter((did) => !lookedUp.has(did));
+    for (const did of authors) lookedUp.add(did);
+    const madeBefore = lookups.made;
+    if (authors.length > 0) {
+      try {
+        await refreshStaleIdentities(db, authors, config, lookups);
+      } catch (error) {
+        identityRefreshFailures++;
+        sample(`identity refresh failed: ${String(error)}`);
+      }
+    }
+    // Suppress helper per-subject logs and report bounded aggregate results in
+    // the cycle summary. Not cut at the deadline: a skipped backfill is never
+    // repeated, and a part has at most as many new actors as records.
+    const subjects = config.feeds ? newlyKnownDids : [];
+    const quietConfig = { ...config, logger: { log() {}, warn() {}, error() {} } };
+    for (const subj of subjects) {
+      try {
+        constellationInserted += await backfillFollowersFromConstellation(db, quietConfig, subj);
+      } catch (error) {
+        constellationFailures++;
+        sample(`constellation failed for ${subj}: ${String(error)}`);
+      }
+    }
+    followedUpAuthors += Math.max(lookups.made - madeBefore, subjects.length);
+  };
+
   // Each part commits its records, the account events up to its last accounted
-  // event and that position in one transaction. A cycle that dies, fails or runs
-  // out of time keeps every part before, and the next one reads on after them.
+  // event and that position in one transaction. A cycle that dies, fails or is
+  // stopped keeps every part before, and the next one reads on after them.
   // None commits once another writer has moved to a different service.
   let saved = session.committed;
   let savedCandidates = 0;
-  let outOfTime = false;
+  let stopped: "save-time" | "follow-up" | null = null;
+  let lastPartMs = 0;
   for (const chunk of chunks) {
     const { lastCursor } = chunk;
     // A part without candidates saves an accounted range (identity-only,
@@ -1153,10 +1214,14 @@ async function ingestCycle(
     ) {
       continue;
     }
-    // The first part is always saved, so a slow database still moves on.
-    if (savedCandidates > 0 && Date.now() >= saveDeadline) {
-      outOfTime = true;
-      break;
+    // The first part is always saved, so a slow database still moves on. A
+    // further one only if a part as long as the last would end in time, and
+    // while the authors followed up on are few enough.
+    const partStartedAt = Date.now();
+    if (savedCandidates > 0) {
+      if (partStartedAt + lastPartMs >= saveDeadline) stopped = "save-time";
+      else if (followedUpAuthors >= MAX_FOLLOW_UP_AUTHORS) stopped = "follow-up";
+      if (stopped) break;
     }
     // Commits dropped before buffering are counted with the cursor they advance.
     const excluded = chunk.excludedRepository
@@ -1170,6 +1235,8 @@ async function ingestCycle(
             ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
           ]
         : namespaceGuardStatements(db, fence);
+    let partAccepted: IngestEvent[] = [];
+    const newlyKnownDids: string[] = [];
     if (chunk.events.length > 0) {
       const result = await ingestRecords(db, chunk.events, config, {
         knownActorCache: knownDids,
@@ -1177,6 +1244,7 @@ async function ingestCycle(
         exclusionLookup,
         trailingStatements,
       });
+      partAccepted = result.accepted;
       accepted.push(...result.accepted);
       addDropCounts(dropped, result.dropped);
       if (knownDids) {
@@ -1195,60 +1263,8 @@ async function ingestCycle(
       // A takeover is durable with its first checkpoint.
       fence = { namespace: fence.namespace };
     }
-  }
-
-  // Refresh stale/missing identities for DIDs in this batch (best-effort; runs
-  // after the cursor save so its network latency can't strand forward progress).
-  const uniqueDids = [...new Set(accepted.map((e) => e.did))];
-  let identityRefreshFailures = 0;
-  if (uniqueDids.length > 0) {
-    try {
-      await refreshStaleIdentities(db, uniqueDids, config);
-    } catch (error) {
-      identityRefreshFailures++;
-      if (warningSamples.samples.length < warningSamples.maxSamples) {
-        warningSamples.samples.push(
-          `identity refresh failed: ${String(error)}`.slice(
-            0,
-            MAX_DIAGNOSTIC_SAMPLE_LENGTH,
-          ),
-        );
-      } else {
-        warningSamples.omitted++;
-      }
-    }
-  }
-
-  // Newly-discovered DIDs: ask Constellation for back-edges. Suppress helper
-  // per-subject logs and report bounded aggregate results in the cycle summary.
-  let constellationFailures = 0;
-  let constellationInserted = 0;
-  if (config.feeds && newlyKnownDids.length > 0) {
-    const quietConfig = {
-      ...config,
-      logger: { log() {}, warn() {}, error() {} },
-    };
-    for (const subj of newlyKnownDids) {
-      try {
-        constellationInserted += await backfillFollowersFromConstellation(
-          db,
-          quietConfig,
-          subj,
-        );
-      } catch (error) {
-        constellationFailures++;
-        if (warningSamples.samples.length < warningSamples.maxSamples) {
-          warningSamples.samples.push(
-            `constellation failed for ${subj}: ${String(error)}`.slice(
-              0,
-              MAX_DIAGNOSTIC_SAMPLE_LENGTH,
-            ),
-          );
-        } else {
-          warningSamples.omitted++;
-        }
-      }
-    }
+    await followUp(partAccepted, newlyKnownDids);
+    lastPartMs = Date.now() - partStartedAt;
   }
 
   // Prune feed_items to per-collection caps. Every statement is index-backed and
@@ -1302,14 +1318,16 @@ async function ingestCycle(
     max_drain_ms: budget.maxDrainMs,
     starting_cursor: cursor,
     last_accounted_cursor: stats.lastAccountedCursor,
-    safe_ending_cursor: outOfTime ? saved : stats.safeEndingCursor,
-    stop_reason: outOfTime ? "save-time" : stats.stopReason,
+    safe_ending_cursor: stopped ? saved : stats.safeEndingCursor,
+    stop_reason: stopped ?? stats.stopReason,
     candidates_deferred: events.length - savedCandidates,
     database_sub_batches_committed: databaseSubBatchesCommitted,
     projected_mutations_accepted: accepted.length,
     identity_updates_attempted: identityUpdates.size,
     identity_update_failures: identityUpdateFailures,
-    identity_refresh_failures: identityRefreshFailures,
+    identity_lookups: lookups.made,
+    identity_lookups_skipped: lookups.skipped,
+    identity_refresh_failures: identityRefreshFailures + lookups.failed,
     constellation_inserted: constellationInserted,
     constellation_failures: constellationFailures,
     connections: stats.connections,

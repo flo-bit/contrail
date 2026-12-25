@@ -1,0 +1,392 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// What a scheduled cycle does for the authors of its records, beside storing
+// them: an identity lookup for each author it has none for, and with feeds a
+// Constellation request for each newly known actor. This file runs the real
+// lookup code against a mocked `fetch`. Time is simulated: only the clock
+// moves, by a chosen latency for every fetch and database call. Database
+// state and the numbers of calls are real, on a local database.
+
+const source = vi.hoisted(() => ({
+  events: [] as Array<Record<string, unknown> & { seq: number }>,
+}));
+
+vi.mock("../src/core/jetstream-live", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/core/jetstream-live")>();
+  class MockJetstreamSubscription {
+    cursor: number;
+    private readonly start: number;
+    constructor(options: { cursor?: number }) {
+      this.start = options.cursor ?? 0;
+      this.cursor = this.start;
+    }
+    async *[Symbol.asyncIterator]() {
+      for (const event of source.events) {
+        if (event.seq <= this.start) continue;
+        this.cursor = event.seq;
+        yield event;
+      }
+    }
+  }
+  return { ...actual, JetstreamLiveSubscription: MockJetstreamSubscription };
+});
+
+import {
+  createIngestState,
+  getLastCursor,
+  initSchema,
+  resolveConfig,
+  runIngestCycle,
+  type Database,
+  type Statement,
+} from "../src/index";
+import { __resetPdsCachesForTests } from "../src/core/client";
+import { refreshStaleIdentities } from "../src/core/identity";
+import { TEST_POSTGRES, createTestDb } from "./helpers";
+
+const EVENT = "com.example.event";
+const FOLLOW = "app.bsky.graph.follow";
+const T0 = Date.parse("2026-12-25T00:00:00Z");
+const LIMIT_ERROR = "Too many API requests by single worker invocation.";
+
+function setup(feeds: boolean) {
+  const lines: string[] = [];
+  const push = (...values: unknown[]) => void lines.push(values.map(String).join(" "));
+  const config = resolveConfig({
+    namespace: "com.example",
+    profiles: [],
+    constellation: feeds ? { enabled: true } : false,
+    collections: feeds
+      ? { event: { collection: EVENT }, follow: { collection: FOLLOW, discover: false } }
+      : { event: { collection: EVENT } },
+    ...(feeds ? { feeds: { home: { targets: ["event"] } } } : {}),
+    logger: { log: push, warn: push, error: push },
+  });
+  const summary = () => {
+    const line = lines.filter((entry) => entry.startsWith("[ingest] cycle summary ")).at(-1);
+    return line ? JSON.parse(line.slice(line.indexOf("{"))) : undefined;
+  };
+  return { config, lines, summary };
+}
+
+const author = (n: number) => `did:plc:${String(n).padStart(24, "a")}`;
+const commit = (seq: number, did: string) => ({
+  kind: "commit" as const,
+  seq,
+  time_us: seq,
+  did,
+  commit: {
+    rev: String(seq).padStart(13, "0"),
+    collection: EVENT,
+    operation: "create" as const,
+    rkey: `r${seq}`,
+    cid: `bafy-${seq}`,
+    record: { $type: EVENT, value: seq },
+  },
+});
+/** `count` records, each by another author nobody has looked up yet. */
+const byNewAuthors = (count: number) =>
+  Array.from({ length: count }, (_, index) => commit(index + 1, author(index)));
+
+interface Pace {
+  /** Clock time of one database call. */
+  dbMs?: number;
+  /** Database calls after which every further one fails, per cycle. */
+  dbLimit?: number;
+}
+
+/** Count every database call, let it take its time, or fail it over a limit. */
+function metered(inner: Database, pace: Pace, tally: { db: number; identitySelects: number }): Database {
+  const raw = new WeakMap<object, Statement>();
+  const call = () => {
+    if (++tally.db > (pace.dbLimit ?? Infinity)) throw new Error(LIMIT_ERROR);
+    vi.setSystemTime(Date.now() + (pace.dbMs ?? 0));
+  };
+  const wrap = (statement: Statement, sql: string): Statement => {
+    const refresh = sql.startsWith("SELECT did, handle, pds, resolved_at, attempted_at FROM identities WHERE did IN");
+    const wrapped: Statement = {
+      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
+      run: async () => (call(), statement.run()),
+      all: async <T,>() => {
+        call();
+        if (refresh) tally.identitySelects++;
+        return statement.all<T>();
+      },
+      first: async <T,>() => (call(), statement.first<T>()),
+    };
+    raw.set(wrapped, statement);
+    return wrapped;
+  };
+  return {
+    dialect: inner.dialect,
+    prepare: (sql) => wrap(inner.prepare(sql), sql),
+    batch: async (statements) => (call(), inner.batch(statements.map((s) => raw.get(s)!))),
+  };
+}
+
+/** The resolver and Constellation, answering after `fetchMs` on the clock. */
+function network(options: { fetchMs?: number } = {}) {
+  const seen = { fetches: 0, identity: 0, constellation: 0 };
+  vi.stubGlobal("fetch", async (input: unknown) => {
+    seen.fetches++;
+    vi.setSystemTime(Date.now() + (options.fetchMs ?? 0));
+    const url = new URL(String((input as { url?: string })?.url ?? input));
+    const did = url.searchParams.get("identifier");
+    if (did) {
+      seen.identity++;
+      return Response.json({ did, handle: `h${did.slice(-6)}.test`, pds: "https://pds.test" });
+    }
+    seen.constellation++;
+    return Response.json({ links: [] });
+  });
+  return seen;
+}
+
+const count = async (db: Database, sql: string) =>
+  Number((await db.prepare(sql).first<{ n: number }>())!.n);
+
+interface Tick {
+  cursor: number;
+  stored: number;
+  identities: number;
+  dbCalls: number;
+  identitySelects: number;
+  fetches: number;
+  seconds: number;
+  stop?: string;
+  lookups?: number;
+  skipped?: number;
+  error?: string;
+}
+
+/** One cycle a minute until the stream is stored. */
+async function cycles(options: {
+  feeds?: boolean;
+  events: typeof source.events;
+  pace?: Pace;
+  fetchMs?: number;
+  budget?: Parameters<typeof runIngestCycle>[2];
+  inner?: Database;
+  max?: number;
+}) {
+  const { config, summary } = setup(options.feeds ?? false);
+  const inner = options.inner ?? createTestDb();
+  await initSchema(inner, config);
+  source.events = options.events;
+  const end = options.events.at(-1)!.seq;
+  const seen = network({ fetchMs: options.fetchMs });
+  const ticks: Tick[] = [];
+  for (let run = 0; run < (options.max ?? 60); run++) {
+    const start = Math.max(Date.now(), T0 + run * 60_000);
+    vi.setSystemTime(start);
+    const tally = { db: 0, identitySelects: 0 };
+    const fetchesBefore = seen.fetches;
+    const before = summary();
+    const error = await runIngestCycle(metered(inner, options.pace ?? {}, tally), config, options.budget, {
+      ...createIngestState(),
+      schemaInitialized: true,
+    }).then(() => undefined, (reason) => String(reason));
+    const logged = summary() === before ? undefined : summary();
+    ticks.push({
+      cursor: Number(await getLastCursor(inner)),
+      stored: await count(inner, "SELECT COUNT(*) AS n FROM records_event"),
+      identities: await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL"),
+      dbCalls: tally.db,
+      identitySelects: tally.identitySelects,
+      fetches: seen.fetches - fetchesBefore,
+      seconds: Math.round((Date.now() - start) / 100) / 10,
+      stop: logged?.stop_reason,
+      lookups: logged?.identity_lookups,
+      skipped: logged?.identity_lookups_skipped,
+      ...(error ? { error } : {}),
+    });
+    if (ticks.at(-1)!.cursor === end) break;
+  }
+  return { ticks, inner, config };
+}
+
+const evidence: Record<string, unknown> = {};
+const report = (name: string, ticks: Tick[]) => {
+  evidence[name] = ticks.length > 3 ? [ticks[0], ticks[1], `... ${ticks.length} cycles`, ticks.at(-1)] : ticks;
+};
+
+describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
+  beforeEach(() => {
+    source.events = [];
+    __resetPdsCachesForTests();
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  describe.each([
+    ["feeds off", false],
+    ["feeds on", true],
+  ] as const)("2,000 records by 2,000 new authors, %s", (name, feeds) => {
+    it("a lookup of 100 ms: every author saved is looked up, inside the deadline", async () => {
+      const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), fetchMs: 100, pace: { dbMs: 5 } });
+      report(`new authors, ${name}, fetch 100 ms, database call 5 ms`, ticks);
+      // Without feeds the limit of 250 authors ends a cycle, after 26 s. With
+      // feeds every author costs two requests, and a fourth part of 50 would end
+      // after the deadline.
+      const perCycle = feeds ? 150 : 250;
+      expect(ticks).toHaveLength(Math.ceil(2_000 / perCycle));
+      for (const [index, tick] of ticks.entries()) {
+        expect(tick.error).toBeUndefined();
+        // Nobody whose record is saved is left without a lookup.
+        expect(tick).toMatchObject({ identities: tick.stored, skipped: 0 });
+        // 25 s to read and 15 s more: the default deadline.
+        expect(tick.seconds).toBeLessThan(40);
+        // Database calls and fetches together stay under 1,000.
+        expect(tick.dbCalls + tick.fetches).toBeLessThan(1_000);
+        if (index === ticks.length - 1) continue;
+        expect(tick).toMatchObject({
+          cursor: perCycle * (index + 1),
+          stored: perCycle * (index + 1),
+          lookups: perCycle,
+          fetches: feeds ? 2 * perCycle : perCycle,
+          stop: feeds ? "save-time" : "follow-up",
+        });
+      }
+    });
+
+    it("lookups that answer at once: still 250 authors a cycle, not 2,000", async () => {
+      const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000) });
+      report(`new authors, ${name}, no latency`, ticks);
+      expect(ticks).toHaveLength(8);
+      for (const tick of ticks) {
+        expect(tick.error).toBeUndefined();
+        expect(tick.lookups).toBe(250);
+        expect(tick.fetches).toBe(feeds ? 500 : 250);
+        expect(tick.identities).toBe(tick.stored);
+      }
+    });
+
+    it("1,000 database calls a cycle are never reached", async () => {
+      const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), pace: { dbLimit: 1_000 } });
+      report(`new authors, ${name}, 1,000 database calls a cycle`, ticks);
+      expect(ticks).toHaveLength(8);
+      for (const tick of ticks) {
+        expect(tick.error).toBeUndefined();
+        expect(tick.identities).toBe(tick.stored);
+      }
+    });
+
+    it("50 database calls a cycle: every cycle fails visibly and still moves on", async () => {
+      const { ticks, inner } = await cycles({ feeds, events: byNewAuthors(400), pace: { dbLimit: 50 } });
+      report(`400 new authors, ${name}, 50 database calls a cycle`, ticks);
+      let previous = 0;
+      for (const tick of ticks) {
+        expect(tick.cursor).toBeGreaterThan(previous);
+        previous = tick.cursor;
+        expect(tick.stored).toBe(tick.cursor);
+        // Either the cycle throws, or it logs how many lookups did not work.
+        if (!tick.error) expect(tick.stop).toBeDefined();
+        else expect(tick.error).toContain(LIMIT_ERROR);
+      }
+      expect(ticks.at(-1)!.cursor).toBe(400);
+      expect(ticks.some((tick) => tick.error)).toBe(true);
+      // A lookup whose result could not be saved leaves no row, so it is made
+      // again with the author's next record. None is marked as failed for a day.
+      expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle IS NULL")).toBe(0);
+    });
+  });
+
+  it("slow lookups: none starts after the deadline, and the author is looked up later", async () => {
+    const events = byNewAuthors(120);
+    const first = await cycles({ events, fetchMs: 2_000, max: 1 });
+    report("new authors, fetch 2 s, one cycle", first.ticks);
+    const [tick] = first.ticks;
+    // The first part is saved. Its 50 lookups would take 100 s, and the cycle
+    // has 40 s in all.
+    expect(tick).toMatchObject({ cursor: 50, stored: 50, stop: "save-time" });
+    expect(tick!.lookups! + tick!.skipped!).toBe(50);
+    expect(tick!.skipped).toBeGreaterThan(0);
+    expect(tick!.identities).toBe(tick!.lookups);
+    expect(tick!.seconds).toBeLessThanOrEqual(40 + 2);
+
+    // The 50th author was skipped. Nothing was saved for it, so its next record
+    // brings the lookup.
+    const skipped = author(49);
+    expect(
+      await first.inner.prepare("SELECT 1 FROM identities WHERE did = ?").bind(skipped).first(),
+    ).toBeNull();
+    vi.setSystemTime(T0 + 10 * 60_000);
+    const later = await cycles({
+      inner: first.inner,
+      events: [...events, commit(121, skipped)],
+      fetchMs: 100,
+    });
+    expect(later.ticks.at(-1)!.cursor).toBe(121);
+    expect(
+      await first.inner.prepare("SELECT handle FROM identities WHERE did = ?").bind(skipped).first(),
+    ).toEqual({ handle: expect.stringContaining(".test") });
+  });
+
+  it("a lookup that hangs is cut off, and nothing is saved for it", async () => {
+    vi.useRealTimers();
+    const db = createTestDb();
+    const { config } = setup(false);
+    await initSchema(db, config);
+    let fetches = 0;
+    vi.stubGlobal("fetch", (_input: unknown, init?: { signal?: AbortSignal }) => {
+      fetches++;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+      });
+    });
+    const lookups = { deadline: Date.now() + 150, made: 0, skipped: 0, failed: 0 };
+    const started = Date.now();
+    await refreshStaleIdentities(db, [author(1), author(2), author(3)], config, lookups);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(lookups).toMatchObject({ made: 1, failed: 1, skipped: 2 });
+    expect(fetches).toBe(1);
+    expect(await count(db, "SELECT COUNT(*) AS n FROM identities")).toBe(0);
+  });
+
+  it("authors with a fresh identity cost one read for the cycle, and no fetch", async () => {
+    const inner = createTestDb();
+    const { config } = setup(false);
+    await initSchema(inner, config);
+    for (let n = 0; n < 30; n++) {
+      await inner
+        .prepare("INSERT INTO identities (did, handle, pds, resolved_at, attempted_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(author(n), `known${n}.test`, "https://pds.test", T0, T0)
+        .run();
+    }
+    const events = Array.from({ length: 2_000 }, (_, index) => commit(index + 1, author(index % 30)));
+    const { ticks } = await cycles({ inner, events });
+    report("2,000 records by 30 known authors", ticks);
+    expect(ticks).toEqual([
+      expect.objectContaining({ cursor: 2_000, stored: 2_000, fetches: 0, lookups: 0, identitySelects: 1, stop: "count" }),
+    ]);
+  });
+
+  it.each([
+    [250, 250],
+    // The limit on authors comes first: an explicit 2,000 saves 250 a cycle
+    // while every author is new.
+    [2_000, 250],
+  ])("an explicit cap of %i with new authors saves %i a cycle", async (maxCandidates, perCycle) => {
+    const { ticks } = await cycles({ events: byNewAuthors(600), budget: { maxDrainMs: 20_000, maxCandidates } });
+    report(`600 new authors, explicit cap ${maxCandidates}`, ticks);
+    expect(ticks.map((tick) => tick.cursor)).toEqual([perCycle, 2 * perCycle, 600]);
+    for (const tick of ticks) expect(tick.identities).toBe(tick.stored);
+  });
+
+  it("a cycle that fails keeps the lookups of the parts before", async () => {
+    const { ticks } = await cycles({ events: byNewAuthors(200), pace: { dbLimit: 150 }, max: 1 });
+    report("200 new authors, 150 database calls, one cycle", ticks);
+    const [tick] = ticks;
+    expect(tick!.error).toContain(LIMIT_ERROR);
+    expect(tick!.stored).toBeGreaterThanOrEqual(100);
+    // Every part but the one the limit fell into has its authors looked up.
+    expect(tick!.identities).toBeGreaterThanOrEqual(tick!.stored - 50);
+  });
+
+  it("prints what was measured", () => {
+    process.stdout.write(`[scheduled-ingest-followup] ${JSON.stringify(evidence)}\n`);
+  });
+});

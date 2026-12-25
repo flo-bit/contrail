@@ -81,9 +81,20 @@ When changing config later: re-run `contrail lexicons generate --public`, redepl
 
 Each run opens one connection to Jetstream at the saved position. It reads until the connection ends, 25 seconds have passed (`maxDrainMs`) or a limit is reached: 2,000 records (`maxCandidates`), 4 MiB of record JSON (`maxSerializedBytes`), 500 account events or 20 known-account lookups. The connection is closed before anything is written.
 
-What was read is saved in parts of 50 records. Each part is one transaction that also saves the position it reaches. A run that fails or is stopped keeps every part before, and the next run reads on from there. Saving stops 15 seconds after the 25 seconds of reading. The rest is read again in the next run.
+What was read is saved in parts of 50 records. Each part is one transaction that also saves the position it reaches. Right after it the authors of that part are followed up on: an author without an identity from the last 24 hours is looked up, and with feeds a newly known actor gets its followers from Constellation. A run that fails or is stopped keeps every part before, and the next run reads on from there.
 
-Pass other limits as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`. A full run of 2,000 records makes about 190 calls to D1 with two collections and one relation count. Set a lower `maxCandidates` if your plan allows fewer per invocation.
+A run saves no further part once
+
+- a part as long as the last one would end more than 15 seconds after the 25 seconds of reading, or
+- it has followed up on 250 authors.
+
+The first part is always saved. The rest is read again in the next run. So a run takes 2,000 records while their authors are known, and about 250 while every record has a new author, whatever `maxCandidates` is.
+
+Measured on a local database with two collections and one relation count: 2,000 records by known authors take about 190 calls to D1. Every author that is looked up adds one call to D1 and at least one request to the resolver, and with feeds one to Constellation. With 250 new authors a run makes about 275 calls to D1 and 250 requests, with feeds 290 and 500. If your plan allows fewer calls per invocation, set a lower `maxCandidates`. A run that reaches such a limit fails, and keeps the parts it saved.
+
+One lookup is cut off after 5 seconds, and none starts after the deadline. Nothing is saved for such an author, so the next record or profile read looks again. Constellation requests of a part that has started are not cut off, because a skipped backfill is not repeated: at most 50 actors, 10 seconds a request.
+
+Pass other limits as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`.
 
 ## Embedding in SvelteKit (Cloudflare Workers)
 

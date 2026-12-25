@@ -157,6 +157,38 @@ describe("cycles of several parts", () => {
     }
   });
 
+  // Ten minutes in the middle come without a witnessedAt: 1,200 events, of
+  // which a tick reads about 120.
+  const gap = (extra: Partial<Instance> = {}) =>
+    east({ witnessedAtOf: Object.fromEntries(Array.from({ length: 1_200 }, (_, n) => [5_600 + n, null])), ...extra });
+
+  it.each(["before", "after"] as const)(
+    "a stretch without witnessedAt, cut by transactions that fail %s commit, is stored part by part",
+    async (kind) => {
+      for (let at = 20; at < 60; at += 8) {
+        const { result, saved } = await runRecorded(scenario(
+          { instances: [gap(), west()], hosts: { east: [{ from: 0, to: 0 }], west: [{ from: 0, to: "refused" }] } },
+          { faults: Array.from({ length: 3 }, (_, n) => ({ at: at + 2 * n, kind })) },
+        ));
+        // W1 to W3 of the simulator: the proof is never after the saved number, was
+        // really sent, and saving past it does not count as progress.
+        expect(result.violations, `faults from ${at}`).toEqual([]);
+        expect(result.services).toEqual([EAST]);
+        // Within the stretch the saved number moves several times in one tick.
+        const within = saved.filter((position) => position.cursor > 5_600 && position.cursor < 6_800);
+        const perTick = new Map<number, number>();
+        for (const { tick } of within) perTick.set(tick, (perTick.get(tick) ?? 0) + 1);
+        expect(Math.max(...perTick.values())).toBeGreaterThanOrEqual(2);
+      }
+    },
+  );
+
+  it("a stretch without witnessedAt next to a healthy service: it takes over, safely", async () => {
+    const { result } = await runRecorded(scenario({ instances: [gap(), west()] }));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
   it("moves while ticks overlap", async () => {
     const result = await runScenario(scenario({ hosts: outage(8 * MIN) }, {
       overlaps: Array.from({ length: 10 }, (_, n) => (8 + n) * MIN + 30 * S),

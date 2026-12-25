@@ -1,12 +1,19 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // What a scheduled cycle costs and how far it gets under a backlog, measured on
-// a local database: cycles to catch up, SQL statements and round trips, rows
-// written, statements that save the position, and what is read again after a
-// failed transaction. Counts are deterministic. The summary printed at the end
-// is the matched before/after measurement: this file uses nothing but the
-// public API, so it also runs on a commit from before the change, where only
-// the guards on the new behavior fail.
+// a local database: cycles to catch up, database round trips and statements,
+// fetches, rows written, statements that save the position, and what is read
+// again after a failed transaction. Counts are deterministic. The summary
+// printed at the end is the matched before/after measurement: this file uses
+// nothing but the public API, so it also runs on a commit from before the
+// change, where only the guards on the new behavior fail.
+//
+// Two things decide the result, so both are varied:
+// - who wrote the records: everyone another author nobody has looked up yet, or
+//   one author, as in an import or a publisher's burst;
+// - the identity lookup: `storage only` replaces it with nothing and shows the
+//   cost of storing alone; `with lookups` runs the real code against a mocked
+//   `fetch` that answers at once.
 //
 // Workload sizes are those of the Wind Tunnel model (one cron run a minute, a
 // median import of 700 records, a wide one of 1,200, about 4% above 4,000, the
@@ -15,6 +22,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const source = vi.hoisted(() => ({
   events: [] as Array<Record<string, unknown> & { seq: number }>,
+  lookups: false,
 }));
 
 vi.mock("../src/core/jetstream-live", async (importOriginal) => {
@@ -37,10 +45,14 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
   return { ...actual, JetstreamLiveSubscription: MockJetstreamSubscription };
 });
 
-vi.mock("../src/core/identity", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/core/identity")>()),
-  refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),
-}));
+vi.mock("../src/core/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/core/identity")>();
+  return {
+    ...actual,
+    refreshStaleIdentities: (...args: Parameters<typeof actual.refreshStaleIdentities>) =>
+      source.lookups ? actual.refreshStaleIdentities(...args) : Promise.resolve(),
+  };
+});
 
 import {
   getLastCursor,
@@ -50,6 +62,7 @@ import {
   type Database,
   type Statement,
 } from "../src/index";
+import { __resetPdsCachesForTests } from "../src/core/client";
 import { TEST_CONFIG, TEST_POSTGRES, createTestDb } from "./helpers";
 
 const EVENT = "community.lexicon.calendar.event";
@@ -86,11 +99,13 @@ function setup() {
 
 const eventUri = (n: number) => `at://did:plc:host${n}/${EVENT}/e${n}`;
 
-/** Twelve events, then `count` answers to them, each by another person. After
- * every 25th answer the stream carries what it carries for every consumer: an
- * account event and a handle change of someone this database does not know.
- * That rate is this file's own choice, not a Wind Tunnel assumption. */
-function answers(count: number) {
+type Authors = "new authors" | "one author";
+
+/** Twelve events, then `count` answers to them: each by another person, or all
+ * by one. After every 25th answer the stream carries what it carries for every
+ * consumer: an account event and a handle change of someone this database does
+ * not know. That rate is this file's own choice, not a Wind Tunnel assumption. */
+function answers(count: number, authors: Authors = "new authors") {
   let seq = 0;
   const commit = (did: string, collection: string, rkey: string, record: object) => ({
     kind: "commit" as const,
@@ -117,7 +132,7 @@ function answers(count: number) {
   );
   for (let i = 0; i < count; i++) {
     events.push(
-      commit(`did:plc:p${i}`, RSVP, "r", {
+      commit(authors === "one author" ? "did:plc:importer" : `did:plc:p${i}`, RSVP, `r${i}`, {
         subject: { uri: eventUri(i % EVENTS), cid: `bafy-e${i % EVENTS}` },
         status: `${RSVP}#${STATUS[i % 3]}`,
       }),
@@ -134,7 +149,10 @@ function answers(count: number) {
 
 interface Cost {
   cycles: number;
+  /** Records stored by the first cycle. */
+  firstCycle: number;
   roundTrips: number;
+  fetches: number;
   statements: number;
   /** Statements that write the saved position, or guard it. */
   positionStatements: number;
@@ -142,7 +160,8 @@ interface Cost {
   sqlMs: number;
 }
 const newCost = (): Cost => ({
-  cycles: 0, roundTrips: 0, statements: 0, positionStatements: 0, rowsWritten: 0, sqlMs: 0,
+  cycles: 0, firstCycle: 0, roundTrips: 0, fetches: 0, statements: 0, positionStatements: 0,
+  rowsWritten: 0, sqlMs: 0,
 });
 
 /** Count every statement and round trip, and the time spent in the database.
@@ -195,28 +214,50 @@ const changes = async (db: Database) =>
   Number((await db.prepare("SELECT total_changes() AS n").first<{ n: number }>())!.n);
 
 /** Run cycles until the cursor reaches the end of the stream. */
-async function catchUp(budget: { maxCandidates?: number } | undefined, count: number) {
-  const { config, summaries } = setup();
+async function catchUp(
+  budget: { maxCandidates?: number } | undefined,
+  count: number,
+  authors: Authors,
+  lookups: boolean,
+) {
+  const { config } = setup();
   const inner = createTestDb();
   await initSchema(inner, config);
-  source.events = answers(count);
+  source.events = answers(count, authors);
+  source.lookups = lookups;
   const end = source.events.at(-1)!.seq;
   const cost = newCost();
+  // The resolver answers every lookup at once. Nothing else is fetched.
+  vi.stubGlobal("fetch", async (input: unknown) => {
+    cost.fetches++;
+    const did = new URL(String(input)).searchParams.get("identifier");
+    return Response.json({ did, handle: `${did!.slice(8)}.test`, pds: "https://pds.test" });
+  });
   const db = metered(inner, cost);
   const before = await changes(inner);
+  const stored = async () =>
+    Number((await inner.prepare("SELECT COUNT(*) AS n FROM records_rsvp").first<{ n: number }>())!.n);
   while ((await getLastCursor(inner)) !== end) {
     if (++cost.cycles > 200) throw new Error("still behind after 200 cycles");
     await runIngestCycle(db, config, budget && { maxDrainMs: 20_000, ...budget });
+    if (cost.cycles === 1) cost.firstCycle = (await stored()) + EVENTS;
   }
   cost.rowsWritten = (await changes(inner)) - before;
   cost.sqlMs = Math.round(cost.sqlMs);
-  const stored = await inner.prepare("SELECT COUNT(*) AS n FROM records_rsvp").first<{ n: number }>();
-  expect(Number(stored!.n)).toBe(count);
+  expect(await stored()).toBe(count);
   const counted = await inner
     .prepare("SELECT SUM(count_rsvp) AS n FROM records_event")
     .first<{ n: number }>();
   expect(Number(counted!.n)).toBe(count);
-  return { cost, summaries };
+  if (lookups) {
+    // Every author was looked up, and each once.
+    const identities = await inner
+      .prepare("SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL")
+      .first<{ n: number }>();
+    expect(Number(identities!.n)).toBe(EVENTS + (authors === "one author" ? 1 : count));
+    expect(cost.fetches).toBe(EVENTS + (authors === "one author" ? 1 : count));
+  }
+  return cost;
 }
 
 /** Fail one transaction of a full cycle, then run the next cycle. */
@@ -248,81 +289,110 @@ async function failThenResume(maxCandidates: number, failAt: number) {
   };
 }
 
-const measured: Record<string, unknown> = {};
+const measured: Record<string, Cost | Awaited<ReturnType<typeof failThenResume>>> = {};
+const BUDGETS = [
+  ["default", undefined],
+  ["cap 250", { maxCandidates: 250 }],
+  ["cap 2,000", { maxCandidates: 2_000 }],
+] as const;
+const total = (count: number) => count + EVENTS;
 
 describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progress", () => {
   beforeEach(() => {
     source.events = [];
+    source.lookups = false;
+    __resetPdsCachesForTests();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   afterAll(() => {
-    // One cron run a minute: cycles are minutes. CPU per record is the range the
-    // Wind Tunnel model takes from production, not measured here.
-    const perCycle = (key: string) =>
-      (measured[key] as { summaries: Summary[] } | undefined)?.summaries[0]?.retained_candidates;
+    // One cron run a minute: cycles are minutes, if a cycle ends within one. CPU
+    // per record is the range the Wind Tunnel model takes from production. None
+    // of this is measured here.
     const burst = 21_800;
     const modeled = Object.fromEntries(
-      ["default", "cap250", "cap2000"].map((name) => {
-        const candidates = perCycle(`backlog4000.${name}`);
-        return [
-          name,
-          candidates && {
-            candidates_per_full_cycle: candidates,
-            minutes_to_clear_a_burst_of_21800: Math.ceil(burst / candidates),
-            cpu_ms_per_full_cycle_at_0_4_0_7_1_5_ms_a_record: [0.4, 0.7, 1.5].map((ms) =>
-              Math.round(candidates * ms),
-            ),
-          },
-        ];
-      }),
+      Object.entries(measured)
+        .filter(([key]) => key.startsWith("4,000,"))
+        .map(([key, cost]) => {
+          const records = (cost as Cost).firstCycle;
+          return [
+            key.slice("4,000, ".length),
+            {
+              records_per_full_cycle: records,
+              minutes_to_clear_a_burst_of_21800: Math.ceil(burst / records),
+              cpu_ms_per_full_cycle_at_0_4_0_7_1_5_ms_a_record: [0.4, 0.7, 1.5].map((ms) =>
+                Math.round(records * ms),
+              ),
+            },
+          ];
+        }),
     );
-    const report = Object.fromEntries(
-      Object.entries(measured).map(([key, value]) => [
-        key,
-        (value as { cost?: Cost }).cost ?? value,
-      ]),
-    );
-    process.stdout.write(
-      `[scheduled-ingest-cost] ${JSON.stringify({ measured: report, modeled })}\n`,
-    );
+    process.stdout.write(`[scheduled-ingest-cost] ${JSON.stringify({ measured, modeled })}\n`);
   });
 
-  for (const count of [700, 1_200, 4_000]) {
-    for (const [name, budget] of [
-      ["default", undefined],
-      ["cap250", { maxCandidates: 250 }],
-      ["cap2000", { maxCandidates: 2_000 }],
-    ] as const) {
-      it(`${count} answers, ${name}`, async () => {
-        measured[`backlog${count}.${name}`] = await catchUp(budget, count);
-      }, 120_000);
+  for (const [authors, lookups, counts] of [
+    ["new authors", false, [700, 1_200, 4_000]],
+    ["new authors", true, [700, 4_000]],
+    ["one author", true, [700, 4_000]],
+  ] as const) {
+    for (const count of counts) {
+      for (const [name, budget] of BUDGETS) {
+        const how = lookups ? "with lookups" : "storage only";
+        it(`${count} answers, ${authors}, ${how}, ${name}`, async () => {
+          measured[`${count.toLocaleString("en-US")}, ${authors}, ${how}, ${name}`] =
+            await catchUp(budget, count, authors, lookups);
+        }, 120_000);
+      }
     }
   }
 
-  it("guards: the default catches up as an explicit 2,000 does, explicit caps hold", () => {
-    const of = (key: string) => (measured[key] as { cost: Cost }).cost;
-    const total = (count: number) => count + EVENTS;
-    for (const count of [700, 1_200, 4_000]) {
-      expect(of(`backlog${count}.default`).cycles).toBe(Math.ceil(total(count) / 2_000));
-      expect(of(`backlog${count}.cap2000`)).toMatchObject({
-        cycles: of(`backlog${count}.default`).cycles,
-        roundTrips: of(`backlog${count}.default`).roundTrips,
-        statements: of(`backlog${count}.default`).statements,
+  const of = (key: string) => measured[key] as Cost;
+
+  it("guards, storage only: the default catches up as an explicit 2,000 does", () => {
+    for (const count of ["700", "1,200", "4,000"]) {
+      const records = total(Number(count.replace(",", "")));
+      const key = (budget: string) => `${count}, new authors, storage only, ${budget}`;
+      expect(of(key("default")).cycles).toBe(Math.ceil(records / 2_000));
+      expect(of(key("cap 2,000"))).toMatchObject({
+        cycles: of(key("default")).cycles,
+        roundTrips: of(key("default")).roundTrips,
+        statements: of(key("default")).statements,
       });
-      expect(of(`backlog${count}.cap250`).cycles).toBe(Math.ceil(total(count) / 250));
+      expect(of(key("cap 250")).cycles).toBe(Math.ceil(records / 250));
     }
     // Saving the position with every part adds no round trip: its statements
     // ride in the transaction of the records, where a guard statement was
-    // before. 373 is what an explicit cap of 2,000 cost before the change.
-    expect(of("backlog4000.cap2000").roundTrips).toBeLessThanOrEqual(373);
-    expect(of("backlog4000.cap250").roundTrips).toBeLessThanOrEqual(501);
+    // before. 373 and 501 are what these two cost before the change.
+    expect(of("4,000, new authors, storage only, cap 2,000").roundTrips).toBeLessThanOrEqual(373);
+    expect(of("4,000, new authors, storage only, cap 250").roundTrips).toBeLessThanOrEqual(501);
+  });
+
+  it("guards, with lookups: one author is as fast as storing alone, new authors go 250 a cycle", () => {
+    for (const count of ["700", "4,000"]) {
+      const records = total(Number(count.replace(",", "")));
+      const one = (budget: string) => of(`${count}, one author, with lookups, ${budget}`);
+      const fresh = (budget: string) => of(`${count}, new authors, with lookups, ${budget}`);
+      expect(one("default").cycles).toBe(Math.ceil(records / 2_000));
+      expect(one("cap 2,000").cycles).toBe(Math.ceil(records / 2_000));
+      expect(one("cap 250").cycles).toBe(Math.ceil(records / 250));
+      // Whatever the cap, a cycle follows up on 250 new authors and then stops
+      // saving. Before, an explicit 2,000 looked up 2,000 after it had saved.
+      for (const budget of ["default", "cap 250", "cap 2,000"]) {
+        expect(fresh(budget).cycles).toBe(Math.ceil(records / 250));
+      }
+      // The larger default does not multiply the calls of a cycle.
+      const perCycle = (cost: Cost) => (cost.roundTrips + cost.fetches) / cost.cycles;
+      expect(perCycle(fresh("default"))).toBeLessThan(1.1 * perCycle(fresh("cap 250")));
+    }
   });
 
   it("a failed transaction costs the next cycle one part, not the cycle", async () => {
     const full = await failThenResume(2_000, 21);
     const small = await failThenResume(250, 3);
-    measured["failure.cap2000_transaction21"] = full;
-    measured["failure.cap250_transaction3"] = small;
+    measured["failure, cap 2,000, transaction 21 of 40"] = full;
+    measured["failure, cap 250, transaction 3 of 5"] = small;
     expect(full).toMatchObject({ next_cycle_candidates: 1_000, next_cycle_superseded: 0 });
     expect(small).toMatchObject({ next_cycle_candidates: 150, next_cycle_superseded: 0 });
   }, 120_000);

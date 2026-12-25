@@ -31,8 +31,9 @@ async function fetchAndSave(
   identifier: string,
   cached?: CachedIdentity | null,
   config?: ContrailConfig,
+  signal?: AbortSignal,
 ): Promise<Identity> {
-  const { identity: resolved, at } = await resolveIdentityOnce(identifier, config);
+  const { identity: resolved, at } = await resolveIdentityOnce(identifier, config, signal);
   const observed = cached ? cached.attempted_at ?? cached.resolved_at : null;
   await saveIdentity(db, identifier, resolved, at, observed, config);
   return {
@@ -224,10 +225,31 @@ export async function applyIdentityEvent(
   await applyIdentityEventStatement(db, did, handle).run();
 }
 
+/** Longest one lookup of a bounded refresh may take. */
+const BOUNDED_LOOKUP_TIMEOUT_MS = 5_000;
+
+/** Bounds and counts for the lookups of one scheduled cycle, shared by its
+ * calls of `refreshStaleIdentities`. */
+export interface IdentityLookups {
+  /** Epoch ms after which no lookup starts; a running one is cut off. */
+  deadline: number;
+  /** Lookups started. */
+  made: number;
+  /** Lookups not started because the deadline had passed. */
+  skipped: number;
+  /** Lookups that were cut off, or whose result could not be saved. */
+  failed: number;
+}
+
+/** Look up the identities among `dids` that are missing or stale, one after the
+ * other. With `lookups`, each is limited in time and none starts after the
+ * deadline. For a lookup that is skipped or cut off nothing is saved, so the
+ * author's next record or profile read looks again. */
 export async function refreshStaleIdentities(
   db: Database,
   dids: string[],
   config?: ContrailConfig,
+  lookups?: IdentityLookups,
 ): Promise<void> {
   if (dids.length === 0) return;
 
@@ -256,10 +278,18 @@ export async function refreshStaleIdentities(
   }
 
   for (const [did, cached] of toRefresh) {
+    const left = lookups ? lookups.deadline - Date.now() : Infinity;
+    if (left <= 0) {
+      lookups!.skipped++;
+      continue;
+    }
+    if (lookups) lookups.made++;
     try {
-      await fetchAndSave(db, did, cached, config);
+      const signal = lookups && AbortSignal.timeout(Math.min(BOUNDED_LOOKUP_TIMEOUT_MS, left));
+      await fetchAndSave(db, did, cached, config, signal);
     } catch {
       // Silently skip unresolvable identities
+      if (lookups) lookups.failed++;
     }
   }
 }
