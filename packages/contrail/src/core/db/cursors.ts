@@ -404,6 +404,9 @@ export interface WitnessedPosition {
   witnessedUs: number;
   /** The newest accounted commits, newest first. Empty keeps the saved ones. */
   anchors: CommitAnchor[];
+  /** The cursor is past `witnessedSeq`: later events are stored, but came without
+   * a witnessed time. This does not count as the service working again. */
+  unproven?: boolean;
 }
 
 /** A commit every instance shows under the same repository revision, whatever
@@ -465,11 +468,10 @@ function buildCursorUpsertStatement(
          witnessed_seq = ${keep("witnessed_seq")},
          witnessed_us = ${keep("witnessed_us")},
          anchors = ${keep("anchors")},
-         failing_since = NULL,
+         ${position?.unproven ? "" : "failing_since = NULL, search = NULL,"}
          rejected_cursor = NULL,
-         search = NULL,
          written_cursor = excluded.time_us,
-         saved_at = excluded.saved_at${fence ? ",\n         namespace = excluded.namespace" : ""}
+         saved_at = ${position?.unproven ? "COALESCE(cursor.saved_at, excluded.saved_at)" : "excluded.saved_at"}${fence ? ",\n         namespace = excluded.namespace" : ""}
        WHERE ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
     )
     .bind(

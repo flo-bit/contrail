@@ -47,8 +47,8 @@ export interface LiveSession {
   includeStart?: boolean;
   /** Everything up to here is stored already, although `cursor` is earlier. */
   committed: number | null;
-  /** Save only positions that `verify` can prove later: events that came with a
-   * witnessed time. Later ones are read again. */
+  /** Only events that came with a witnessed time, which `verify` can prove later,
+   * count as progress. Later ones are read again. */
   provable: boolean;
   /** What the checkpoints of this session continue from. */
   start?: SeenEvent;
@@ -436,8 +436,11 @@ export async function findTakeover(
     const service = candidates[index]!;
     const verdict = await advance(service, (search.services[service] ??= {}));
     if (verdict === "no") continue;
-    // If the attempt with a proven service fails, the next one has its turn.
-    search.next = verdict === "proven" ? index + 1 : index;
+    // An unfinished one goes on first in the next run. Not twice in a row for the
+    // current service: silent as it is, it would use up the time of every run. If
+    // the attempt with a proven service fails, the next one has its turn.
+    const yields = verdict === "proven" || (service === position.service && turn === 0);
+    search.next = yields ? index + 1 : index;
     if (verdict === "proven") found = service;
     else unfinished = true;
     break;

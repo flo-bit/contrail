@@ -154,7 +154,7 @@ lists `openInvariants`, the exact invariant codes it violates.
 (`pnpm test:sim:failover`, `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_SEED`). One
 upstream history is witnessed by up to four fake instances. Each has its own seq
 base and step, clock error, delivery delay and retention. Host names point at
-instances and can refuse, answer 503, close every connection, go silent while
+instances and can refuse, answer 503, close every connection, never answer, go silent while
 connected, or be repointed, also between two connections of one move. The "hard"
 incidents add actors in a different order on each instance, clocks minutes apart
 and small drains.

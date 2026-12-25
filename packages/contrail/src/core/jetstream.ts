@@ -386,6 +386,8 @@ export async function ingestEvents(
   accountUpdates: AccountUpdate[];
   /** Witnessed position of the last accounted event, when the service sent one. */
   position: WitnessedPosition | null;
+  /** The time went into reading events again that are stored already. */
+  rereadCut: boolean;
   stats: ScheduledIngestCollectionStats;
 }> {
   const budget = resolveScheduledIngestBudget(budgetInput);
@@ -610,8 +612,12 @@ export async function ingestEvents(
     }
   };
 
-  // Only such an event may become the saved position. Later ones are stored now
-  // and read again next time.
+  // Only such an event can be shown again as proof. If a drain has none, the
+  // position still moves past what it stored, and the next drain reads from the
+  // last proof over it.
+  let storedThrough: number | null = null;
+  let reread = false;
+  let lastEventAt = 0;
   const isProvable = (event: Ev) =>
     !session?.provable || event.witnessed_us !== undefined;
 
@@ -628,7 +634,12 @@ export async function ingestEvents(
         event.seq,
       );
     }
-    if (!isResumeOverlap(event)) tracker.account(event);
+    if (isResumeOverlap(event)) {
+      reread = true;
+    } else {
+      storedThrough = Math.max(storedThrough ?? 0, event.seq);
+      tracker.account(event);
+    }
 
     if (
       stats.retainedCandidates >= budget.maxCandidates ||
@@ -705,6 +716,7 @@ export async function ingestEvents(
         break;
       }
       const event = step.value;
+      lastEventAt = Date.now();
       if (isProvable(event) && !isResumeOverlap(event)) received = true;
       const lookup = needsActorLookup(event);
       if (
@@ -744,6 +756,18 @@ export async function ingestEvents(
   // no-op before the drain's cursor can be saved.
   await resolveAccounts();
 
+  const position = tracker.position();
+  if (session?.start && position && stats.lastAccountedCursor === null && storedThrough !== null) {
+    stats.lastAccountedCursor = storedThrough;
+    position.unproven = true;
+  }
+  const rereadCut =
+    storedThrough === null &&
+    reread &&
+    stats.stopReason === "drain-time" &&
+    // Otherwise the stream is just quiet.
+    Date.now() - lastEventAt < budget.maxDrainMs / 10;
+
   // Never read the transport cursor again here: it may have moved when a frame
   // was buffered but not yielded. The constructor cursor captured above and the
   // maximum fully-accounted yielded seq are the only safe positions.
@@ -760,7 +784,8 @@ export async function ingestEvents(
     lastCursor,
     identityUpdates,
     accountUpdates: [...accountUpdates.values()],
-    position: tracker.position(),
+    position,
+    rereadCut,
     stats,
   };
 }
@@ -818,15 +843,27 @@ async function drainPool(
   const reserve = progressOverdue(position) ? Math.floor(maxDrainMs / 2) : 0;
   const drainOf = async (session: LiveSession, maxSilenceMs?: number) => {
     const drained = await drain(session, left(), maxSilenceMs);
-    if (drained.lastCursor !== session.committed) return { session, drained };
-    if (drained.stats.stopReason === "idle") {
-      session.sourceFailed = true;
-      throw new Error(`${session.service} closed the connection without sending anything new`);
-    }
-    if (drained.stats.observedSourceItems > drained.stats.resumeOverlapDropped) {
+    const { stats, position: reached } = drained;
+    if (reached?.unproven) {
       getLogger(config).error(
-        `[ingest] ${session.service} only sent events without a witnessedAt; they are read again until one has it`,
+        `[ingest] ${session.service} only sent new events without a witnessedAt. They are stored up to ` +
+          `seq ${drained.lastCursor}, and read again from seq ${reached.witnessedSeq} until one has it`,
       );
+      return { session, drained, silent: true };
+    }
+    if (drained.lastCursor !== session.committed) return { session, drained };
+    const failure =
+      stats.stopReason === "idle"
+        ? "closed the connection without sending anything new"
+        : drained.rereadCut
+          ? "sent more events without a witnessedAt than can be read again in the time of one run; " +
+            "a larger maxDrainMs may get past them"
+          : stats.connections === 0 && stats.observedSourceItems === 0
+            ? "did not answer in time"
+            : null;
+    if (failure) {
+      session.sourceFailed = true;
+      throw new Error(`${session.service} ${failure}`);
     }
     return { session, drained, silent: true };
   };

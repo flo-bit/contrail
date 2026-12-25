@@ -77,7 +77,7 @@ export interface Instance {
 export interface HostState {
   from: number;
   /** Instance index, or how connecting fails. */
-  to: number | "refused" | "unavailable" | "closes" | "hangs";
+  to: number | "refused" | "unavailable" | "closes" | "hangs" | "mute";
 }
 
 export interface World {
@@ -223,7 +223,7 @@ export async function simFetch(input: URL | string): Promise<Response> {
   if (target === "unavailable") {
     return Response.json({ error: "ServiceUnavailable", message: "service not ready" }, { status: 503 });
   }
-  if (target === "closes") return new Response("Upgrade Required", { status: 426 });
+  if (target === "closes" || target === "mute") return new Response("Upgrade Required", { status: 426 });
   const start = resolveCursor(target, Number(url.searchParams.get("cursor")));
   return start.tooOld
     ? Response.json({ error: "CursorTooOld", message: start.tooOld }, { status: 400 })
@@ -264,7 +264,9 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
       const index = typeof target === "number" ? target : null;
       run.connections.push({ host: url.hostname, at: now(), cursor, instance: index });
       if (run.dialMs) await sleep(run.dialMs, signal);
-      if (target === "hangs") {
+      // Opens the socket and never sends anything, not even history.
+      if (target === "mute") options.onConnect?.();
+      if (target === "mute" || target === "hangs") {
         await sleep(24 * 60 * 60_000, signal);
         return;
       }
@@ -349,7 +351,7 @@ export interface Scenario {
   until: number;
   /** Cron period. */
   every?: number;
-  budget?: { maxDrainMs?: number; maxCandidates?: number; maxAccountUpdates?: number };
+  budget?: { maxDrainMs?: number; maxCandidates?: number; maxAccountUpdates?: number; maxSerializedBytes?: number };
   batchSize?: number;
   /** Fail the n-th transaction, before it runs or after it committed. */
   faults?: Array<{ at: number; kind: "before" | "after" }>;
@@ -391,6 +393,8 @@ export interface Outcome {
   checkpoints: Durable[];
   /** Durable service after each change. */
   services: string[];
+  /** Simulated time of each of those changes. */
+  serviceTimes: number[];
   connections: Running["connections"];
   db: Database;
 }
@@ -509,7 +513,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     random,
   };
   const outcome: Outcome = {
-    violations: [], errors: [], checkpoints: [], services: [], connections: run.connections, db: inner,
+    violations: [], errors: [], checkpoints: [], services: [], serviceTimes: [], connections: run.connections, db: inner,
   };
 
   let armed = false;
@@ -553,7 +557,10 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
         outcome.violations.push("P1 the service changed but the served epoch did not");
       }
     }
-    if (durable.service && outcome.services.at(-1) !== durable.service) outcome.services.push(durable.service);
+    if (durable.service && outcome.services.at(-1) !== durable.service) {
+      outcome.services.push(durable.service);
+      outcome.serviceTimes.push(now());
+    }
     if (durable.epoch !== null && durable.time_us < 1e15) {
       // Within one epoch clients may compare positions, so they only go up.
       const highest = seenEpochs.get(durable.epoch) ?? -1;

@@ -20,7 +20,7 @@ Both must be true:
 
 Until then the current service is retried at its exact position. If every service is quiet, nothing moves. Database errors never cause a move. Contrail does not move back when the first service recovers; it leaves the new one only for the same reasons.
 
-The search for the other service has a time limit per run and continues in the next run, so with small drains a move can take several runs. A long-lived process notices a silent connection only after one to two minutes.
+The search for the other service has a time limit per run and continues in the next run, so a move can take several runs, with small drains more. In simulated runs with a one-minute cron and the default drain, ingestion had moved about 3.5 minutes after a host stopped answering, and about 6.5 minutes after a host kept connections open without sending anything. If a third service also hangs during the search, it can take 20 minutes or more. A long-lived process notices a silent connection only after one to two minutes.
 
 ## What happens to the position
 
@@ -28,7 +28,9 @@ Sequence numbers and clocks belong to one instance. A commit's repository revisi
 
 Events in the overlap are read again. Record revisions make that harmless, but delivery is at least once, not exactly once.
 
-With several services, only an event that has a `witnessedAt` becomes the saved position, and every connection must show it again first. Events after it are stored, and read again next time.
+With several services, every connection must first show the last event that had a `witnessedAt` again. Events after it are stored, and read again next time.
+
+If a whole scheduled run brings only events without a `witnessedAt`, the saved number still moves past what was stored, and an error is logged. Later runs start at the same proof, read over the stored events and go on after them. This does not count as progress, so another service can take over after two minutes. The part to read again grows until an event has a `witnessedAt`. Once it no longer fits into one run, runs fail with "than can be read again in the time of one run". A larger `maxDrainMs` helps then.
 
 With `orderedSource`, the served epoch becomes `<epoch>~<token>` after a move, because positions before and after cannot be compared. Keep your configured epoch unchanged.
 
@@ -38,6 +40,8 @@ The replay after a move can bring old account events again, in a different order
 
 This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. On a service that was never left, the order of the stream decides, as before.
 
+**This rule stays for good after the first move**, not only during the replay. From then on every reactivation needs an origin time later than the last known deactivation.
+
 ## When it stops instead
 
 Contrail stays where it is and keeps retrying when no other service qualifies: none of the last commits is found there, its archive does not reach back far enough (about 36 hours), or it sends no `witnessedAt`. It never skips to the newest events and never starts a backfill by itself.
@@ -46,14 +50,15 @@ Contrail stays where it is and keeps retrying when no other service qualifies: n
 | --- | --- | --- |
 | no commit was saved from it yet | Nothing to match another service against, for example on a new database whose first service is down | Wait for the service. On a new, empty database you can list another service first and start over. |
 | no witnessed time was saved | Several services are configured, but the saved position cannot be verified | Configure the current service alone until it has saved one |
-| has rejected the saved cursor | One service said it does not have the saved position, and there is nothing to verify it with later | The host probably points at another instance. Rebuild. |
-| does not continue at cursor, has not reached cursor | The service does not have the event we left at | With one service: if the original instance comes back, ingestion continues. Otherwise rebuild. |
+| has rejected the saved cursor | One service said it does not have the saved position, and there is nothing to verify it with later | The host probably points at another instance. Rebuild. A second service does not help, because it needs a saved `witnessedAt` too. |
+| does not continue at cursor, has not reached cursor | The service does not have the event we left at | With one service: if the original instance comes back, ingestion continues. Otherwise add a second service. If a `witnessedAt` and a commit were saved (see the query under Upgrade), ingestion moves by itself, to the other service or to the new instance. Rebuild only if they were not. |
+| did not answer in time | The service accepted the connection and sent no answer | Nothing, if it is short. With several services it counts as failing. |
 
 A new database never starts on another service by time alone. That service's clock may differ, and events would be skipped without a trace.
 
 ## Limits
 
-- **One service, valid but different number.** If the host points at another instance that already has the saved number on the first connection, at another event, nothing notices and events can be lost. Only several configured services check this on every connection. Once a number was rejected, it is not used again without proof.
+- **One service, valid but different number.** If the host points at another instance that already has the saved number on the first connection, at another event, nothing notices and events can be lost. If that instance replays older account events, an account that was taken down can also be shown again. Only several configured services check this on every connection. Once a number was rejected, it is not used again without proof.
 - A new database starts at the current time, or at the start of its backfill, minus about 20 seconds, by the clock of its first service. If that clock is further behind, the first events can be missed. This is the same with one service and is not detected.
 - Events the old service never delivered before its last saved position are not found again. Events the new service never saw are not found either.
 - The two services may have seen events in a different order. More than 70 seconds of difference around the shared commit can lose events.
@@ -62,14 +67,18 @@ A new database never starts on another service by time alone. That service's clo
 - Handle changes have no revision. A replay can briefly restore an older handle, and of two overlapping runs the slower one can leave its older handle until the next change or refresh.
 - While all filters are quiet for more than two minutes, every scheduled run also asks the other services, within its normal drain time.
 
-These parts rest on the published source of Jetstream and were not checked against a running public service: that live events carry `witnessedAt`, that a sequence cursor sends that event again with an identical `witnessedAt`, and that a time cursor selects by it. Check them before relying on several services. If the first is wrong, nothing is saved with several services. If the second is wrong, every connection counts as a lost position.
+These parts rest on the published source of Jetstream and were not checked against a running public service: that live events carry `witnessedAt`, that a sequence cursor sends that event again with an identical `witnessedAt`, that a time cursor selects by it, and that the origin times of one account's events increase. Check them before relying on several services. If the first is wrong, nothing is saved with several services. If the second is wrong, every connection counts as a lost position. If the last is wrong, a real reactivation can stay hidden after a move.
 
 ## Upgrade and rollback
 
 The upgrade adds nine nullable columns to `cursor` and three columns to `account_state`. Existing positions are kept.
 
 1. Deploy the new version everywhere with your current single service. Older versions do not know about moves and could overwrite a position after one.
-2. Let it save a checkpoint that includes a commit, then add the other services.
+2. Let it save a checkpoint that includes a commit, then add the other services. Both values must be set:
+
+   ```sql
+   SELECT witnessed_us, anchors FROM cursor WHERE id = 1;
+   ```
 
 To return to one service, or to an older version, first look up where ingestion is:
 

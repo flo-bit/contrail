@@ -211,6 +211,8 @@ describe.each(MODES)("when to move, %s", (mode) => {
     }, { budget: { maxCandidates: 40 } }));
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST, WEST]);
+    // Long before the history ends at 25 minutes.
+    expect(result.serviceTimes[1]).toBeLessThan(10 * MIN);
     expect(result.errors.join()).toContain("without a witnessedAt");
   });
 
@@ -250,6 +252,126 @@ describe("when to move, slow or small schedules", () => {
     const result = await runScenario(sparse("scheduled", [40, 150, 170], { budget: { maxDrainMs: 1_000 }, dialMs: 20 }));
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST, WEST]);
+  });
+});
+
+describe("scheduled, a stretch of events without witnessedAt while the other service is down", () => {
+  /** One event every 2 s. East's 300th and the next `count` come without one. */
+  const stretch = (count: number, extra: Partial<Scenario> = {}, kind: "commit" | "account" = "commit"): Scenario => {
+    const ops = Array.from({ length: 900 }, (_, n): Op => {
+      const base = op(10 + n * 2, { did: `did:plc:${kind === "account" ? `x${n % 300}` : "abcd"[n % 4]}`, rkey: `r${n}` });
+      return kind === "account" && n >= 300 && n < 300 + count
+        ? { at: base.at, kind: "account", did: base.did, active: n % 3 > 0 }
+        : base;
+    });
+    const witnessedAtOf = Object.fromEntries(Array.from({ length: count }, (_, n) => [5_300 + n, null]));
+    return {
+      mode: "scheduled", pool: ["east", "west"], until: 60 * MIN,
+      world: {
+        ops,
+        instances: [instance(5_000, { delay: 200_000, witnessedAtOf }), instance(90, { delay: 900_000 })],
+        hosts: { east: steady(0), west: steady("refused") },
+      },
+      ...extra,
+    };
+  };
+  const reachesTheEnd = async (scenario: Scenario) => {
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST]);
+    expect(epochs(result)).toBe(1);
+    expect(result.checkpoints.at(-1)!.time_us).toBe(5_899);
+    return result;
+  };
+
+  it.each([249, 250, 400])("%s in a row with the default budget", async (count) => {
+    await reachesTheEnd(stretch(count));
+  });
+  it("the account budget", async () => {
+    await reachesTheEnd(stretch(300, { budget: { maxAccountUpdates: 100 }, every: 5 * MIN }, "account"));
+  });
+  it("the byte budget", async () => {
+    await reachesTheEnd(stretch(200, { budget: { maxSerializedBytes: 40_000 } }));
+  });
+  it("overlapping runs", async () => {
+    await reachesTheEnd(stretch(400, { budget: { maxCandidates: 60 }, overlaps: Array.from({ length: 20 }, (_, n) => (10 + n) * MIN) }));
+  });
+  it.each(["before", "after"] as const)("transactions that fail %s commit", async (kind) => {
+    for (let at = 8; at < 44; at += 6) {
+      await reachesTheEnd(stretch(400, { budget: { maxCandidates: 60 }, faults: [{ at, kind }, { at: at + 1, kind }, { at: at + 3, kind }] }));
+    }
+  });
+
+  it("another instance behind the name is still noticed within the stretch", async () => {
+    // It has the same numbers for other events, also for all that are saved.
+    const scenario = stretch(400, { budget: { maxCandidates: 60 }, partial: true, until: 40 * MIN });
+    scenario.world.instances.push(instance(4_990, { delay: 300_000 }));
+    scenario.world.hosts.east = [{ from: 0, to: 0 }, { from: 14 * MIN + 30 * S, to: 2 }];
+    // Nothing of the new instance may be saved under the old numbers.
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.checkpoints.some((c) => c.epoch === "sim" && c.time_us > 5_299 && c.time_us < 5_899)).toBe(true);
+    expect(epochs(result)).toBe(2);
+  });
+
+  it("fails visibly once a run cannot get past what it has to read again", async () => {
+    const result = await runScenario(stretch(599, { deliveryMs: 40, partial: true }));
+    expect(result.violations).toEqual([]);
+    const reached = result.checkpoints.at(-1)!.time_us;
+    expect(reached).toBeGreaterThan(5_549);
+    expect(reached).toBeLessThan(5_899);
+    expect(result.errors.filter((e) => e.includes("read again")).length).toBeGreaterThan(10);
+  });
+});
+
+describe("scheduled, a host that never answers", () => {
+  const hangs = (extra: Partial<Scenario> = {}) =>
+    runScenario(busy("scheduled", { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "hangs" }], west: steady(1) } }, extra));
+
+  it("is left in less than five minutes, but not before two", async () => {
+    const result = await hangs();
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.serviceTimes[1]).toBeGreaterThan(12 * MIN);
+    expect(result.serviceTimes[1]).toBeLessThan(15 * MIN);
+  });
+
+  it("makes every run fail while there is nowhere to go", async () => {
+    const scenario = busy("scheduled", { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "hangs" }], west: steady("refused") } }, { partial: true, until: 20 * MIN + 30 * S });
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    // Runs at minute 10 to 20.
+    expect(result.errors.filter((e) => e.includes("did not answer") || e.includes("timed out")).length).toBe(11);
+  });
+
+  it("a host that opens connections and never sends anything does not take the turn of the others", async () => {
+    const result = await runScenario(busy("scheduled", { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "mute" }], west: steady(1) } }));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.serviceTimes[1]).toBeGreaterThan(14 * MIN);
+    expect(result.serviceTimes[1]).toBeLessThan(17 * MIN);
+  });
+
+  it("a service that showed newer events and then hangs does not take the turn of a third", async () => {
+    const north = instance(700, { delay: 300_000, skew: -20 * MIN });
+    const scenario = busy("scheduled", {
+      hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "mute" }], west: [{ from: 0, to: 1 }, { from: 13 * MIN + 40 * S, to: "mute" }], north: steady(2) },
+    }, { pool: ["east", "west", "north"] });
+    scenario.world.instances.push(north);
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, "https://north"]);
+  });
+
+  it("a connected silent service does not take the turn of one that has newer events", async () => {
+    const result = await runScenario(busy("scheduled", {
+      instances: [instance(5_000, { delay: 200_000, stalls: [{ from: 10 * MIN, to: 500 * MIN }] }), instance(90, { seqStep: 3, delay: 900_000 })],
+    }));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    // Two minutes of silence, then two minutes of evidence against it.
+    expect(result.serviceTimes[1]).toBeGreaterThan(14 * MIN);
+    expect(result.serviceTimes[1]).toBeLessThan(17 * MIN);
   });
 });
 
