@@ -63,6 +63,15 @@ function config(excludeRepos: ContrailConfig["excludeRepos"] = { dids: [BULK, SE
   return resolveConfig({
     namespace: "com.example", profiles: [], constellation: false, notify: true,
     relays: ["https://relay.test"],
+    // When the resolver gives no answer, the PLC directory is asked next, with
+    // a `fetch` the spies below do not replace. No directory in tests.
+    networkOverrides: {
+      resolver: {
+        resolve: async () => {
+          throw new Error("no DID documents in tests");
+        },
+      },
+    },
     excludeRepos,
     collections: {
       event: { collection: EVENT },

@@ -49,6 +49,13 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
   return { ...actual, JetstreamLiveSubscription: MockJetstreamSubscription };
 });
 
+// These cycles store records of made-up authors. Their identity lookups are
+// not what is tested here, and went to the real resolver and PLC directory.
+vi.mock("../src/core/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/core/identity")>()),
+  refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),
+}));
+
 import {
   getLastCursor,
   initSchema,

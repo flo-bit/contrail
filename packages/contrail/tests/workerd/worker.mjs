@@ -1,3 +1,5 @@
+// Keep this import first, see the file.
+import { noDidDocuments } from "./offline.mjs";
 import { createWorker } from "../../dist/worker/index.js";
 
 const JETSTREAM_V2_SEQ_THRESHOLD = 1_000_000_000_000_000;
@@ -18,6 +20,12 @@ function getWorker(env) {
       profiles: [],
       constellation: false,
       jetstreams: [jetstream],
+      // The author of the stored record is looked up. The local mock answers
+      // for the resolver (404, no identity), and there is no directory.
+      networkOverrides: {
+        slingshotUrl: `${jetstream}/xrpc/com.bad-example.identity.resolveMiniDoc`,
+        resolver: noDidDocuments,
+      },
       orderedSource: {
         source: "jetstream",
         epoch: "contrail-workerd-runtime-smoke-v1",

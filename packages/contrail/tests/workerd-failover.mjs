@@ -91,7 +91,13 @@ const child = spawn(
     "--var", `EAST:${east.url}`, "--var", `WEST:${west.url}`, "--var", `START_US:${START}`,
     "--test-scheduled", "--persist-to", STATE_DIR,
   ],
-  { cwd: ROOT, env: { ...process.env, CI: "true", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"] },
+  {
+    cwd: ROOT,
+    // No banner means no check for a newer Wrangler at the npm registry, and no
+    // usage reports: this test is local only.
+    env: { ...process.env, CI: "true", NO_COLOR: "1", WRANGLER_HIDE_BANNER: "true", WRANGLER_SEND_METRICS: "false" },
+    stdio: ["ignore", "pipe", "pipe"],
+  },
 );
 for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
 
@@ -150,6 +156,9 @@ try {
 
   await tick();
   await until("the exact resume", () => west.state.cursors.at(-1) === after.time_us);
+  // tests/workerd/offline.mjs logs every request it refuses.
+  assert(!output.includes("[offline] refused"), `the Worker tried to reach the network:\n${
+    output.split("\n").filter((line) => line.includes("[offline] refused")).slice(0, 10).join("\n")}`);
   console.log("workerd failover passed: seq 5007 on one service, by time to seq 147 on the other, stale writer rolled back");
 } catch (error) {
   console.error(output.split("\n").filter((line) => !line.includes("GET /state")).join("\n").slice(-6_000));

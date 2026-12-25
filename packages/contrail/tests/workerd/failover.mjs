@@ -1,3 +1,5 @@
+// Keep this import first, see the file.
+import { noDidDocuments } from "./offline.mjs";
 import { createWorker } from "../../dist/worker/index.js";
 import { jetstreamCheckpointStatements } from "../../src/core/live-ingest.ts";
 
@@ -6,6 +8,12 @@ const config = (env) => ({
   profiles: [],
   constellation: false,
   jetstreams: [env.EAST, env.WEST],
+  // The author of the stored records is looked up. A local mock answers for the
+  // resolver (no identity, whatever its state), and there is no directory.
+  networkOverrides: {
+    slingshotUrl: `${env.WEST}/xrpc/com.bad-example.identity.resolveMiniDoc`,
+    resolver: noDidDocuments,
+  },
   orderedSource: { source: "jetstream", epoch: "smoke" },
   collections: { post: { collection: "com.example.post" } },
 });
