@@ -246,15 +246,22 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
     it("a lookup of 100 ms: the requests bound a cycle, and everyone saved is looked up", async () => {
       const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), fetchMs: 100, pace: { dbMs: 5 } });
       report(`new authors, ${name}, fetch 100 ms, database call 5 ms`, ticks);
-      // A part of 50 new authors costs about 105 requests, with feeds 155. A
-      // cycle starts one while its 800 would cover another like the last.
-      const perCycle = feeds ? 250 : 350;
-      expect(ticks).toHaveLength(Math.ceil(2_000 / perCycle));
-      for (const [index, tick] of ticks.entries()) {
+      // A new author costs a bit over two requests, with feeds and no follower
+      // a bit over three. A cycle goes on, in the end with a smaller part,
+      // while its 800 cover the next author at what one may cost: 3, and 13
+      // with feeds, where 12 more are kept for pruning the feeds.
+      const perCycle = feeds ? [230, 235] : [370, 376];
+      expect(ticks).toHaveLength(feeds ? 9 : 6);
+      let before = 0;
+      for (const tick of ticks) {
         expect(tick.error).toBeUndefined();
-        const cursor = Math.min(2_000, perCycle * (index + 1));
+        const cursor = tick.cursor;
+        if (cursor < 2_000) {
+          expect(cursor - before).toBeGreaterThanOrEqual(perCycle[0]!);
+          expect(cursor - before).toBeLessThanOrEqual(perCycle[1]!);
+        }
+        before = cursor;
         expect(tick).toMatchObject({
-          cursor,
           stored: cursor,
           // Nobody whose record is saved is left without a lookup.
           identities: cursor,
@@ -466,8 +473,8 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
   it.each([
     // 250 new authors are within the default requests, as they were before.
     [250, [250, 500, 600]],
-    // 2,000 are not: the requests end the cycle after 350.
-    [2_000, [350, 600]],
+    // 2,000 are not: the requests end the cycle after 373.
+    [2_000, [373, 600]],
   ])("an explicit cap of %i with the default requests", async (maxCandidates, cursors) => {
     const { ticks } = await cycles({ events: byNewAuthors(600), budget: { maxDrainMs: 20_000, maxCandidates } });
     report(`600 new authors, explicit cap ${maxCandidates}`, ticks);

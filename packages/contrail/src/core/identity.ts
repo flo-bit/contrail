@@ -252,6 +252,20 @@ export interface IdentityLookups {
   resolverSlow?: boolean;
 }
 
+/** Those of `dids`, at most 50, that `refreshStaleIdentities` would not look
+ * up now. An actor with an identity is also known, so it gets no backfill of
+ * its followers. With `withPds`, only those whose PDS is saved as well. */
+export async function freshIdentityDids(db: Database, dids: string[], withPds = false): Promise<string[]> {
+  if (dids.length === 0) return [];
+  const rows = await db
+    .prepare(
+      `SELECT did FROM identities WHERE did IN (${dids.map(() => "?").join(",")}) AND COALESCE(attempted_at, resolved_at) >= ?${withPds ? " AND pds IS NOT NULL" : ""}`,
+    )
+    .bind(...dids, Date.now() - STALE_MS)
+    .all<{ did: string }>();
+  return (rows.results ?? []).map((row) => row.did);
+}
+
 /** Look up the identities among `dids` that are missing or stale, one after the
  * other. With `lookups`, a few at a time: each is limited in time, and none
  * starts after the deadline, without requests left or once one was cut off. For a lookup that is

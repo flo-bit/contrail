@@ -30,7 +30,7 @@ import {
   type IngestDropCounts,
   type IngestWarningSamples,
 } from "./ingest";
-import { applyIdentityEventStatement, refreshStaleIdentities, type IdentityLookups } from "./identity";
+import { applyIdentityEventStatement, freshIdentityDids, refreshStaleIdentities, type IdentityLookups } from "./identity";
 import { repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
 import { sleepAbortable } from "./scheduling";
@@ -84,17 +84,25 @@ export const DEFAULT_SCHEDULED_INGEST_REQUESTS = 800;
 /** What a connection to the source is counted as: the HTTP check of a seq
  * cursor, and the socket. */
 const REQUESTS_PER_CONNECTION = 2;
-/** Requests kept for a part apart from its authors: its reads, its transaction
- * and its share of the work after a read. A part by known authors makes about
- * four. */
+/** Requests kept for a part apart from its authors: its reads and its
+ * transaction. A part by known authors makes about four. */
 const REQUESTS_PER_PART = 8;
 /** Requests kept for every author of a part that was not looked at yet, as
- * each may be new: the lookup and saving its result, and with feeds one page
- * of followers from Constellation with the two database calls that handle it.
- * An author whose lookup also asks the directory, or who has more than one
- * page of followers, costs more than this. */
-const REQUESTS_PER_NEW_AUTHOR = 2;
-const REQUESTS_PER_NEW_AUTHOR_WITH_FEEDS = 5;
+ * each may be new: the lookup, which may also ask the directory, and saving
+ * its result. */
+const REQUESTS_PER_NEW_AUTHOR = 3;
+/** With feeds, in addition: one page of followers from Constellation, and what
+ * it takes to store the follows of those who are known here, up to all 100 of
+ * the page. An actor with more than one page costs more than this. */
+const REQUESTS_PER_NEW_ACTOR_FOLLOWERS = 10;
+/** Requests kept for pruning the feeds that grew in a read. */
+const REQUESTS_AFTER_READ_WITH_FEEDS = 12;
+/** Size of the pieces a read is cut into for a cycle. A part is made of as
+ * many whole pieces as fit, so that it can be smaller than `BATCH_SIZE` when
+ * the requests run low. */
+const PIECE_SIZE = 1;
+/** Authors a cycle remembers as looked at. */
+const MAX_LOOKED_UP = 20_000;
 
 /** Fixed estimate for the URI, source position, revision, CID, and other
  * metadata retained beside each serialized record body. Deletes consume only
@@ -183,7 +191,8 @@ export interface ScheduledIngestOptions {
    * ingestion in one invocation. A batch counts as one call, not by its
    * statements. The first part of a cycle is saved whatever it costs, and
    * Constellation pages beyond the first of an actor are not kept for, so a
-   * cycle can go over. Default: 800. */
+   * cycle can go over. A lookup for `excludeRepos.pds` counts as two.
+   * Default: 800. */
   maxRequests?: number;
   /** @deprecated Compatibility alias for maxDrainMs. */
   timeoutMs?: number;
@@ -266,6 +275,25 @@ export interface ScheduledIngestChunk {
   accountUpdates: AccountUpdate[];
   /** Commits from `excludeRepos.dids` dropped in this part. */
   excludedRepository: number;
+}
+
+/** Pieces of a read that follow each other, as the one part they are saved in. */
+function mergeParts(pieces: ScheduledIngestChunk[]): ScheduledIngestChunk {
+  if (pieces.length === 1) return pieces[0]!;
+  const accounts = new Map<string, AccountUpdate>();
+  for (const piece of pieces) {
+    for (const update of piece.accountUpdates) upsertAccountUpdate(accounts, update);
+  }
+  const last = pieces.at(-1)!;
+  return {
+    events: pieces.flatMap((piece) => piece.events),
+    lastCursor: last.lastCursor,
+    position: last.position,
+    // The latest handle of an actor.
+    identityUpdates: [...new Map(pieces.flatMap((piece) => piece.identityUpdates))],
+    accountUpdates: [...accounts.values()],
+    excludedRepository: pieces.reduce((sum, piece) => sum + piece.excludedRepository, 0),
+  };
 }
 
 function positiveInteger(value: number, label: string): number {
@@ -458,6 +486,8 @@ export async function ingestEvents(
   session?: LiveSession,
   /** @internal End the drain this early when nothing was received by then. */
   maxSilenceMs?: number,
+  /** @internal Candidates a part is closed at. */
+  partSize = BATCH_SIZE,
 ): Promise<{
   events: IngestEvent[];
   /** The same events and account updates, in the parts they are saved in. */
@@ -777,7 +807,7 @@ export async function ingestEvents(
   const accountEvent = async (event: Ev): Promise<boolean> => {
     // A full part ends before the next seq: events that share one are saved
     // together, or the position between them would skip the second.
-    if (collected.length - chunkedEvents >= BATCH_SIZE && event.seq !== accountedSeq) {
+    if (collected.length - chunkedEvents >= partSize && event.seq !== accountedSeq) {
       closeChunk();
     }
     accountedSeq = event.seq;
@@ -1209,14 +1239,24 @@ async function ingestCycle(
   // after that part commits, so that it counts against the same deadline and
   // the same requests, and a failure costs the follow-up of one part.
   const lookups: IdentityLookups = { deadline: saveDeadline, requests, made: 0, skipped: 0, failed: 0 };
-  // Authors of the read being saved whose identity was looked at already.
-  let lookedUp = new Set<string>();
-  const requestsPerNewAuthor = config.feeds ? REQUESTS_PER_NEW_AUTHOR_WITH_FEEDS : REQUESTS_PER_NEW_AUTHOR;
+  // Authors that need no lookup any more in this cycle: their identity was
+  // looked at, or is known to be fresh.
+  const lookedUp = new Set<string>();
+  const askedFresh = new Set<string>();
+  const excludesPds = Boolean(config.excludeRepos?.pds?.length);
+  // What is kept for an author that was not looked at yet.
+  const requestsPerNewAuthor =
+    REQUESTS_PER_NEW_AUTHOR +
+    (config.feeds ? REQUESTS_PER_NEW_ACTOR_FOLLOWERS : 0) +
+    // Counted for the lookup of an author's PDS, see below.
+    (excludesPds ? 2 : 0);
   let identityRefreshFailures = 0;
   let constellationFailures = 0;
   let constellationInserted = 0;
   const followUp = async (partAccepted: IngestEvent[], newlyKnownDids: string[]) => {
     const authors = [...new Set(partAccepted.map((e) => e.did))].filter((did) => !lookedUp.has(did));
+    // Only saves looking again. Emptied rather than left to grow with the cycle.
+    if (lookedUp.size >= MAX_LOOKED_UP) lookedUp.clear();
     for (const did of authors) lookedUp.add(did);
     if (authors.length > 0) {
       try {
@@ -1258,6 +1298,21 @@ async function ingestCycle(
   let savedIdentityUpdates = 0;
   let lastPartMs = 0;
   let lastPartRequests = 0;
+  // Authors of the last part that were not looked at before it.
+  let lastPartAuthors = 0;
+  // Requests kept for the work after a read, which with feeds prunes the feeds
+  // that grew: what it took at most so far, and not less than this.
+  let afterReadRequests = config.feeds ? REQUESTS_AFTER_READ_WITH_FEEDS : 0;
+  // What a further part with this many such authors may cost. Each may be
+  // new, and none is taken to cost less than those of the last part did. A
+  // part with as many as the last is not taken to cost less than that either.
+  const partMayCost = (authors: number) =>
+    Math.max(
+      REQUESTS_PER_PART +
+        authors *
+          Math.max(requestsPerNewAuthor, lastPartAuthors ? lastPartRequests / lastPartAuthors : 0),
+      authors >= lastPartAuthors ? lastPartRequests : 0,
+    );
   let reads = 0;
   let startingCursor: number | null = null;
   let lastAccountedCursor: number | null = null;
@@ -1283,6 +1338,7 @@ async function ingestCycle(
         knownActors,
         session,
         maxSilenceMs,
+        PIECE_SIZE,
       );
     };
     let session = resumeSession(position, pooled);
@@ -1322,7 +1378,6 @@ async function ingestCycle(
     warningSamples.omitted += stats.diagnosticSamplesOmitted;
     lastAccountedCursor = stats.lastAccountedCursor ?? lastAccountedCursor;
     stopReason = stats.stopReason;
-    lookedUp = new Set();
 
     // Each part commits its records, the account events up to its last accounted
     // event and that position in one transaction. A cycle that dies, fails or is
@@ -1332,7 +1387,52 @@ async function ingestCycle(
     saved = committed;
     const accepted: IngestEvent[] = [];
     let stopped: "save-time" | "requests" | null = null;
-    for (const chunk of chunks) {
+    for (let piece = 0; piece < chunks.length; ) {
+      // A part is up to 50 records. A further part of a cycle is as many of
+      // them as the requests cover, so that it gets smaller, not skipped or
+      // over, when they run low.
+      const pieces: ScheduledIngestChunk[] = [];
+      const unseen = new Set<string>();
+      if (savedCandidates > 0) {
+        // When the requests do not cover a full part of authors that may all
+        // be new, one request tells which of them are known and fresh, so
+        // that records by known authors are not held back for the reserve.
+        const ahead = new Set<string>();
+        for (let next = piece, events = 0; next < chunks.length && events < BATCH_SIZE; next++) {
+          for (const event of chunks[next]!.events) if (!lookedUp.has(event.did)) ahead.add(event.did);
+          events += chunks[next]!.events.length;
+        }
+        const left = requests.max - requests.used - afterReadRequests;
+        if (ahead.size > 0 && partMayCost(ahead.size) > left && 1 + partMayCost(0) <= left) {
+          // Each author is asked about once.
+          const asked = [...ahead].filter((did) => !askedFresh.has(did)).slice(0, BATCH_SIZE);
+          if (askedFresh.size >= MAX_LOOKED_UP) askedFresh.clear();
+          for (const did of asked) askedFresh.add(did);
+          if (asked.length > 0) {
+            for (const did of await freshIdentityDids(db, asked, excludesPds)) lookedUp.add(did);
+          }
+        }
+      }
+      for (let events = 0; piece < chunks.length; piece++) {
+        const next = chunks[piece]!;
+        // Events that share a seq are one piece, and are saved together.
+        if (events >= BATCH_SIZE) break;
+        const fresh = next.events.map((e) => e.did).filter((did) => !lookedUp.has(did) && !unseen.has(did));
+        if (
+          savedCandidates > 0 &&
+          requests.used + partMayCost(unseen.size + new Set(fresh).size) + afterReadRequests > requests.max
+        ) {
+          break;
+        }
+        for (const did of fresh) unseen.add(did);
+        events += next.events.length;
+        pieces.push(next);
+      }
+      if (pieces.length === 0) {
+        stopped = "requests";
+        break;
+      }
+      const chunk = mergeParts(pieces);
       const { lastCursor } = chunk;
       // A part without candidates saves an accounted range (identity-only,
       // filtered-only), account events, or Atcute's constructor cursor for an
@@ -1345,19 +1445,15 @@ async function ingestCycle(
       ) {
         continue;
       }
-      // The first part of a cycle is always saved, so a slow database and a
-      // small budget still move on. A further one only if a part that takes as
-      // long as the last would end in time, and if the requests cover what
-      // this one may cost: the part before says nothing about that, as records
-      // by known authors can be followed by 50 new ones.
+      // The first part of a cycle is always saved in full, so a slow database
+      // and a small budget still move on. A further one only if a part that
+      // takes as long as the last would end in time. Its requests were
+      // checked above.
       const partStartedAt = Date.now();
       const requestsBefore = requests.used;
-      if (savedCandidates > 0) {
-        const unseen = new Set(chunk.events.map((e) => e.did).filter((did) => !lookedUp.has(did)));
-        const mayCost = REQUESTS_PER_PART + unseen.size * requestsPerNewAuthor;
-        if (partStartedAt + lastPartMs >= saveDeadline) stopped = "save-time";
-        else if (requestsBefore + mayCost > requests.max) stopped = "requests";
-        if (stopped) break;
+      if (savedCandidates > 0 && partStartedAt + lastPartMs >= saveDeadline) {
+        stopped = "save-time";
+        break;
       }
       // Commits dropped before buffering are counted with the cursor they advance.
       const excluded = chunk.excludedRepository
@@ -1412,6 +1508,7 @@ async function ingestCycle(
       await followUp(partAccepted, newlyKnownDids);
       lastPartMs = Date.now() - partStartedAt;
       lastPartRequests = requests.used - requestsBefore;
+      lastPartAuthors = unseen.size;
     }
 
     // Prune feed_items to per-collection caps. Every statement is index-backed and
@@ -1434,7 +1531,9 @@ async function ingestCycle(
     //
     // After every read, so that what a read stored is released before the next.
     if (config.feeds) {
+      const requestsBefore = requests.used;
       await runGatedFeedPrune(db, config, accepted);
+      afterReadRequests = Math.max(afterReadRequests, requests.used - requestsBefore);
     }
     acceptedMutations += accepted.length;
 
@@ -1467,10 +1566,10 @@ async function ingestCycle(
       stopReason = "save-time";
       break;
     }
-    // What it brings is not known yet. A part like the last, at least.
-    const partMayCost = Math.max(lastPartRequests, REQUESTS_PER_PART);
-    // The connection, and reading the position back.
-    if (requests.used + REQUESTS_PER_CONNECTION + 1 + partMayCost > requests.max) {
+    // What it brings is not known yet. A part like the last, and at least a
+    // record by a new author. With the connection, and reading the position back.
+    const nextMayCost = Math.max(lastPartRequests, partMayCost(1));
+    if (requests.used + REQUESTS_PER_CONNECTION + 1 + nextMayCost + afterReadRequests > requests.max) {
       stopReason = "requests";
       break;
     }

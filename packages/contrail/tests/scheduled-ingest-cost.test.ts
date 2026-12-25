@@ -389,11 +389,14 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
       expect(one("cap 2,000").cycles).toBe(Math.ceil(records / 2_000));
       expect(one("cap 250").cycles).toBe(Math.ceil(records / 250));
       // A new author costs a lookup and a write, so the 800 requests of a cycle
-      // cover seven parts of 50. An explicit 250 is below that and holds. Before,
-      // an explicit 2,000 looked up 2,000 after it had saved.
+      // cover about 365 of them here, the last part as small as it takes. An
+      // explicit 250 is below that and holds. Before, an explicit 2,000 looked
+      // up 2,000 after it had saved.
       expect(fresh("cap 250").cycles).toBe(Math.ceil(records / 250));
       for (const budget of ["default", "cap 2,000"]) {
-        expect(fresh(budget).cycles).toBe(Math.ceil(records / 350));
+        expect(fresh(budget).cycles).toBe(count === "700" ? 2 : 11);
+        expect(fresh(budget).firstCycle).toBeGreaterThanOrEqual(355);
+        expect(fresh(budget).firstCycle).toBeLessThanOrEqual(375);
       }
       for (const budget of ["default", "cap 250", "cap 2,000"]) {
         // No cycle goes over its requests: database calls and fetches together.

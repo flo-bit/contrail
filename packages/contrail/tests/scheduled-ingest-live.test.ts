@@ -141,7 +141,13 @@ function paced(inner: Database, ms: number, tally: { db: number }): Database {
 
 /** The resolver and Constellation. `identityMs: "hangs"` never answers: such a
  * request ends when its abort signal would fire, after five seconds. */
-function network(identityMs: number | "hangs", constellationMs: number) {
+const TID_CHARS = "234567abcdefghijklmnopqrstuvwxyz";
+/** A valid record key for a follow, another for every number. */
+const tid = (n: number) =>
+  "3lmb45" + Array.from({ length: 5 }, (_, k) => TID_CHARS[Math.floor(n / 32 ** (4 - k)) % 32]).join("") + "22";
+const follower = (n: number) => author(800_000 + n);
+
+function network(identityMs: number | "hangs", constellationMs: number, fullPages = false) {
   const seen = { identity: 0, constellation: 0 };
   /** Requests that are open together end together, not one after the other. */
   const elapse = async (ms: number) => {
@@ -155,7 +161,12 @@ function network(identityMs: number | "hangs", constellationMs: number) {
     if (!did) {
       seen.constellation++;
       await elapse(constellationMs);
-      return Response.json({ links: [] });
+      if (!fullPages) return Response.json({ links: [] });
+      // One full page of followers, each follow with its own key.
+      const subject = Number(url.searchParams.get("subject")!.replace(/\D/g, "")) || 0;
+      return Response.json({
+        links: Array.from({ length: 100 }, (_, n) => ({ did: follower(n), rkey: tid(subject * 100 + n) })),
+      });
     }
     seen.identity++;
     if (identityMs === "hangs") {
@@ -178,6 +189,9 @@ interface Scenario {
   rate: number;
   identityMs: number | "hangs";
   feeds?: boolean;
+  /** With feeds: every new actor has one full page of followers, and this many
+   * of them are known here, so their follows are stored. */
+  knownFollowers?: number;
   maxCandidates?: number;
   maxRequests?: number;
   ticks?: number;
@@ -199,14 +213,23 @@ interface Result {
   authors_without_identity: number;
   lookups_skipped: number;
   last_stop: string | undefined;
+  /** Follows stored from Constellation, and the records stored. */
+  follows?: number;
+  stored?: number;
 }
 
 async function live(scenario: Scenario): Promise<Result> {
-  const { rate, identityMs, feeds = false, maxCandidates, maxRequests, ticks = 30 } = scenario;
+  const { rate, identityMs, feeds = false, knownFollowers, maxCandidates, maxRequests, ticks = 30 } = scenario;
   const { config, summary } = setup(feeds);
   const inner = createTestDb();
   await initSchema(inner, config);
-  const seen = network(identityMs, 100);
+  for (let n = 0; n < (knownFollowers ?? 0); n++) {
+    await inner
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at, attempted_at) VALUES (?, ?, ?, ?, ?)")
+      .bind(follower(n), `known${n}.test`, "https://pds.test", T0 + 1e9, T0 + 1e9)
+      .run();
+  }
+  const seen = network(identityMs, 100, knownFollowers !== undefined);
   source.events = Array.from({ length: rate * (ticks + 3) }, (_, index) =>
     commit(index + 1, author(index)),
   );
@@ -258,9 +281,15 @@ async function live(scenario: Scenario): Promise<Result> {
     max_reads_a_cycle: maxReads,
     authors_without_identity:
       (await count("SELECT COUNT(*) AS n FROM records_event")) -
-      (await count("SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL")),
+      (await count("SELECT COUNT(*) AS n FROM identities WHERE handle LIKE 'h%'")),
     lookups_skipped: skipped,
     last_stop: summary()?.stop_reason,
+    ...(knownFollowers !== undefined
+      ? {
+          follows: await count("SELECT COUNT(*) AS n FROM records_follow"),
+          stored: await count("SELECT COUNT(*) AS n FROM records_event"),
+        }
+      : {}),
   };
 }
 
@@ -286,9 +315,9 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
 
   // Ingestion keeps up: the backlog after the 30th cycle is what it was after
   // the 5th, every cycle ends within its minute, and every author is looked up.
-  // A new author costs two requests, with feeds three. With the default of 800
-  // a cycle follows up on 350 of them, and with feeds on the 200 that 30 s are
-  // enough for.
+  // A new author costs two requests, with feeds and no follower three. With
+  // the default of 800 a cycle follows up on about 370 of them, and with feeds
+  // on about 230, of which 200 a minute still end within the minute.
   it.each<[string, Scenario]>([
     ["60 a minute, lookup 100 ms", { rate: 60, identityMs: 100 }],
     ["150 a minute, lookup 100 ms", { rate: 150, identityMs: 100 }],
@@ -315,8 +344,8 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
   it("450 a minute: more new authors than the default requests cover, so records wait", async () => {
     const name = "450 a minute, lookup 100 ms";
     const result = (measured[name] = await live({ rate: 450, identityMs: 100, ticks: 60 }));
-    // It is the requests that end every cycle, at 350 authors, so the backlog
-    // grows by about 100 a minute. No cycle goes over them, and whoever is
+    // It is the requests that end every cycle, at about 370 authors, so the
+    // backlog grows by about 80 a minute. No cycle goes over them, and whoever is
     // saved is looked up.
     expect(result.last_stop).toBe("requests");
     expect(result.max_cycle_seconds).toBeLessThan(60);
@@ -328,6 +357,45 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
     const more = (measured[`${name}, 2,000 requests`] = await live({ rate: 450, identityMs: 100, maxRequests: 2_000 }));
     expect(more.max_behind).toBeLessThan(450);
     expect(more.behind_after_cycle_5_15_30[2]).toBeLessThanOrEqual(more.behind_after_cycle_5_15_30[0]! + 10);
+  }, 120_000);
+
+  // With feeds, an actor whose followers are known here costs more: storing
+  // the follows of a page and pruning their feeds makes about nine requests
+  // an actor, eleven when all 100 of a page are known. So fewer are kept up
+  // with, and the rest waits, within the requests.
+  it.each<[string, Scenario, number]>([
+    ["50 a minute, feeds, a page of followers, none known", { rate: 50, identityMs: 100, feeds: true, knownFollowers: 0 }, 0],
+    ["100 a minute, feeds, a page of followers, none known", { rate: 100, identityMs: 100, feeds: true, knownFollowers: 0 }, 0],
+    ["50 a minute, feeds, a page of followers, 1 known", { rate: 50, identityMs: 100, feeds: true, knownFollowers: 1 }, 1],
+    ["50 a minute, feeds, a page of followers, 10 known", { rate: 50, identityMs: 100, feeds: true, knownFollowers: 10 }, 10],
+    ["75 a minute, feeds, a page of followers, 10 known", { rate: 75, identityMs: 100, feeds: true, knownFollowers: 10 }, 10],
+    ["50 a minute, feeds, a page of followers, 100 known", { rate: 50, identityMs: 100, feeds: true, knownFollowers: 100 }, 100],
+  ])("%s: keeps up, and the follows are stored", async (name, scenario, known) => {
+    const result = (measured[name] = await live(scenario));
+    const [fifth, , thirtieth] = result.behind_after_cycle_5_15_30;
+    expect(thirtieth).toBeLessThanOrEqual(fifth! + 10);
+    expect(result.max_behind).toBeLessThan(scenario.rate);
+    expect(result.max_cycle_seconds).toBeLessThan(60);
+    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0 });
+    expect(result.max_requests_a_cycle).toBeLessThanOrEqual(DEFAULT_REQUESTS);
+    expect(result.max_reads_a_cycle).toBe(1);
+    expect(result.follows).toBe(result.stored! * known);
+  }, 120_000);
+
+  it.each<[string, Scenario, number]>([
+    ["150 a minute, feeds, a page of followers, none known", { rate: 150, identityMs: 100, feeds: true, knownFollowers: 0 }, 0],
+    ["100 a minute, feeds, a page of followers, 10 known", { rate: 100, identityMs: 100, feeds: true, knownFollowers: 10 }, 10],
+    ["75 a minute, feeds, a page of followers, 100 known", { rate: 75, identityMs: 100, feeds: true, knownFollowers: 100 }, 100],
+  ])("%s: more than the default requests cover, so records wait", async (name, scenario, known) => {
+    const result = (measured[name] = await live(scenario));
+    // Every cycle ends for its requests and within them. Nobody who is saved
+    // is left without a lookup or without the follows.
+    expect(result.last_stop).toBe("requests");
+    expect(result.behind_after_cycle_5_15_30[2]).toBeGreaterThan(result.behind_after_cycle_5_15_30[0]!);
+    expect(result.max_cycle_seconds).toBeLessThan(60);
+    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0 });
+    expect(result.max_requests_a_cycle).toBeLessThanOrEqual(DEFAULT_REQUESTS);
+    expect(result.follows).toBe(result.stored! * known);
   }, 120_000);
 
   it("100 a minute, the resolver hangs: records are saved, lookups are left for later", async () => {
