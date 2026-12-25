@@ -90,25 +90,31 @@ A run has no fixed number of records. It reads, saves, and reads again while the
 **One budget for all of it.** Neither is renewed for a further read.
 
 - Time: a run reads during the first 25 seconds (`maxDrainMs`), in as many reads as fit, and saves until 30 seconds after that. With the defaults it ends within 55 seconds, before the next run of a cron that runs every minute.
-- Requests: every database call, identity lookup, Constellation request and connection to Jetstream is counted as it is made, 800 by default (`maxRequests`). A run cannot ask the platform how many it has left, so tell it: set `maxRequests` to what your plan leaves for ingestion in one invocation. The default is what a run could already use before it read on.
+- Requests: every database call, identity lookup, Constellation request and connection to Jetstream is counted as it is made, 800 by default (`maxRequests`). A run cannot ask the platform how many it has left, so tell it: set `maxRequests` to what your plan leaves for ingestion in one invocation. With feeds the default is what a run could already use before it read on; without feeds that was about 525, so such a run can now make more.
 - Memory: one read is held at a time, and released before the next.
 
-A further part is saved only if one that takes as long and as many requests as the last would stay within both. The first part of a run is always saved. What is not saved is read again in the next run.
+A further part is saved only if one that takes as long as the last would end in time, and if the requests left cover what it may cost: 8 for the part, and for each of its authors that was not looked at yet 2, with feeds 5, as each may be new. A further read starts only if the connection and a part like the last fit. What is not saved is read again in the next run.
 
-**Limits you set.** `maxCandidates`, `maxSerializedBytes`, `maxAccountUpdates`, `maxActorLookups` and `maxIdentityUpdates` have no default for the run. One that you set holds for the whole run, across its reads: it is never exceeded, and a run may save less. A single read holds at most what is listed above, whatever you set. Pass them as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`.
+`maxRequests` is a target, not a hard limit:
+
+- It counts calls, not statements. A batch of statements is one database call, whatever it holds: the 12,650 records below are 795 requests and about 4,800 SQL statements, with feeds more. If your platform limits statements, check that separately.
+- The first part of a run is always saved, whatever it costs, so a small budget still moves on by 50 records a run. Its lookups stop at the budget, and the summary counts those left out (`identity_lookups_skipped`).
+- With feeds, 5 requests an author cover one page of followers from Constellation. An actor with more pages costs more, and the pages are not bounded: a part of 50 actors with 20 pages each makes about 3,100 requests.
+
+**Limits you set.** `maxCandidates`, `maxSerializedBytes`, `maxAccountUpdates`, `maxActorLookups` and `maxIdentityUpdates` have no default for the run. One that you set holds for the whole run, across its reads: a run may save less. `maxSerializedBytes` is a threshold: the record that crosses it is still kept, once in each read, so a run can go over by one record a read. The others are not exceeded. A single read holds at most what is listed above, whatever you set. Pass them as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`.
 
 **What that comes to.** Measured on a local database, with a simulated clock where a time is given:
 
 | In one run | Records | Requests |
 |---|---|---|
-| Authors that are known, one collection | 12,700 | 800 |
+| Authors that are known, one collection | 12,650 | 795 |
 | The same with two collections and a relation count | about 11,000 | 800 |
 | Every record by a new author | 350 | about 740 |
-| The same with feeds | 250 | about 790 |
+| The same with feeds, one page of followers each | 150 | about 780 |
 
-A new author costs a lookup and a write, with feeds also a Constellation request. So a run keeps up with about 350 new authors a minute, and with feeds with about 200, where the 30 seconds are the limit at 100 ms a request. More than that waits. With `maxRequests: 2000`, 450 a minute are kept up with.
+A new author costs a lookup and a write, with feeds also a Constellation request for each page of followers and two database calls. So a run keeps up with about 350 new authors a minute, and with feeds and one page of followers each with about 150. More than that waits. With `maxRequests: 2000`, 450 a minute are kept up with.
 
-CPU time is not part of the budget: Workers do not report it. At the 0.4 to 1.5 ms a record that were measured for ingestion, the 12,700 records above are 5 to 19 seconds. Keep that in mind when you raise `maxRequests`.
+CPU time is not part of the budget: Workers do not report it. At the 0.4 to 1.5 ms a record that were measured for ingestion, the 12,650 records above are 5 to 19 seconds. Keep that in mind when you raise `maxRequests`.
 
 A run that reaches a limit of the platform before its own fails, and keeps the parts it saved. The label and moderation cycles that `contrail.ingest()` runs beside the records, and the backfill retries after them, are not counted.
 

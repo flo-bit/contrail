@@ -76,8 +76,10 @@ const SAVE_GRACE_MS = 30_000;
  * counted as they are made. A cycle has no way to ask the platform what is
  * left, so this is what a cycle could already spend before it read on: 250
  * records by 250 new authors with feeds came to about 290 database calls and
- * 500 requests. No deployment makes more requests in one invocation than it
- * could before, and none can follow up on fewer authors. */
+ * 500 requests. Without feeds the most was about 525, so such a deployment
+ * can now make more. A target, not a hard limit: a batch of statements counts
+ * as one call, the first part of a cycle is saved whatever it costs, and an
+ * actor with several pages of followers costs more than is kept for it. */
 export const DEFAULT_SCHEDULED_INGEST_REQUESTS = 800;
 /** What a connection to the source is counted as: the HTTP check of a seq
  * cursor, and the socket. */
@@ -170,14 +172,18 @@ export interface ScheduledIngestOptions {
    * accounts. Reaching it ends the reading; the rest replays next cycle.
    * Default: no limit; each one counts as a request. */
   maxActorLookups?: number;
-  /** Most UTF-8 record bytes plus metadata allowances a cycle retains.
+  /** UTF-8 record bytes plus metadata allowances at which a read ends. The
+   * record that reaches it is kept, so each read can go over by one record.
    * Default: no limit. */
   maxSerializedBytes?: number;
   /** Requests the cycle may make out of its isolate: database calls, identity
    * lookups, Constellation requests and connections to the source. Once they
    * are used up no further part is saved and nothing more is read; the rest is
    * read again in the next cycle. Set it to what your plan leaves for
-   * ingestion in one invocation. Default: 800. */
+   * ingestion in one invocation. A batch counts as one call, not by its
+   * statements. The first part of a cycle is saved whatever it costs, and
+   * Constellation pages beyond the first of an actor are not kept for, so a
+   * cycle can go over. Default: 800. */
   maxRequests?: number;
   /** @deprecated Compatibility alias for maxDrainMs. */
   timeoutMs?: number;
