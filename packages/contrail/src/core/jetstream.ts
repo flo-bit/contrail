@@ -82,6 +82,17 @@ export const DEFAULT_SCHEDULED_INGEST_REQUESTS = 800;
 /** What a connection to the source is counted as: the HTTP check of a seq
  * cursor, and the socket. */
 const REQUESTS_PER_CONNECTION = 2;
+/** Requests kept for a part apart from its authors: its reads, its transaction
+ * and its share of the work after a read. A part by known authors makes about
+ * four. */
+const REQUESTS_PER_PART = 8;
+/** Requests kept for every author of a part that was not looked at yet, as
+ * each may be new: the lookup and saving its result, and with feeds one page
+ * of followers from Constellation with the two database calls that handle it.
+ * An author whose lookup also asks the directory, or who has more than one
+ * page of followers, costs more than this. */
+const REQUESTS_PER_NEW_AUTHOR = 2;
+const REQUESTS_PER_NEW_AUTHOR_WITH_FEEDS = 5;
 
 /** Fixed estimate for the URI, source position, revision, CID, and other
  * metadata retained beside each serialized record body. Deletes consume only
@@ -1194,6 +1205,7 @@ async function ingestCycle(
   const lookups: IdentityLookups = { deadline: saveDeadline, requests, made: 0, skipped: 0, failed: 0 };
   // Authors of the read being saved whose identity was looked at already.
   let lookedUp = new Set<string>();
+  const requestsPerNewAuthor = config.feeds ? REQUESTS_PER_NEW_AUTHOR_WITH_FEEDS : REQUESTS_PER_NEW_AUTHOR;
   let identityRefreshFailures = 0;
   let constellationFailures = 0;
   let constellationInserted = 0;
@@ -1327,14 +1339,18 @@ async function ingestCycle(
       ) {
         continue;
       }
-      // The first part of a cycle is always saved, so a slow database still
-      // moves on. A further one only if a part that takes as long and as many
-      // requests as the last would end within the budget.
+      // The first part of a cycle is always saved, so a slow database and a
+      // small budget still move on. A further one only if a part that takes as
+      // long as the last would end in time, and if the requests cover what
+      // this one may cost: the part before says nothing about that, as records
+      // by known authors can be followed by 50 new ones.
       const partStartedAt = Date.now();
       const requestsBefore = requests.used;
       if (savedCandidates > 0) {
+        const unseen = new Set(chunk.events.map((e) => e.did).filter((did) => !lookedUp.has(did)));
+        const mayCost = REQUESTS_PER_PART + unseen.size * requestsPerNewAuthor;
         if (partStartedAt + lastPartMs >= saveDeadline) stopped = "save-time";
-        else if (requestsBefore + lastPartRequests >= requests.max) stopped = "requests";
+        else if (requestsBefore + mayCost > requests.max) stopped = "requests";
         if (stopped) break;
       }
       // Commits dropped before buffering are counted with the cursor they advance.
@@ -1445,7 +1461,10 @@ async function ingestCycle(
       stopReason = "save-time";
       break;
     }
-    if (requests.used + REQUESTS_PER_CONNECTION + lastPartRequests >= requests.max) {
+    // What it brings is not known yet. A part like the last, at least.
+    const partMayCost = Math.max(lastPartRequests, REQUESTS_PER_PART);
+    // The connection, and reading the position back.
+    if (requests.used + REQUESTS_PER_CONNECTION + 1 + partMayCost > requests.max) {
       stopReason = "requests";
       break;
     }

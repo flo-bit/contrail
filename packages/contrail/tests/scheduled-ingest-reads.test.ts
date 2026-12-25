@@ -77,17 +77,18 @@ const FOLLOW = "app.bsky.graph.follow";
 const T0 = Date.parse("2026-12-25T00:00:00Z");
 const LIMIT_ERROR = "Too many API requests by single worker invocation.";
 
-function setup(options: { dependent?: boolean; jetstreams?: string[] } = {}) {
+function setup(options: { dependent?: boolean; feeds?: boolean; jetstreams?: string[] } = {}) {
   const lines: string[] = [];
   const push = (...values: unknown[]) => void lines.push(values.map(String).join(" "));
   const config = resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
+    constellation: options.feeds ? { enabled: true } : false,
     orderedSource: { source: "jetstream", epoch: "reads" },
-    collections: options.dependent
+    collections: options.dependent || options.feeds
       ? { event: { collection: EVENT }, follow: { collection: FOLLOW, discover: false } }
       : { event: { collection: EVENT } },
+    ...(options.feeds ? { feeds: { home: { targets: ["event"] } } } : {}),
     ...(options.jetstreams ? { jetstreams: options.jetstreams } : {}),
     // The fallback to the PLC directory uses the real `fetch`. Nothing here may
     // reach the network; the guard of the test setup would refuse it too.
@@ -212,14 +213,19 @@ function metered(inner: Database, pace: Pace, tally: { db: number }): Database {
 /** The resolver, answering after `fetchMs` on the clock. Requests that are open
  * at the same time overlap. */
 function resolver(fetchMs = 0) {
-  const seen = { fetches: 0 };
+  const seen = { fetches: 0, constellation: 0 };
   vi.stubGlobal("fetch", async (input: unknown) => {
     seen.fetches++;
     const due = Date.now() + fetchMs;
     await new Promise((resolve) => setImmediate(resolve));
     if (fetchMs) vi.setSystemTime(Math.max(Date.now(), due));
     const did = new URL(String(input)).searchParams.get("identifier");
-    return Response.json({ did, handle: `h${did!.slice(-6)}.test`, pds: "https://pds.test" });
+    if (did) return Response.json({ did, handle: `h${did.slice(-6)}.test`, pds: "https://pds.test" });
+    // Constellation: one page of followers, none of whom this database knows.
+    seen.constellation++;
+    return Response.json({
+      links: Array.from({ length: 100 }, (_, n) => ({ did: author(800_000 + n), rkey: "3lmb4567890ab" })),
+    });
   });
   return seen;
 }
@@ -248,7 +254,7 @@ async function cycle(
   config: Parameters<typeof runIngestCycle>[1],
   summaries: () => Array<Record<string, any>>,
   options: { budget?: ScheduledIngestOptions; pace?: Pace; fetches?: { fetches: number } } = {},
-): Promise<Cycle> {
+): Promise<Cycle & { skipped: number }> {
   const tally = { db: 0 };
   const connectionsBefore = source.connections.length;
   const fetchesBefore = options.fetches?.fetches ?? 0;
@@ -267,6 +273,7 @@ async function cycle(
     fetches: (options.fetches?.fetches ?? 0) - fetchesBefore,
     seconds: Math.round((Date.now() - startedAt) / 100) / 10,
     stop: summary?.stop_reason,
+    skipped: summary?.identity_lookups_skipped,
     ...(error ? { error } : {}),
   };
 }
@@ -655,6 +662,91 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle LIKE 'h%'")).toBe(
         only.stored - 3_000,
       );
+    });
+
+    // Found in review: a part started if one like the last fitted. After
+    // thousands of records by known authors that was three requests, and the
+    // next part held 50 new authors: their lookups were skipped, and with
+    // feeds the cycle went 19% over its requests.
+    describe.each([
+      ["without feeds", false, [0, 6_000, 12_000, 12_650]],
+      ["with feeds, one page of followers an actor", true, [0, 6_000, 10_500, 12_000]],
+    ] as const)("records by known authors, then only new ones, %s", (name, feeds, cheapCounts) => {
+      it.each(cheapCounts)("%i known first: no lookup is skipped, and the requests hold", async (cheap) => {
+        const { config, summaries } = setup({ feeds });
+        const inner = createTestDb();
+        await initSchema(inner, config);
+        await knownAuthors(inner);
+        source.events = [
+          ...backlog(cheap),
+          ...Array.from({ length: 2_000 }, (_, index) => commit(cheap + 1 + index, { did: author(100 + index) })),
+        ];
+        const fetches = resolver();
+        const first = await cycle(inner, config, summaries, { fetches });
+        (measured[`known then new, ${name}`] ??= [] as unknown[]) as unknown[];
+        (measured[`known then new, ${name}`] as unknown[]).push({ cheap, ...first, constellation: fetches.constellation });
+        expect(first.error).toBeUndefined();
+        const saved = first.stored - cheap;
+        expect(first).toMatchObject({ cursor: first.stored, skipped: 0, stop: "requests" });
+        // Within the requests, and counted as made.
+        expect(first.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
+        expect(first.requests).toBe(first.dbCalls + first.fetches + 2 * first.connections);
+        // Every new author that was saved was looked up, and with feeds got
+        // its followers.
+        expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle LIKE 'h%'")).toBe(saved);
+        expect(fetches.constellation).toBe(feeds ? saved : 0);
+        // The budget is not left unused for it: the part that did not fit is
+        // one of new authors.
+        expect(first.requests).toBeGreaterThan(
+          DEFAULT_SCHEDULED_INGEST_REQUESTS - (feeds ? 270 : 120),
+        );
+
+        // The next cycle goes on at the saved position, with its first part.
+        source.connections = [];
+        const second = await cycle(inner, config, summaries, { fetches });
+        expect(second.error).toBeUndefined();
+        expect(source.connections[0]).toBe(first.cursor);
+        expect(second.stored).toBeGreaterThanOrEqual(first.stored + 50);
+        expect(second.skipped).toBe(0);
+        expect(summaries().at(-1)).toMatchObject({ candidates_superseded: 0 });
+        expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle LIKE 'h%'")).toBe(
+          second.stored - cheap,
+        );
+      });
+    });
+
+    it.each([
+      [1, 50, 0],
+      [60, 50, 24],
+      [100, 50, 44],
+    ])("a budget of %i requests and only new authors: one part a cycle, and the summary says what was left out", async (maxRequests, perCycle, lookups) => {
+      const { config, summaries } = setup();
+      const inner = createTestDb();
+      await initSchema(inner, config);
+      source.events = Array.from({ length: 2_000 }, (_, index) => commit(index + 1, { did: author(100 + index) }));
+      const fetches = resolver();
+      // The first part of a cycle is saved whatever it costs. Its lookups stop
+      // at the requests.
+      for (let run = 1; run <= 3; run++) {
+        const result = await cycle(inner, config, summaries, { budget: { maxRequests }, fetches });
+        expect(result.error).toBeUndefined();
+        expect(result).toMatchObject({ cursor: perCycle * run, stored: perCycle * run, stop: "requests" });
+        expect(summaries().at(-1)!.identity_lookups).toBeGreaterThanOrEqual(lookups);
+        expect(summaries().at(-1)!.identity_lookups + result.skipped).toBe(50);
+      }
+    });
+
+    it("a small budget still reads on through records by known authors", async () => {
+      const { config, summaries } = setup();
+      const inner = createTestDb();
+      await initSchema(inner, config);
+      await knownAuthors(inner);
+      source.events = backlog(5_000);
+      const result = await cycle(inner, config, summaries, { budget: { maxRequests: 100 } });
+      measured["5,000 cheap, 100 requests"] = result;
+      expect(result).toMatchObject({ stop: "requests", skipped: 0 });
+      expect(result.requests).toBeLessThanOrEqual(100);
+      expect(result.stored).toBeGreaterThan(1_000);
     });
 
     it("a database that refuses calls beyond a limit fails the cycle visibly, with its parts saved", async () => {
