@@ -157,7 +157,8 @@ base and step, clock error, delivery delay and retention. Host names point at
 instances and can refuse, answer 503, close every connection, never answer, go silent while
 connected, or be repointed, also between two connections of one move. The "hard"
 incidents add actors in a different order on each instance, clocks minutes apart
-and small drains.
+and small drains. "Incidents with gaps" have stretches without `witnessedAt` on the
+first service, and slow delivery for long-lived processes.
 
 The real `runIngestCycle` and `runPersistent` run on a simulated clock through
 the installed `@bsky/jetstream` client. Only `fetch` and the socket are fake;
@@ -170,7 +171,9 @@ After every transaction: the durable seq was delivered by the durable service
 goes back within one service and epoch (C2), a service change also changes the
 served epoch (P1), and a served position never goes back within an epoch (P2, P3).
 No account that readers saw taken down is shown again by an activation that is not
-later (A1), and hidden subjects match account state (A2).
+later (A1), and hidden subjects match account state (A2). The saved proof is an
+event some service sent with exactly that witnessed time, at or before the saved
+number (W1, W2), and saving past it does not count as progress (W3).
 At the end: records, revisions, account state, hidden subjects, handles and
 relation counts equal the upstream history (F1 to F5, N1).
 

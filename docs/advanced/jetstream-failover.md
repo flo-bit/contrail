@@ -28,9 +28,12 @@ Sequence numbers and clocks belong to one instance. A commit's repository revisi
 
 Events in the overlap are read again. Record revisions make that harmless, but delivery is at least once, not exactly once.
 
-With several services, every connection must first show the last event that had a `witnessedAt` again. Events after it are stored, and read again next time.
+With several services, every connection must first show the last event that had a `witnessedAt` again. Events after it are stored, and may be read again next time.
 
-If a whole scheduled run brings only events without a `witnessedAt`, the saved number still moves past what was stored, and an error is logged. Later runs start at the same proof, read over the stored events and go on after them. This does not count as progress, so another service can take over after two minutes. The part to read again grows until an event has a `witnessedAt`. Once it no longer fits into one run, runs fail with "than can be read again in the time of one run". A larger `maxDrainMs` helps then.
+If a scheduled run, or a connection of a long-lived process, ends with only events without a `witnessedAt`, the saved number still moves past what was stored. The next one starts at the same proof, reads over the stored events and goes on after them. This does not count as progress, so another service can take over after two minutes. The part to read again grows until an event has a `witnessedAt`:
+
+- **Scheduled:** every such run logs an error. After two minutes without progress, reading again has to fit into half of `maxDrainMs`; the other half is kept for the other services. When it no longer fits, runs fail with "than can be read again in the time of one run". A larger `maxDrainMs` helps then.
+- **Long-lived:** there is no such limit. After a minute of new events without a `witnessedAt` the process logs "goes on without a witnessedAt", looks for another service and connects again. If reading the stored events again took more than a minute, it reads new ones for at least as long before that. So the longer the stretch, the later it notices that another service is back. If the service drops every connection before the stored events were read again, nothing new is stored until a connection lasts long enough.
 
 With `orderedSource`, the served epoch becomes `<epoch>~<token>` after a move, because positions before and after cannot be compared. Keep your configured epoch unchanged.
 

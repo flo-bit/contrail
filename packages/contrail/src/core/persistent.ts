@@ -56,8 +56,9 @@ import {
 } from "./moderation";
 import { sleepAbortable } from "./scheduling";
 
-/** With several services, how long events without a witnessed time are read before
- * the service counts as failing. */
+/** With several services, how long new events without a witnessed time are read
+ * before the service counts as failing. At least as long as it took to read the
+ * stored ones again, so that a long stretch is not mostly read again. */
 const UNPROVEN_MS = 60_000;
 
 /** Time for one search for another Jetstream service. It continues with the next
@@ -307,18 +308,25 @@ async function streamAndFlush(
   // identity traffic forever after restart.
   let pendingCursor: number | null = null;
   let progressed = false;
+  // Events after it that cannot be proven later: since when, and up to which seq.
   let unprovenSince: number | null = null;
+  let unprovenThrough: number | null = null;
+  // How long it took to read stored events again.
+  let rereadSince: number | null = null;
+  let rereadMs = 0;
   // Moves with `pendingCursor`: both describe the last accounted event.
   const tracker = new WitnessedPositionTracker(session);
   const accounted = (event: JetstreamLiveEvent) => {
     tracker.account(event);
-    // Only an event that can be proven later may become the saved position. Others
-    // are stored now and read again next time.
+    // Only an event that can be proven later counts as progress. See `flushWork`
+    // for the others.
     if (session.provable && event.witnessed_us === undefined) {
       unprovenSince ??= Date.now();
+      unprovenThrough = event.seq;
       return;
     }
     unprovenSince = null;
+    unprovenThrough = null;
     pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
     progressed = true;
   };
@@ -342,12 +350,20 @@ async function streamAndFlush(
     });
   };
 
-  const flushWork = async () => {
-    const checkpoint = pendingCursor;
-    if (checkpoint !== null) pendingCursor = null;
+  const flushWork = async (last: boolean) => {
+    const proven = pendingCursor;
+    pendingCursor = null;
     // Read with the checkpoint: events accounted during the writes below belong
     // to the next one. A failed flush reads the then current position again.
-    const position = tracker.position();
+    let position = tracker.position();
+    let checkpoint = proven;
+    // A connection that ends without better progress saves how far it stored, so
+    // the next one goes on from there. It still starts at the last event that can
+    // be proven, and reads over the stored ones.
+    if (last && proven === null && unprovenThrough !== null && position) {
+      checkpoint = unprovenThrough;
+      position = { ...position, unproven: true };
+    }
     const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
     identityBuffer.clear();
     if (buffer.length > 0 || accountBuffer.size > 0) {
@@ -387,7 +403,8 @@ async function streamAndFlush(
         for (const [did, handle] of identityEntries) {
           if (!identityBuffer.has(did)) identityBuffer.set(did, handle);
         }
-        pendingCursor = Math.max(pendingCursor ?? 0, lastCursor);
+        const unsaved = session.provable ? proven : lastCursor;
+        if (unsaved !== null) pendingCursor = Math.max(pendingCursor ?? 0, unsaved);
         throw error;
       }
       // A takeover is durable with its first checkpoint.
@@ -465,7 +482,7 @@ async function streamAndFlush(
           await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint, position, fence)]);
           fence = { namespace: fence.namespace };
         } catch (error) {
-          pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
+          if (proven !== null) pendingCursor = Math.max(pendingCursor ?? 0, proven);
           pendingExcluded += early.count;
           throw error;
         }
@@ -507,8 +524,8 @@ async function streamAndFlush(
       }
     }
   };
-  const flush = (): Promise<void> => {
-    const work = flushPending.catch(() => {}).then(flushWork);
+  const flush = (last = false): Promise<void> => {
+    const work = flushPending.catch(() => {}).then(() => flushWork(last));
     flushPending = work;
     return work;
   };
@@ -562,8 +579,11 @@ async function streamAndFlush(
 
       if (result.done) break;
       const event = result.value;
-      if (unprovenSince !== null && Date.now() - unprovenSince > UNPROVEN_MS) {
-        failure = new Error(`${session.service} goes on without a witnessedAt, so no position can be saved`);
+      if (unprovenSince !== null && Date.now() - unprovenSince > Math.max(UNPROVEN_MS, rereadMs)) {
+        failure = new Error(
+          `${session.service} goes on without a witnessedAt. What it sent is stored, and read again ` +
+            `from seq ${tracker.position()?.witnessedSeq} until an event has one`,
+        );
         break;
       }
       // Read again only to prove where the stream starts.
@@ -572,6 +592,8 @@ async function streamAndFlush(
         session.committed !== null &&
         event.seq <= session.committed
       ) {
+        rereadSince ??= Date.now();
+        rereadMs = Date.now() - rereadSince;
         continue;
       }
 
@@ -652,7 +674,7 @@ async function streamAndFlush(
       if (replaced) Promise.resolve(closing).catch(() => {});
       else await closing;
     } finally {
-      await flush();
+      await flush(true);
     }
   }
   if (replaced) throw replaced;

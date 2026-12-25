@@ -386,7 +386,8 @@ export async function ingestEvents(
   accountUpdates: AccountUpdate[];
   /** Witnessed position of the last accounted event, when the service sent one. */
   position: WitnessedPosition | null;
-  /** The time went into reading events again that are stored already. */
+  /** The time went into reading events again that are stored already, and there
+   * was none left to see whether more follow. */
   rereadCut: boolean;
   stats: ScheduledIngestCollectionStats;
 }> {
@@ -616,8 +617,7 @@ export async function ingestEvents(
   // position still moves past what it stored, and the next drain reads from the
   // last proof over it.
   let storedThrough: number | null = null;
-  let reread = false;
-  let lastEventAt = 0;
+  const reread = { count: 0, through: 0, firstAt: 0, lastAt: 0 };
   const isProvable = (event: Ev) =>
     !session?.provable || event.witnessed_us !== undefined;
 
@@ -635,7 +635,9 @@ export async function ingestEvents(
       );
     }
     if (isResumeOverlap(event)) {
-      reread = true;
+      reread.lastAt = Date.now();
+      if (reread.count++ === 0) reread.firstAt = reread.lastAt;
+      reread.through = event.seq;
     } else {
       storedThrough = Math.max(storedThrough ?? 0, event.seq);
       tracker.account(event);
@@ -716,7 +718,6 @@ export async function ingestEvents(
         break;
       }
       const event = step.value;
-      lastEventAt = Date.now();
       if (isProvable(event) && !isResumeOverlap(event)) received = true;
       const lookup = needsActorLookup(event);
       if (
@@ -761,12 +762,17 @@ export async function ingestEvents(
     stats.lastAccountedCursor = storedThrough;
     position.unproven = true;
   }
+  // A quiet stream leaves time after the saved number, more than the events before
+  // it took to arrive. Reaching that number is not enough: what is stored grows
+  // until reading it again fills the run, so a run that is stuck often just does.
+  const pace = (reread.lastAt - reread.firstAt) / Math.max(1, reread.count - 1);
   const rereadCut =
     storedThrough === null &&
-    reread &&
+    reread.count > 0 &&
     stats.stopReason === "drain-time" &&
-    // Otherwise the stream is just quiet.
-    Date.now() - lastEventAt < budget.maxDrainMs / 10;
+    Date.now() - reread.lastAt <=
+      // The saved event itself may not be sent any more, after a change of filters.
+      Math.max(2 * pace, reread.through >= effectiveStartCursor! ? 0 : budget.maxDrainMs / 10);
 
   // Never read the transport cursor again here: it may have moved when a frame
   // was buffered but not yielded. The constructor cursor captured above and the

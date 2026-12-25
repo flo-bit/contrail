@@ -7,7 +7,7 @@ Live ingestion can move to another Jetstream service. List more than one in `jet
 Changes for a single service:
 
 - A saved sequence number that the service has never assigned now stops ingestion with an error instead of silently continuing from the newest events. The host then points at another instance. That number is not used again without proof.
-- The HTTP check before a connection ends after ten seconds.
+- The HTTP check before a connection ends after ten seconds. A scheduled run then fails if the host accepted the request and never answered; before, it ended normally. Alerts on failed runs therefore fire from the first run of such an outage. With several services this holds for any `maxDrainMs`, with one only above ten seconds (default 25).
 - The same commit observed twice no longer counts as newer because of a later timestamp.
 
 Run normal schema initialization to add nine nullable columns to `cursor` and three columns to `account_state`; positions are kept. Upgrade every writer before adding a second service.

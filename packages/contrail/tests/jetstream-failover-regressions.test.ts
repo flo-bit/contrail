@@ -255,34 +255,37 @@ describe("when to move, slow or small schedules", () => {
   });
 });
 
+/** One event every 2 s, the other service down. East's 300th, at 10:10, and the
+ * next `count` come without a witnessedAt. */
+function gap(mode: Scenario["mode"], count: number, extra: Partial<Scenario> = {}, kind: "commit" | "account" = "commit"): Scenario {
+  const ops = Array.from({ length: 900 }, (_, n): Op => {
+    const base = op(10 + n * 2, { did: `did:plc:${kind === "account" ? `x${n % 300}` : "abcd"[n % 4]}`, rkey: `r${n}` });
+    return kind === "account" && n >= 300 && n < 300 + count
+      ? { at: base.at, kind: "account", did: base.did, active: n % 3 > 0 }
+      : base;
+  });
+  const witnessedAtOf = Object.fromEntries(Array.from({ length: count }, (_, n) => [5_300 + n, null]));
+  return {
+    mode, pool: ["east", "west"], until: 60 * MIN,
+    world: {
+      ops,
+      instances: [instance(5_000, { delay: 200_000, witnessedAtOf }), instance(90, { delay: 900_000 })],
+      hosts: { east: steady(0), west: steady("refused") },
+    },
+    ...extra,
+  };
+}
+async function reachesTheEnd(scenario: Scenario) {
+  const result = await runScenario(scenario);
+  expect(result.violations).toEqual([]);
+  expect(result.services).toEqual([EAST]);
+  expect(epochs(result)).toBe(1);
+  expect(await getLivePosition(result.db, services)).toMatchObject({ cursor: 5_899, witnessedSeq: 5_899 });
+  return result;
+}
+
 describe("scheduled, a stretch of events without witnessedAt while the other service is down", () => {
-  /** One event every 2 s. East's 300th and the next `count` come without one. */
-  const stretch = (count: number, extra: Partial<Scenario> = {}, kind: "commit" | "account" = "commit"): Scenario => {
-    const ops = Array.from({ length: 900 }, (_, n): Op => {
-      const base = op(10 + n * 2, { did: `did:plc:${kind === "account" ? `x${n % 300}` : "abcd"[n % 4]}`, rkey: `r${n}` });
-      return kind === "account" && n >= 300 && n < 300 + count
-        ? { at: base.at, kind: "account", did: base.did, active: n % 3 > 0 }
-        : base;
-    });
-    const witnessedAtOf = Object.fromEntries(Array.from({ length: count }, (_, n) => [5_300 + n, null]));
-    return {
-      mode: "scheduled", pool: ["east", "west"], until: 60 * MIN,
-      world: {
-        ops,
-        instances: [instance(5_000, { delay: 200_000, witnessedAtOf }), instance(90, { delay: 900_000 })],
-        hosts: { east: steady(0), west: steady("refused") },
-      },
-      ...extra,
-    };
-  };
-  const reachesTheEnd = async (scenario: Scenario) => {
-    const result = await runScenario(scenario);
-    expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST]);
-    expect(epochs(result)).toBe(1);
-    expect(result.checkpoints.at(-1)!.time_us).toBe(5_899);
-    return result;
-  };
+  const stretch = (count: number, extra: Partial<Scenario> = {}, kind?: "commit" | "account") => gap("scheduled", count, extra, kind);
 
   it.each([249, 250, 400])("%s in a row with the default budget", async (count) => {
     await reachesTheEnd(stretch(count));
@@ -321,6 +324,109 @@ describe("scheduled, a stretch of events without witnessedAt while the other ser
     expect(reached).toBeGreaterThan(5_549);
     expect(reached).toBeLessThan(5_899);
     expect(result.errors.filter((e) => e.includes("read again")).length).toBeGreaterThan(10);
+  });
+
+  // What was stored grows until reading it again takes the whole run, so in the
+  // end the saved number is reached with no time left, or only just not.
+  it.each([31, 33, 37, 41, 43, 70, 130, 400, 900])("no run that has events waiting ends without progress or an error, %s ms each", async (deliveryMs) => {
+    const scenario = gap("scheduled", 599, { deliveryMs, partial: true });
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.checkpoints.at(-1)!.time_us).toBeLessThan(5_899);
+    const failed = result.errors.filter((e) => e.includes("than can be read again")).map((e) => Math.floor(parseInt(e) / 60));
+    // One run a minute until 59:00.
+    const runs = Array.from({ length: 20 }, (_, n) => 40 + n);
+    expect(failed).toEqual(expect.arrayContaining(runs));
+  });
+
+  // 400 events of 28 ms are 11.2 of the 12.5 s a run has for the service once
+  // nothing with a witnessedAt came for two minutes.
+  it.each([400, 440, 100])("a quiet stream is no failure after %s of them were read again", async (count) => {
+    const scenario = gap("scheduled", count, { deliveryMs: 28 });
+    scenario.world.ops = scenario.world.ops.slice(0, 300 + count);
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.errors.filter((e) => e.includes("Error:"))).toEqual([]);
+    expect(await getLivePosition(result.db, services)).toMatchObject({ service: EAST, cursor: 5_299 + count, witnessedSeq: 5_299, failingSince: null });
+
+    // Another service that comes up later has what followed the last event with a
+    // witnessedAt, so ingestion moves. It still takes two minutes, and no run fails.
+    scenario.world.hosts.west = [{ from: 0, to: "refused" }, { from: 27 * MIN, to: 1 }];
+    const moved = await runScenario(scenario);
+    expect(moved.violations).toEqual([]);
+    expect(moved.errors.filter((e) => e.includes("Error:"))).toEqual([]);
+    expect(moved.services).toEqual([EAST, WEST]);
+    expect(moved.serviceTimes[1]).toBeGreaterThan(29 * MIN);
+  });
+});
+
+describe("long-lived, a stretch without witnessedAt that takes more than a minute to read again", () => {
+  // 320 and 400 events of 200 ms are 64 and 80 s.
+  const stretch = (count: number, extra: Partial<Scenario> = {}) => gap("persistent", count, { deliveryMs: 200, ...extra });
+
+  it.each([320, 400, 599])("%s in a row", async (count) => {
+    const result = await reachesTheEnd(stretch(count));
+    expect(result.errors.join()).toContain("goes on without a witnessedAt");
+  });
+  it.each([320, 400])("%s in a row that arrive at once after an outage", async (count) => {
+    const scenario = stretch(count);
+    scenario.world.hosts.east = [{ from: 0, to: 0 }, { from: 9 * MIN, to: "refused" }, { from: 32 * MIN, to: 0 }];
+    await reachesTheEnd(scenario);
+  });
+  it("599 in a row at half the speed they are read with", async () => {
+    // Ten minutes to read again: with one minute of new events per connection,
+    // the end would not be reached within the hour.
+    await reachesTheEnd(stretch(599, { deliveryMs: 1_000 }));
+  });
+  it("restarted every 50 seconds", async () => {
+    await reachesTheEnd(stretch(320, { overlaps: Array.from({ length: 24 }, (_, n) => 10 * MIN + (n + 1) * 50 * S) }));
+  });
+  it("connections that drop while it is read", async () => {
+    const scenario = stretch(400);
+    scenario.world.hosts.east = [{ from: 0, to: 0 }];
+    for (let at = 10 * MIN + 40 * S; at < 24 * MIN; at += 2 * MIN) scenario.world.hosts.east.push({ from: at, to: "refused" }, { from: at + S, to: 0 });
+    await reachesTheEnd(scenario);
+  });
+  it.each(["before", "after"] as const)("transactions that fail %s commit", async (kind) => {
+    for (let at = 120; at < 200; at += 15) {
+      const result = await reachesTheEnd(stretch(400, { faults: [0, 1, 2, 5, 9, 14].map((n) => ({ at: at + n, kind })) }));
+      // Within the stretch, 10:10 to 23:30.
+      const failed = result.errors.filter((e) => e.includes("injected")).map((e) => parseInt(e) / 60);
+      expect(failed.length).toBeGreaterThan(2);
+      for (const minute of failed) expect(minute > 10 && minute < 23.5, `${at}: ${minute}`).toBe(true);
+    }
+  });
+  it("a database that is down for minutes within it", async () => {
+    await reachesTheEnd(stretch(400, { writesDown: [{ from: 12 * MIN, to: 17 * MIN }] }));
+  });
+
+  it("that never ends: all is stored, the proof stays, and it keeps saying so", async () => {
+    const result = await runScenario(stretch(600));
+    expect(result.violations).toEqual([]);
+    expect(await getLivePosition(result.db, services)).toMatchObject({ cursor: 5_899, witnessedSeq: 5_299 });
+    expect(result.errors.filter((e) => e.includes("goes on without a witnessedAt")).length).toBeGreaterThan(5);
+  });
+
+  it("another instance behind the name is still noticed within it", async () => {
+    const scenario = stretch(400, { partial: true });
+    scenario.world.instances.push(instance(4_990, { delay: 300_000 }));
+    scenario.world.hosts.east = [{ from: 0, to: 0 }, { from: 16 * MIN, to: 2 }];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    const old = result.checkpoints.filter((c) => c.epoch === "sim");
+    expect(old.at(-1)!.time_us).toBeGreaterThan(5_299);
+    expect(old.at(-1)!.time_us).toBeLessThan(5_480);
+    expect(epochs(result)).toBe(2);
+  });
+
+  it.each([[0, 16], [18, 22]])("a healthy service, up from minute %s, takes over", async (from, before) => {
+    const scenario = stretch(600);
+    scenario.world.hosts.west = [{ from: 0, to: "refused" }, { from: from * MIN, to: 1 }];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.serviceTimes[1]).toBeGreaterThan(12 * MIN);
+    expect(result.serviceTimes[1]).toBeLessThan(before * MIN);
   });
 });
 

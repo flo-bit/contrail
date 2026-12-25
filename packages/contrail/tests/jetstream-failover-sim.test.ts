@@ -11,6 +11,7 @@ import {
   BASE,
   MIN,
   S,
+  generateGapScenario,
   generateHardScenario,
   generateScenario,
   history,
@@ -354,7 +355,7 @@ describe("two services, slow cron", () => {
   });
 });
 
-describe.each(MODES.flatMap((mode) => [[mode, "incidents", generateScenario], [mode, "hard incidents", generateHardScenario]] as const))("random, %s %s", (mode, name, generate) => {
+describe.each(MODES.flatMap((mode) => [[mode, "incidents", generateScenario], [mode, "hard incidents", generateHardScenario], [mode, "incidents with gaps", generateGapScenario]] as const))("random, %s %s", (mode, name, generate) => {
   it(`holds every invariant over ${ONE ? 1 : SEEDS} sequences`, async () => {
     const failures: string[] = [];
     const seen = { switched: 0, returned: 0, reanchored: 0, stayed: 0 };

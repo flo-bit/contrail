@@ -399,6 +399,15 @@ export interface Outcome {
   db: Database;
 }
 
+interface ProofRow {
+  time_us: number;
+  witnessed_seq: number | null;
+  witnessed_us: number | null;
+  saved_at: number | null;
+  failing_since: number | null;
+  namespace: string | null;
+}
+
 async function readDurable(db: Database): Promise<Durable | null> {
   return db
     .prepare(
@@ -571,6 +580,26 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     previous = durable;
     await checkCheckpoint(inner, run, durable, outcome.violations);
   };
+  // Statements run as soon as they are called, so the reads around a transaction
+  // see nothing of another writer.
+  const readProof = () =>
+    inner.prepare("SELECT time_us, witnessed_seq, witnessed_us, saved_at, failing_since, namespace FROM cursor WHERE id = 1").first<ProofRow>();
+  const checkProof = (before: ProofRow | null, after: ProofRow | null) => {
+    if (!after || after.witnessed_seq === null || Number(after.time_us) >= 1e15) return;
+    const [number, proof] = [Number(after.time_us), Number(after.witnessed_seq)];
+    if (before?.namespace === after.namespace && Number(before.time_us) === number && Number(before.witnessed_seq) === proof) return;
+    if (proof > number) outcome.violations.push(`W1 the proof ${proof} is after the saved number ${number}`);
+    const sent = world.instances.some((instance, index) =>
+      !instance.noWitnessedAt && instance.witnessedAtOf?.[proof] === undefined &&
+      run.rows[index]!.some((row) => row.seq === proof && BASE + row.witnessed === Number(after.witnessed_us)));
+    if (!sent) outcome.violations.push(`W2 no service ever sent ${proof} with the saved witnessed time`);
+    if (
+      scenario.pool.length > 1 && before?.namespace === after.namespace && Number(before.witnessed_seq ?? -1) === proof &&
+      (before.saved_at !== after.saved_at || before.failing_since !== after.failing_since)
+    ) {
+      outcome.violations.push(`W3 saving ${number} past the proof ${proof} counted as progress`);
+    }
+  };
   const tracked = async <T>(work: () => Promise<T>): Promise<T> => {
     run.pending++;
     try {
@@ -613,7 +642,8 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
         if (did !== undefined) lostHandles[failsBefore ? "add" : "delete"](did);
       }
       if (failsBefore) throw new Error("injected: failed before commit");
-      const result = await inner.batch(statements);
+      const [before, result, after] = await Promise.all([readProof(), inner.batch(statements), readProof()]);
+      checkProof(before, after);
       await observe();
       await checkAccounts();
       if (fault) throw new Error("injected: connection lost after commit");
@@ -808,6 +838,25 @@ export function generateHardScenario(seed: number, mode: Scenario["mode"]): Scen
   scenario.dialMs = int(40);
   // A start by time depends on the clock of the first service, also without moves.
   scenario.startEarlier = 5 * MIN;
+  scenario.until = Math.max(scenario.until, 180 * MIN);
+  return scenario;
+}
+
+/** The same incidents on a first service, and one its name may move to, that send
+ * stretches of events without a `witnessedAt`. */
+export function generateGapScenario(seed: number, mode: Scenario["mode"]): Scenario {
+  const scenario = generateScenario(seed, mode);
+  const r = rng(seed * 15_485_863 + (mode === "scheduled" ? 1 : 2));
+  const int = (n: number) => Math.floor(r() * n);
+  const { instances, ops } = scenario.world;
+  for (const instance of [instances[0]!, instances[3]!]) {
+    instance.witnessedAtOf = {};
+    for (let gaps = 1 + int(3); gaps > 0; gaps--) {
+      const first = 1 + int(ops.length);
+      for (let n = first + int(200); n >= first; n--) instance.witnessedAtOf[instance.seqBase + n * instance.seqStep] = null;
+    }
+  }
+  if (mode === "persistent") scenario.deliveryMs = [0, 200, 600][int(3)]!;
   scenario.until = Math.max(scenario.until, 180 * MIN);
   return scenario;
 }
