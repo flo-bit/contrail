@@ -54,6 +54,7 @@ A new database never starts on another service by time alone. That service's clo
 ## Limits
 
 - **One service, valid but different number.** If the host points at another instance that already has the saved number on the first connection, at another event, nothing notices and events can be lost. Only several configured services check this on every connection. Once a number was rejected, it is not used again without proof.
+- A new database starts at the current time, or at the start of its backfill, minus about 20 seconds, by the clock of its first service. If that clock is further behind, the first events can be missed. This is the same with one service and is not detected.
 - Events the old service never delivered before its last saved position are not found again. Events the new service never saw are not found either.
 - The two services may have seen events in a different order. More than 70 seconds of difference around the shared commit can lose events.
 - If the last event was removed from the service's archive, the position counts as lost and ingestion moves although nothing was wrong. This costs a replay and a new epoch. The same happens when a narrower configuration no longer selects the last event, unless it was the newest commit.
