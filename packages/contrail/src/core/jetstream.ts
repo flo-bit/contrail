@@ -18,7 +18,7 @@ import {
   getLivePosition,
   isNamespaceReplacedError,
   namespaceGuardStatements,
-  saveFailingSince,
+  saveRejected,
   saveInitialCursor,
   lookupKnownActorDids,
   namespacedEpoch,
@@ -39,7 +39,7 @@ import {
   maybeOptimize,
   runGatedFeedPrune,
 } from "./maintenance";
-import { findTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
+import { findTakeover, forgetTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
 import {
   accountOriginUs,
   commitToIngestEvent,
@@ -421,9 +421,8 @@ export async function ingestEvents(
   // Account events awaiting a batched known-actor lookup.
   const unresolvedAccounts = new Map<string, AccountUpdate>();
   const retainAccount = (update: AccountUpdate) => {
-    if (upsertAccountUpdate(accountUpdates, update)) {
-      stats.serializedCandidateBytes += SCHEDULED_INGEST_METADATA_BYTES;
-    }
+    upsertAccountUpdate(accountUpdates, update);
+    stats.serializedCandidateBytes += SCHEDULED_INGEST_METADATA_BYTES;
   };
   const resolveAccounts = async () => {
     if (!unresolvedAccounts.size) return;
@@ -461,12 +460,14 @@ export async function ingestEvents(
     diagnosticSamplesOmitted: 0,
   };
 
-  const tracker = new WitnessedPositionTracker();
+  const tracker = new WitnessedPositionTracker(session);
   const requestedCursor = cursor;
   const subscriptionAbort = new AbortController();
   const subscription = new JetstreamLiveSubscription({
     url: session?.service ?? jetstreamService(urls),
     verify: session?.verify,
+    verifyCollection: session?.verifyCollection,
+    includeStart: session?.includeStart,
     wantedCollections: collections,
     ...(requestedCursor !== null ? { cursor: requestedCursor } : {}),
     signal: subscriptionAbort.signal,
@@ -485,7 +486,7 @@ export async function ingestEvents(
   // Capture the adapter's effective lower bound before iteration can buffer
   // frames and move it ahead. With no durable cursor this is a timestamp-domain
   // bridge and must be persisted even when the first drain stays empty.
-  const effectiveStartCursor = cursor ?? subscription.cursor ?? null;
+  const effectiveStartCursor = session?.committed ?? cursor ?? subscription.cursor ?? null;
   stats.safeEndingCursor = effectiveStartCursor;
 
   const iterator = subscription[Symbol.asyncIterator]();
@@ -604,11 +605,15 @@ export async function ingestEvents(
         retainAccount(update);
         return;
       }
-      unresolvedAccounts.delete(event.did);
-      unresolvedAccounts.set(event.did, update);
+      upsertAccountUpdate(unresolvedAccounts, update);
       if (unresolvedAccounts.size >= 100) await resolveAccounts();
     }
   };
+
+  // Only such an event may become the saved position. Later ones are stored now
+  // and read again next time.
+  const isProvable = (event: Ev) =>
+    !session?.provable || event.witnessed_us !== undefined;
 
   // Fully handle one item, then report whether a work threshold was reached.
   const accountEvent = async (event: Ev): Promise<boolean> => {
@@ -617,10 +622,12 @@ export async function ingestEvents(
     // handleEvent either retained, filtered, deduplicated, or deliberately
     // handled the item. Only now is its cursor safe to checkpoint. Keep the
     // representable checkpoint monotonic across deliberate overlap replay.
-    stats.lastAccountedCursor = advanceJetstreamCursor(
-      stats.lastAccountedCursor,
-      event.seq,
-    );
+    if (isProvable(event) && !isResumeOverlap(event)) {
+      stats.lastAccountedCursor = advanceJetstreamCursor(
+        stats.lastAccountedCursor,
+        event.seq,
+      );
+    }
     if (!isResumeOverlap(event)) tracker.account(event);
 
     if (
@@ -698,7 +705,7 @@ export async function ingestEvents(
         break;
       }
       const event = step.value;
-      received = true;
+      if (isProvable(event) && !isResumeOverlap(event)) received = true;
       const lookup = needsActorLookup(event);
       if (
         lookup &&
@@ -806,16 +813,28 @@ async function drainPool(
 ) {
   const deadline = Date.now() + maxDrainMs;
   const left = () => Math.max(1, deadline - Date.now());
-  const overdue = progressOverdue(position);
   // Once nothing was saved for a while, half the time is kept for looking elsewhere,
   // unless the service delivers after all.
-  const reserve = overdue ? Math.floor(maxDrainMs / 2) : 0;
+  const reserve = progressOverdue(position) ? Math.floor(maxDrainMs / 2) : 0;
+  const drainOf = async (session: LiveSession, maxSilenceMs?: number) => {
+    const drained = await drain(session, left(), maxSilenceMs);
+    if (drained.lastCursor !== session.committed) return { session, drained };
+    if (drained.stats.stopReason === "idle") {
+      session.sourceFailed = true;
+      throw new Error(`${session.service} closed the connection without sending anything new`);
+    }
+    if (drained.stats.observedSourceItems > drained.stats.resumeOverlapDropped) {
+      getLogger(config).error(
+        `[ingest] ${session.service} only sent events without a witnessedAt; they are read again until one has it`,
+      );
+    }
+    return { session, drained, silent: true };
+  };
   let failure: unknown;
   for (let attempt = 0; ; attempt++) {
     try {
-      const drained = await drain(current, left(), Math.max(1, left() - reserve));
-      if (drained.stats.observedSourceItems > 0 || !overdue) return { session: current, drained };
-      return (await takeOver("silent")) ?? { session: current, drained };
+      const result = await drainOf(current, Math.max(1, left() - reserve));
+      return result.silent ? ((await takeOver("silent")) ?? result) : result;
     } catch (error) {
       // A database that fails says nothing about the service.
       if (!current.sourceFailed) throw error;
@@ -826,25 +845,29 @@ async function drainPool(
       await sleepAbortable(delay);
     }
   }
+  if (isPositionLost(failure)) await saveRejected(db, position);
   const next = await takeOver(failure);
   if (!next) throw failure;
   return next;
 
-  function takeOver(cause: unknown) {
-    return findTakeover(db, config, services, position, {
+  async function takeOver(cause: unknown) {
+    const session = await findTakeover(db, config, services, position, {
       failure: cause,
       log: getLogger(config),
-      deadline,
-      async accept(session) {
-        try {
-          const drained = await drain(session, left());
-          return drained.stats.observedSourceItems > 0 ? { session, drained } : null;
-        } catch (error) {
-          if (!session.sourceFailed) throw error;
-          return null;
-        }
-      },
+      // A third is kept for reading. What was found is saved either way.
+      limitMs: deadline - Date.now() - maxDrainMs / 3,
     });
+    if (!session) return null;
+    try {
+      const result = await drainOf(session);
+      return result.silent ? null : result;
+    } catch (error) {
+      if (!session.sourceFailed) throw error;
+      if (isPositionLost(error)) {
+        await forgetTakeover(db, await getLivePosition(db, services), session.service);
+      }
+      return null;
+    }
   }
 }
 
@@ -942,9 +965,7 @@ async function ingestCycle(
     try {
       drained = await drain(session);
     } catch (error) {
-      if (isPositionLost(error) && position.failingSince === null) {
-        await saveFailingSince(db, position, Date.now());
-      }
+      if (isPositionLost(error)) await saveRejected(db, position);
       throw error;
     }
   }
@@ -1044,7 +1065,7 @@ async function ingestCycle(
     events.length === 0 &&
     // Save an accounted range, or capture Atcute's constructor cursor for an
     // empty first drain so the next cron cannot silently start later.
-    (stats.lastAccountedCursor !== null || cursor === null)
+    (stats.lastAccountedCursor !== null || accountUpdates.length > 0 || cursor === null)
   ) {
     await db.batch([
       ...earlyDiagnostics(),

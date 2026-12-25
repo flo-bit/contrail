@@ -90,6 +90,10 @@ export interface LivePosition {
   savedAt: number | null;
   /** When the service was first seen failing since the last checkpoint. */
   failingSince: number | null;
+  /** The service once said that it does not have `cursor`. */
+  rejected: boolean;
+  /** Progress of the search for another service from this position. */
+  search: unknown;
   namespace: string | null;
 }
 
@@ -102,7 +106,7 @@ export async function getLivePosition(
       // The binding exists before the first cursor does, so it must not depend
       // on that row.
       `SELECT c.time_us, c.witnessed_seq, c.witnessed_us, c.anchors, c.saved_at,
-         c.failing_since, c.namespace, c.written_cursor,
+         c.failing_since, c.rejected_cursor, c.search, c.namespace, c.written_cursor,
          (SELECT epoch FROM source_position WHERE id = 1) AS epoch,
          (SELECT value FROM _contrail_meta WHERE key = ?) AS service
        FROM (SELECT 1 AS id) one LEFT JOIN cursor c ON c.id = one.id`,
@@ -115,6 +119,8 @@ export async function getLivePosition(
       anchors: string | null;
       saved_at: number | null;
       failing_since: number | null;
+      rejected_cursor: number | null;
+      search: string | null;
       namespace: string | null;
       written_cursor: number | null;
       epoch: string | null;
@@ -142,6 +148,8 @@ export async function getLivePosition(
     anchors: row?.anchors ? (JSON.parse(row.anchors) as CommitAnchor[]) : [],
     savedAt: row?.saved_at ?? null,
     failingSince: row?.failing_since ?? null,
+    rejected: row?.time_us != null && row.rejected_cursor === row.time_us,
+    search: row?.search ? JSON.parse(row.search) : null,
     namespace: row?.namespace ?? null,
   };
 }
@@ -437,6 +445,11 @@ function buildCursorUpsertStatement(
   // either: storing NULL violates the column constraint, which rolls back its
   // whole transaction.
   const own = "COALESCE(cursor.namespace, '') = COALESCE(excluded.namespace, '')";
+  // Times and seqs of the previous service mean nothing on the next one.
+  const keep = (column: string) =>
+    fence
+      ? `CASE WHEN ${own} THEN COALESCE(excluded.${column}, cursor.${column}) ELSE excluded.${column} END`
+      : `COALESCE(excluded.${column}, cursor.${column})`;
   const from = fence?.replaces;
   const replaces = from ? PREDECESSOR_SQL : null;
   const allowed = replaces ? `(${own} OR ${replaces})` : own;
@@ -449,10 +462,12 @@ function buildCursorUpsertStatement(
        VALUES (1, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          time_us = ${fence ? `CASE WHEN ${allowed} THEN excluded.time_us END` : "excluded.time_us"},
-         witnessed_seq = COALESCE(excluded.witnessed_seq, cursor.witnessed_seq),
-         witnessed_us = COALESCE(excluded.witnessed_us, cursor.witnessed_us),
-         anchors = COALESCE(excluded.anchors, cursor.anchors),
+         witnessed_seq = ${keep("witnessed_seq")},
+         witnessed_us = ${keep("witnessed_us")},
+         anchors = ${keep("anchors")},
          failing_since = NULL,
+         rejected_cursor = NULL,
+         search = NULL,
          written_cursor = excluded.time_us,
          saved_at = excluded.saved_at${fence ? ",\n         namespace = excluded.namespace" : ""}
        WHERE ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
@@ -499,11 +514,31 @@ export async function saveFailingSince(
   failingSince: number | null,
 ): Promise<void> {
   await db
-    .prepare(
-      `UPDATE cursor SET failing_since = ?
-       WHERE id = 1 AND time_us = ? AND COALESCE(namespace, '') = ?`,
-    )
+    .prepare(`UPDATE cursor SET failing_since = ? ${AT_POSITION}`)
     .bind(failingSince, position.cursor, position.namespace ?? "")
+    .run();
+}
+
+const AT_POSITION = "WHERE id = 1 AND time_us = ? AND COALESCE(namespace, '') = ?";
+
+/** Remember that the service does not have this position. The seq may exist
+ * there later, at another event, so it must not be used again unchecked. */
+export async function saveRejected(db: Database, position: LivePosition): Promise<void> {
+  if (position.rejected || position.cursor === null) return;
+  await db
+    .prepare(`UPDATE cursor SET rejected_cursor = time_us ${AT_POSITION}`)
+    .bind(position.cursor, position.namespace ?? "")
+    .run();
+}
+
+export async function saveSearch(
+  db: Database,
+  position: LivePosition,
+  search: unknown,
+): Promise<void> {
+  await db
+    .prepare(`UPDATE cursor SET search = ? ${AT_POSITION}`)
+    .bind(JSON.stringify(search), position.cursor, position.namespace ?? "")
     .run();
 }
 

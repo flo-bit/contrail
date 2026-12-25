@@ -26,6 +26,8 @@ export {
   orderedSourcePosition,
   saveCursor,
   saveFailingSince,
+  saveRejected,
+  saveSearch,
   saveInitialCursor,
   saveCursorStatement,
   saveJetstreamCursor,

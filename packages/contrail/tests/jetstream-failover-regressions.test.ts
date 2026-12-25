@@ -12,6 +12,7 @@ import { createTestDb } from "./helpers";
 import { getLastCursor, initSchema, runIngestCycle, runPersistent, type Database } from "../src/index";
 import { assertJetstreamServiceCompatibility, getLivePosition } from "../src/core/db";
 import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { accountUpdateStatements } from "../src/core/moderation";
 import { JetstreamLiveSubscription } from "../src/core/jetstream-live";
 
 const wire = vi.hoisted(() => ({ custom: null as null | ((url: URL) => AsyncIterable<string>) }));
@@ -162,10 +163,62 @@ describe.each(MODES)("when to move, %s", (mode) => {
     expect(result.services).toEqual([EAST, WEST]);
   });
 
-  it("starts a new deployment although its first service is down", async () => {
-    const result = await runScenario(busy(mode, { hosts: { east: steady("refused"), west: steady(1) } }, { fresh: true }));
+  it("does not start a new deployment elsewhere by time alone, and keeps where to start", async () => {
+    // West's clock is two minutes behind: started by time, it would skip the
+    // first commits. Once east is back, nothing is missing.
+    const scenario = busy(mode, { hosts: { east: [{ from: 0, to: "refused" }, { from: 10 * MIN, to: 0 }], west: steady(1) } }, { fresh: true });
+    scenario.world.ops = scenario.world.ops.map((o) => ({ ...o, at: o.at + 90 * S }));
+    scenario.world.instances[1]!.skew = -120 * S;
+    const result = await runScenario(scenario);
     expect(result.violations).toEqual([]);
-    expect(result.services.at(-1)).toBe(WEST);
+    expect(result.services).toEqual([EAST]);
+    expect(epochs(result)).toBe(1);
+  });
+
+  it("finds a shared commit outside the first window within a one-second drain", async () => {
+    const scenario = sparse(mode, [30, 250, 300, 350, 400], { budget: { maxDrainMs: 1_000 }, dialMs: 20, until: 20 * MIN });
+    scenario.world.instances[0]!.delay = 120 * S;
+    scenario.world.hosts.east![1]!.from = 210 * S;
+    scenario.world.hosts.west = [{ from: 0, to: "refused" }, { from: 220 * S, to: 1 }];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it("counts clean closes as failure", async () => {
+    const scenario = sparse(mode, [40, 95]);
+    scenario.world.hosts.east![1]!.to = "closes";
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.errors.join()).toContain("closed the connection");
+  });
+
+  it("leaves a stalled service although its last event had no witnessedAt", async () => {
+    const scenario = sparse(mode, [20, 40, 120, 180, 240, 300, 360]);
+    scenario.world.instances[0] = instance(5_000, { witnessedAtOf: { 5_001: null }, stalls: [{ from: 90 * S, to: 50 * MIN }] });
+    scenario.world.hosts.east = steady(0);
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it("leaves a service that goes on without witnessedAt instead of reading the same events forever", async () => {
+    const witnessedAtOf = Object.fromEntries(Array.from({ length: 4_000 }, (_, n) => [5_040 + n, null]));
+    const result = await runScenario(busy(mode, {
+      ops: history(3, 1_500, S),
+      instances: [instance(5_000, { witnessedAtOf }), instance(90, { seqStep: 3 })],
+    }, { budget: { maxCandidates: 40 } }));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.errors.join()).toContain("without a witnessedAt");
+  });
+
+  it("keeps the last commits across runs and connections", async () => {
+    const scenario = sparse(mode, [20, 110, 220], { overlaps: mode === "persistent" ? [90 * S] : [], partial: true });
+    scenario.world.hosts = { east: steady(0), west: steady("refused") };
+    const result = await runScenario(scenario);
+    expect((await getLivePosition(result.db, services)).anchors.map((anchor) => anchor.rkey)).toEqual(["k220", "k110", "k20"]);
   });
 
   it("does not blame the service for a database that rejects writes", async () => {
@@ -250,31 +303,146 @@ describe("writers that lost the namespace", () => {
 });
 
 describe("account state across a move", () => {
-  // Rows as the release before the origin time was stored wrote them.
-  const run = async (stored: { active: number; at: number; originUs?: number }, event: { active: boolean; origin?: number; at: number }) => {
+  const account = (seq: number, active: boolean, origin: number | null, seen = origin ?? 0) =>
+    frame(seq, "account", { account: { did: A, active, ...(active ? {} : { status: "takendown" }), ...(origin === null ? {} : { time: iso(BASE + origin * S) }) } }, BASE + seen * S);
+  const hidden = async (db: Database) => Boolean(await db.prepare("SELECT 1 AS n FROM moderation_hidden WHERE subject = ?").bind(A).first());
+  /** What readers see after each event of west, one run per event. */
+  const visibility = async (stored: { active: boolean; origin: number | null; at: number }, events: Array<[boolean, number | null, number?]>) => {
     const db = await prepared(102);
-    await db.prepare("INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us) VALUES (?, ?, ?, 'jetstream', 'sim', 100, ?)")
-      .bind(A, stored.active, stored.active ? null : "takendown", BASE + stored.at * S).run();
-    if (stored.originUs !== undefined) await db.prepare("UPDATE account_state SET origin_us = ?").bind(stored.originUs).run();
+    await db.batch(accountUpdateStatements(db, [{ did: A, active: stored.active, status: stored.active ? undefined : "takendown", timeUs: BASE + stored.at * S, originUs: stored.origin === null ? null : BASE + stored.origin * S, cursor: 100 }], config));
+    // A row written before origin times were kept.
+    if (stored.origin === null) await db.prepare("UPDATE account_state SET origin_us = NULL").run();
+    await save(db, 7, BASE, toWest(102));
+    const seen: boolean[] = [];
+    for (const [n, [active, origin, at]] of events.entries()) {
+      wire.custom = async function* () {
+        yield frame(7 + n, "identity", { identity: { did: A } }, n === 0 ? BASE : BASE + (events[n - 1]![2] ?? events[n - 1]![1] ?? 0) * S);
+        yield account(8 + n, active, origin, at);
+      };
+      await runIngestCycle(db, config, { maxDrainMs: 500 });
+      expect(await getLastCursor(db)).toBe(8 + n);
+      seen.push(!(await hidden(db)));
+    }
+    return seen;
+  };
+  const takenDown = { active: false, origin: 90, at: 91 };
+
+  it.each<[string, Array<[boolean, number | null, number?]>, boolean[]]>([
+    ["older pair, then the takedown again", [[false, 40], [true, 60], [false, 90]], [false, false, false]],
+    ["the takedown, then a delayed older activation", [[false, 90], [true, 60, 95]], [false, false]],
+    ["an activation without a time", [[true, null, 200]], [false]],
+    ["an activation at the same time", [[true, 90]], [false]],
+    ["an older one under a slow clock", [[true, 60, 59]], [false]],
+    ["a later activation", [[true, 60], [false, 90], [true, 120]], [false, false, true]],
+    ["a later activation, then another pair", [[true, 120], [false, 130], [true, 140]], [true, false, true]],
+    ["a new takedown, then a delayed older activation", [[true, 120], [false, 130], [true, 125, 131]], [true, false, false]],
+  ])("known takedown: %s", async (_name, events, expected) => {
+    expect(await visibility(takenDown, events)).toEqual(expected);
+  });
+
+  it("known takedown from an older release: only a clearly later activation ends it", async () => {
+    expect(await visibility({ active: false, origin: null, at: 110 }, [[true, 60], [true, null, 200], [true, 120]])).toEqual([false, false, true]);
+  });
+
+  it("active before: takedowns apply with any time, and end with the next activation", async () => {
+    expect(await visibility({ active: true, origin: null, at: 20 }, [[false, 5], [true, 6]])).toEqual([false, true]);
+    expect(await visibility({ active: true, origin: 5, at: 20 }, [[false, null, 6]])).toEqual([false]);
+  });
+
+  it("does not lose a takedown that one batch follows with an older activation", async () => {
+    const db = await prepared(102);
+    await db.batch(accountUpdateStatements(db, [{ did: A, active: true, timeUs: BASE, originUs: BASE, cursor: 100 }], config));
     await save(db, 7, BASE, toWest(102));
     wire.custom = async function* () {
-      yield frame(7, "commit", {});
-      yield frame(8, "account", { account: { did: A, active: event.active, status: event.active ? undefined : "takendown", ...(event.origin === undefined ? {} : { time: iso(BASE + event.origin * S) }) } }, BASE + event.at * S);
+      yield frame(7, "identity", { identity: { did: A } });
+      yield account(8, false, 90);
+      yield account(9, true, 60, 95);
     };
-    await runIngestCycle(db, config, { maxDrainMs: 3_000 });
-    expect(await getLastCursor(db)).toBe(8);
-    return Boolean(Number((await db.prepare("SELECT active FROM account_state").first<{ active: number }>())!.active));
-  };
+    await runIngestCycle(db, config, { maxDrainMs: 500 });
+    expect(await getLastCursor(db)).toBe(9);
+    expect(await hidden(db)).toBe(true);
+  });
 
-  it.each([false, true])("applies a newer event with active=%s over a row that only has a later display time", async (active) => {
-    expect(await run({ active: active ? 0 : 1, at: 20 }, { active, origin: 5, at: 6 })).toBe(active);
+  it("stays held through a second move", async () => {
+    const db = await prepared(102);
+    const write = (epoch: string, cursor: number, active: boolean, origin: number) =>
+      db.batch(accountUpdateStatements(db, [{ did: A, active, timeUs: BASE + origin * S, originUs: BASE + origin * S, cursor }], config, epoch));
+    await write("sim", 100, false, 90);
+    await write("sim~a", 5, false, 40);
+    await write("sim~b", 900, true, 60);
+    expect(await hidden(db)).toBe(true);
+    await write("sim~b", 901, true, 91);
+    expect(await hidden(db)).toBe(false);
   });
-  it("applies a takedown without an origin time, or with an equal one", async () => {
-    expect(await run({ active: 1, at: 20 }, { active: false, at: 6 })).toBe(false);
-    expect(await run({ active: 1, at: 20, originUs: BASE + 5 * S }, { active: false, origin: 5, at: 6 })).toBe(false);
+
+  it("follows the sequence alone on a service that never moved", async () => {
+    const db = await prepared(102);
+    for (const [cursor, active] of [[100, false], [101, true]] as const) {
+      await db.batch(accountUpdateStatements(db, [{ did: A, active, timeUs: BASE, originUs: null, cursor }], config));
+      expect(await hidden(db)).toBe(!active);
+    }
   });
-  it("does not show an actor again for a replayed older event", async () => {
-    expect(await run({ active: 0, at: 20, originUs: BASE + 9 * S }, { active: true, origin: 5, at: 6 })).toBe(false);
+});
+
+describe("one service that rejected a seq without a saved witness", () => {
+  it.each(MODES)("is not asked for that seq again, %s", async (mode) => {
+    const db = createTestDb();
+    const one = failoverConfig(["east"]);
+    await initSchema(db, one);
+    await assertJetstreamServiceCompatibility(db, [EAST]);
+    await db.prepare("INSERT INTO cursor (id, time_us) VALUES (1, 100)").run();
+    vi.stubGlobal("fetch", async () => new Response("", { status: 426 }));
+    const stop = new AbortController();
+    const run = () => mode === "scheduled" ? runIngestCycle(db, one, { maxDrainMs: 500 }) : runPersistent(db, one, { batchSize: 1, signal: stop.signal });
+    wire.custom = async function* () { yield frame(0, "info", { name: "FutureCursor" }); };
+    await expect(run()).rejects.toThrow("has not reached");
+    // The other instance has reached the number by now.
+    let dials = 0;
+    wire.custom = async function* () { dials++; yield commit(100); yield commit(101); stop.abort(); };
+    await expect(run()).rejects.toThrow("has rejected the saved cursor 100");
+    expect(dials).toBe(0);
+    expect(await getLastCursor(db)).toBe(100);
+  });
+
+  it("continues an upgraded cursor that was never rejected", async () => {
+    const db = createTestDb();
+    const one = failoverConfig(["east"]);
+    await initSchema(db, one);
+    await assertJetstreamServiceCompatibility(db, [EAST]);
+    await db.prepare("INSERT INTO cursor (id, time_us) VALUES (1, 100)").run();
+    vi.stubGlobal("fetch", async () => new Response("", { status: 426 }));
+    wire.custom = async function* () { yield commit(100); yield commit(101); };
+    await runIngestCycle(db, one, { maxDrainMs: 500 });
+    expect(await getLastCursor(db)).toBe(101);
+  });
+});
+
+describe("another instance behind the name between two connections", () => {
+  // West stamps 200 s later than east. From the given connection on, the name
+  // points at an instance with the same history and other numbers and times.
+  const seconds = [35, 60, 100, 110, 130, 240, 260];
+  it.each(Array.from({ length: 6 }, (_, n) => n + 1))("connection %s: nothing is skipped", async (from) => {
+    const db = await prepared();
+    await db.batch(jetstreamCheckpointStatements(db, config, 101, { witnessedSeq: 101, witnessedUs: BASE + 100 * S, anchors: [{ did: A, collection: COMMIT.collection!, rkey: "k100", rev: createTid(BASE + 100, 1), witnessedUs: BASE + 100 * S }] }, { namespace: null }));
+    await db.prepare("UPDATE cursor SET saved_at = 0, failing_since = 0").run();
+    vi.stubGlobal("fetch", async (url: URL) => new URL(String(url)).hostname === "east" ? Response.json({ error: "CursorTooOld" }, { status: 400 }) : new Response("", { status: 426 }));
+    let dials = 0;
+    wire.custom = async function* (url) {
+      if (url.hostname === "east") throw new Error("down");
+      const other = ++dials >= from;
+      const cursor = Number(url.searchParams.get("cursor"));
+      for (const [n, second] of seconds.entries()) {
+        const seq = (other ? 13 : 10) + n;
+        const at = BASE + (second + (other ? 0 : 200)) * S;
+        if ((cursor < 1e15 ? seq : at) < cursor) continue;
+        yield JSON.stringify({ ...JSON.parse(commit(second)), payload: { ...JSON.parse(commit(second)).payload, seq, time: iso(at), witnessedAt: iso(at) } });
+      }
+    };
+    for (let run = 0; run < 6; run++) await runIngestCycle(db, config, { maxDrainMs: 2_000 }).catch(() => {});
+    const { results } = await db.prepare("SELECT rkey FROM records_event").all<{ rkey: string }>();
+    const stored = results.map((row) => row.rkey);
+    expect((await getLivePosition(db, services)).service).toBe(WEST);
+    expect(stored).toEqual(expect.arrayContaining(["k110", "k130", "k240", "k260"]));
   });
 });
 
@@ -292,7 +460,7 @@ it.each(MODES)("stops with a reason when several services are configured over an
   // As saved by an older release, or by a service that sends no witnessedAt.
   await db.prepare("INSERT INTO cursor (id, time_us) VALUES (1, 100)").run();
   const run = mode === "scheduled" ? runIngestCycle(db, config, { maxDrainMs: 500 }) : runPersistent(db, config);
-  await expect(run).rejects.toThrow("has no witnessed time");
+  await expect(run).rejects.toThrow("no witnessed time was saved");
   expect(await getLastCursor(db)).toBe(100);
 });
 

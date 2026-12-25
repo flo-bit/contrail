@@ -1,5 +1,6 @@
 import {
   JetstreamLiveSubscription,
+  JetstreamPositionError,
   type JetstreamLiveEvent,
 } from "./jetstream-live";
 import type { ContrailConfig, IngestEvent, Database, Logger, ResolvedContrailConfig } from "./types";
@@ -17,7 +18,7 @@ import {
   isNamespaceReplacedError,
   loadKnownActorDids,
   namespacedEpoch,
-  saveFailingSince,
+  saveRejected,
 } from "./db";
 import { ingestRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
@@ -33,8 +34,8 @@ import {
 } from "./maintenance";
 import {
   findTakeover,
+  forgetTakeover,
   isPositionLost,
-  rangeHeld,
   resumeSession,
   type LiveSession,
 } from "./failover";
@@ -54,6 +55,14 @@ import {
   type AccountUpdate,
 } from "./moderation";
 import { sleepAbortable } from "./scheduling";
+
+/** With several services, how long events without a witnessed time are read before
+ * the service counts as failing. */
+const UNPROVEN_MS = 60_000;
+
+/** Time for one search for another Jetstream service. It continues with the next
+ * failed connection. */
+const SEARCH_MS = 30_000;
 
 /** How often the long-lived persistent loop runs a bounded feed sweep. The
  *  process stays resident, so this in-memory throttle is reliable here (unlike
@@ -128,6 +137,11 @@ export async function runPersistent(
   while (!signal?.aborted) {
     const position = await getLivePosition(db, services);
     const session: LiveSession = takeover ?? resumeSession(position, pooled);
+    if (session.verify && options?.createSubscription) {
+      throw new JetstreamPositionError(
+        `the source has rejected the saved cursor ${position.cursor}, and a custom subscription cannot be verified`,
+      );
+    }
     takeover = null;
     const { cursor } = session;
     log.log(`Starting persistent ingestion. Cursor: ${cursor ?? "none"}, Collections: ${collections.join(", ")}`);
@@ -148,8 +162,8 @@ export async function runPersistent(
       });
       // Otherwise a service that closes every connection is redialed in a tight
       // loop, and never counts as failing.
-      if (pooled && !stream.failure && !stream.received && !signal?.aborted) {
-        stream.failure = new Error(`${session.service} closed the connection without sending anything`);
+      if (pooled && !stream.failure && !stream.progressed && !signal?.aborted) {
+        stream.failure = new Error(`${session.service} closed the connection without sending anything new`);
       }
       if (stream.failure) {
         failure = stream.failure;
@@ -160,10 +174,8 @@ export async function runPersistent(
       if (signal?.aborted) break;
       // Retrying a lost position until the service accepts the number again, at
       // another event, would turn this error into silent loss.
-      if (!pooled && isPositionLost(err)) {
-        if (position.failingSince === null) await saveFailingSince(db, position, Date.now());
-        throw err;
-      }
+      if (isPositionLost(err) && !session.fence.replaces) await saveRejected(db, position);
+      if (!pooled && isPositionLost(err)) throw err;
       log.error(`${failure ? "Jetstream connection" : "Persistent ingestion"} error: ${err}`);
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
@@ -173,12 +185,19 @@ export async function runPersistent(
         // Silence arrives here too: the client ends a connection that delivered
         // nothing for a minute. Read again, as the stream may have saved more.
         try {
-          takeover = await findTakeover(db, config, services, await getLivePosition(db, services), {
-            failure,
-            log,
-            signal,
-            accept: (next) => rangeHeld(config, next, signal),
-          });
+          const current = await getLivePosition(db, services);
+          if (session.fence.replaces && current.namespace !== session.fence.namespace) {
+            // The other service failed before anything was saved from it. That says
+            // nothing about the current one, which is tried again first.
+            if (isPositionLost(failure)) await forgetTakeover(db, current, session.service);
+          } else {
+            takeover = await findTakeover(db, config, services, current, {
+              failure,
+              log,
+              signal,
+              limitMs: SEARCH_MS,
+            });
+          }
         } catch (error) {
           log.error(`Could not look for another Jetstream service: ${error}`);
         }
@@ -214,7 +233,7 @@ async function streamAndFlush(
   config: ContrailConfig,
   session: LiveSession,
   opts: StreamOptions,
-): Promise<{ received: number; failure?: unknown }> {
+): Promise<{ progressed: boolean; failure?: unknown }> {
   const { batchSize, flushIntervalMs, signal, collections, knownDids, feedState, log } = opts;
   const { cursor } = session;
   let fence = session.fence;
@@ -229,6 +248,8 @@ async function streamAndFlush(
     : new JetstreamLiveSubscription({
         url: session.service,
         verify: session.verify,
+        verifyCollection: session.verifyCollection,
+        includeStart: session.includeStart,
         wantedCollections: collections,
         ...(cursor !== null ? { cursor } : {}),
         signal: streamAbort.signal,
@@ -285,11 +306,21 @@ async function streamAndFlush(
   // events, so a commit-quiet stream still advances and does not replay global
   // identity traffic forever after restart.
   let pendingCursor: number | null = null;
+  let progressed = false;
+  let unprovenSince: number | null = null;
   // Moves with `pendingCursor`: both describe the last accounted event.
-  const tracker = new WitnessedPositionTracker();
+  const tracker = new WitnessedPositionTracker(session);
   const accounted = (event: JetstreamLiveEvent) => {
-    pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
     tracker.account(event);
+    // Only an event that can be proven later may become the saved position. Others
+    // are stored now and read again next time.
+    if (session.provable && event.witnessed_us === undefined) {
+      unprovenSince ??= Date.now();
+      return;
+    }
+    unprovenSince = null;
+    pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
+    progressed = true;
   };
   // Commits from `excludeRepos.dids` dropped before buffering, counted in the
   // diagnostics with the next checkpoint.
@@ -328,10 +359,9 @@ async function streamAndFlush(
       }
       const accountBatch = [...accountBuffer.values()];
       accountBuffer.clear();
-      const lastCursor = Math.max(
-        checkpoint ?? 0,
-        ...batch.map((event) => Number(event.source?.cursor)),
-      );
+      const lastCursor = session.provable
+        ? (checkpoint ?? session.committed ?? initialCursor!)
+        : Math.max(checkpoint ?? 0, ...batch.map((event) => Number(event.source?.cursor)));
       let ingestResult: Awaited<ReturnType<typeof ingestRecords>>;
       const early = takeExcludedDiagnostics();
       try {
@@ -505,7 +535,6 @@ async function streamAndFlush(
   else signal?.addEventListener("abort", onAbort, { once: true });
 
   const iterator = subscription[Symbol.asyncIterator]();
-  let received = 0;
   let failure: unknown;
 
   try {
@@ -533,7 +562,18 @@ async function streamAndFlush(
 
       if (result.done) break;
       const event = result.value;
-      received++;
+      if (unprovenSince !== null && Date.now() - unprovenSince > UNPROVEN_MS) {
+        failure = new Error(`${session.service} goes on without a witnessedAt, so no position can be saved`);
+        break;
+      }
+      // Read again only to prove where the stream starts.
+      if (
+        session.start &&
+        session.committed !== null &&
+        event.seq <= session.committed
+      ) {
+        continue;
+      }
 
       if (event.kind === "commit" && repositoryExcludedByDid(config, event.did)) {
         pendingExcluded++;
@@ -616,5 +656,5 @@ async function streamAndFlush(
     }
   }
   if (replaced) throw replaced;
-  return { received, failure };
+  return { progressed, failure };
 }

@@ -37,6 +37,8 @@ export interface AccountUpdate {
   timeUs: number;
   /** Time the event carries from its origin, see `accountOriginUs`. */
   originUs?: number | null;
+  /** A deactivation this activation followed in the same batch. */
+  after?: AccountUpdate;
   cursor: number;
 }
 
@@ -547,10 +549,15 @@ export async function knownAccountDids(
  * updating; network-wide account traffic for unknown DIDs is a no-op.
  *
  * Within an epoch the cursor orders events. After a move to another service it
- * cannot, and neither can their clocks. The new stream starts before the old
- * one ended and is in order, so its last event per actor is the current state:
- * it is applied. Only a replayed event that is older by its origin time does not
- * show an actor again, not even until the newer event is replayed too. */
+ * cannot, and the new stream repeats a part of the past, in its own order. A
+ * deactivation known from before is therefore held: only an activation that
+ * happened later by its origin time ends it, however many chunks, restarts or
+ * further moves lie in between. An activation without an origin time does not.
+ * `inactive_us` is the latest origin time of any deactivation, and is kept while
+ * the actor is active. It is only lowered by an activation that follows in the
+ * sequence of a service that was never left. A deactivation without an origin
+ * time counts from when the service saw it. Deactivations always apply, and those that arrive after a move are held
+ * as well, as the replay may still bring an older activation. */
 export function accountUpdateStatements(
   db: Database,
   updates: AccountUpdate[],
@@ -569,21 +576,30 @@ export function accountUpdateStatements(
   // their account writes. Account-only batches must take it before locking
   // account_state too, not just during the later hidden-state recompute.
   const stmts = moderationLockStatements(db);
-  stmts.push(...updates.map((u) =>
+  const mark =
+    "COALESCE(account_state.inactive_us, CASE WHEN account_state.active = 0 THEN COALESCE(account_state.origin_us, account_state.time_us) END)";
+  const crossing =
+    "(account_state.source <> excluded.source OR COALESCE(account_state.epoch, '') <> COALESCE(excluded.epoch, ''))";
+  // The namespace of a move is part of the epoch.
+  const moved = epoch !== (config.orderedSource?.epoch ?? null) ? 1 : 0;
+  const held = `(account_state.active = 0 AND (account_state.held = 1 OR ${crossing}))`;
+  stmts.push(...updates.flatMap((u) => (u.after ? [u.after, u] : [u])).map((u) =>
     db
       .prepare(
-        `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us)
-    SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT)
+        `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us, held, inactive_us)
+    SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), ${u.active ? 0 : moved}, CAST(? AS BIGINT)
     WHERE EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}
     ON CONFLICT(did) DO UPDATE SET active = excluded.active, status = excluded.status,
       source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us,
-      origin_us = excluded.origin_us
-    WHERE CASE WHEN account_state.source = excluded.source
-      AND COALESCE(account_state.epoch, '') = COALESCE(excluded.epoch, '')
-      THEN excluded.cursor > account_state.cursor
-      ELSE NOT (excluded.active = 1 AND account_state.active = 0
-        AND excluded.origin_us IS NOT NULL AND account_state.origin_us IS NOT NULL
-        AND excluded.origin_us < account_state.origin_us) END`,
+      origin_us = excluded.origin_us,
+      inactive_us = CASE
+        WHEN excluded.active = 0 THEN CASE WHEN ${mark} > excluded.inactive_us THEN ${mark} ELSE excluded.inactive_us END
+        WHEN account_state.active = 0 AND NOT ${held} AND excluded.origin_us <= ${mark} THEN excluded.origin_us - 1
+        ELSE ${mark} END,
+      held = CASE WHEN excluded.active = 0 AND (${moved} = 1 OR ${held}) THEN 1 ELSE 0 END
+    WHERE (${crossing} OR excluded.cursor > account_state.cursor)
+      AND NOT (excluded.active = 1 AND ${held}
+        AND (excluded.origin_us IS NULL OR excluded.origin_us <= ${mark}))`,
       )
       .bind(
         u.did,
@@ -594,6 +610,7 @@ export function accountUpdateStatements(
         u.cursor,
         u.timeUs,
         u.originUs ?? null,
+        u.active ? null : (u.originUs ?? u.timeUs),
         u.did,
         ...knownChecks.map(() => u.did),
       ),

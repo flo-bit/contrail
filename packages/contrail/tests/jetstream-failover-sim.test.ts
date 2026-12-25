@@ -11,6 +11,7 @@ import {
   BASE,
   MIN,
   S,
+  generateHardScenario,
   generateScenario,
   history,
   runScenario,
@@ -290,10 +291,11 @@ describe.each(MODES)("two services, %s", (mode) => {
   });
 
   it("does not start on a service that sends no witnessed time", async () => {
-    const result = await run({ instances: [east({ noWitnessedAt: true }), west()] });
+    const result = await run({ instances: [east({ noWitnessedAt: true }), west()] }, { partial: true });
     expect(result.violations).toEqual([]);
-    expect(result.services.at(-1)).toBe(WEST);
-    expect(result.checkpoints.every((c) => c.time_us > 1e15 || c.service === WEST)).toBe(true);
+    expect(result.services).toEqual([EAST]);
+    expect(result.checkpoints.every((c) => c.time_us > 1e15)).toBe(true);
+    expect(result.errors.join()).toContain("without a witnessedAt");
   });
 
   it("does not move to a service it could not leave again", async () => {
@@ -352,13 +354,13 @@ describe("two services, slow cron", () => {
   });
 });
 
-describe.each(MODES)("random incidents, %s", (mode) => {
+describe.each(MODES.flatMap((mode) => [[mode, "incidents", generateScenario], [mode, "hard incidents", generateHardScenario]] as const))("random, %s %s", (mode, name, generate) => {
   it(`holds every invariant over ${ONE ? 1 : SEEDS} sequences`, async () => {
     const failures: string[] = [];
     const seen = { switched: 0, returned: 0, reanchored: 0, stayed: 0 };
     const start = ONE ? Number(ONE) : 1;
     for (let seed = start; seed < start + (ONE ? 1 : SEEDS); seed++) {
-      const result = await runScenario(generateScenario(seed, mode));
+      const result = await runScenario(generate(seed, mode));
       const epochs = new Set(result.checkpoints.map((c) => c.epoch)).size;
       if (result.services.length > 1) seen.switched++;
       if (result.services.length > 2) seen.returned++;
@@ -366,7 +368,7 @@ describe.each(MODES)("random incidents, %s", (mode) => {
       if (epochs === 1) seen.stayed++;
       if (result.violations.length) failures.push(`seed ${seed}: ${result.violations.slice(0, 3).join("\n  ")}`);
     }
-    console.log(`[failover-sim] ${mode} ${JSON.stringify(seen)}`);
+    console.log(`[failover-sim] ${mode} ${name} ${JSON.stringify(seen)}`);
     expect(failures.slice(0, 5).join("\n")).toBe("");
     if (!ONE && SEEDS >= 60) for (const key of ["switched", "returned", "stayed"] as const) expect(seen[key], key).toBeGreaterThan(0);
   }, 1_800_000);

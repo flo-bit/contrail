@@ -64,6 +64,8 @@ export interface Instance {
   retention?: number;
   /** A fresh archive: holds nothing before this index of the history. */
   firstOp?: number;
+  /** Extra delay per actor, up to this: instances see actors in a different order. */
+  jitter?: number;
   /** Older servers do not send `witnessedAt`. */
   noWitnessedAt?: boolean;
   /** Seqs sent with this value instead, or without one. */
@@ -97,6 +99,10 @@ interface Row {
 function rowsOf(world: World, instance: Instance): Row[] {
   const stamped = world.ops.map((op, index) => {
     let arrival = op.at + instance.delay;
+    if (instance.jitter) {
+      const actor = [...op.did].reduce((sum, char) => sum + char.charCodeAt(0), 0);
+      arrival += Math.floor(rng(actor * 31 + instance.seqBase + instance.delay)() * instance.jitter);
+    }
     for (const stall of instance.stalls ?? []) {
       if (arrival >= stall.from && arrival < stall.to) arrival = stall.to;
     }
@@ -167,6 +173,7 @@ interface Running {
   pending: number;
   deliveryMs?: number;
   slowClose?: boolean;
+  redial?: Scenario["redial"];
   dialMs?: number;
   random: () => number;
 }
@@ -178,6 +185,10 @@ function resolveHost(url: URL): HostState["to"] {
   if (!states) throw new Error(`unknown simulated host ${url.hostname}`);
   let current: HostState["to"] = states[0]!.to;
   for (const state of states) if (state.from <= now()) current = state.to;
+  const { redial, connections } = active!;
+  if (redial?.host === url.hostname && typeof current === "number") {
+    if (connections.filter((c) => c.host === redial.host).length > redial.after) return redial.to;
+  }
   return current;
 }
 
@@ -347,12 +358,17 @@ export interface Scenario {
   partial?: boolean;
   /** Services take five seconds to complete a closing handshake. */
   slowClose?: boolean;
+  /** From the n-th connection to this host on, its name stands for another
+   * instance: a change between the search for a service and its use. */
+  redial?: { host: string; after: number; to: number };
   /** Time to open a socket. */
   dialMs?: number;
   /** The database rejects every write transaction in these windows. */
   writesDown?: Array<{ from: number; to: number }>;
   /** From then on runs are configured without the rsvp collection. */
   dropRsvpAt?: number;
+  /** Where the saved starting time lies before the history. */
+  startEarlier?: number;
   /** Start with an empty database instead of a saved starting time. */
   fresh?: boolean;
   /** Time each delivered event takes. */
@@ -476,7 +492,8 @@ async function checkFinal(db: Database, world: World, config: ReturnType<typeof 
 
 export async function runScenario(scenario: Scenario, inner: Database = createTestDb()): Promise<Outcome> {
   const { world } = scenario;
-  const config = failoverConfig(scenario.pool);
+  const logged = { ...quiet, error: (...parts: unknown[]) => { outcome.errors.push(parts.join(" ")); } };
+  const config = { ...failoverConfig(scenario.pool), logger: logged };
   const random = rng(scenario.seed ?? 1);
   const run: Running = {
     world,
@@ -486,6 +503,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     pending: 0,
     deliveryMs: scenario.deliveryMs,
     slowClose: scenario.slowClose,
+    redial: scenario.redial,
     dialMs: scenario.dialMs,
     random,
   };
@@ -497,6 +515,30 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   let batches = 0;
   let previous: Durable | null = null;
   const seenEpochs = new Map<string, number>();
+  // Latest origin time of a deactivation that readers have seen, per actor.
+  const takenDown = new Map<string, number>();
+  const visible = new Map<string, boolean>();
+  const checkAccounts = async () => {
+    const { results } = await inner
+      .prepare(
+        `SELECT did, active, origin_us, inactive_us,
+           (SELECT COUNT(*) FROM moderation_hidden h WHERE h.subject = account_state.did) AS hides
+         FROM account_state`,
+      )
+      .all<{ did: string; active: number; origin_us: number; inactive_us: number; hides: number }>();
+    for (const row of results) {
+      const known = takenDown.get(row.did) ?? -1;
+      const mark = Math.max(known, Number(row.inactive_us ?? -1));
+      const active = Boolean(Number(row.active));
+      // An older activation of an actor that is visible anyway changes nothing.
+      // A takedown and an activation within one transaction do count.
+      const shown = active && (visible.get(row.did) === false || mark > known);
+      takenDown.set(row.did, mark);
+      visible.set(row.did, active);
+      if (shown && Number(row.origin_us) <= mark) outcome.violations.push(`A1 ${row.did} is shown again by an activation older than its takedown`);
+      if (Boolean(Number(row.active)) === Number(row.hides) > 0) outcome.violations.push(`A2 ${row.did} active=${row.active} but hides=${row.hides}`);
+    }
+  };
   const observe = async () => {
     const durable = await readDurable(inner);
     if (!durable || JSON.stringify(durable) === JSON.stringify(previous)) return;
@@ -565,6 +607,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
       if (failsBefore) throw new Error("injected: failed before commit");
       const result = await inner.batch(statements);
       await observe();
+      await checkAccounts();
       if (fault) throw new Error("injected: connection lost after commit");
       return result;
   }
@@ -576,7 +619,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   active = run;
   try {
     await initSchema(inner, config);
-    if (!scenario.fresh) await saveCursor(inner, BASE, config.orderedSource);
+    if (!scenario.fresh) await saveCursor(inner, BASE - (scenario.startEarlier ?? 0), config.orderedSource);
     for (const did of new Set(world.ops.map((op) => op.did))) {
       await inner
         .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'initial', NULL, ?)")
@@ -587,7 +630,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     const failed = (error: unknown) => {
       outcome.errors.push(`${Math.round(now() / S)}s ${error instanceof Error ? `${error.name}: ${error.message}` : error}`);
     };
-    const narrowed = failoverConfig(scenario.pool, false);
+    const narrowed = { ...failoverConfig(scenario.pool, false), logger: logged };
     const current = () => (now() >= (scenario.dropRsvpAt ?? Infinity) ? narrowed : config);
     if (scenario.mode === "scheduled") {
       const every = scenario.every ?? MIN;
@@ -736,4 +779,27 @@ export function generateScenario(seed: number, mode: Scenario["mode"]): Scenario
     overlaps: Array.from({ length: int(4) }, () => int(90) * MIN),
     seed,
   };
+}
+
+/** The same incidents made harder: actors in a different order on each instance,
+ * clocks minutes apart, small drains, and a host name that changes its instance
+ * while a move is under way. */
+export function generateHardScenario(seed: number, mode: Scenario["mode"]): Scenario {
+  const scenario = generateScenario(seed, mode);
+  const r = rng(seed * 104_729 + (mode === "scheduled" ? 1 : 2));
+  const int = (n: number) => Math.floor(r() * n);
+  for (const instance of scenario.world.instances) {
+    instance.jitter = 1 + int(25 * S);
+    instance.skew = int(8 * MIN) - 4 * MIN;
+    if (r() < 0.3) instance.delay += int(3 * MIN);
+  }
+  if (r() < 0.5) {
+    scenario.redial = { host: r() < 0.7 ? "west" : "east", after: 1 + int(8), to: 3 };
+  }
+  scenario.budget = { ...scenario.budget, maxDrainMs: [2_000, 5_000, 25_000][int(3)]! };
+  scenario.dialMs = int(40);
+  // A start by time depends on the clock of the first service, also without moves.
+  scenario.startEarlier = 5 * MIN;
+  scenario.until = Math.max(scenario.until, 180 * MIN);
+  return scenario;
 }

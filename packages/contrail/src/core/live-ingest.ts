@@ -44,17 +44,35 @@ export async function prepareLiveIngestSession(
   await assertJetstreamServiceCompatibility(db, services);
 }
 
-/** Keep only the newest account lifecycle update per actor by cursor.
- * Returns true if the map was updated. */
+const inactiveOf = (update: AccountUpdate | undefined) =>
+  update && (update.active ? update.after : update);
+
+/** Two updates of one actor as one. The newest by cursor wins, but it must not
+ * hide a deactivation it followed, or how late the latest of those was. */
+function mergeAccountUpdates(older: AccountUpdate, newer: AccountUpdate): AccountUpdate {
+  const known = inactiveOf(older);
+  if (!known) return newer;
+  const own = inactiveOf(newer);
+  const markOf = (update: AccountUpdate) => update.originUs ?? update.timeUs;
+  const after = own ? { ...own, originUs: Math.max(markOf(known), markOf(own)) } : known;
+  return newer.active ? { ...newer, after } : after;
+}
+
+/** Keep one account lifecycle update per actor, in either order of arrival. */
 export function upsertAccountUpdate(
   map: Map<string, AccountUpdate>,
   update: AccountUpdate,
-): boolean {
+): void {
   const prior = map.get(update.did);
-  if (prior && prior.cursor >= update.cursor) return false;
   map.delete(update.did);
-  map.set(update.did, update);
-  return true;
+  map.set(
+    update.did,
+    !prior || prior.cursor === update.cursor
+      ? (prior ?? update)
+      : prior.cursor < update.cursor
+        ? mergeAccountUpdates(prior, update)
+        : mergeAccountUpdates(update, prior),
+  );
 }
 
 /** Normalize one live Jetstream v2 commit event into Contrail's canonical
@@ -105,38 +123,58 @@ export function upstreamTimeUs(event: JetstreamLiveEvent): number | null {
   }
 }
 
-/** Origin time of an account event, or null when it is missing or later than
- * the service saw the event, which no real origin can be. */
+const MAX_ORIGIN_AHEAD_US = 5 * 60 * 1_000_000;
+
+/** Origin time of an account event, or null when it is missing or in the future.
+ * Judged by the local clock: that of the service may be far behind. */
 export function accountOriginUs(event: JetstreamLiveEvent): number | null {
   const originUs = upstreamTimeUs(event);
-  return originUs !== null && originUs <= event.time_us ? originUs : null;
+  return originUs !== null && originUs <= Date.now() * 1_000 + MAX_ORIGIN_AHEAD_US ? originUs : null;
 }
 
 /** Several, because a service may drop a commit from its archive once a later
  * one replaced it. */
 const ANCHORS = 5;
 
-/** Follows the witnessed position of accounted events within one connection. */
+export const anchorKey = (anchor: Omit<CommitAnchor, "witnessedUs">) =>
+  [anchor.did, anchor.collection, anchor.rkey, anchor.rev].join(" ");
+
+/** Follows the witnessed position of accounted events within one connection,
+ * continuing from what was saved in the same namespace. */
 export class WitnessedPositionTracker {
-  #last: { seq: number; us: number } | null = null;
-  #anchors: CommitAnchor[] = [];
+  #last: { seq: number; witnessedUs: number } | null;
+  #anchors: CommitAnchor[];
+
+  constructor(session?: {
+    start?: { seq: number; witnessedUs: number };
+    anchors?: CommitAnchor[];
+  }) {
+    this.#last = session?.start ?? null;
+    this.#anchors = session?.anchors ?? [];
+  }
 
   /** Call once an event is fully accounted for, filtered events included. */
   account(event: JetstreamLiveEvent): void {
-    const us = event.witnessed_us;
-    if (us === undefined || (this.#last && event.seq <= this.#last.seq)) return;
-    this.#last = { seq: event.seq, us };
+    const witnessedUs = event.witnessed_us;
+    if (witnessedUs === undefined || (this.#last && event.seq <= this.#last.seq)) return;
+    this.#last = { seq: event.seq, witnessedUs };
     if (event.kind !== "commit") return;
     const { collection, rkey, rev } = event.commit;
+    const anchor = { did: event.did, collection, rkey, rev, witnessedUs };
+    const key = anchorKey(anchor);
     this.#anchors = [
-      { did: event.did, collection, rkey, rev, witnessedUs: us },
-      ...this.#anchors.slice(0, ANCHORS - 1),
+      anchor,
+      ...this.#anchors.filter((known) => anchorKey(known) !== key).slice(0, ANCHORS - 1),
     ];
   }
 
   position(): WitnessedPosition | null {
     return this.#last
-      ? { witnessedSeq: this.#last.seq, witnessedUs: this.#last.us, anchors: this.#anchors }
+      ? {
+          witnessedSeq: this.#last.seq,
+          witnessedUs: this.#last.witnessedUs,
+          anchors: this.#anchors,
+        }
       : null;
   }
 }

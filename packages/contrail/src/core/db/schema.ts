@@ -124,6 +124,8 @@ CREATE TABLE IF NOT EXISTS cursor (
   anchors TEXT,
   saved_at ${dialect.bigintType},
   failing_since ${dialect.bigintType},
+  rejected_cursor ${dialect.bigintType},
+  search TEXT,
   namespace TEXT,
   written_cursor ${dialect.bigintType}
 );
@@ -746,10 +748,14 @@ const MIGRATIONS: MigrationOp[] = [
   { table: "cursor", column: "anchors", columnDef: "TEXT" },
   { table: "cursor", column: "saved_at", columnDef: "BIGINT" },
   { table: "cursor", column: "failing_since", columnDef: "BIGINT" },
+  { table: "cursor", column: "rejected_cursor", columnDef: "BIGINT" },
+  { table: "cursor", column: "search", columnDef: "TEXT" },
   { table: "cursor", column: "namespace", columnDef: "TEXT" },
   { table: "cursor", column: "written_cursor", columnDef: "BIGINT" },
   // NULL on rows written before the origin time was kept apart from `time_us`.
   { table: "account_state", column: "origin_us", columnDef: "BIGINT" },
+  { table: "account_state", column: "held", columnDef: "INTEGER NOT NULL DEFAULT 0" },
+  { table: "account_state", column: "inactive_us", columnDef: "BIGINT" },
   // NULL on legacy rows: both clocks fall back to resolved_at until first update.
   { table: "identities", column: "attempted_at", columnDef: "BIGINT" },
   { table: "identities", column: "pds_resolved_at", columnDef: "BIGINT" },

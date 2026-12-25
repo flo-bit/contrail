@@ -145,13 +145,13 @@ describe("account origin time", () => {
       account: { did: "did:plc:a", active: true, time: new Date(originUs / 1000).toISOString() },
     });
 
-  it("is the same on every service, whatever their clocks", () => {
+  it("is the same on every service, also one whose clock is behind", () => {
     expect(seen(T, 20_000_000)).toBe(T);
-    expect(seen(T, 0)).toBe(T);
+    expect(seen(T, -3_600_000_000)).toBe(T);
   });
 
-  it("is not believed when it is later than the service saw the event", () => {
-    expect(seen(T, -1_000_000)).toBeNull();
+  it("is not believed when it is in the future", () => {
+    expect(seen(Date.now() * 1000 + 3_600_000_000, 0)).toBeNull();
   });
 });
 

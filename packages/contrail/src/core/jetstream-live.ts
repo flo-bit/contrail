@@ -277,61 +277,25 @@ function readWireEnvelope(frame: Uint8Array | string): WireEnvelope | null {
   }
 }
 
-function isFutureCursorFrame(frame: Uint8Array | string): boolean {
-  try {
-    const payload = JSON.parse(
-      typeof frame === "string" ? frame : frameDecoder.decode(frame),
-    )?.payload;
-    return payload?.$type === `${SUBSCRIBE_EVENTS_NSID}#info` && payload.name === "FutureCursor";
-  } catch {
-    return false;
-  }
-}
-
-/** Whether the service still has the event we left at: asked for its seq
- * without a collection filter, it must send that event first. */
-async function holdsEvent(options: {
-  service: string;
-  expected: { seq: number; witnessedUs: number };
-  transport: LiveTransport;
-  signal?: AbortSignal;
-}): Promise<boolean> {
-  const url = new URL(`/xrpc/${SUBSCRIBE_EVENTS_NSID}`, options.service);
-  url.protocol = /^(https|wss):$/.test(url.protocol) ? "wss:" : "ws:";
-  url.searchParams.set("cursor", String(options.expected.seq));
-  for (const kind of ["commit", "identity", "account"]) url.searchParams.append("kinds", kind);
-  return withTimeout(`Reading seq ${options.expected.seq} of ${options.service}`, options.signal, (signal) =>
-    // Settled by hand: leaving the loop first waits for the closing handshake.
-    new Promise<boolean>((resolve, reject) => {
-      void (async () => {
-        for await (const frame of options.transport.stream(() => url.toString(), signal)) {
-          if (isFutureCursorFrame(frame)) return resolve(false);
-          const first = readWireEnvelope(frame);
-          if (!first) continue;
-          return resolve(
-            first.seq === options.expected.seq &&
-              first.witnessedUs === options.expected.witnessedUs,
-          );
-        }
-        throw new Error(`${options.service} closed before sending an event`);
-      })().catch(reject);
-    }),
-  );
-}
-
 /** Show each raw frame to `onFrame` before the client decodes it.
  * `@bsky/jetstream` 1.0 drops `witnessedAt`, and drops frames at or below the
  * resume seq without a word. Its transport option is the supported place to
  * see both. */
 function tapTransport(
   transport: LiveTransport,
-  onFrame: (frame: Uint8Array | string) => void | Promise<void>,
+  onFrame: (frame: Uint8Array | string) => void,
+  wireCursor: number,
 ): LiveTransport {
   return {
     async *stream(getUrl, signal, streamOptions) {
-      for await (const frame of transport.stream(getUrl, signal, streamOptions)) {
-        const pending = onFrame(frame);
-        if (pending) await pending;
+      // The client sends its dedup floor, which is lower with `includeStart`.
+      const getStartUrl = () => {
+        const url = new URL(getUrl());
+        url.searchParams.set("cursor", String(wireCursor));
+        return url.toString();
+      };
+      for await (const frame of transport.stream(getStartUrl, signal, streamOptions)) {
+        onFrame(frame);
         yield frame;
       }
     },
@@ -392,12 +356,15 @@ export interface JetstreamLiveSubscriptionOptions {
   kinds?: Array<"commit" | "identity" | "account">;
   signal?: AbortSignal;
   /** Fail with `JetstreamPositionError` before the first event when the service
-   * does not start where asked. With an event, the service must still have it
-   * under the same seq and witnessed time: a host name pointed at another
-   * instance does not. It may be older than the cursor, and the filter may no
-   * longer select it. With "timestamp", the first event must have been witnessed
-   * at or after the cursor. */
+   * does not start where asked. With an event, `cursor` is its seq, and this
+   * very stream must send it again first with the same witnessed time: a host
+   * name pointed at another instance does not. With "timestamp", the first event
+   * must have been witnessed at or after the cursor. */
   verify?: { seq: number; witnessedUs: number } | "timestamp";
+  /** Also yield the event at `cursor`, which the client drops as already seen. */
+  includeStart?: boolean;
+  /** Collection of the event to verify, in case the filter no longer has it. */
+  verifyCollection?: string;
   /** Override fetch or the live transport for tests/custom runtimes. */
   fetchImpl?: typeof fetch;
   liveTransport?: LiveTransport;
@@ -434,7 +401,8 @@ export class JetstreamLiveSubscription
   async *[Symbol.asyncIterator](): AsyncIterator<JetstreamLiveEvent> {
     const options = this.#options;
     const client = new Jetstream(options.url);
-    const cursor = { load: async () => this.#wireCursor, async save() {} };
+    const floor = options.includeStart ? this.#wireCursor - 1 : this.#wireCursor;
+    const cursor = { load: async () => floor, async save() {} };
     const transport =
       options.liveTransport ??
       websocketTransport({
@@ -459,24 +427,18 @@ export class JetstreamLiveSubscription
       new JetstreamPositionError(
         `${options.url} does not continue at cursor ${this.#wireCursor}; ${detail}`,
       );
-    const checkHeld = async (expected: { seq: number; witnessedUs: number }) => {
-      const held = await holdsEvent({
-        service: options.url,
-        expected,
-        transport,
-        signal: options.signal,
-      });
-      if (!held) throw lost(`it does not have the event we saw at seq ${expected.seq}`);
-    };
-    const verifyStart = async (wire: WireEnvelope) => {
+    const wanted = options.wantedCollections;
+    const extra =
+      wanted?.length && wanted.length < 100 &&
+      options.verifyCollection && !wanted.includes(options.verifyCollection)
+        ? [options.verifyCollection]
+        : [];
+    const verifyStart = (wire: WireEnvelope) => {
       const expected = verify;
       verify = undefined;
       if (expected === undefined) return;
       if (expected === "timestamp") {
         if (wire.witnessedUs !== undefined && wire.witnessedUs >= this.#wireCursor) return;
-      } else if (wire.seq > expected.seq) {
-        // Also what a healthy service does once the filter excludes that event.
-        return checkHeld(expected);
       } else if (wire.seq === expected.seq && wire.witnessedUs === expected.witnessedUs) {
         return;
       }
@@ -487,15 +449,15 @@ export class JetstreamLiveSubscription
     const liveOptions: LiveOpts & { raw: true } = {
       raw: true,
       cursor,
-      collections: options.wantedCollections as CollectionFilter[] | undefined,
+      collections: (wanted && [...wanted, ...extra]) as CollectionFilter[] | undefined,
       // Account lifecycle is enforced by both scheduled and persistent ingest.
       // Sync events still have no projection semantics here.
       kinds: options.kinds ?? ["commit", "identity", "account"],
       signal: options.signal,
       liveTransport: tapTransport(transport, (frame) => {
         envelope = readWireEnvelope(frame);
-        if (envelope && verify) return verifyStart(envelope);
-      }),
+        if (envelope && verify) verifyStart(envelope);
+      }, this.#wireCursor),
       onError: (error) => options.onConnectionError?.({ error }),
       onInfo: (info) => {
         if (info.name === "OutdatedCursor") {
@@ -526,22 +488,11 @@ export class JetstreamLiveSubscription
           fetchImpl: options.fetchImpl ?? fetch,
           signal: options.signal,
         });
-        // The last event with a witnessed time is older than the cursor.
-        if (verify && verify !== "timestamp" && verify.seq !== this.#wireCursor) {
-          const expected = verify;
-          verify = undefined;
-          await assertSeqCursorAvailable({
-            service: options.url,
-            cursor: expected.seq,
-            fetchImpl: options.fetchImpl ?? fetch,
-            signal: options.signal,
-          });
-          await checkHeld(expected);
-        }
       }
       preflightComplete = true;
       for await (const event of client.live(liveOptions)) {
         this.cursor = advanceJetstreamCursor(this.cursor, event.seq);
+        if (event.kind === "commit" && extra.includes(event.commit.collection)) continue;
         const wire = envelope as WireEnvelope | null;
         yield normalizeLiveEvent(
           event,
