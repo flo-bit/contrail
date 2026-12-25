@@ -353,7 +353,7 @@ describe("bounded scheduled ingest cycles", () => {
     expect(source.requestedCursors).toHaveLength(0);
   });
 
-  it("batches the independently capped identity updates", async () => {
+  it("saves the independently capped identity updates with the position, in one batch", async () => {
     const real = createTestDb();
     const output = logger();
     const configured = config(output.value);
@@ -403,7 +403,7 @@ describe("bounded scheduled ingest cycles", () => {
       maxIdentityUpdates: 2,
     });
 
-    expect(batchCalls).toBe(2); // one identity batch, then one cursor batch
+    expect(batchCalls).toBe(1);
     expect(
       (await real.prepare("SELECT did, handle FROM identities ORDER BY did").all())
         .results,

@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // them: an identity lookup for each author it has none for, and with feeds a
 // Constellation request for each newly known actor. This file runs the real
 // lookup code against a mocked `fetch`. Time is simulated: only the clock
-// moves, by a chosen latency for every fetch and database call. Database
-// state and the numbers of calls are real, on a local database.
+// moves, by a chosen latency for every fetch and database call. Requests that
+// are open at the same time overlap. Database state and the numbers of calls
+// are real, on a local database.
 
 const source = vi.hoisted(() => ({
   events: [] as Array<Record<string, unknown> & { seq: number }>,
@@ -60,6 +61,15 @@ function setup(feeds: boolean) {
       ? { event: { collection: EVENT }, follow: { collection: FOLLOW, discover: false } }
       : { event: { collection: EVENT } },
     ...(feeds ? { feeds: { home: { targets: ["event"] } } } : {}),
+    // The fallback to the PLC directory uses the real `fetch`, whatever the
+    // tests stub. Nothing here may reach the network.
+    networkOverrides: {
+      resolver: {
+        resolve: async () => {
+          throw new Error("no network in tests");
+        },
+      },
+    },
     logger: { log: push, warn: push, error: push },
   });
   const summary = () => {
@@ -129,7 +139,11 @@ function network(options: { fetchMs?: number } = {}) {
   const seen = { fetches: 0, identity: 0, constellation: 0 };
   vi.stubGlobal("fetch", async (input: unknown) => {
     seen.fetches++;
-    vi.setSystemTime(Date.now() + (options.fetchMs ?? 0));
+    // A request takes its latency from when it starts, so requests that are
+    // open at the same time overlap instead of adding up.
+    const due = Date.now() + (options.fetchMs ?? 0);
+    await new Promise((resolve) => setImmediate(resolve));
+    vi.setSystemTime(Math.max(Date.now(), due));
     const url = new URL(String((input as { url?: string })?.url ?? input));
     const did = url.searchParams.get("identifier");
     if (did) {
@@ -225,30 +239,27 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
     ["feeds off", false],
     ["feeds on", true],
   ] as const)("2,000 records by 2,000 new authors, %s", (name, feeds) => {
-    it("a lookup of 100 ms: every author saved is looked up, inside the deadline", async () => {
+    it("a lookup of 100 ms: 250 authors a cycle, all looked up, inside the deadline", async () => {
       const { ticks } = await cycles({ feeds, events: byNewAuthors(2_000), fetchMs: 100, pace: { dbMs: 5 } });
       report(`new authors, ${name}, fetch 100 ms, database call 5 ms`, ticks);
-      // Without feeds the limit of 250 authors ends a cycle, after 26 s. With
-      // feeds every author costs two requests, and a fourth part of 50 would end
-      // after the deadline.
-      const perCycle = feeds ? 150 : 250;
-      expect(ticks).toHaveLength(Math.ceil(2_000 / perCycle));
+      expect(ticks).toHaveLength(8);
       for (const [index, tick] of ticks.entries()) {
         expect(tick.error).toBeUndefined();
-        // Nobody whose record is saved is left without a lookup.
-        expect(tick).toMatchObject({ identities: tick.stored, skipped: 0 });
-        // 25 s to read and 15 s more: the default deadline.
-        expect(tick.seconds).toBeLessThan(40);
+        expect(tick).toMatchObject({
+          cursor: 250 * (index + 1),
+          stored: 250 * (index + 1),
+          // Nobody whose record is saved is left without a lookup.
+          identities: 250 * (index + 1),
+          lookups: 250,
+          skipped: 0,
+          fetches: feeds ? 500 : 250,
+          stop: index < 7 ? "follow-up" : "idle",
+        });
+        // Nothing is left to read here, so the whole 55 s are there to save:
+        // 25 s to read and 30 s more is the default deadline.
+        expect(tick.seconds).toBeLessThan(55);
         // Database calls and fetches together stay under 1,000.
         expect(tick.dbCalls + tick.fetches).toBeLessThan(1_000);
-        if (index === ticks.length - 1) continue;
-        expect(tick).toMatchObject({
-          cursor: perCycle * (index + 1),
-          stored: perCycle * (index + 1),
-          lookups: perCycle,
-          fetches: feeds ? 2 * perCycle : perCycle,
-          stop: feeds ? "save-time" : "follow-up",
-        });
       }
     });
 
@@ -296,16 +307,16 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
 
   it("slow lookups: none starts after the deadline, and the author is looked up later", async () => {
     const events = byNewAuthors(120);
-    const first = await cycles({ events, fetchMs: 2_000, max: 1 });
-    report("new authors, fetch 2 s, one cycle", first.ticks);
+    const first = await cycles({ events, fetchMs: 4_900, max: 1 });
+    report("new authors, fetch 4.9 s, one cycle", first.ticks);
     const [tick] = first.ticks;
-    // The first part is saved. Its 50 lookups would take 100 s, and the cycle
-    // has 40 s in all.
+    // The first part is saved. Its 50 lookups, four at a time, would take 64 s,
+    // and the cycle has 55 s in all.
     expect(tick).toMatchObject({ cursor: 50, stored: 50, stop: "save-time" });
     expect(tick!.lookups! + tick!.skipped!).toBe(50);
     expect(tick!.skipped).toBeGreaterThan(0);
     expect(tick!.identities).toBe(tick!.lookups);
-    expect(tick!.seconds).toBeLessThanOrEqual(40 + 2);
+    expect(tick!.seconds).toBeLessThanOrEqual(55 + 5);
 
     // The 50th author was skipped. Nothing was saved for it, so its next record
     // brings the lookup.
@@ -339,11 +350,74 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
     });
     const lookups = { deadline: Date.now() + 150, made: 0, skipped: 0, failed: 0 };
     const started = Date.now();
-    await refreshStaleIdentities(db, [author(1), author(2), author(3)], config, lookups);
+    await refreshStaleIdentities(db, Array.from({ length: 10 }, (_, n) => author(n)), config, lookups);
     expect(Date.now() - started).toBeLessThan(2_000);
-    expect(lookups).toMatchObject({ made: 1, failed: 1, skipped: 2 });
-    expect(fetches).toBe(1);
+    // The four that were open are cut off, and no other starts.
+    expect(lookups).toMatchObject({ made: 4, failed: 4, skipped: 6, resolverSlow: true });
+    expect(fetches).toBe(4);
     expect(await count(db, "SELECT COUNT(*) AS n FROM identities")).toBe(0);
+  });
+
+  it("after one lookup is cut off, a cycle starts no more: the resolver is slow", async () => {
+    // Simulated: a request that hangs ends when its signal would fire, at 5 s.
+    const { config, summary } = setup(false);
+    const inner = createTestDb();
+    await initSchema(inner, config);
+    source.events = byNewAuthors(300);
+    let fetches = 0;
+    vi.stubGlobal("fetch", async (_input: unknown, init?: { signal?: AbortSignal }) => {
+      fetches++;
+      const due = Date.now() + 5_000;
+      await new Promise((resolve) => setImmediate(resolve));
+      vi.setSystemTime(Math.max(Date.now(), due));
+      const reason = new Error("timed out");
+      Object.defineProperty(init!.signal!, "aborted", { value: true });
+      Object.defineProperty(init!.signal!, "reason", { value: reason });
+      throw reason;
+    });
+    const started = Date.now();
+    await runIngestCycle(inner, config);
+    // All records are saved, after one wait of 5 s. The lookups are left for
+    // the authors' next records or profile reads.
+    expect(Number(await getLastCursor(inner))).toBe(300);
+    expect(Date.now() - started).toBe(5_000);
+    expect(fetches).toBe(4);
+    expect(summary()).toMatchObject({
+      stop_reason: "idle",
+      identity_lookups: 4,
+      identity_lookups_skipped: 296,
+      identity_refresh_failures: 4,
+    });
+    expect(await count(inner, "SELECT COUNT(*) AS n FROM identities")).toBe(0);
+  });
+
+  it("looks up four authors at a time", async () => {
+    vi.useRealTimers();
+    const db = createTestDb();
+    const { config } = setup(false);
+    await initSchema(db, config);
+    let open = 0;
+    let most = 0;
+    vi.stubGlobal("fetch", async (input: unknown) => {
+      most = Math.max(most, ++open);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      open--;
+      const did = new URL(String(input)).searchParams.get("identifier");
+      return Response.json({ did, handle: `h${did!.slice(-6)}.test`, pds: "https://pds.test" });
+    });
+    const lookups = { deadline: Date.now() + 30_000, made: 0, skipped: 0, failed: 0 };
+    const started = Date.now();
+    await refreshStaleIdentities(db, Array.from({ length: 20 }, (_, n) => author(n)), config, lookups);
+    expect(most).toBe(4);
+    // One after the other they would take 800 ms.
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(lookups).toMatchObject({ made: 20, failed: 0, skipped: 0 });
+    expect(await count(db, "SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL")).toBe(20);
+
+    // Without bounds, as the long-lived process calls it: one at a time.
+    most = 0;
+    await refreshStaleIdentities(db, Array.from({ length: 5 }, (_, n) => author(100 + n)), config);
+    expect(most).toBe(1);
   });
 
   it("authors with a fresh identity cost one read for the cycle, and no fetch", async () => {

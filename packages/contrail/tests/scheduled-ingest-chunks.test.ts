@@ -564,6 +564,33 @@ describe("an account event before the actor's first record", () => {
     expect(await visible(inner, config)).toBe(60);
   });
 
+  it("keeps the deactivation an activation followed in the same part", async () => {
+    const db = createTestDb();
+    const { config } = setup();
+    // Deactivated and activated again before the first record, which is in the
+    // next part. The actor ends active, and when it was inactive is kept: after
+    // a move to another service only a later activation counts.
+    source.events = [
+      ...backlog(40),
+      account(41, NEW, false),
+      account(42, NEW, true),
+      ...backlog(20, 43),
+      commit(63, { did: NEW }),
+    ];
+
+    await runIngestCycle(db, config);
+    const row = await db
+      .prepare("SELECT active, cursor, inactive_us FROM account_state WHERE did = ?")
+      .bind(NEW)
+      .first<Record<string, number | null>>();
+    expect({
+      active: Number(row!.active),
+      cursor: Number(row!.cursor),
+      inactive_us: Number(row!.inactive_us),
+    }).toEqual({ active: 1, cursor: 42, inactive_us: 41 });
+    expect(await visible(db, config)).toBe(61);
+  });
+
   it("is not stored when the record only follows in a later cycle, as before", async () => {
     const db = createTestDb();
     const { config } = setup();
@@ -575,6 +602,77 @@ describe("an account event before the actor's first record", () => {
     await runIngestCycle(db, config);
     expect(await state(db)).toBeNull();
     expect(await visible(db, config)).toBe(61);
+  });
+});
+
+describe("handle changes", () => {
+  const ACTOR = "did:plc:renamed";
+  const identity = (seq: number, handle: string) => ({
+    kind: "identity" as const,
+    seq,
+    time_us: seq,
+    did: ACTOR,
+    identity: { did: ACTOR, handle },
+  });
+  const handle = (db: Database) =>
+    db
+      .prepare("SELECT handle FROM identities WHERE did = ?")
+      .bind(ACTOR)
+      .first<{ handle: string }>()
+      .then((row) => row!.handle);
+
+  it("are saved with the position of their part, so a handle never goes back", async () => {
+    const inner = createTestDb();
+    const { config } = setup();
+    await initSchema(inner, config);
+    await inner
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
+      .bind(ACTOR, "zero.test", "https://pds.test", Date.now())
+      .run();
+    // Two changes of one actor in one read, in the second and the third part.
+    source.events = [
+      ...backlog(60),
+      identity(61, "old.test"),
+      ...backlog(60, 62),
+      identity(122, "new.test"),
+      ...backlog(20, 123),
+    ];
+    expect((await ingestEvents(config, 0)).chunks.map((chunk) => chunk.identityUpdates)).toEqual([
+      [],
+      [[ACTOR, "old.test"]],
+      [[ACTOR, "new.test"]],
+    ]);
+
+    // Every cycle is cut after its first part.
+    const seen: Array<[number, string]> = [];
+    for (let run = 0; run < 3; run++) {
+      await runIngestCycle(faulty(inner, { fail: { at: 2, kind: "before" } }), config).catch(() => {});
+      seen.push([(await getLastCursor(inner))!, await handle(inner)]);
+    }
+    expect(seen).toEqual([
+      [50, "zero.test"],
+      [101, "old.test"],
+      [142, "new.test"],
+    ]);
+  });
+
+  it("roll back with the part they belong to", async () => {
+    const inner = createTestDb();
+    const { config } = setup();
+    await initSchema(inner, config);
+    await inner
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
+      .bind(ACTOR, "zero.test", "https://pds.test", Date.now())
+      .run();
+    source.events = [...backlog(10), identity(11, "new.test"), ...backlog(10, 12)];
+
+    await expect(
+      runIngestCycle(faulty(inner, { fail: { at: 1, kind: "before" } }), config),
+    ).rejects.toThrow("injected");
+    expect(await handle(inner)).toBe("zero.test");
+    await runIngestCycle(inner, config);
+    expect(await handle(inner)).toBe("new.test");
+    expect(await getLastCursor(inner)).toBe(21);
   });
 });
 
@@ -671,7 +769,7 @@ describe("several services, events without a witnessedAt", () => {
   });
 
   it.each<[string, Pace]>([
-    ["a slow database", { readMs: 200, writeMs: 900 }],
+    ["a slow database", { readMs: 500, writeMs: 2_500 }],
     ["50 database calls a cycle", { limit: 50 }],
   ])("%s: every cycle moves the position, and none of it counts as progress", async (_name, pace) => {
     const { inner, config } = await proven();
@@ -730,8 +828,8 @@ describe("several services, events without a witnessedAt", () => {
     const { inner, config } = await proven();
     source.events = stretch(101, 432, (seq) => seq === 221 || seq === 352);
 
-    // A part takes eight seconds, so two fit before the deadline.
-    const after = await cycles(inner, config, 432, { writeMs: 8_000 });
+    // A part takes sixteen seconds, so two fit before the deadline.
+    const after = await cycles(inner, config, 432, { writeMs: 16_000 });
     expect(after.map((row) => [row.time_us, row.witnessed_seq])).toEqual([
       [200, 100], [221, 221], [321, 221], [352, 352], [432, 352],
     ]);
@@ -746,10 +844,10 @@ describe("a slow database", () => {
     await initSchema(inner, config);
     source.events = backlog(420);
     vi.useFakeTimers({ toFake: ["Date"] });
-    // Every transaction with records takes eight seconds. The drain may take
-    // five and saving fifteen more, so a third part would end after that.
+    // Every transaction with records takes sixteen seconds. The drain may take
+    // five and saving thirty more, so a third part would end after that.
     const slow = faulty(inner, {
-      onCommit: () => void vi.setSystemTime(Date.now() + 8_000),
+      onCommit: () => void vi.setSystemTime(Date.now() + 16_000),
     });
     const state = { ...createIngestState(), schemaInitialized: true };
 

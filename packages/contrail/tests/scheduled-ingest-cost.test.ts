@@ -84,6 +84,15 @@ function setup() {
     profiles: [],
     constellation: false,
     orderedSource: { source: "jetstream", epoch: "cost" },
+    // The fallback to the PLC directory uses the real `fetch`. Nothing here may
+    // reach the network.
+    networkOverrides: {
+      resolver: {
+        resolve: async () => {
+          throw new Error("no network in tests");
+        },
+      },
+    },
     logger: {
       log(...values: unknown[]) {
         const line = values.map(String).join(" ");

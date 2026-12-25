@@ -30,7 +30,7 @@ import {
   type IngestDropCounts,
   type IngestWarningSamples,
 } from "./ingest";
-import { refreshStaleIdentities } from "./identity";
+import { applyIdentityEventStatement, refreshStaleIdentities, type IdentityLookups } from "./identity";
 import { repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
 import { sleepAbortable } from "./scheduling";
@@ -43,7 +43,6 @@ import { findTakeover, forgetTakeover, isPositionLost, progressOverdue, resumeSe
 import {
   accountOriginUs,
   commitToIngestEvent,
-  flushIdentityUpdates,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
   upsertAccountUpdate,
@@ -66,8 +65,11 @@ import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type
 const BATCH_SIZE = 50;
 
 /** Time a cycle has after its drain window to save what it read. After it no
- * further part is started; what is left is read again in the next cycle. */
-const SAVE_GRACE_MS = 15_000;
+ * further part is started; what is left is read again in the next cycle. With
+ * the default drain window a cycle ends within 55 seconds, before the next one
+ * of a cron that runs every minute. A live socket is read for the whole drain
+ * window, so this is all the time there is for the authors of a part. */
+const SAVE_GRACE_MS = 30_000;
 
 /** Most authors one cycle follows up on (identity lookup, Constellation
  * backfill): what a cycle of the former default of 250 records came to. Each
@@ -120,7 +122,7 @@ export interface ScheduledIngestBudget {
 export interface ScheduledIngestOptions {
   /** Maximum wall time spent requesting source items. Default: 25 seconds.
    * Saving what was read, with the identity lookups and Constellation backfill
-   * of its authors, may take 15 seconds more before the rest is left to the
+   * of its authors, may take 30 seconds more before the rest is left to the
    * next cycle. */
   maxDrainMs?: number;
   /** Maximum unique commit candidates retained by one drain. Default: 2,000. */
@@ -205,13 +207,15 @@ export interface ScheduledIngestCollectionStats {
 }
 
 /** One part of a drain, saved in a single transaction: its candidates, then the
- * account events and the position up to its last accounted event. Parts follow
- * each other in source order, so every one that is saved leaves a position
- * behind that all earlier events are stored for. */
+ * handle changes, the account events and the position up to its last accounted
+ * event. Parts follow each other in source order, so every one that is saved
+ * leaves a position behind that all earlier events are stored for. */
 export interface ScheduledIngestChunk {
   events: IngestEvent[];
   lastCursor: number | null;
   position: WitnessedPosition | null;
+  /** Latest handle per actor among the identity events of this part. */
+  identityUpdates: Array<[did: string, handle: string]>;
   accountUpdates: AccountUpdate[];
   /** Commits from `excludeRepos.dids` dropped in this part. */
   excludedRepository: number;
@@ -445,7 +449,12 @@ export async function ingestEvents(
   );
 
   const seenObservations = new Map<string, Set<string>>();
-  const identityUpdates = new Map<string, string>();
+  // Latest handle per actor in the part being read. A handle is saved with the
+  // position of its part: written ahead, a cycle that saves only some of its
+  // parts would let the next one put an older handle back.
+  let identityUpdates = new Map<string, string>();
+  // `maxIdentityUpdates` counts the actors of the whole drain.
+  const identityActors = new Set<string>();
   // Latest event per actor: the stored state only depends on the newest one.
   // Each part of the drain keeps its own, see `closeChunk`.
   let accountUpdates = new Map<string, AccountUpdate>();
@@ -477,9 +486,12 @@ export async function ingestEvents(
     for (const { unresolved, retained } of waiting) {
       for (const update of unresolved.values()) {
         if (known.has(update.did)) retainAccount(update, retained);
-        // The actor's first record follows in this drain, maybe in a later part.
-        else if (commitDids.has(update.did)) retainAccount({ ...update, arriving: true }, retained);
-        else stats.accountUpdatesFiltered++;
+        // The actor's first record follows in this drain, maybe in a later
+        // part. A deactivation the event followed is stored the same way.
+        else if (commitDids.has(update.did)) {
+          const after = update.after && { ...update.after, arriving: true };
+          retainAccount({ ...update, arriving: true, ...(after ? { after } : {}) }, retained);
+        } else stats.accountUpdatesFiltered++;
       }
     }
   };
@@ -632,11 +644,12 @@ export async function ingestEvents(
       if (accountSourceItem(event)) return;
       if (event.identity.handle === undefined) return;
       if (
-        identityUpdates.has(event.did) ||
-        identityUpdates.size < budget.maxIdentityUpdates
+        identityActors.has(event.did) ||
+        identityActors.size < budget.maxIdentityUpdates
       ) {
+        identityActors.add(event.did);
         identityUpdates.set(event.did, event.identity.handle);
-        stats.retainedIdentityUpdates = identityUpdates.size;
+        stats.retainedIdentityUpdates = identityActors.size;
       } else {
         // Handle updates are best-effort and do not define record projection.
         // Account overflow so global identity traffic cannot starve commits.
@@ -698,9 +711,11 @@ export async function ingestEvents(
         ? advanceJetstreamCursor(effectiveStartCursor, storedThrough!)
         : accountedCursor(),
       position,
+      identityUpdates: [...identityUpdates],
       accounts: accountUpdates,
       excludedRepository: stats.excludedRepository - chunkedExcluded,
     });
+    identityUpdates = new Map();
     if (unresolvedAccounts.size) {
       unresolvedEarlier.push({ unresolved: unresolvedAccounts, retained: accountUpdates });
       unresolvedEarlierCount += unresolvedAccounts.size;
@@ -877,7 +892,7 @@ export async function ingestEvents(
     events: collected,
     chunks,
     lastCursor,
-    identityUpdates,
+    identityUpdates: new Map(chunks.flatMap((chunk) => chunk.identityUpdates)),
     accountUpdates: chunks.flatMap((chunk) => chunk.accountUpdates),
     position,
     rereadCut,
@@ -1104,7 +1119,7 @@ async function ingestCycle(
   const { cursor } = session;
   let { fence } = session;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
-  const { events, chunks, identityUpdates, accountUpdates, stats } = drained;
+  const { events, chunks, accountUpdates, stats } = drained;
   // Reading and saving share one deadline, so a slow database cannot keep a
   // cycle running into the next ones.
   const saveDeadline = wallStartedAt + budget.maxDrainMs + SAVE_GRACE_MS;
@@ -1122,31 +1137,6 @@ async function ingestCycle(
     samples: stats.diagnosticSamples,
     omitted: stats.diagnosticSamplesOmitted,
   };
-  // Apply the independently capped handle changes in bounded database batches.
-  // UPDATE-only statements make unknown DIDs no-ops without spending one D1
-  // round-trip apiece. Failures are sampled into the bounded cycle summary.
-  // Before the checkpoint, so that a cycle that dies replays them.
-  let identityUpdateFailures = 0;
-  databaseSubBatchesCommitted += await flushIdentityUpdates(
-    db,
-    [...identityUpdates],
-    BATCH_SIZE,
-    fence,
-    (chunk, error) => {
-      identityUpdateFailures += chunk.length;
-      if (warningSamples.samples.length < warningSamples.maxSamples) {
-        warningSamples.samples.push(
-          `identity update batch failed (${chunk.length}, first=${chunk[0]?.[0]}): ${String(error)}`.slice(
-            0,
-            MAX_DIAGNOSTIC_SAMPLE_LENGTH,
-          ),
-        );
-      } else {
-        warningSamples.omitted++;
-      }
-    },
-  );
-
   const sample = (message: string) => {
     if (warningSamples.samples.length < warningSamples.maxSamples) {
       warningSamples.samples.push(message.slice(0, MAX_DIAGNOSTIC_SAMPLE_LENGTH));
@@ -1159,7 +1149,7 @@ async function ingestCycle(
   // from Constellation. Best effort, as before. It runs for each part right
   // after that part commits, so that it counts against the same deadline and a
   // failure costs the follow-up of one part.
-  const lookups = { deadline: saveDeadline, made: 0, skipped: 0, failed: 0 };
+  const lookups: IdentityLookups = { deadline: saveDeadline, made: 0, skipped: 0, failed: 0 };
   const lookedUp = new Set<string>();
   let followedUpAuthors = 0;
   let identityRefreshFailures = 0;
@@ -1199,6 +1189,7 @@ async function ingestCycle(
   // None commits once another writer has moved to a different service.
   let saved = session.committed;
   let savedCandidates = 0;
+  let savedIdentityUpdates = 0;
   let stopped: "save-time" | "follow-up" | null = null;
   let lastPartMs = 0;
   for (const chunk of chunks) {
@@ -1227,14 +1218,20 @@ async function ingestCycle(
     const excluded = chunk.excludedRepository
       ? ingestDiagnosticsStatement(db, { excluded_repository: chunk.excludedRepository })
       : null;
-    const trailingStatements =
-      lastCursor !== null
+    // Handle changes are UPDATE-only, so those of unknown actors are no-ops.
+    const updatedAt = Date.now();
+    const trailingStatements = [
+      ...chunk.identityUpdates.map(([did, handle]) =>
+        applyIdentityEventStatement(db, did, handle, updatedAt),
+      ),
+      ...(lastCursor !== null
         ? [
             ...(excluded ? [excluded] : []),
             ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch),
             ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
           ]
-        : namespaceGuardStatements(db, fence);
+        : namespaceGuardStatements(db, fence)),
+    ];
     let partAccepted: IngestEvent[] = [];
     const newlyKnownDids: string[] = [];
     if (chunk.events.length > 0) {
@@ -1258,6 +1255,7 @@ async function ingestCycle(
     }
     databaseSubBatchesCommitted++;
     savedCandidates += chunk.events.length;
+    savedIdentityUpdates += chunk.identityUpdates.length;
     if (lastCursor !== null) {
       saved = lastCursor;
       // A takeover is durable with its first checkpoint.
@@ -1323,8 +1321,7 @@ async function ingestCycle(
     candidates_deferred: events.length - savedCandidates,
     database_sub_batches_committed: databaseSubBatchesCommitted,
     projected_mutations_accepted: accepted.length,
-    identity_updates_attempted: identityUpdates.size,
-    identity_update_failures: identityUpdateFailures,
+    identity_updates_attempted: savedIdentityUpdates,
     identity_lookups: lookups.made,
     identity_lookups_skipped: lookups.skipped,
     identity_refresh_failures: identityRefreshFailures + lookups.failed,
