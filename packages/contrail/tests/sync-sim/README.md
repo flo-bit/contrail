@@ -158,7 +158,8 @@ instances and can refuse, answer 503, close every connection, never answer, go s
 connected, or be repointed, also between two connections of one move. The "hard"
 incidents add actors in a different order on each instance, clocks minutes apart
 and small drains. "Incidents with gaps" have stretches without `witnessedAt` on the
-first service, and slow delivery for long-lived processes.
+first service and on the instance a name is repointed to, and slower delivery for
+long-lived processes.
 
 The real `runIngestCycle` and `runPersistent` run on a simulated clock through
 the installed `@bsky/jetstream` client. Only `fetch` and the socket are fake;
@@ -177,6 +178,11 @@ number (W1, W2), and saving past it does not count as progress (W3).
 At the end: records, revisions, account state, hidden subjects, handles and
 relation counts equal the upstream history (F1 to F5, N1).
 
+An incident with gaps may end where the current service is gone and no other one can
+be verified. The end state is checked there as well. It is only excused if
+`whyStopped` finds, from what the services really send, that none could be used, and
+if it keeps failing visibly. The run prints how many ended so, and why.
+
 Handles are written best effort in their own transactions. The simulator knows
 which of those failed and skips only the accounts whose last write did.
 
@@ -186,4 +192,6 @@ an open limit.
 
 Limits: instances never lose events they witnessed, each actor's own events keep
 their order, and clocks have a constant error. Each generated history ends in
-steady events: a stall is only recognized by later ones.
+steady events: a stall is only recognized by later ones. Random incidents deliver
+an event in 300 ms or less. Slower ones, which ingestion does not move to, have
+their own cases.

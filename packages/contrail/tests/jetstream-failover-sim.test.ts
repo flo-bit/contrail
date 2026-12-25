@@ -19,6 +19,7 @@ import {
   simFetch,
   simTransport,
   type Instance,
+  type Outcome,
   type Scenario,
   type World,
 } from "./sync-sim/failover";
@@ -355,21 +356,63 @@ describe("two services, slow cron", () => {
   });
 });
 
+/** Violations, less those of an end state that could not be reached because no
+ * service could be verified. It has to go on failing visibly then. */
+function unexplained(result: Outcome, scenario: Scenario): string[] {
+  if (!result.stopped) return result.violations;
+  const last = Math.max(0, ...result.errors.map((error) => Number(/^(\d+)s /.exec(error)?.[1] ?? 0)));
+  return [
+    ...result.violations.filter((violation) => !/^[FN]\d/.test(violation)),
+    ...(last * S < scenario.until - 5 * MIN ? [`X2 stopped (${result.stopped}) without an error since ${last}s`] : []),
+  ];
+}
+
+describe("incidents with gaps, kept from failures", () => {
+  it.each([152, 168])("persistent %s reaches the end, where 4dcde2f was stuck", async (seed) => {
+    const result = await runScenario(generateGapScenario(seed, "persistent"));
+    expect(result.violations).toEqual([]);
+  });
+
+  it.each([["persistent", 43]] as const)("%s %s stops, because no service can be verified, and loses nothing", async (mode, seed) => {
+    const scenario = generateGapScenario(seed, mode);
+    const result = await runScenario(scenario);
+    expect(result.stopped).toContain("no witnessedAt");
+    expect(unexplained(result, scenario)).toEqual([]);
+  });
+
+  // Open: each connection of the search lasts three seconds and starts ten seconds
+  // before what it looks for. Documented in docs/advanced/jetstream-failover.md.
+  it.each([[151, true], [172, true], [191, true], [193, true], [202, false]])("persistent %s reaches the end with 300 ms per event; with 600 ms it stays without losing anything: %s", async (seed, stays) => {
+    const scenario = generateGapScenario(seed, "persistent");
+    expect((await runScenario({ ...scenario, deliveryMs: 300 })).violations).toEqual([]);
+    const slow = await runScenario({ ...scenario, deliveryMs: 600 });
+    if (stays) expect(slow.stopped).toContain("delivers too slowly");
+    else expect(slow.stopped).toBeNull();
+    expect(unexplained(slow, scenario)).toEqual([]);
+  });
+});
+
 describe.each(MODES.flatMap((mode) => [[mode, "incidents", generateScenario], [mode, "hard incidents", generateHardScenario], [mode, "incidents with gaps", generateGapScenario]] as const))("random, %s %s", (mode, name, generate) => {
   it(`holds every invariant over ${ONE ? 1 : SEEDS} sequences`, async () => {
     const failures: string[] = [];
+    const stopped: string[] = [];
     const seen = { switched: 0, returned: 0, reanchored: 0, stayed: 0 };
     const start = ONE ? Number(ONE) : 1;
     for (let seed = start; seed < start + (ONE ? 1 : SEEDS); seed++) {
-      const result = await runScenario(generate(seed, mode));
+      const scenario = generate(seed, mode);
+      const result = await runScenario(scenario);
+      // Only gaps can leave no service that could be verified.
+      const wrong = generate === generateGapScenario ? unexplained(result, scenario) : result.violations;
+      if (result.stopped) stopped.push(`${seed} ${result.stopped}`);
       const epochs = new Set(result.checkpoints.map((c) => c.epoch)).size;
       if (result.services.length > 1) seen.switched++;
       if (result.services.length > 2) seen.returned++;
       if (epochs > result.services.length) seen.reanchored++;
       if (epochs === 1) seen.stayed++;
-      if (result.violations.length) failures.push(`seed ${seed}: ${result.violations.slice(0, 3).join("\n  ")}`);
+      if (wrong.length) failures.push(`seed ${seed}: ${wrong.slice(0, 3).join("\n  ")}`);
     }
-    console.log(`[failover-sim] ${mode} ${name} ${JSON.stringify(seen)}`);
+    console.log(`[failover-sim] ${mode} ${name} ${JSON.stringify(seen)}${stopped.length ? `, stopped: ${stopped.join(", ")}` : ""}`);
+    expect(stopped.length).toBeLessThanOrEqual(Math.max(1, SEEDS / 20));
     expect(failures.slice(0, 5).join("\n")).toBe("");
     if (!ONE && SEEDS >= 60) for (const key of ["switched", "returned", "stayed"] as const) expect(seen[key], key).toBeGreaterThan(0);
   }, 1_800_000);

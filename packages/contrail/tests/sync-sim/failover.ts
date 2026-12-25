@@ -280,6 +280,7 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
         yield JSON.stringify({ $type: "message", payload: { $type: `${NSID}#info`, name: start.info } });
       }
       const collections = url.searchParams.getAll("collections");
+      const kinds = url.searchParams.getAll("kinds");
       let next = start.from!;
       let quietMs = 0;
       try {
@@ -289,6 +290,7 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
           if (row) {
             next = row.seq + 1;
             if (start.since !== undefined && row.witnessed < start.since) continue;
+            if (kinds.length && !kinds.includes(row.op.kind)) continue;
             if (row.op.kind === "commit" && collections.length && !collections.includes(row.op.collection!)) continue;
             quietMs = 0;
             run.delivered.set(`${url.hostname}|${row.seq}`, index);
@@ -397,6 +399,9 @@ export interface Outcome {
   serviceTimes: number[];
   connections: Running["connections"];
   db: Database;
+  /** Why the run could not reach the end, when no service could be verified any
+   * more. The violations of the end state (F, N) are then the consequence. */
+  stopped: string | null;
 }
 
 interface ProofRow {
@@ -452,6 +457,58 @@ async function checkCheckpoint(db: Database, run: Running, durable: Durable, out
       out.push(`C1 ${host} cursor=${durable.time_us} but ${uri} is at ${held ?? "<none>"}, missing op at ${op.at / S}s`);
     }
   }
+}
+
+/** Judged by what the services really send at the end, not by what Contrail says.
+ * Null when the current one still has the saved position, or another one could be
+ * verified: then there is no excuse for not having reached the end. */
+async function whyStopped(db: Database, run: Running, scenario: Scenario): Promise<string | null> {
+  const saved = await db
+    .prepare(`SELECT witnessed_seq, witnessed_us, anchors,
+      (SELECT value FROM _contrail_meta WHERE key = 'jetstream_v2_service') AS service FROM cursor WHERE id = 1`)
+    .first<{ witnessed_seq: number; witnessed_us: number; anchors: string; service: string }>();
+  if (!saved?.anchors) return null;
+  const lastUs = Number(saved.witnessed_us) - BASE;
+  const anchors = JSON.parse(saved.anchors) as Array<{ did: string; collection: string; rkey: string; rev: string; witnessedUs: number }>;
+  // What one connection of the search, three seconds, gets to see.
+  const probe = run.deliveryMs ? Math.floor(3_000 / run.deliveryMs) : Infinity;
+  const reasons: string[] = [];
+  for (const host of scenario.pool) {
+    const target = run.world.hosts[host]!.at(-1)!.to;
+    if (typeof target !== "number") {
+      reasons.push("down");
+      continue;
+    }
+    const instance = run.world.instances[target]!;
+    const rows = run.rows[target]!;
+    const stamped = (row?: Row) => row !== undefined && !instance.noWitnessedAt && instance.witnessedAtOf?.[row.seq] === undefined;
+    if (
+      saved.service === `https://${host}` &&
+      rows.some((row) => row.seq === Number(saved.witnessed_seq) && row.witnessed === lastUs && stamped(row))
+    ) {
+      return null;
+    }
+    const from = (us: number) => rows.findIndex((row) => row.witnessed >= us);
+    let reason = "no saved commit with a witnessedAt";
+    for (const { witnessedUs, ...anchor } of anchors) {
+      const row = rows.find(({ op }) =>
+        op.kind === "commit" && op.did === anchor.did && op.collection === anchor.collection && op.rkey === anchor.rkey && revOf(op) === anchor.rev);
+      if (!stamped(row)) continue;
+      const offset = row!.witnessed - (witnessedUs - BASE);
+      const next = from(lastUs + offset);
+      // On the way to the commit, from 70 seconds before it, each connection starts
+      // ten seconds before the point the last one has reached, and has to get past it.
+      const way = rows.filter(({ op, witnessed }) => op.kind === "commit" && witnessed <= row!.witnessed && witnessed >= row!.witnessed - 70 * S);
+      const overlap = Math.max(...way.map(({ witnessed: at }) => way.filter((o) => o.witnessed < at && o.witnessed >= at - 10 * S).length));
+      if (overlap >= probe - 1) reason = "delivers too slowly";
+      else if (!stamped(rows[next])) reason = "no witnessedAt right after the saved position";
+      else if (!rows.slice(next, next + probe).some((later) => stamped(later) && later.witnessed - offset > lastUs)) reason = "no witnessedAt soon after the saved position";
+      else if (!stamped(rows[from(row!.witnessed - 70 * S)])) reason = "no witnessedAt where the read up to the shared commit starts";
+      else return null;
+    }
+    reasons.push(reason);
+  }
+  return [...new Set(reasons)].sort().join("; ");
 }
 
 async function checkFinal(db: Database, world: World, config: ReturnType<typeof failoverConfig>, lostHandles: Set<string>, out: string[]) {
@@ -522,7 +579,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     random,
   };
   const outcome: Outcome = {
-    violations: [], errors: [], checkpoints: [], services: [], serviceTimes: [], connections: run.connections, db: inner,
+    violations: [], errors: [], checkpoints: [], services: [], serviceTimes: [], connections: run.connections, db: inner, stopped: null,
   };
 
   let armed = false;
@@ -701,7 +758,12 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     }
     armed = false;
     await observe();
-    if (!scenario.partial) await checkFinal(inner, world, config, lostHandles, outcome.violations);
+    if (!scenario.partial) {
+      const unfinished: string[] = [];
+      await checkFinal(inner, world, config, lostHandles, unfinished);
+      if (unfinished.length) outcome.stopped = await whyStopped(inner, run, scenario);
+      outcome.violations.push(...unfinished);
+    }
   } catch (error) {
     outcome.violations.push(`X1 ${error instanceof Error ? error.stack : error}`);
   } finally {
@@ -842,8 +904,9 @@ export function generateHardScenario(seed: number, mode: Scenario["mode"]): Scen
   return scenario;
 }
 
-/** The same incidents on a first service, and one its name may move to, that send
- * stretches of events without a `witnessedAt`. */
+/** The same incidents on a first service, and an instance its name may be repointed
+ * to, that send stretches of events without a `witnessedAt`. Some end where no
+ * service can be verified any more, see `Outcome.stopped`. */
 export function generateGapScenario(seed: number, mode: Scenario["mode"]): Scenario {
   const scenario = generateScenario(seed, mode);
   const r = rng(seed * 15_485_863 + (mode === "scheduled" ? 1 : 2));
@@ -853,10 +916,10 @@ export function generateGapScenario(seed: number, mode: Scenario["mode"]): Scena
     instance.witnessedAtOf = {};
     for (let gaps = 1 + int(3); gaps > 0; gaps--) {
       const first = 1 + int(ops.length);
-      for (let n = first + int(200); n >= first; n--) instance.witnessedAtOf[instance.seqBase + n * instance.seqStep] = null;
+      for (let n = first + int(300); n >= first; n--) instance.witnessedAtOf[instance.seqBase + n * instance.seqStep] = null;
     }
   }
-  if (mode === "persistent") scenario.deliveryMs = [0, 200, 600][int(3)]!;
+  if (mode === "persistent") scenario.deliveryMs = [0, 200, 300][int(3)]!;
   scenario.until = Math.max(scenario.until, 180 * MIN);
   return scenario;
 }

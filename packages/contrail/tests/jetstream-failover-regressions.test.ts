@@ -430,6 +430,68 @@ describe("long-lived, a stretch without witnessedAt that takes more than a minut
   });
 });
 
+describe.each(MODES)("what the search for another service needs, %s", (mode) => {
+  /** One event every ten seconds. East fails at 5:35, when the run that started at
+   * 5:00 is done. West sends those between the two times without a witnessedAt. */
+  const outage = (from: number, to: number): Scenario => {
+    const seconds = Array.from({ length: 120 }, (_, n) => (n + 1) * 10);
+    const scenario = sparse(mode, seconds, { until: 40 * MIN });
+    scenario.world.instances[1]!.witnessedAtOf = Object.fromEntries(
+      seconds.flatMap((at, n) => (at >= from && at <= to ? [[90 + n, null]] : [])),
+    );
+    scenario.world.hosts.east![1]!.from = 335 * S;
+    return scenario;
+  };
+  const staysWithoutLoss = async (scenario: Scenario) => {
+    const result = await runScenario({ ...scenario, partial: true });
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST]);
+    // Still fails visibly at the end of the run.
+    expect(Math.max(...result.errors.map((e) => parseInt(e) || 0)) * S).toBeGreaterThan(scenario.until - 3 * MIN);
+    return result;
+  };
+
+  it("a stretch elsewhere in its history does not matter", async () => {
+    const result = await runScenario(outage(50, 150));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it("stays when the other service sends no witnessedAt after the last commit", async () => {
+    const result = await staysWithoutLoss(outage(330, 2_000));
+    // The event at 5:20, or at 5:30.
+    expect((await getLivePosition(result.db, services)).cursor).toBeGreaterThanOrEqual(5_031);
+  });
+
+  // Open: the search takes the oldest of the last five commits, at 4:40 or 4:50. The
+  // read up to it starts 70 s earlier, at an event without a witnessedAt. From the
+  // newest one, at 5:20 or later, it would work.
+  it.fails("tries a later commit when the read up to the first one cannot be verified", async () => {
+    expect((await runScenario(outage(190, 230))).services).toEqual([EAST, WEST]);
+  });
+  it("until then stays without losing anything", async () => {
+    await staysWithoutLoss(outage(190, 230));
+  });
+
+  // Open: each connection of the search lasts three seconds and starts ten seconds
+  // before what it looks for, so history has to arrive much faster than it happened.
+  it.each([
+    [2_000, 300, true], [2_000, 500, false],
+    [200, 50, true], [200, 70, false],
+  ])("one event every %s ms, sent again in %s ms each: moves %s", async (every, deliveryMs, moves) => {
+    const count = Math.min(900, 20 * 60_000 / every);
+    // The same history ends ten minutes after east fails, whatever its density.
+    const start = 10 * MIN - Math.floor(count / 2) * every * 1_000;
+    const scenario = sparse(mode, [], { until: 40 * MIN, deliveryMs, budget: { maxCandidates: 5_000 }, batchSize: 50 });
+    scenario.world.ops = Array.from({ length: count }, (_, n) => op(0, { at: start + n * every * 1_000, rkey: `r${n}` }));
+    scenario.world.hosts.east![1]!.from = 10 * MIN;
+    if (!moves) return void (await staysWithoutLoss(scenario));
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+});
+
 describe("scheduled, a host that never answers", () => {
   const hangs = (extra: Partial<Scenario> = {}) =>
     runScenario(busy("scheduled", { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "hangs" }], west: steady(1) } }, extra));
