@@ -109,7 +109,8 @@ function rowsOf(world: World, instance: Instance): Row[] {
     return { op, index, arrival };
   });
   stamped.sort((a, b) => a.arrival - b.arrival || a.index - b.index);
-  let last = 0;
+  // Not clamped: two instances must not end up with the same stamps.
+  let last = -Infinity;
   return stamped.filter((row) => row.index >= (instance.firstOp ?? 0)).map(({ op, index, arrival }, n) => {
     // Strictly increasing with seq, as upstream guarantees.
     last = Math.max(last + 1, arrival + instance.skew);

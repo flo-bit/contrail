@@ -154,8 +154,10 @@ lists `openInvariants`, the exact invariant codes it violates.
 (`pnpm test:sim:failover`, `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_SEED`). One
 upstream history is witnessed by up to four fake instances. Each has its own seq
 base and step, clock error, delivery delay and retention. Host names point at
-instances and can refuse, answer 503, close every connection, go silent while connected, or be
-repointed.
+instances and can refuse, answer 503, close every connection, go silent while
+connected, or be repointed, also between two connections of one move. The "hard"
+incidents add actors in a different order on each instance, clocks minutes apart
+and small drains.
 
 The real `runIngestCycle` and `runPersistent` run on a simulated clock through
 the installed `@bsky/jetstream` client. Only `fetch` and the socket are fake;
@@ -167,6 +169,8 @@ After every transaction: the durable seq was delivered by the durable service
 (C0), nothing that service holds at or below it is missing (C1), the cursor never
 goes back within one service and epoch (C2), a service change also changes the
 served epoch (P1), and a served position never goes back within an epoch (P2, P3).
+No account that readers saw taken down is shown again by an activation that is not
+later (A1), and hidden subjects match account state (A2).
 At the end: records, revisions, account state, hidden subjects, handles and
 relation counts equal the upstream history (F1 to F5, N1).
 
@@ -174,9 +178,9 @@ Handles are written best effort in their own transactions. The simulator knows
 which of those failed and skips only the accounts whose last write did.
 
 `tests/jetstream-failover-regressions.test.ts` holds the findings of two
-independent reviews as fixed cases on the same simulator. An `it.fails` there is
+independent reviews and a re-review as fixed cases on the same simulator. An `it.fails` there is
 an open limit.
 
-Limits: instances never lose events they witnessed, all of them see the same
-upstream order, and clocks have a constant error. Each generated history ends in
+Limits: instances never lose events they witnessed, each actor's own events keep
+their order, and clocks have a constant error. Each generated history ends in
 steady events: a stall is only recognized by later ones.

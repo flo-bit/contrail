@@ -16,44 +16,56 @@ The first entry is used on a new database. Each host name must stand for one ins
 Both must be true:
 
 1. The service has been failing for two minutes, counted from the first failed attempt since the last saved progress. Failing means it refuses, does not answer, closes every connection, or no longer has the saved position. A single failed run of a slow cron is not enough. For a service that is connected but silent, the two minutes start once another service is seen to have events it had a minute to deliver.
-2. Another service has one of the last five commits Contrail stored, and an event after the last saved one.
+2. Another service has one of the last five commits Contrail read, and an event after the last saved one.
 
 Until then the current service is retried at its exact position. If every service is quiet, nothing moves. Database errors never cause a move. Contrail does not move back when the first service recovers; it leaves the new one only for the same reasons.
 
-A long-lived process notices a silent connection only after one to two minutes, so a move can take several minutes in total.
+The search for the other service has a time limit per run and continues in the next run, so with small drains a move can take several runs. A long-lived process notices a silent connection only after one to two minutes.
 
 ## What happens to the position
 
-Sequence numbers and clocks belong to one instance. A commit's repository revision is the same everywhere. A move looks for one of the last stored commits on the other service and starts 70 seconds before it, as that service saw it. The first checkpoint there changes the service, sequence and epoch in one transaction. Writers still on the old service are rolled back.
+Sequence numbers and clocks belong to one instance. A commit's repository revision is the same everywhere. A move looks for one of the last commits on the other service and reads without a break from 70 seconds before it up to it. It then starts at the first event of that read. The connection whose events are saved must show that event again, with the same number and `witnessedAt`, before anything is stored. The first checkpoint there changes the service, sequence and epoch in one transaction. Writers still on the old service are rolled back.
 
 Events in the overlap are read again. Record revisions make that harmless, but delivery is at least once, not exactly once.
 
+With several services, only an event that has a `witnessedAt` becomes the saved position, and every connection must show it again first. Events after it are stored, and read again next time.
+
 With `orderedSource`, the served epoch becomes `<epoch>~<token>` after a move, because positions before and after cannot be compared. Keep your configured epoch unchanged.
+
+## Accounts that were taken down
+
+The replay after a move can bring old account events again, in a different order. An account known to be deactivated or taken down therefore stays hidden until an activation arrives that happened later, by the time it carries from its origin. An activation without such a time, or with the same one, does not show the account again.
+
+This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. On a service that was never left, the order of the stream decides, as before.
 
 ## When it stops instead
 
 Contrail stays where it is and keeps retrying when no other service qualifies: none of the last commits is found there, its archive does not reach back far enough (about 36 hours), or it sends no `witnessedAt`. It never skips to the newest events and never starts a backfill by itself.
 
-With several services, the saved position must have a `witnessedAt`. If none was ever saved, ingestion stops with an error that says so.
+| Error | Meaning | What to do |
+| --- | --- | --- |
+| no commit was saved from it yet | Nothing to match another service against, for example on a new database whose first service is down | Wait for the service. On a new, empty database you can list another service first and start over. |
+| no witnessed time was saved | Several services are configured, but the saved position cannot be verified | Configure the current service alone until it has saved one |
+| has rejected the saved cursor | One service said it does not have the saved position, and there is nothing to verify it with later | The host probably points at another instance. Rebuild. |
+| does not continue at cursor, has not reached cursor | The service does not have the event we left at | With one service: if the original instance comes back, ingestion continues. Otherwise rebuild. |
 
-With **one** service, a saved sequence number that the service has never assigned stops ingestion with a `JetstreamPositionError`. That means the host now points at another instance. Later runs keep failing until the original event is found there again. To continue, add a second service, or rebuild.
+A new database never starts on another service by time alone. That service's clock may differ, and events would be skipped without a trace.
 
 ## Limits
 
-- **One service, valid but different number.** If the host points at another instance that already has the saved number, at another event, nothing notices and events can be lost. Only several configured services check this on every connection.
+- **One service, valid but different number.** If the host points at another instance that already has the saved number on the first connection, at another event, nothing notices and events can be lost. Only several configured services check this on every connection. Once a number was rejected, it is not used again without proof.
 - Events the old service never delivered before its last saved position are not found again. Events the new service never saw are not found either.
 - The two services may have seen events in a different order. More than 70 seconds of difference around the shared commit can lose events.
-- A move needs a stored or filtered commit to match. If the configured collections had none since the upgrade, or the commits are gone from the other archive, it does not move.
-- If the last event was removed from the service's archive, the position counts as lost and ingestion moves although nothing was wrong. This costs a replay and a new epoch.
-- After a move, account status follows the order of the new service. During the replay an older deactivation can apply briefly. An older reactivation is held back if both events carry their origin time.
-- Handle changes have no revision, so a replay can briefly restore an older handle.
+- If the last event was removed from the service's archive, the position counts as lost and ingestion moves although nothing was wrong. This costs a replay and a new epoch. The same happens when a narrower configuration no longer selects the last event, unless it was the newest commit.
+- During a replay an older deactivation can hide an active account until the newer activation is read again.
+- Handle changes have no revision. A replay can briefly restore an older handle, and of two overlapping runs the slower one can leave its older handle until the next change or refresh.
 - While all filters are quiet for more than two minutes, every scheduled run also asks the other services, within its normal drain time.
 
-These parts rest on the published source of Jetstream and were not checked against a running public service: that live events carry `witnessedAt`, that a sequence cursor sends that event again with an identical `witnessedAt`, and that a time cursor selects by it. Check them before relying on several services. If the first is wrong, nothing moves. If the second is wrong, every connection counts as a lost position.
+These parts rest on the published source of Jetstream and were not checked against a running public service: that live events carry `witnessedAt`, that a sequence cursor sends that event again with an identical `witnessedAt`, and that a time cursor selects by it. Check them before relying on several services. If the first is wrong, nothing is saved with several services. If the second is wrong, every connection counts as a lost position.
 
 ## Upgrade and rollback
 
-The upgrade adds seven nullable columns to `cursor` and one to `account_state`. Existing positions are kept.
+The upgrade adds nine nullable columns to `cursor` and three columns to `account_state`. Existing positions are kept.
 
 1. Deploy the new version everywhere with your current single service. Older versions do not know about moves and could overwrite a position after one.
 2. Let it save a checkpoint that includes a commit, then add the other services.
