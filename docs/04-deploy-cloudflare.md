@@ -77,6 +77,14 @@ curl https://my-appview.example.com/status
 
 When changing config later: re-run `contrail lexicons generate --public`, redeploy, and run `contrail backfill --remote` for new collections.
 
+### What one scheduled run does
+
+Each run opens one connection to Jetstream at the saved position. It reads until the connection ends, 25 seconds have passed (`maxDrainMs`) or a limit is reached: 2,000 records (`maxCandidates`), 4 MiB of record JSON (`maxSerializedBytes`), 500 account events or 20 known-account lookups. The connection is closed before anything is written.
+
+What was read is saved in parts of 50 records. Each part is one transaction that also saves the position it reaches. A run that fails or is stopped keeps every part before, and the next run reads on from there. Saving stops 15 seconds after the 25 seconds of reading. The rest is read again in the next run.
+
+Pass other limits as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`. A full run of 2,000 records makes about 190 calls to D1 with two collections and one relation count. Set a lower `maxCandidates` if your plan allows fewer per invocation.
+
 ## Embedding in SvelteKit (Cloudflare Workers)
 
 Skip a separate Worker when your SvelteKit app already runs on Cloudflare Workers:

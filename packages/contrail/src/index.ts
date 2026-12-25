@@ -127,6 +127,7 @@ export {
 export type {
   IngestState,
   ScheduledIngestBudget,
+  ScheduledIngestChunk,
   ScheduledIngestOptions,
 } from "./core/jetstream";
 export { JetstreamLiveHistoryExpiredError } from "./core/jetstream-live";

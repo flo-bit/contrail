@@ -142,7 +142,8 @@ export class Contrail {
   /** Run one ingestion cycle: catches up records from Jetstream and — when
    * `config.labels` is set — labels from each configured labeler in parallel.
    * Scheduled record collection is independently bounded by drain time,
-   * retained candidates, and serialized bytes. */
+   * retained candidates, and serialized bytes. What was read is saved in parts
+   * of 50 records, each with the position it reaches. */
   async ingest(options?: ScheduledIngestOptions, db?: Database): Promise<void> {
     const d = this.getDb(db);
     await this.ensureInitialized(d);

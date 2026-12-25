@@ -62,7 +62,12 @@ export {
 
 import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type AccountUpdate } from "./moderation";
 
+/** Candidates saved in one transaction, together with the position they reach. */
 const BATCH_SIZE = 50;
+
+/** Time a cycle has after its drain window to save what it read. After it no
+ * further part is started; what is left is read again in the next cycle. */
+const SAVE_GRACE_MS = 15_000;
 
 /** Fixed estimate for the URI, source position, revision, CID, and other
  * metadata retained beside each serialized record body. Deletes consume only
@@ -72,10 +77,11 @@ const BATCH_SIZE = 50;
 export const SCHEDULED_INGEST_METADATA_BYTES = 512;
 
 /** Conservative defaults for one D1/Worker scheduled drain. Persistent
- * ingestion has its own streaming lifecycle and does not use these limits. */
+ * ingestion has its own streaming lifecycle and does not use these limits.
+ * They do not depend on CPU telemetry, which Workers do not provide. */
 export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
   maxDrainMs: 25_000,
-  maxCandidates: 250,
+  maxCandidates: 2_000,
   maxIdentityUpdates: 250,
   maxAccountUpdates: 500,
   maxActorLookups: 20,
@@ -106,9 +112,11 @@ export interface ScheduledIngestBudget {
 }
 
 export interface ScheduledIngestOptions {
-  /** Maximum wall time spent requesting source items. Default: 25 seconds. */
+  /** Maximum wall time spent requesting source items. Default: 25 seconds.
+   * Saving what was read may take 15 seconds more before the rest is left to
+   * the next cycle. */
   maxDrainMs?: number;
-  /** Maximum unique commit candidates retained by one drain. Default: 250. */
+  /** Maximum unique commit candidates retained by one drain. Default: 2,000. */
   maxCandidates?: number;
   /** Maximum distinct handle updates retained by one drain. Default: 250. */
   maxIdentityUpdates?: number;
@@ -187,6 +195,19 @@ export interface ScheduledIngestCollectionStats {
   connectionErrors: number;
   diagnosticSamples: string[];
   diagnosticSamplesOmitted: number;
+}
+
+/** One part of a drain, saved in a single transaction: its candidates, then the
+ * account events and the position up to its last accounted event. Parts follow
+ * each other in source order, so every one that is saved leaves a position
+ * behind that all earlier events are stored for. */
+export interface ScheduledIngestChunk {
+  events: IngestEvent[];
+  lastCursor: number | null;
+  position: WitnessedPosition | null;
+  accountUpdates: AccountUpdate[];
+  /** Commits from `excludeRepos.dids` dropped in this part. */
+  excludedRepository: number;
 }
 
 function positiveInteger(value: number, label: string): number {
@@ -381,6 +402,8 @@ export async function ingestEvents(
   maxSilenceMs?: number,
 ): Promise<{
   events: IngestEvent[];
+  /** The same events and account updates, in the parts they are saved in. */
+  chunks: ScheduledIngestChunk[];
   lastCursor: number | null;
   identityUpdates: Map<string, string>;
   accountUpdates: AccountUpdate[];
@@ -417,24 +440,38 @@ export async function ingestEvents(
   const seenObservations = new Map<string, Set<string>>();
   const identityUpdates = new Map<string, string>();
   // Latest event per actor: the stored state only depends on the newest one.
-  const accountUpdates = new Map<string, AccountUpdate>();
+  // Each part of the drain keeps its own, see `closeChunk`.
+  let accountUpdates = new Map<string, AccountUpdate>();
+  let retainedAccounts = 0;
   // Actors with retained commits this drain; their records commit before the
   // account statements, so their lifecycle events are kept unresolved.
   const commitDids = new Set<string>();
-  // Account events awaiting a batched known-actor lookup.
-  const unresolvedAccounts = new Map<string, AccountUpdate>();
-  const retainAccount = (update: AccountUpdate) => {
-    upsertAccountUpdate(accountUpdates, update);
+  // Account events awaiting a batched known-actor lookup: those of the part
+  // being read, and those of closed parts with the part they are retained in.
+  let unresolvedAccounts = new Map<string, AccountUpdate>();
+  const unresolvedEarlier: Array<{ unresolved: typeof accountUpdates; retained: typeof accountUpdates }> = [];
+  let unresolvedEarlierCount = 0;
+  const retainAccount = (update: AccountUpdate, into = accountUpdates) => {
+    retainedAccounts -= into.size;
+    upsertAccountUpdate(into, update);
+    retainedAccounts += into.size;
     stats.serializedCandidateBytes += SCHEDULED_INGEST_METADATA_BYTES;
   };
   const resolveAccounts = async () => {
-    if (!unresolvedAccounts.size) return;
-    const batch = [...unresolvedAccounts.values()];
-    unresolvedAccounts.clear();
-    const known = await knownAccounts!(batch.map((u) => u.did));
-    for (const update of batch) {
-      if (known.has(update.did) || commitDids.has(update.did)) retainAccount(update);
-      else stats.accountUpdatesFiltered++;
+    const waiting = [
+      ...unresolvedEarlier.splice(0),
+      { unresolved: unresolvedAccounts, retained: accountUpdates },
+    ];
+    unresolvedAccounts = new Map();
+    unresolvedEarlierCount = 0;
+    const dids = new Set(waiting.flatMap((part) => [...part.unresolved.keys()]));
+    if (!dids.size) return;
+    const known = await knownAccounts!([...dids]);
+    for (const { unresolved, retained } of waiting) {
+      for (const update of unresolved.values()) {
+        if (known.has(update.did) || commitDids.has(update.did)) retainAccount(update, retained);
+        else stats.accountUpdatesFiltered++;
+      }
     }
   };
   const stats: ScheduledIngestCollectionStats = {
@@ -609,7 +646,7 @@ export async function ingestEvents(
         return;
       }
       upsertAccountUpdate(unresolvedAccounts, update);
-      if (unresolvedAccounts.size >= 100) await resolveAccounts();
+      if (unresolvedEarlierCount + unresolvedAccounts.size >= 100) await resolveAccounts();
     }
   };
 
@@ -621,8 +658,48 @@ export async function ingestEvents(
   const isProvable = (event: Ev) =>
     !session?.provable || event.witnessed_us !== undefined;
 
+  // Never read the transport cursor again here: it may have moved when a frame
+  // was buffered but not yielded. The constructor cursor captured above and the
+  // maximum fully-accounted yielded seq are the only safe positions.
+  const accountedCursor = () =>
+    stats.lastAccountedCursor === null
+      ? effectiveStartCursor
+      : advanceJetstreamCursor(effectiveStartCursor, stats.lastAccountedCursor);
+  const parts: Array<
+    Omit<ScheduledIngestChunk, "accountUpdates"> & { accounts: typeof accountUpdates }
+  > = [];
+  let chunkedEvents = 0;
+  let chunkedExcluded = 0;
+  let accountedSeq: number | null = null;
+  /** End a part at the last accounted event. It takes the account events up to
+   * there with it, also those still waiting for their lookup: one that arrives
+   * later never merges into them, so none is left behind its position. */
+  const closeChunk = (position = tracker.position()) => {
+    parts.push({
+      events: collected.slice(chunkedEvents),
+      lastCursor: accountedCursor(),
+      position,
+      accounts: accountUpdates,
+      excludedRepository: stats.excludedRepository - chunkedExcluded,
+    });
+    if (unresolvedAccounts.size) {
+      unresolvedEarlier.push({ unresolved: unresolvedAccounts, retained: accountUpdates });
+      unresolvedEarlierCount += unresolvedAccounts.size;
+      unresolvedAccounts = new Map();
+    }
+    accountUpdates = new Map();
+    chunkedEvents = collected.length;
+    chunkedExcluded = stats.excludedRepository;
+  };
+
   // Fully handle one item, then report whether a work threshold was reached.
   const accountEvent = async (event: Ev): Promise<boolean> => {
+    // A full part ends before the next seq: events that share one are saved
+    // together, or the position between them would skip the second.
+    if (collected.length - chunkedEvents >= BATCH_SIZE && event.seq !== accountedSeq) {
+      closeChunk();
+    }
+    accountedSeq = event.seq;
     stats.observedSourceItems++;
     await handleEvent(event);
     // handleEvent either retained, filtered, deduplicated, or deliberately
@@ -645,7 +722,7 @@ export async function ingestEvents(
 
     if (
       stats.retainedCandidates >= budget.maxCandidates ||
-      accountUpdates.size >= budget.maxAccountUpdates
+      retainedAccounts >= budget.maxAccountUpdates
     ) {
       stats.stopReason = "count";
       return true;
@@ -774,22 +851,19 @@ export async function ingestEvents(
       // The saved event itself may not be sent any more, after a change of filters.
       Math.max(2 * pace, reread.through >= effectiveStartCursor! ? 0 : budget.maxDrainMs / 10);
 
-  // Never read the transport cursor again here: it may have moved when a frame
-  // was buffered but not yielded. The constructor cursor captured above and the
-  // maximum fully-accounted yielded seq are the only safe positions.
-  const lastCursor =
-    stats.lastAccountedCursor === null
-      ? effectiveStartCursor
-      : advanceJetstreamCursor(
-          effectiveStartCursor,
-          stats.lastAccountedCursor,
-        );
+  closeChunk(position);
+  const chunks = parts.map(({ accounts, ...part }) => ({
+    ...part,
+    accountUpdates: [...accounts.values()],
+  }));
+  const lastCursor = accountedCursor();
   stats.safeEndingCursor = lastCursor;
   return {
     events: collected,
+    chunks,
     lastCursor,
     identityUpdates,
-    accountUpdates: [...accountUpdates.values()],
+    accountUpdates: chunks.flatMap((chunk) => chunk.accountUpdates),
     position,
     rereadCut,
     stats,
@@ -1012,16 +1086,13 @@ async function ingestCycle(
       throw error;
     }
   }
-  const { cursor, fence } = session;
+  const { cursor } = session;
+  let { fence } = session;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
-  const {
-    events,
-    lastCursor,
-    identityUpdates,
-    accountUpdates,
-    position: witnessed,
-    stats,
-  } = drained;
+  const { events, chunks, identityUpdates, accountUpdates, stats } = drained;
+  // Reading and saving share one deadline, so a slow database cannot keep a
+  // cycle running into the next ones.
+  const saveDeadline = wallStartedAt + budget.maxDrainMs + SAVE_GRACE_MS;
 
   const accepted: IngestEvent[] = [];
   const newlyKnownDids: string[] = [];
@@ -1029,14 +1100,7 @@ async function ingestCycle(
   dropped.excludedRepository = stats.excludedRepository;
   const exclusionLookup = {
     budget: { remaining: MAX_EXCLUSION_LOOKUPS_PER_CYCLE },
-    deadline: wallStartedAt + budget.maxDrainMs + 15_000,
-  };
-  // Commits dropped before buffering are counted with the cursor they advance.
-  const earlyDiagnostics = () => {
-    const statement = stats.excludedRepository
-      ? ingestDiagnosticsStatement(db, { excluded_repository: stats.excludedRepository })
-      : null;
-    return statement ? [statement] : [];
+    deadline: saveDeadline,
   };
   let databaseSubBatchesCommitted = 0;
   const warningSamples: IngestWarningSamples = {
@@ -1069,53 +1133,68 @@ async function ingestCycle(
     },
   );
 
-  for (let i = 0; i < events.length; i += BATCH_SIZE) {
-    const batch = events.slice(i, i + BATCH_SIZE);
-    const isFinalBatch = i + BATCH_SIZE >= events.length;
-    const result = await ingestRecords(db, batch, config, {
-      knownActorCache: knownDids,
-      warningSamples,
-      exclusionLookup,
-      // Earlier batches may commit without moving the cursor. A crash replays
-      // them safely; the final batch atomically commits the exact source cursor.
-      // None commits once another writer has moved to a different service.
-      trailingStatements:
-        isFinalBatch && lastCursor !== null
-          ? [
-              ...earlyDiagnostics(),
-              ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
-              ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
-            ]
-          : namespaceGuardStatements(db, fence),
-    });
-    databaseSubBatchesCommitted++;
-    accepted.push(...result.accepted);
-    addDropCounts(dropped, result.dropped);
-    if (knownDids) {
-      for (const did of result.discoveredDids) {
-        knownDids.add(did);
-        newlyKnownDids.push(did);
-      }
+  // Each part commits its records, the account events up to its last accounted
+  // event and that position in one transaction. A cycle that dies, fails or runs
+  // out of time keeps every part before, and the next one reads on after them.
+  // None commits once another writer has moved to a different service.
+  let saved = session.committed;
+  let savedCandidates = 0;
+  let outOfTime = false;
+  for (const chunk of chunks) {
+    const { lastCursor } = chunk;
+    // A part without candidates saves an accounted range (identity-only,
+    // filtered-only), account events, or Atcute's constructor cursor for an
+    // empty first drain, so that the next cron cannot silently start later. No
+    // observed item means there is no new source work to save, even if the
+    // subscription buffered ahead.
+    if (
+      chunk.events.length === 0 &&
+      (lastCursor === null || (lastCursor === saved && chunk.accountUpdates.length === 0))
+    ) {
+      continue;
     }
-  }
-
-  // A commit batch saves its source cursor in the projection transaction above.
-  // Identity-only, filtered-only, or otherwise candidate-free accounted ranges
-  // checkpoint only after best-effort identity handling. No observed item means
-  // there is no new source work to save, even if the subscription buffered ahead.
-  if (
-    lastCursor !== null &&
-    events.length === 0 &&
-    // Save an accounted range, or capture Atcute's constructor cursor for an
-    // empty first drain so the next cron cannot silently start later.
-    (stats.lastAccountedCursor !== null || accountUpdates.length > 0 || cursor === null)
-  ) {
-    await db.batch([
-      ...earlyDiagnostics(),
-      ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
-      ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
-    ]);
+    // The first part is always saved, so a slow database still moves on.
+    if (savedCandidates > 0 && Date.now() >= saveDeadline) {
+      outOfTime = true;
+      break;
+    }
+    // Commits dropped before buffering are counted with the cursor they advance.
+    const excluded = chunk.excludedRepository
+      ? ingestDiagnosticsStatement(db, { excluded_repository: chunk.excludedRepository })
+      : null;
+    const trailingStatements =
+      lastCursor !== null
+        ? [
+            ...(excluded ? [excluded] : []),
+            ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch),
+            ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
+          ]
+        : namespaceGuardStatements(db, fence);
+    if (chunk.events.length > 0) {
+      const result = await ingestRecords(db, chunk.events, config, {
+        knownActorCache: knownDids,
+        warningSamples,
+        exclusionLookup,
+        trailingStatements,
+      });
+      accepted.push(...result.accepted);
+      addDropCounts(dropped, result.dropped);
+      if (knownDids) {
+        for (const did of result.discoveredDids) {
+          knownDids.add(did);
+          newlyKnownDids.push(did);
+        }
+      }
+    } else {
+      await db.batch(trailingStatements);
+    }
     databaseSubBatchesCommitted++;
+    savedCandidates += chunk.events.length;
+    if (lastCursor !== null) {
+      saved = lastCursor;
+      // A takeover is durable with its first checkpoint.
+      fence = { namespace: fence.namespace };
+    }
   }
 
   // Refresh stale/missing identities for DIDs in this batch (best-effort; runs
@@ -1223,8 +1302,9 @@ async function ingestCycle(
     max_drain_ms: budget.maxDrainMs,
     starting_cursor: cursor,
     last_accounted_cursor: stats.lastAccountedCursor,
-    safe_ending_cursor: stats.safeEndingCursor,
-    stop_reason: stats.stopReason,
+    safe_ending_cursor: outOfTime ? saved : stats.safeEndingCursor,
+    stop_reason: outOfTime ? "save-time" : stats.stopReason,
+    candidates_deferred: events.length - savedCandidates,
     database_sub_batches_committed: databaseSubBatchesCommitted,
     projected_mutations_accepted: accepted.length,
     identity_updates_attempted: identityUpdates.size,
