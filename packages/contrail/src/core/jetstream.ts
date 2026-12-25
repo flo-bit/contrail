@@ -155,8 +155,8 @@ export interface ScheduledIngestBudget {
  * A cycle reads, saves what it read in parts, and reads again from the saved
  * position while the read before was cut for its size, so more is waiting.
  * Time and requests are one budget for all of it and are not renewed per
- * read. A limit you set here holds for the whole cycle, across its reads: it
- * is never exceeded, and a cycle may save less. Without a limit set, a cycle
+ * read. Options apply across all reads. Some are thresholds, not hard
+ * limits (see below). Without a record limit, a cycle
  * has no fixed number of records. A single read still holds at most what
  * {@link DEFAULT_SCHEDULED_INGEST_BUDGET} says, whatever is set here.
  *
@@ -172,8 +172,9 @@ export interface ScheduledIngestOptions {
   /** Most distinct handle updates a cycle retains. Default: no limit for the
    * cycle; those of a read beyond its 250 are left out. */
   maxIdentityUpdates?: number;
-  /** Most distinct-actor account events a cycle retains; reaching it ends the
-   * reading so no lifecycle event is skipped. Default: no limit. */
+  /** Stop reading at this many retained account updates. Repeated events for
+   * one actor can count separately. Resolving pending accounts in a batch can
+   * exceed the threshold. Default: no limit for the cycle. */
   maxAccountUpdates?: number;
   /** Most known-account lookups (one query each, up to 500 accounts) a cycle
    * makes while reading collections that only keep records from known
@@ -187,11 +188,10 @@ export interface ScheduledIngestOptions {
   /** Requests the cycle may make out of its isolate: database calls, identity
    * lookups, Constellation requests and connections to the source. Once they
    * are used up no further part is saved and nothing more is read; the rest is
-   * read again in the next cycle. Set it to what your plan leaves for
-   * ingestion in one invocation. A batch counts as one call, not by its
-   * statements. The first part of a cycle is saved whatever it costs, and
-   * Constellation pages beyond the first of an actor are not kept for, so a
-   * cycle can go over. A lookup for `excludeRepos.pds` counts as two.
+   * read again in the next cycle. Leave headroom below the platform limit.
+   * A batch counts as one call regardless of its statement count. The first
+   * part, extra Constellation pages and feed pruning can exceed the target.
+   * A lookup for `excludeRepos.pds` counts as two.
    * Default: 800. */
   maxRequests?: number;
   /** @deprecated Compatibility alias for maxDrainMs. */
