@@ -27,6 +27,8 @@ pnpm test:cost          # cost-harness unit tests
 pnpm bench:cost:ci      # local D1 row-cost ceiling checks
 ```
 
+The tests of `packages/contrail` must not reach the network. In Vitest, `packages/contrail/tests/network-guard.ts` refuses `fetch`, `WebSocket` and sockets to anything but this machine, and fails the test in which it happened. Mock the request, or pass `networkOverrides`. The Workers of `test:workerd` that ingest records import `tests/workerd/offline.mjs` first for the same reason.
+
 ## Releasing
 
 Uses Changesets for the three public packages: `@atmo-dev/contrail`, `@atmo-dev/contrail-spaces` and `@atmo-dev/contrail-groups`:

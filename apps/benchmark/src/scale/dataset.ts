@@ -19,7 +19,7 @@ export const KINDS = [["like", 0.7], ["love", 0.2], ["laugh", 0.1]] as const;
 export const COMMON_TERM = "update";
 export const RARE_TERM = "zyxquartz";
 const HOT_SHARE = 0.15;
-/** Followers of the hot author (actors 2..n+1), bounded so feed fan-out per post stays fixed. */
+/** Followers of the hot author (actors 2..n+1), bounded independently of post count. */
 export function celebrityFollowers(actors: number): number { return Math.min(50, Math.floor(actors / 4)); }
 
 export interface DatasetOptions { records: number; seed: number }
@@ -130,7 +130,7 @@ export function* generateEvents(plan: DatasetPlan): Generator<SyntheticEvent> {
   for (let i = 1; i < actors; i++) {
     // Ring: every actor has exactly one "cold" follower.
     yield emit(actorDid(i), NSIDS.follow, "ring", { $type: NSIDS.follow, subject: actorDid(i - 1), createdAt });
-    // Celebrity: a bounded set also follows the hot author (bounds feed fan-out per post).
+    // Celebrity: a bounded set also follows the hot author.
     if (i >= 2 && i <= celebrityFollowers(actors) + 1) yield emit(actorDid(i), NSIDS.follow, "hot", { $type: NSIDS.follow, subject: actorDid(0), createdAt });
   }
   let posts = 0, comments = 0, reactions = 0;

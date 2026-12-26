@@ -27,7 +27,7 @@ const LIST = `at://${BOT}/app.bsky.graph.list/managed`;
 
 function config(item: CollectionConfig = { collection: ITEMS, repos: [BOT] }) {
   return resolveConfig({
-    namespace: "com.example", profiles: [], constellation: false,
+    namespace: "com.example", profiles: [],
     relays: ["https://relay.test"],
     networkOverrides: { additionalAllowedHosts: ["pds.allowed.test"] },
     collections: {

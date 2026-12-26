@@ -121,7 +121,6 @@ function config() {
   return resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
     orderedSource: { source: "jetstream", epoch: "zstd-test" },
     collections: { event: { collection: EVENT } },
   });

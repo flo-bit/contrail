@@ -22,10 +22,10 @@ import {
 } from "./core/db/records";
 import {
   createIngestState,
-  resolveScheduledIngestBudget,
-  runIngestCycle,
+  runScheduledIngest,
+  scheduledIngestReadMs,
+  type ScheduledIngestInternals,
   type IngestState,
-  type ScheduledIngestOptions,
 } from "./core/jetstream";
 import {
   backfillPending,
@@ -56,6 +56,16 @@ import {
   runModerationCycle,
   runPersistentModeration,
 } from "./core/moderation-sync";
+import {
+  getGraphStatus,
+  GraphQueryError,
+  mergeSources,
+  localGraphSource,
+  syncGraph,
+  type GraphSelection,
+  type GraphSyncState,
+  type SyncGraphOptions,
+} from "./core/graphs";
 import type { Hono } from "hono";
 
 export interface ContrailOptions extends ContrailConfig {
@@ -130,27 +140,72 @@ export class Contrail {
     return getIngestDiagnostics(this.getDb(db));
   }
 
-  /** Query records from a collection. */
+  /** Query records from a collection. With `networkOf`, only records by
+   *  accounts that DID points at in the selected graphs (see `graphs`).
+   *
+   *  Reads only the local snapshot. Call syncGraph separately on sign-in or
+   *  view entry. A missing snapshot raises GraphNotSynced. */
   async query(
     collection: string,
-    options?: Omit<QueryOptions, "collection">,
+    options?: Omit<QueryOptions, "collection"> & Partial<GraphSelection>,
     db?: Database
   ) {
-    return queryRecords(this.getDb(db), this.config, { collection, ...options });
+    const { networkOf, graphs, ...rest } = options ?? {};
+    const d = this.getDb(db);
+    if (networkOf === undefined) {
+      if (graphs?.length) throw new GraphQueryError("InvalidGraphQuery", "graph requires networkOf");
+      return queryRecords(d, this.config, { collection, ...rest });
+    }
+    const graph = await localGraphSource(d, this.config, { networkOf, graphs });
+    // Same answer as the HTTP route for an actor hidden by moderation.
+    if (graph === "hidden") return { records: [] };
+    return queryRecords(d, this.config, {
+      collection,
+      ...rest,
+      source: mergeSources(rest.source, graph),
+    });
   }
 
-  /** Run one ingestion cycle: catches up records from Jetstream and — when
-   * `config.labels` is set — labels from each configured labeler in parallel.
-   * Scheduled record collection is independently bounded by drain time,
-   * retained candidates, and serialized bytes. */
-  async ingest(options?: ScheduledIngestOptions, db?: Database): Promise<void> {
+  /** Fetch an actor's outgoing relationships from their PDS and store them
+   *  for `networkOf` reads. Call it for a signed-in viewer (on sign-in and on
+   *  later visits): a membership younger than `maxAgeMs` is reused without a
+   *  request, and a failed refresh keeps the last complete one. This is the
+   *  only way graph membership is acquired; reads never fetch. Like queries,
+   *  it expects `init()` to have run with the current config. */
+  async syncGraph(
+    actor: string,
+    options?: SyncGraphOptions,
+    db?: Database,
+  ): Promise<GraphSyncState[]> {
+    return syncGraph(this.getDb(db), this.config, actor, options);
+  }
+
+  /** Stored graph state for an actor, without any request. */
+  async graphStatus(
+    actor: string,
+    graphs?: readonly string[],
+    db?: Database,
+  ): Promise<GraphSyncState[]> {
+    return getGraphStatus(this.getDb(db), this.config, actor, graphs);
+  }
+
+  /** Catch up records and, when configured, labels in parallel. The record
+   * cycle targets 50 seconds; its first batch and in-flight work can run late. */
+  async ingest(db?: Database): Promise<void> {
+    if (arguments.length > 1 || (db !== undefined && typeof db?.prepare !== "function")) {
+      throw new TypeError("Scheduled options were removed. Use contrail.ingest(db?) and allow for a 50-second cycle plus in-flight work.");
+    }
+    await this.runCycle({}, db);
+  }
+
+  private async runCycle(internals: ScheduledIngestInternals, db?: Database): Promise<void> {
     const d = this.getDb(db);
     await this.ensureInitialized(d);
     // The cycle would otherwise initialize the schema a second time.
     this._ingestState.schemaInitialized = true;
-    const budget = resolveScheduledIngestBudget(options);
+    const budget = { maxDrainMs: scheduledIngestReadMs(internals.deadlineMs) };
     const tasks: Promise<void>[] = [
-      runIngestCycle(d, this.config, budget, this._ingestState),
+      runScheduledIngest(d, this.config, internals, this._ingestState),
     ];
     if (this.config.labels) {
       tasks.push(runLabelIngestCycle(d, this.config, budget.maxDrainMs));
@@ -359,4 +414,15 @@ export class Contrail {
  *  to the ones given to the Contrail constructor). */
 export interface AppOptions extends CreateAppOptions {
   db?: Database;
+}
+
+/** @internal `Contrail.ingest` with other timing, for this package's dev
+ * command and its tests. Not exported from the package and not supported:
+ * applications cannot shape a scheduled cycle. */
+export function ingestWithin(
+  contrail: Contrail,
+  internals: ScheduledIngestInternals,
+  db?: Database,
+): Promise<void> {
+  return contrail["runCycle"](internals, db);
 }

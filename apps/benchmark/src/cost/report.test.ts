@@ -87,10 +87,10 @@ test("deletion and equality-filter pages now reject corpus-sized scaling", () =>
 
 test("reports existing scan risks separately from enforced flat expectations", () => {
   const current = report();
-  current.runs[0]!.phases.push(phase("query.feed", 100));
-  current.runs[1]!.phases.push(phase("query.feed", 10_000));
-  const observation = observeScaling(current).find((entry) => entry.phase === "query.feed")!;
-  assert.equal(observation.expectation, "investigate");
+  current.runs[0]!.phases.push(phase("query.related", 100));
+  current.runs[1]!.phases.push(phase("query.related", 10_000));
+  const observation = observeScaling(current).find((entry) => entry.phase === "query.related")!;
+  assert.equal(observation.expectation, "data-dependent");
   assert.equal(observation.grewMaterially, true);
   assert.deepEqual(observation.readPerUnit, [10, 1_000]);
   assert.deepEqual(checkScaling(current), []);

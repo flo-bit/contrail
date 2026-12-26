@@ -5,7 +5,7 @@ import type {
   IngestEvent,
   Statement,
 } from "./types";
-import { recordsTableName } from "./types";
+import { collectionAcquisition, recordsTableName, resolveCollectionKey } from "./types";
 import { getDialect, isPostgresDialect } from "./dialect";
 import type { SqlDialect } from "./dialect";
 import { batchedInQuery } from "./router/helpers";
@@ -13,6 +13,19 @@ import { MODERATION_ACTION_NSID } from "../moderation-contract";
 
 export { MODERATION_ACTION_NSID };
 export const BLUESKY_MODERATION_DID = "did:plc:ar7c4by46qjdydhdevvrndac";
+
+/** Identity rows themselves confer acquisition membership. Never widen a
+ * publisher scope, turn a tombstone into discovery or follow a moderator
+ * just because we applied their action. Dependent puts passed admission. */
+export function indexedAuthors(config: ContrailConfig, admitted: IngestEvent[]): string[] {
+  const authors = new Set<string>();
+  for (const event of admitted) {
+    if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID || !isDid(event.did)) continue;
+    const key = resolveCollectionKey(config, event.collection);
+    if (key && collectionAcquisition(config.collections[key]).mode !== "repos") authors.add(event.did);
+  }
+  return [...authors];
+}
 
 export interface ModerationConfig {
   moderators: string[];
@@ -33,7 +46,10 @@ export interface AccountUpdate {
   did: string;
   active: boolean;
   status?: string;
+  /** Display time of the service, as every release stored it. */
   timeUs: number;
+  /** Time the event carries from its origin, see `accountOriginUs`. */
+  originUs?: number | null;
   cursor: number;
 }
 
@@ -196,7 +212,8 @@ export function buildModerationSchema(d: SqlDialect): string[] {
     `CREATE TABLE IF NOT EXISTS account_state (
       did TEXT PRIMARY KEY, active INTEGER NOT NULL, status TEXT,
       source TEXT NOT NULL, epoch TEXT, cursor ${d.bigintType} NOT NULL,
-      time_us ${d.bigintType} NOT NULL
+      time_us ${d.bigintType} NOT NULL, origin_us ${d.bigintType},
+      held INTEGER NOT NULL DEFAULT 0, inactive_us ${d.bigintType}
     )`,
     `CREATE TABLE IF NOT EXISTS moderation_sources (
       did TEXT PRIMARY KEY, moderator INTEGER NOT NULL, enforced INTEGER NOT NULL
@@ -504,9 +521,9 @@ export function labelBackfillEnqueueStatements(
   );
 }
 
-/** The subset of `dids` whose account events `accountUpdateStatements` would
- * store. Lets ingestion drop network-wide account traffic before it consumes
- * buffer/budget or SQL. The statements keep the same check authoritatively. */
+/** Lifecycle evidence before projection. Unlike acquisition membership this
+ * includes scoped records but not backfill jobs. A batch that deletes the
+ * last such row must still apply the actor's account events. */
 export async function knownAccountDids(
   db: Database,
   config: ContrailConfig,
@@ -541,11 +558,27 @@ export async function knownAccountDids(
  * Only actors this instance holds data for are stored. Both active and inactive
  * events for known DIDs retain ordering checkpoints, so a delayed inactive
  * event cannot reverse a newer initial active event. Existing rows continue
- * updating; network-wide account traffic for unknown DIDs is a no-op. */
+ * updating; network-wide account traffic for unknown DIDs is a no-op.
+ *
+ * Within an epoch the cursor orders events. After a move to another service it
+ * cannot, and the new stream repeats a part of the past, in its own order. A
+ * deactivation known from before is therefore held: only an activation that
+ * happened later by its origin time ends it, however many chunks, restarts or
+ * further moves lie in between. An activation without an origin time does not.
+ * `inactive_us` is the latest origin time of any deactivation, and is kept while
+ * the actor is active. It is only lowered by an activation that follows in the
+ * sequence of a service that was never left. A deactivation without an origin
+ * time counts from the validated witness or local receipt. Deactivations always
+ * apply, and those that arrive after a move are held
+ * as well, as the replay may still bring an older activation. */
 export function accountUpdateStatements(
   db: Database,
   updates: AccountUpdate[],
   config: ContrailConfig,
+  epoch: string | null = config.orderedSource?.epoch ?? null,
+  afterMove = epoch !== (config.orderedSource?.epoch ?? null),
+  knownBefore?: ReadonlySet<string>,
+  removedAuthors?: ReadonlySet<string>,
 ): Statement[] {
   if (!updates.length) return [];
   const knownChecks = [
@@ -559,28 +592,48 @@ export function accountUpdateStatements(
   // their account writes. Account-only batches must take it before locking
   // account_state too, not just during the later hidden-state recompute.
   const stmts = moderationLockStatements(db);
+  const mark =
+    "COALESCE(account_state.inactive_us, CASE WHEN account_state.active = 0 THEN COALESCE(account_state.origin_us, account_state.time_us) END)";
+  const crossing =
+    "(account_state.source <> excluded.source OR COALESCE(account_state.epoch, '') <> COALESCE(excluded.epoch, ''))";
+  // Even within the new epoch, replay can bring older activations.
+  const moved = afterMove ? 1 : 0;
+  const held = `(account_state.active = 0 AND (account_state.held = 1 OR ${crossing}))`;
+  // Apply the original transitions in order. The transaction may already
+  // have deleted an actor's last row. Evidence observed before projection
+  // still counts for lifecycle, never for dependent collection discovery.
+  const eligible = (u: AccountUpdate) => knownBefore?.has(u.did) || removedAuthors?.has(u.did);
   stmts.push(...updates.map((u) =>
     db
       .prepare(
-        `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us)
-    SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
-    WHERE EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}
+        `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us, held, inactive_us)
+    SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), ${u.active ? 0 : moved}, CAST(? AS BIGINT)
+    WHERE ${eligible(u) ? "1 = 1" : `EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}`}
     ON CONFLICT(did) DO UPDATE SET active = excluded.active, status = excluded.status,
-      source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us
-    WHERE CASE WHEN account_state.source = excluded.source
-      AND COALESCE(account_state.epoch, '') = COALESCE(excluded.epoch, '')
-      THEN excluded.cursor > account_state.cursor ELSE excluded.time_us > account_state.time_us END`,
+      source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us,
+      origin_us = excluded.origin_us,
+      inactive_us = CASE
+        WHEN excluded.active = 0 THEN CASE WHEN ${mark} > excluded.inactive_us THEN ${mark} ELSE excluded.inactive_us END
+        WHEN account_state.active = 0 AND NOT ${held} AND excluded.origin_us <= ${mark} THEN excluded.origin_us - 1
+        ELSE ${mark} END,
+      held = CASE WHEN account_state.held = 2 THEN 2
+        WHEN excluded.active = 0 AND (${moved} = 1 OR ${held}) THEN 1 ELSE 0 END
+    WHERE (${crossing} OR excluded.cursor > account_state.cursor)
+      AND NOT (excluded.active = 1 AND account_state.held = 2)
+      AND NOT (excluded.active = 1 AND ${held}
+        AND (excluded.origin_us IS NULL OR excluded.origin_us <= ${mark}))`,
       )
       .bind(
         u.did,
         u.active ? 1 : 0,
         u.active ? null : (u.status ?? "inactive"),
         config.orderedSource?.source ?? "jetstream",
-        config.orderedSource?.epoch ?? null,
+        epoch,
         u.cursor,
         u.timeUs,
-        u.did,
-        ...knownChecks.map(() => u.did),
+        u.originUs ?? null,
+        u.active ? null : (u.originUs ?? u.timeUs),
+        ...(eligible(u) ? [] : [u.did, ...knownChecks.map(() => u.did)]),
       ),
   ));
   const token = moderationDirtyToken();

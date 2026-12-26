@@ -57,7 +57,7 @@ describe("compareCanonical", () => {
     const methods = [
       "com.example.notifyOfUpdate",
       "com.example.Get",
-      "com.example.getFeed",
+      "com.example.getNotes",
       "com.example.get",
     ];
     expect([...methods].sort(compareCanonical)).toEqual([...methods].sort());
@@ -66,11 +66,11 @@ describe("compareCanonical", () => {
   it("keeps the emitted scope in code-unit order", () => {
     expect(
       formatServiceOAuthScope(webAudience, [
-        "com.example.getFeed",
+        "com.example.getNotes",
         "com.example.Get",
       ]),
     ).toBe(
-      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.Get&lxm=com.example.getFeed",
+      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.Get&lxm=com.example.getNotes",
     );
   });
 });
@@ -80,11 +80,11 @@ describe("formatServiceOAuthScope", () => {
     expect(
       formatServiceOAuthScope(webAudience, [
         "com.example.notifyOfUpdate",
-        "com.example.getFeed",
+        "com.example.getNotes",
         "com.example.notifyOfUpdate",
       ]),
     ).toBe(
-      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.notifyOfUpdate",
+      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.notifyOfUpdate",
     );
   });
 
@@ -119,8 +119,8 @@ describe("public service-auth contract", () => {
       serviceDid: "did:web:api.example.com",
       audience: webAudience,
       scope:
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed",
-      methods: [{ id: "com.example.getFeed", type: "query" }],
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes",
+      methods: [{ id: "com.example.getNotes", type: "query" }],
     },
   });
 
@@ -140,7 +140,7 @@ describe("public service-auth contract", () => {
 
     const duplicateMethod = manifest();
     duplicateMethod.serviceAuth.methods.push({
-      id: "com.example.getFeed",
+      id: "com.example.getNotes",
       type: "query",
     });
     expect(isPublicServiceManifest(duplicateMethod)).toBe(false);
@@ -157,34 +157,34 @@ describe("parseServiceOAuthScope", () => {
   it("accepts parameter reordering and returns a canonical exact scope", () => {
     expect(
       parseServiceOAuthScope(
-        "rpc?lxm=com.example.notifyOfUpdate&aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed",
+        "rpc?lxm=com.example.notifyOfUpdate&aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes",
       ),
     ).toEqual({
       audience: webAudience,
       serviceDid: "did:web:api.example.com",
       fragment: "contrail",
-      methods: ["com.example.getFeed", "com.example.notifyOfUpdate"],
+      methods: ["com.example.getNotes", "com.example.notifyOfUpdate"],
       canonicalScope:
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.notifyOfUpdate",
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.notifyOfUpdate",
     });
   });
 
   it("deduplicates methods semantically", () => {
     const parsed = parseServiceOAuthScope(
-      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.getFeed",
+      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.getNotes",
     );
-    expect(parsed.methods).toEqual(["com.example.getFeed"]);
+    expect(parsed.methods).toEqual(["com.example.getNotes"]);
   });
 
   it("decodes the audience exactly once", () => {
     expect(
       parseServiceOAuthScope(
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed",
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes",
       ).audience,
     ).toBe(webAudience);
     expect(() =>
       parseServiceOAuthScope(
-        "rpc?aud=did:web:api.example.com%2523contrail&lxm=com.example.getFeed",
+        "rpc?aud=did:web:api.example.com%2523contrail&lxm=com.example.getNotes",
       ),
     ).toThrow(/service audience/);
   });
@@ -193,7 +193,7 @@ describe("parseServiceOAuthScope", () => {
     const audience =
       "did:web:api.example.com#contrail+test" as AtprotoAudience;
     const formatted = formatServiceOAuthScope(audience, [
-      "com.example.getFeed",
+      "com.example.getNotes",
     ]);
     expect(parseServiceOAuthScope(formatted).audience).toBe(audience);
   });
@@ -202,13 +202,13 @@ describe("parseServiceOAuthScope", () => {
     "atproto",
     "rpc?",
     "rpc?aud=did:web:api.example.com%23contrail",
-    "rpc?lxm=com.example.getFeed",
-    "rpc?aud=did:web:api.example.com%23contrail&aud=did:web:other.example.com%23contrail&lxm=com.example.getFeed",
-    "rpc?aud=did:web:api.example.com#contrail&lxm=com.example.getFeed",
+    "rpc?lxm=com.example.getNotes",
+    "rpc?aud=did:web:api.example.com%23contrail&aud=did:web:other.example.com%23contrail&lxm=com.example.getNotes",
+    "rpc?aud=did:web:api.example.com#contrail&lxm=com.example.getNotes",
     "rpc?aud=did:web:api.example.com%23contrail&lxm=*",
     "rpc?aud=did:web:api.example.com%23contrail&lxm=",
-    "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&extra=true",
-    "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed%ZZ",
+    "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&extra=true",
+    "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes%ZZ",
   ])("rejects an unsupported or malformed scope: %s", (scope) => {
     expect(() => parseServiceOAuthScope(scope)).toThrow();
   });

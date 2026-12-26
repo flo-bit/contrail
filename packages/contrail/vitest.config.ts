@@ -8,8 +8,8 @@ export default defineConfig({
     include: ["tests/**/*.test.ts"],
     // Only shared external PostgreSQL tests contend on one `public` schema.
     fileParallelism: !sharedRealPostgres,
-    ...(pgliteDialect
-      ? { setupFiles: ["./tests/setup.ts"], maxWorkers: 3 }
-      : {}),
+    // The network guard comes first: it has to load before any other module.
+    setupFiles: ["./tests/network-guard.ts", ...(pgliteDialect ? ["./tests/setup.ts"] : [])],
+    ...(pgliteDialect ? { maxWorkers: 3 } : {}),
   },
 });

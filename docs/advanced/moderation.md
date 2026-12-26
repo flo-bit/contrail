@@ -48,7 +48,7 @@ Publish `tools.atmo.moderation.action` records to a configured moderator's repo:
 ```
 
 - `subject`: DID (hides entire account) or AT URI (hides that record; optional `subjectCid` pins one version, optional `expiresAt` sets expiry).
-- `!hide` / `!takedown` enforce in SQL (`404` on `getRecord`/`getProfile`, excluded from lists, search, feeds, and relation counts). Other values attach as presentation labels.
+- `!hide` / `!takedown` enforce in SQL (`404` on `getRecord`/`getProfile`, excluded from lists, search, network queries and relation counts). Other values attach as presentation labels.
 - **Never put reasons, reporter identities, or notes in public actions** — the validator rejects extra fields; keep private context in reports.
 - Delete the action record to undo it. Live ingestion + periodic PDS reconciliation keep actions in sync.
 
@@ -57,7 +57,10 @@ Publish `tools.atmo.moderation.action` records to a configured moderator's repo:
 Jetstream account events apply automatically for any actor this instance holds data for:
 
 - `active: false` (`deleted`, `deactivated`, `takendown`, `suspended`) hides the actor and all their records in SQL. Deletion retains rows invisibly rather than treating an unverified event as a permanent purge.
-- Reactivation restores visibility unless another hide/takedown applies.
+- Reactivation restores visibility unless another hide/takedown applies. After ingestion has moved to another Jetstream service, only a reactivation that provably happened later does ([details](./jetstream-failover.md#accounts-that-were-taken-down)).
+- Both writers apply account transitions in stream order, including repeated events for one actor. A batch that deletes the actor's last record still applies the account event. Each attempt checks the rows it will remove, including rows another writer inserted. A stored `repos`-scoped record counts for this purpose without making the publisher eligible for unrelated dependent records. A delete or a tombstone alone is not evidence that the actor was indexed.
+- A stored identity, record or account state qualifies an actor. A scheduled writer also remembers confirmed actors for the rest of that read. A backfill entry alone does not qualify. For a new actor, the **same transaction** must actually store a record. A stale, rejected or excluded first record does not count. Account events do not grant discovery.
+- **A takedown can be missed before the first record.** If the first record lands in a later batch, even in the same read, the earlier event is discarded. That record can be visible until another account event hides it. Scheduled batches normally end after 50 candidates and can be shorter when a bounded account lookup drops unknown actors. Persistent ingestion uses its flush boundaries. Neither writer looks ahead or reconstructs missing history across overlapping runs. A hold already saved survives a restart.
 - Alluvium exports omit inactive/deleted accounts as of their head, but a fresh export alone does not establish ongoing account state.
 - Built-in queries enforce visibility automatically. In custom raw-SQL queries, filter with `visibleRecordSql(alias)`.
 

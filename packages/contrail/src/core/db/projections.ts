@@ -6,7 +6,6 @@ import type {
   Statement,
 } from "../types";
 import {
-  getFeedFollowShortNames,
   recordsTableName,
   resolveCollectionKey,
 } from "../types";
@@ -23,6 +22,7 @@ import {
 } from "../dialect";
 import {
   actionProjectionStatements,
+  indexedAuthors,
   labelBackfillEnqueueStatements,
   visibleRecordSql,
 } from "../moderation";
@@ -33,7 +33,6 @@ import {
   collectParentCountTargets,
   type CountTarget,
 } from "./counts";
-import { buildFeedStatements } from "./feeds";
 import {
   MAX_STATEMENT_BINDINGS,
   buildProjectionGuardStatements,
@@ -240,13 +239,14 @@ function buildRecordMutationStatements(
   return statements;
 }
 
+export type ProjectionCheckpoint = (removedAuthors?: ReadonlySet<string>) => Statement[];
+
 export async function projectEvents(
   db: Database,
   events: IngestEvent[],
   config: ContrailConfig,
   options?: {
     skipReplayDetection?: boolean;
-    skipFeedFanout?: boolean;
     /** Skip FTS and relation-count maintenance during canonical bulk loading. */
     skipDerivedProjections?: boolean;
     /** @internal Fast path strictly for fresh unpublished single-writer bulk
@@ -258,6 +258,8 @@ export async function projectEvents(
     existing?: Map<string, ExistingRecordInfo>;
     /** Statements committed after projection in the same database batch. */
     trailingStatements?: Statement[];
+    /** Live checkpoint based on the actual rows this guarded attempt removes. */
+    checkpoint?: ProjectionCheckpoint;
     /** Internal: ingestRecords already checked durable source order. */
     sourceOrderingChecked?: boolean;
     /** Durable versions observed while selecting source winners. */
@@ -288,7 +290,6 @@ export async function projectEvents(
     return selection;
   }
 
-  const followCollections = getFeedFollowShortNames(config);
   const hasCountingRelations =
     !options?.skipDerivedProjections &&
     Object.values(config.collections).some((collection) =>
@@ -296,28 +297,22 @@ export async function projectEvents(
         (relation) => relation.count !== false,
       ),
     );
-  const needRecordContent =
-    followCollections.length > 0 || hasCountingRelations;
-
   // Existing state must be read after predecessor selection. A caller-provided
   // map can predate that selection and would make derived changes incorrect
   // even when the optimistic token guard itself succeeds.
   const needExistingState =
-    !freshBulk && (!options?.skipReplayDetection || needRecordContent);
+    !freshBulk && (!options?.skipReplayDetection || hasCountingRelations || !!options?.checkpoint);
+  // Counts need the previous target. Otherwise only deletes need a row:
+  // retain its CID and distinguish a real removal from a bare tombstone.
   const existingMap = needExistingState
-    ? await lookupExistingRecords(db, events, needRecordContent, config)
+    ? await lookupExistingRecords(db, hasCountingRelations ? events : events.filter((e) => e.operation === "delete"), hasCountingRelations, config)
     : new Map<string, ExistingRecordInfo>();
 
   const batch: Statement[] = [];
   // Keep only the final storage mutation for a URI within this atomic batch.
   // Derived projections still inspect every admitted event below.
   const storageMutations = new Map<string, StorageMutation>();
-
-  // Build a record-content map for feed statements (needs string values)
-  const existingRecordStrings = new Map<string, string | null>();
-  for (const [uri, info] of existingMap) {
-    existingRecordStrings.set(uri, info.record);
-  }
+  let removedAuthors: Set<string> | undefined;
 
   // Collect all count recount targets across the batch, deduplicated
   const countTargets = new Map<string, CountTarget>();
@@ -333,16 +328,13 @@ export async function projectEvents(
     }
     const table = recordsTableName(short);
     storageMutations.set(`${table}\0${e.uri}`, { event: e, table });
-
-    // Feed fanout still needs replay detection
-    const existingInfo = existingMap.get(e.uri);
-    const isReplay =
-      e.operation === "delete"
-        ? existingInfo === undefined
-        : existingInfo?.cid === e.cid;
+    // This very URI is guarded below. A peer can win its put before this
+    // attempt, or force a fresh lookup on retry. A tombstone is not a row.
+    if (options?.checkpoint && e.operation === "delete" && existingMap.has(e.uri)) {
+      (removedAuthors ??= new Set()).add(e.did);
+    }
 
     const runDerived = !options?.skipDerivedProjections;
-    const runFeed = !isReplay && !options?.skipFeedFanout && !!config.feeds;
     // Lazily parse event.record on first consumer demand: zero parses when no
     // consumer needs the JSON body, and at most one parse when multiple do.
     let parsed = false;
@@ -366,20 +358,6 @@ export async function projectEvents(
         getRecord,
       );
       collectParentCountTargets(e, config, countTargets);
-    }
-
-    if (runFeed) {
-      batch.push(
-        ...buildFeedStatements(
-          db,
-          e,
-          config,
-          existingRecordStrings,
-          getRecord,
-        ),
-      );
-    }
-    if (runDerived) {
       batch.push(...buildFtsStatements(db, e, config, getRecord));
     }
   }
@@ -421,7 +399,7 @@ export async function projectEvents(
   batch.push(
     ...labelBackfillEnqueueStatements(
       db,
-      events.filter((e) => e.operation !== "delete").map((e) => e.did),
+      indexedAuthors(config, events),
       config,
     ),
   );
@@ -429,6 +407,7 @@ export async function projectEvents(
     batch.push(...options.trailingStatements);
   }
 
+  if (options?.checkpoint) batch.push(...options.checkpoint(removedAuthors));
   await db.batch(batch);
   return selection;
 }

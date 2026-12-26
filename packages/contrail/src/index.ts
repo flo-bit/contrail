@@ -6,10 +6,7 @@ export type { AppOptions, ContrailOptions } from "./contrail";
 // Configuration, schema helpers, and dialects.
 export {
   DEFAULT_COLLECTION_METHODS,
-  DEFAULT_CONSTELLATION_URL,
-  DEFAULT_FEED_MAX_ITEMS,
   DEFAULT_FOLLOW_NSID,
-  DEFAULT_FOLLOW_SHORT,
   DEFAULT_JETSTREAMS,
   DEFAULT_PROFILES,
   DEFAULT_RELAYS,
@@ -31,13 +28,12 @@ export type {
   CollectionAcquisition,
   CollectionConfig,
   CollectionMethod,
-  ConstellationConfig,
   ContrailConfig,
   CustomQueryHandler,
   ExcludeReposConfig,
   Database,
-  FeedConfig,
-  FeedTargetConfig,
+  GraphConfig,
+  GraphsConfig,
   IngestEvent,
   IngestValidationConfig,
   Logger,
@@ -67,6 +63,21 @@ export {
 } from "./core/dialect";
 export type { SqlDialect } from "./core/dialect";
 export { buildFtsContent, getSearchableFields } from "./core/search";
+
+// DID-to-DID graphs.
+export {
+  GraphQueryError,
+  getGraphStatus,
+  graphSource,
+  selectGraphs,
+  syncGraph,
+} from "./core/graphs";
+export type {
+  GraphSelection,
+  GraphSource,
+  GraphSyncState,
+  SyncGraphOptions,
+} from "./core/graphs";
 
 // Identity and PDS HTTP helpers.
 export {
@@ -127,7 +138,6 @@ export {
 export type {
   IngestState,
   ScheduledIngestBudget,
-  ScheduledIngestOptions,
 } from "./core/jetstream";
 export { JetstreamLiveHistoryExpiredError } from "./core/jetstream-live";
 export type { JetstreamLiveEvent } from "./core/jetstream-live";

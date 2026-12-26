@@ -111,7 +111,6 @@ describe("Contrail Lexicon generation", () => {
   it("types self declarations on all generated views and includes the offline label defs fallback", () => {
     const { root, config } = fixture();
     config.profiles = [{ collection: "community.example.profile" }];
-    config.feeds = { network: { targets: ["event"] } };
     const result = generateLexicons({ config, rootDir: root, quiet: true });
     expect(result.generated["com.atproto.label.defs"]).toBeDefined();
     expect(result.lexicons.some((doc: any) => doc.id === "com.atproto.label.defs")).toBe(true);
@@ -127,8 +126,6 @@ describe("Contrail Lexicon generation", () => {
     expect(get.defs.main.output.schema.properties.selfLabels).toMatchObject(property);
     const profile = result.generated["example.public.getProfile"] as any;
     expect(profile.defs.profileEntry.properties.selfLabels).toMatchObject(property);
-    const feed = result.generated["example.public.getFeed"] as any;
-    expect(feed.defs.feedRecordEvent.properties.selfLabels).toMatchObject(property);
   });
   it("prefers project-provided standard label definitions over the offline fallback", () => {
     const { root, config, write } = fixture();
@@ -262,25 +259,10 @@ describe("Contrail Lexicon generation", () => {
   it("generates full-only operational methods when configured", () => {
     const { root, config } = fixture();
     config.notify = "private-secret";
-    config.feeds = {
-      network: { targets: ["event", "rsvp"] },
-    };
     const result = generateLexicons({ config, rootDir: root, quiet: true });
     expect(result.methods).toContain("example.public.getCursor");
     expect(result.methods).not.toContain("example.public.getOverview");
     expect(result.methods).toContain("example.public.notifyOfUpdate");
-    expect(result.methods).toContain("example.public.getFeed");
-    const feed = result.generated["example.public.getFeed"] as any;
-    expect(parameters(feed)).toMatchObject({
-      feed: { knownValues: ["network"] },
-      actor: { format: "at-identifier" },
-      collection: {
-        knownValues: ["community.example.event", "community.example.rsvp"],
-      },
-      search: { type: "string" },
-      startsAtMin: { type: "string" },
-      status: { type: "string" },
-    });
   });
 
   it("writes and returns a deterministic complete service bundle without touching lex.config.js", () => {

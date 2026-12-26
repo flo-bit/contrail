@@ -70,14 +70,50 @@ try {
     `export default {
   namespace: "com.example",
   profiles: [],
+  graphs: { bluesky: "app.bsky.graph.follow", watch: "watch.atmo.graph.follow" },
+  serviceAuth: { audience: "did:web:api.example.com#contrail", methods: ["syncGraph"] },
   collections: {
     event: {
       collection: "community.example.event",
       queryable: { name: {} },
+      pipelineQueries: { named: async () => ({}) },
     },
   },
 };
 `,
+  );
+  // A pipeline query's Lexicon is authored by the project. With graphs on it
+  // declares the two parameters the route reads, as the docs describe.
+  const pipelinePath = join(root, "lexicons", "custom", "com", "example", "event", "named.json");
+  mkdirSync(dirname(pipelinePath), { recursive: true });
+  writeFileSync(
+    pipelinePath,
+    `${JSON.stringify(
+      {
+        lexicon: 1,
+        id: "com.example.event.named",
+        defs: {
+          main: {
+            type: "query",
+            parameters: {
+              type: "params",
+              properties: {
+                limit: { type: "integer", minimum: 1, maximum: 200 },
+                networkOf: { type: "string", format: "did" },
+                graph: { type: "array", items: { type: "string", knownValues: ["bluesky", "watch"] } },
+              },
+            },
+            output: {
+              encoding: "application/json",
+              schema: { type: "object", required: ["records"], properties: { records: { type: "array", items: { type: "unknown" } } } },
+            },
+            errors: [{ name: "InvalidGraphQuery" }, { name: "GraphNotSynced" }],
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
   );
 
   run(process.execPath, [
@@ -157,6 +193,34 @@ const record: Record = {
 };
 const value: string | undefined = record.selfLabels?.[0]?.val;
 void value;
+`);
+  // Graph parameters reach the generated client types: one DID, repeatable aliases.
+  writeFileSync(join(root, "src", "lexicon-types", "graphs-smoke.ts"), `
+import type { $params } from "./types/com/example/event/listRecords.js";
+const params: $params = { networkOf: "did:plc:example", graph: ["bluesky", "watch"], limit: 20 };
+// @ts-expect-error networkOf is a DID, not a handle
+const handle: $params = { networkOf: "alice.example.com" };
+// @ts-expect-error graph is a list
+const single: $params = { networkOf: "did:plc:example", graph: 1 };
+void [params, handle, single];
+`);
+  // The same selection on a pipeline method, through the real client call.
+  writeFileSync(join(root, "src", "lexicon-types", "graphs-pipeline-smoke.ts"), `
+import type {} from "./index.js";
+import { Client, simpleFetchHandler } from "@atcute/client";
+const client = new Client({ handler: simpleFetchHandler({ service: "https://api.example.com" }) });
+export async function run() {
+  const sync = await client.post("com.example.syncGraph", {
+    input: { actor: "did:plc:example", graphs: ["bluesky", "watch"] },
+  });
+  if (!sync.ok || sync.data.graphs.some((g) => g.status === "unavailable")) return;
+  const res = await client.get("com.example.event.named", {
+    params: { networkOf: "did:plc:example", graph: ["bluesky", "watch"], limit: 5 },
+  });
+  // @ts-expect-error graph is repeatable, not a single string
+  await client.get("com.example.event.named", { params: { networkOf: "did:plc:example", graph: "bluesky" } });
+  return res.ok ? res.data.records.length : res.data.error;
+}
 `);
 
   writeFileSync(

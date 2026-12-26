@@ -28,10 +28,10 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
     constructor(options: { cursor?: number }) {
       this.start = options.cursor ?? source.initialCursor;
       this.cursor = this.start;
-      source.requestedCursors.push(this.start);
     }
 
     async *[Symbol.asyncIterator]() {
+      source.requestedCursors.push(this.start);
       for (const event of source.events) {
         const seq = (event as { seq?: number }).seq ?? event.time_us;
         // V2 replay is inclusive at the server and de-duplicated by the client.
@@ -49,21 +49,27 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
   return { ...actual, JetstreamLiveSubscription: MockJetstreamSubscription };
 });
 
+// These cycles store records of made-up authors. Their identity lookups are
+// not what is tested here, and went to the real resolver and PLC directory.
+vi.mock("../src/core/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/core/identity")>()),
+  refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),
+}));
+
 import {
   getLastCursor,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   type Database,
   type Logger,
 } from "../src/index";
-import { runGatedFeedPrune } from "../src/core/maintenance";
+import { runIngestCycle } from "./scheduled-cycle";
 import {
   loadKnownActorDids,
   lookupKnownActorDids,
   saveJetstreamCursor,
 } from "../src/core/db/records";
-import { createTestDb, feedUris, GROWN_FEED, seedGrownFeed } from "./helpers";
+import { createTestDb } from "./helpers";
 
 const COLLECTION = "com.example.event";
 
@@ -88,7 +94,6 @@ function config(logger: Logger, dependent = false) {
   return resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
     collections: dependent
       ? {
           event: { collection: COLLECTION },
@@ -132,7 +137,7 @@ describe("bounded scheduled ingest cycles", () => {
     const output = logger();
     const items = "app.bsky.graph.listitem";
     const configured = resolveConfig({
-      namespace: "com.example", profiles: [], constellation: false,
+      namespace: "com.example", profiles: [],
       collections: { event: { collection: COLLECTION }, item: { collection: items, repos: ["did:plc:bot"] } },
       logger: output.value,
     });
@@ -250,7 +255,7 @@ describe("bounded scheduled ingest cycles", () => {
     const summary = output.lines.find((line) =>
       line.text.startsWith("[ingest] cycle summary "),
     );
-    expect(summary?.text).toContain('"starting_cursor":null');
+    expect(summary?.text).toContain(`"starting_cursor":${timestampCursor}`);
     expect(summary?.text).toContain(`"safe_ending_cursor":${timestampCursor}`);
 
     source.events = [commit(timestampCursor, "between-empty-cycles", 7_000_000)];
@@ -332,21 +337,28 @@ describe("bounded scheduled ingest cycles", () => {
     expect(source.requestedCursors).toHaveLength(opened);
   });
 
-  it("rejects endpoint pools for scheduled ingestion before rollback can starve the cap", async () => {
+  it("rejects the same service twice, and a pool without the durable service", async () => {
     const db = createTestDb();
     const output = logger();
     const configured = resolveConfig({
       ...config(output.value),
-      jetstreams: ["wss://one.test", "wss://two.test"],
+      jetstreams: ["wss://one.test", "https://one.test/"],
     });
 
     await expect(runIngestCycle(db, configured, budget)).rejects.toThrow(
-      "Jetstream v2 ingestion requires exactly one pinned service",
+      "one or more different services",
     );
+    await initSchema(db, configured);
+    await db
+      .prepare("INSERT INTO _contrail_meta (key, value) VALUES ('jetstream_v2_service', 'https://three.test')")
+      .run();
+    await expect(
+      runIngestCycle(db, { ...configured, jetstreams: ["https://one.test", "https://two.test"] }, budget),
+    ).rejects.toThrow("does not match durable service https://three.test");
     expect(source.requestedCursors).toHaveLength(0);
   });
 
-  it("batches the independently capped identity updates", async () => {
+  it("saves the independently capped identity updates with the position, in one batch", async () => {
     const real = createTestDb();
     const output = logger();
     const configured = config(output.value);
@@ -396,7 +408,7 @@ describe("bounded scheduled ingest cycles", () => {
       maxIdentityUpdates: 2,
     });
 
-    expect(batchCalls).toBe(2); // one identity batch, then one cursor batch
+    expect(batchCalls).toBe(1);
     expect(
       (await real.prepare("SELECT did, handle FROM identities ORDER BY did").all())
         .results,
@@ -589,7 +601,7 @@ describe("scheduled known-actor lookup", () => {
     const db = createTestDb();
     const items = "app.bsky.graph.listitem";
     const configured = resolveConfig({
-      namespace: "com.example", profiles: [], constellation: false,
+      namespace: "com.example", profiles: [],
       collections: {
         event: { collection: COLLECTION },
         follow: { collection: FOLLOW, discover: false },
@@ -721,53 +733,5 @@ describe("scheduled known-actor lookup", () => {
     expect(await followers(db)).toEqual([
       { did: "did:plc:fresh", rkey: "dependent" },
     ]);
-  });
-});
-
-describe("scheduled ingest feed prune", () => {
-  beforeEach(() => {
-    source.initialCursor = 0;
-    source.requestedCursors = [];
-    source.events = [];
-  });
-
-  it("prunes the feeds the cycle's events grew, and no others", async () => {
-    const EVENT = "community.lexicon.calendar.event";
-    const feedConfig = resolveConfig({
-      namespace: "com.example",
-      profiles: [],
-      constellation: false,
-      collections: { event: { collection: EVENT } },
-      feeds: { main: { targets: [{ collection: "event", maxItems: 2 }] } },
-      logger: logger().value,
-    });
-    const db = createTestDb();
-    await initSchema(db, feedConfig);
-    // Complete a recovery pass on the empty table, so the next is not due.
-    await runGatedFeedPrune(db, feedConfig, []);
-    await seedGrownFeed(db, EVENT);
-    const { author, follower, bystander } = GROWN_FEED;
-    source.events = [
-      {
-        kind: "commit",
-        time_us: 1_000_001,
-        did: author,
-        commit: {
-          rev: "1",
-          collection: EVENT,
-          operation: "create",
-          rkey: "new",
-          cid: "bafy-new",
-          record: { $type: EVENT, name: "New" },
-        },
-      },
-    ];
-
-    await runIngestCycle(db, feedConfig, budget);
-
-    const aliceFeed = await feedUris(db, follower, EVENT);
-    expect(aliceFeed).toHaveLength(2);
-    expect(aliceFeed[0]).toBe(`at://${author}/${EVENT}/new`);
-    expect(await feedUris(db, bystander, EVENT)).toHaveLength(5);
   });
 });

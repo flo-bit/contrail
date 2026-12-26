@@ -11,8 +11,8 @@ const endpoint = "https://api.example.com";
 const serviceDid = "did:web:api.example.com";
 const serviceAudience = "did:web:api.example.com#contrail";
 const serviceScope =
-  "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed";
-const method = "com.example.getFeed";
+  "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes";
+const method = "com.example.getNotes";
 const notifyMethod = "com.example.notifyOfUpdate";
 const collection = "community.example.event";
 const digest = `sha256:${"a".repeat(64)}`;
@@ -83,7 +83,7 @@ describe("public service client", () => {
         serviceDid,
         serviceAudience,
         scope:
-          "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getFeed",
+          "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getNotes",
         protectedMethods: [method],
       }),
     ).toThrow("different service audience");
@@ -95,7 +95,7 @@ describe("public service client", () => {
       serviceDid,
       serviceAudience,
       scope:
-        "rpc?lxm=com.example.getFeed&aud=did:web:api.example.com%23contrail",
+        "rpc?lxm=com.example.getNotes&aud=did:web:api.example.com%23contrail",
       protectedMethods: [method],
     });
     expect(client.scope).toBe(serviceScope);
@@ -247,10 +247,10 @@ describe("public service client", () => {
     expect(publicClient.authenticated(pds.client)).toBe(client);
 
     const first = await (client as any).get(method, {
-      params: { actor: "did:plc:test", feed: "network" },
+      params: { actor: "did:plc:test" },
     });
     const second = await (client as any).get(method, {
-      params: { actor: "did:plc:test", feed: "network" },
+      params: { actor: "did:plc:test" },
     });
 
     expect(first.ok).toBe(true);
@@ -261,6 +261,88 @@ describe("public service client", () => {
         request.url.includes(`/xrpc/${method}`),
       ).map((request) => request.authorization),
     ).toEqual([null, `Bearer ${jwt}`, `Bearer ${jwt}`]);
+  });
+
+  describe("networkOf reads", () => {
+    const syncMethod = "com.example.syncGraph" as const;
+    const listMethod = "com.example.event.listRecords" as const;
+    const customMethod = "com.example.event.nearby" as const;
+    const viewer = "did:plc:viewer";
+    const stranger = "did:plc:stranger";
+    const graphScope =
+      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.syncGraph" as const;
+    const graphManifest = () => {
+      const value = manifest();
+      value.serviceAuth = {
+        type: "atproto-service-auth",
+        serviceDid,
+        audience: serviceAudience,
+        scope: graphScope,
+        methods: [{ id: syncMethod, type: "procedure" }],
+      };
+      return value;
+    };
+    /** A service where the token's issuer is `viewer`. */
+    const service = (syncStatus?: (body: any) => Response | undefined) => {
+      const requests: Array<{ method: string; path: string; authorization: string | null; body: any }> = [];
+      const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/.well-known/contrail") return Response.json(graphManifest());
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        requests.push({
+          method: (init?.method ?? "GET").toUpperCase(),
+          path: url.pathname.replace("/xrpc/", "") + url.search,
+          authorization: new Headers(init?.headers).get("authorization"),
+          body,
+        });
+        if (url.pathname.endsWith(syncMethod)) {
+          if (!new Headers(init?.headers).has("authorization")) return new Response(null, { status: 401 });
+          if (body.actor !== viewer) return Response.json({ error: "ActorMismatch" }, { status: 403 });
+          return syncStatus?.(body) ?? Response.json({ graphs: [] });
+        }
+        return Response.json({ records: [] });
+      });
+      return { requests, fetcher: fetcher as unknown as typeof fetch };
+    };
+    const options = (fetcher: typeof fetch) => ({
+      endpoint,
+      serviceDid: serviceDid as typeof serviceDid,
+      serviceAudience: serviceAudience as typeof serviceAudience,
+      scope: graphScope,
+      protectedMethods: [syncMethod],
+      serviceMethods: [syncMethod, listMethod, customMethod],
+      fetch: fetcher,
+    });
+    const signedIn = (jwt: string, minted: Array<string | null> = []) =>
+      new Client({
+        handler: async (pathname: string) => {
+          minted.push(new URL(pathname, "https://pds.example.com").searchParams.get("lxm"));
+          return Response.json({ token: jwt });
+        },
+      });
+    const sync = (requests: ReturnType<typeof service>["requests"]) =>
+      requests.filter((request) => request.path.startsWith(syncMethod));
+
+    it("only sends syncGraph when explicitly requested, using the normal method-bound token", async () => {
+      const jwt = token();
+      const minted: Array<string | null> = [];
+      const { requests, fetcher } = service();
+      const client = createPublicServiceClient(options(fetcher)).authenticated(signedIn(jwt, minted)) as any;
+      for (const actor of [viewer, stranger]) {
+        await client.get(listMethod, { params: { networkOf: actor, graph: ["watch", "bluesky"] } });
+      }
+      expect(minted).toEqual([]);
+      expect(sync(requests)).toEqual([]);
+      const input = { actor: viewer, graphs: ["watch", "bluesky"] };
+      expect((await client.post(syncMethod, { input })).ok).toBe(true);
+      await client.get(customMethod, { params: { networkOf: viewer } });
+      expect(minted).toEqual([syncMethod]);
+      expect(sync(requests)).toMatchObject([
+        { method: "POST", authorization: null, body: input },
+        { method: "POST", authorization: `Bearer ${jwt}`, body: input },
+      ]);
+      expect(requests.filter((r) => r.method === "GET").map((r) => r.authorization)).toEqual([null, null, null]);
+    });
   });
 
   it("notifies an open local service without minting service auth", async () => {
@@ -316,7 +398,7 @@ describe("public service client", () => {
       serviceDid,
       audience: serviceAudience,
       scope:
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.notifyOfUpdate",
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.notifyOfUpdate",
       methods: [
         { id: method, type: "query" },
         { id: notifyMethod, type: "procedure" },
@@ -388,7 +470,7 @@ describe("public service client", () => {
       serviceDid,
       serviceAudience,
       scope:
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.notifyOfUpdate",
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.notifyOfUpdate",
       protectedMethods: [method, notifyMethod],
       serviceMethods: [method, notifyMethod],
       collections: [collection],
@@ -403,8 +485,8 @@ describe("public service client", () => {
         record: { $type: collection, name: "Test event" },
       },
     });
-    const feed = await (client as any).get(method, {
-      params: { actor: "did:plc:test", feed: "network" },
+    const notes = await (client as any).get(method, {
+      params: { actor: "did:plc:test" },
     });
     const record = await client.get("com.atproto.repo.getRecord", {
       params: {
@@ -415,7 +497,7 @@ describe("public service client", () => {
     });
 
     expect(write.ok).toBe(true);
-    expect(feed.ok).toBe(true);
+    expect(notes.ok).toBe(true);
     expect(record.ok).toBe(true);
     expect(notificationError).not.toHaveBeenCalled();
 
@@ -530,7 +612,7 @@ describe("public service client", () => {
       serviceDid,
       audience: "did:web:api.example.com#other",
       scope:
-        "rpc?aud=did:web:api.example.com%23other&lxm=com.example.getFeed",
+        "rpc?aud=did:web:api.example.com%23other&lxm=com.example.getNotes",
       methods: [{ id: method, type: "query" }],
     };
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
@@ -567,7 +649,7 @@ describe("public service client", () => {
       serviceDid: "did:web:other.example.com",
       serviceAudience: "did:web:other.example.com#contrail",
       scope:
-        "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getFeed",
+        "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getNotes",
       protectedMethods: [method],
       fetch: fetcher,
     });

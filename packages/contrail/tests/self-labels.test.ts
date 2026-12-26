@@ -51,7 +51,6 @@ async function setup(
       },
       ...(profiles ? { profile: { collection: profileCollection } } : {}),
     },
-    feeds: { network: { targets: ["event"] } },
     ...(moderation
       ? { moderation: { moderators: ["did:plc:moderator"], reports: false } }
       : {}),
@@ -64,12 +63,6 @@ async function setup(
     )
     .bind(actor, "test.example", "https://pds.example.com", Date.now())
     .run();
-  await db
-    .prepare(
-      "INSERT INTO feed_backfills (actor, feed, completed) VALUES (?, 'network', 1)",
-    )
-    .bind(actor)
-    .run();
   await ingestRecords(
     db,
     [
@@ -79,12 +72,6 @@ async function setup(
     ],
     config,
   );
-  await db
-    .prepare(
-      "INSERT INTO feed_items (actor, uri, collection, time_us) VALUES (?, ?, ?, ?)",
-    )
-    .bind(actor, uri, TEST_CONFIG.collections.event.collection!, 1000000)
-    .run();
   return { db, config, app: createApp(db, config) };
 }
 
@@ -171,7 +158,7 @@ describe("self-label normalization", () => {
 });
 
 describe("self-label views", () => {
-  it("exposes declarations on get/list/pipeline/feed/search independent of external selection", async () => {
+  it("exposes declarations on get/list/pipeline/search independent of external selection", async () => {
     for (const labels of [
       undefined,
       { sources: [{ did: "did:plc:external" }], defaults: [] },
@@ -180,7 +167,6 @@ describe("self-label views", () => {
       for (const path of [
         "event.listRecords",
         "event.custom",
-        `getFeed?feed=network&actor=${actor}`,
         ...(hasFts ? ["event.listRecords?search=Sensitive"] : []),
       ]) {
         const { body, response } = await json(app, path);

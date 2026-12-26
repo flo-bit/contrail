@@ -120,7 +120,7 @@ lists `openInvariants`, the exact invariant codes it violates.
 
 - Single writer per database, no concurrent projectors. The concurrent form of
   the finding is modelled as an interleaving, not as real concurrency.
-- Feeds, moderation, labels, account events, validation, and the scheduled
+- Moderation, labels, account events, validation, and the scheduled
   (`runIngestCycle`) path are not modelled.
 - No dependent collections, so known-actor buffering in `runPersistent` is
   never exercised.
@@ -147,3 +147,58 @@ lists `openInvariants`, the exact invariant codes it violates.
   backfill run from another host against the same database is not modelled.
 - PGlite mode is manual. It is not in any CI job or in `test:postgres`, runs 12
   sequences by default, and skips the coverage assertion and the mutants.
+
+## Several Jetstream instances
+
+`failover.ts`, run by `tests/jetstream-failover-sim.test.ts`
+(`pnpm test:sim:failover`, `CONTRAIL_SIM_SEEDS`, `CONTRAIL_SIM_SEED`). One
+upstream history is witnessed by up to four fake instances. Each has its own seq
+base and step, clock error, delivery delay and retention. Host names point at
+instances and can refuse, answer 503, close every connection, never answer, go silent while
+connected, or be repointed, also between two connections of one move. The "hard"
+incidents add actors in a different order on each instance, clocks minutes apart
+and small drains. "Incidents with gaps" have stretches without `witnessedAt` on the
+first service and on the instance a name is repointed to, and slower delivery for
+long-lived processes.
+
+The real `runIngestCycle` and `runPersistent` run on a simulated clock through
+the installed `@bsky/jetstream` client. Only `fetch` and the socket are fake;
+cursor resolution follows `ResolveCursor` in bluesky-social/jetstream at
+`d895b9d`. The history has commits, deletes, handle changes, account status
+changes and moderator actions. Focused incidents include tied witness times,
+missing operations, a partial archive, a different display clock, missing account
+origin, DID hides, dependent actor admission and 550 to 650 ms per dial and
+per HTTP preflight.
+
+After every transaction: the durable seq was delivered by the durable service
+(C0), nothing that service holds at or below it is missing (C1), the cursor never
+goes back within one service and epoch (C2), known actors have account state
+through their latest in-epoch update unless held (C3), a service change also changes the
+served epoch (P1), and a served position never goes back within an epoch (P2, P3).
+No account that readers saw taken down is shown again by an activation that is not
+later (A1), and hidden subjects match account state (A2). The saved proof is an
+event the durable host delivered from the checkpoint's instance with exactly
+that witnessed time, at or before the saved number (W1, W2), and saving past
+it does not count as progress (W3). The harness serializes writes and brackets
+each batch with awaited reads including on PGlite. Ticks can race from earlier
+reads, but this does not model parallel PostgreSQL connections.
+At the end: records, revisions, account state, hidden subjects, handles and
+relation counts equal the upstream history (F1 to F5, N1).
+
+An incident with gaps may end where the current service is gone and no other one can
+be verified. The end state is checked there as well. It is only excused if
+`whyStopped` finds that no host satisfies the search's proof requirements, and
+if it keeps failing visibly. The run prints how many ended so, and why.
+
+Handles are written best effort in their own transactions. The simulator knows
+which of those failed and skips only the accounts whose last write did.
+
+`tests/jetstream-failover-regressions.test.ts` holds the findings of two
+independent reviews and a re-review as fixed cases on the same simulator. An `it.fails` there is
+an open limit.
+
+Limits: omissions in each instance are fixed, each actor's own events keep
+their order, and clocks have a constant error. Each generated history ends in
+steady events. A connected stall alone does not trigger failover. Random incidents deliver
+an event in 300 ms or less. Separate cases require progress at 600 ms, and a
+synthetic transport exercises a rewind with over 10,000 tied frames.

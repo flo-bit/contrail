@@ -24,23 +24,23 @@ pnpm bench:cost --sizes 1000,10000 --actors 100 --operations 100 --seed 42
 
 Each fixture gets a fresh, disposable **local-only D1** in a Worker using this app's pinned Wrangler. The Worker bundles the current Contrail source, not potentially stale `dist` files. State is removed afterward, including on failure; there is no remote database option and no deployment, production cursor reset or backfill. Each run freezes the application clock and seeds the same content and relationships. External fetches during workloads are prohibited and counted; unexpected warnings/errors fail the run.
 
-`--sizes` counts **posts**, not total rows. Each post has one comment and one reaction; every fourth post also adds a reaction to one hot parent. Profiles, follows, labels, indexes, FTS and ordering state add further rows. Actor count controls follower fanout and ownership concentration independently of corpus size.
+`--sizes` counts **posts**, not total rows. Each post has one comment and one reaction; every fourth post also adds a reaction to one hot parent. Profiles, follows, labels, indexes, FTS and ordering state add further rows. Actor count controls the follow graph and ownership concentration independently of corpus size.
 
 Presets are cumulative:
 
 - `core`: records, field indexes, FTS, references, total/grouped relation counts.
 - `moderation`: core plus external labels and private report SQL workloads.
-- `full` (default): moderation plus cached profiles and following feeds.
+- `full` (default): moderation plus cached profiles.
 
 ### Workloads and accounting
 
 The JSON report (`apps/benchmark/results/cost-latest.json` by default) includes:
 
 - Creates, updates, deletes, unchanged-CID observations, exact/stale replay, and hot-parent reactions.
-- List/filter/search/count-sort queries, keyset pagination (including equality-filtered next/deep pages), feed reads, relation/reference hydration, cached profiles and attached labels.
+- List/filter/search/count-sort queries, keyset pagination (including equality-filtered next/deep pages), relation/reference hydration, cached profiles and attached labels.
 - Label hide/replay/retraction, account hide/restore, account deactivation/reactivation, moderator action creation/deletion, and label expiry, including queued relation recounts.
 - Private report creation, inbox previews, resolution and exhausted-report-quota requests. These use the real routes with a **preauthenticated synthetic gate**: this measures SQL after authentication, not JWT verification/DID-resolution costs.
-- Warm schema checks, quiet moderation cycles **without network reconciliation**, and bounded feed-prune pages. These are not a measurement of the complete scheduled acquisition cycle.
+- Warm schema checks, quiet moderation cycles **without network reconciliation**. These are not a measurement of the complete scheduled acquisition cycle.
 - Single-publisher and many-publisher floods, plus `recordFilter: false` exclusions. Reports include admitted/dropped observations, retained-record/ordering-state growth and checkpoint progress. **Publisher admission limits are not implemented by this harness.** Open discoverable publishers are currently accepted; record-filter exclusions still write ordering/tombstone state. The report-quota case separately checks an existing protection: HTTP 429 with no additional report growth.
 
 `rowsRead` / `rowsWritten` come directly from D1 result metadata for **every statement**, including batch members and writes to indexes. They are not returned-row counts, SQL-statement estimates, latency proxies or `EXPLAIN` estimates. The wrapper executes `first()` SQL once through `all()` to retain its metadata. Missing/invalid metadata, partial batch results and uninstrumented statements fail closed. A sanity probe requires a 32-row scan to report more reads than a one-row primary-key lookup and an indexed insert to report more writes than an unindexed one.
@@ -64,9 +64,8 @@ The initial 1k/10k-post, 100-actor, 50-operation runs identified these costs bef
 | Cold update observation | 12.34 | 12.34 |
 | Delete | 2,019.62 | 19,839.62 |
 | Filtered list request | 2,000 | 20,000 |
-| Feed request | 101 | 1,001 |
 
-The first pass adds `feed_items(uri)` and replaces single-field equality indexes with `(field, time_us DESC, uri ASC)`, retaining single-field range indexes. The cursor predicate exposes its time bound so a deep filtered page can seek past newer matches. Updated results under the same 1k/10k-post fixture are:
+The first pass replaces single-field equality indexes with `(field, time_us DESC, uri ASC)`, retaining single-field range indexes. The cursor predicate exposes its time bound so a deep filtered page can seek past newer matches. Updated results under the same 1k/10k-post fixture are:
 
 | Operation | Reads/unit at 1k posts | Reads/unit at 10k posts |
 | --- | ---: | ---: |
@@ -74,9 +73,9 @@ The first pass adds `feed_items(uri)` and replaces single-field equality indexes
 | Filtered list request (20 records) | 60 | 60 |
 | Deep filtered page (5 records) | 16 | 16 |
 
-The feed URI index is not free: normal creates in this full-feature fixture increase from **35.96 to 38.92 writes/record**, depending on follower fanout. Replacing an equality index does not add another maintained index; wider keys do add storage. With unchanged app configuration, the preceding schema upgrades by creating replacement indexes before dropping redundant ones, without rebuilding FTS, recounting records or resetting source progress. Building the indexes still has a one-time corpus-sized read/write cost, separate from steady-state costs.
+Replacing an equality index does not add another maintained index; wider keys do add storage. With unchanged app configuration, the preceding schema upgrades by creating replacement indexes before dropping redundant ones, without rebuilding FTS, recounting records or resetting source progress. Building the indexes still has a one-time corpus-sized read/write cost, separate from steady-state costs.
 
-Fixture version 2 adds filtered next/deep-page workloads and tightens the CI ceilings for deletes and filtered lists. Feed reads and feed sweeps remain **investigate** observations and are printed when growth is material; this pass deliberately does not change those algorithms. **Passing today's baseline does not mean all spend is acceptable.** Review the query attribution before raising a ceiling.
+Fixture version 2 adds filtered next/deep-page workloads and tightens the CI ceilings for deletes and filtered lists. **Passing today's baseline does not mean all spend is acceptable.** Review the query attribution before raising a ceiling.
 
 Regenerate ceilings only deliberately, after inspecting the diff:
 
@@ -98,7 +97,7 @@ These are **local emulator counters**, useful for deterministic regression check
 
 ## Scale suite
 
-A repeatable local harness that seeds a deterministic, skewed corpus through normal ingestion and then drives the real XRPC routes (`listRecords`, `getRecord`, `getFeed`, `getProfile`) through the framework's Hono app. It changes no runtime code.
+A repeatable local harness that seeds a deterministic, skewed corpus through normal ingestion and then drives the real XRPC routes (`listRecords`, `getRecord`, `getProfile`) through the framework's Hono app. It changes no runtime code.
 
 ```bash
 pnpm test:scale                                    # unit tests plus a small end-to-end SQLite run (about 3s)
@@ -119,12 +118,12 @@ Skew that the workloads rely on:
 - 15% of all comments and reactions attach to one hot post; the rest favour recent posts, leaving a tail of posts with no children.
 - Categories are 55% / 30% / 10% / 4.5% / 0.5%, so filters have common and rare cases.
 - One search term appears in about 30% of posts and one in about 0.1%.
-- Every actor follows one neighbour; a bounded set also follows the hot author, giving a hot and a cold feed.
+- Every actor follows one neighbour; a bounded set also follows the hot author.
 
 ### Workloads
 
-- **Seed**: every record goes through `ingestRecords` plus a cursor checkpoint per batch. This is the live projection path (indexes, FTS, relation counts, feed fan-out), not the optimized bulk loader, so seed throughput is a live-ingest number.
-- **Queries** (24 cases): first, cursor-walked, deep and deepest chronological pages; common, rare, cursor-walked, deep and combined filters; a range window; hot and cold authors; common, rare and filtered search; relation-count sort; list previews with profiles; hot and cold relation previews; reference hydration; hot and cold feeds; profile lookup.
+- **Seed**: every record goes through `ingestRecords` plus a cursor checkpoint per batch. This is the live projection path (indexes, FTS, relation counts), not the optimized bulk loader, so seed throughput is a live-ingest number.
+- **Queries** (22 cases): first, cursor-walked, deep and deepest chronological pages; common, rare, cursor-walked, deep and combined filters; a range window; hot and cold authors; common, rare and filtered search; relation-count sort; list previews with profiles; hot and cold relation previews; reference hydration; profile lookup.
 - **Ingestion and replay**: creates, updates to cold posts, exact replay of the newest seed events (must be fully superseded), reactions on the hot post, reactions spread over cold posts, and deletes.
 
 Each query case runs once for validation and SQL capture, then `--warmups` unmeasured and `--iterations` measured iterations. Mutation workloads run last so query results stay reproducible.
@@ -133,7 +132,7 @@ Each query case runs once for validation and SQL capture, then `--warmups` unmea
 
 `results/scale-latest.json` (or `--output`) has, per backend and size: environment, git commit, seed, corpus plan and digest, seed throughput per phase with progress samples, row counts, database size and largest objects, and for every case the first-call time, min/p50/p95/max/mean, per-request statement counts, the result shape, a result fingerprint and the query plan of every SELECT the route issued (`EXPLAIN QUERY PLAN` on SQLite and D1, `EXPLAIN` on PGlite).
 
-Every case validates its results against an oracle computed from the generator, independent of the database: page sizes, ordering, cursor pages that do not overlap, filters that survive cursors, exact hot and cold relation counts, exact rare-term match counts, feed membership. A run that fails validation, hits `--max-seconds`, grows past `--max-db-gb` or leaves less than `--min-free-gb` free is recorded as `completed: false` with its reason, contributes nothing to a baseline, and makes the command exit non-zero. Fixture databases live in a temporary directory and are always deleted.
+Every case validates its results against an oracle computed from the generator, independent of the database: page sizes, ordering, cursor pages that do not overlap, filters that survive cursors, exact hot and cold relation counts, exact rare-term match counts. A run that fails validation, hits `--max-seconds`, grows past `--max-db-gb` or leaves less than `--min-free-gb` free is recorded as `completed: false` with its reason, contributes nothing to a baseline, and makes the command exit non-zero. Fixture databases live in a temporary directory and are always deleted.
 
 ### Counters are labelled, never mixed
 
@@ -176,7 +175,7 @@ D1 is the default backend. Use `--backend sqlite` for a fresh in-memory native S
 pnpm bench --backend sqlite --config calendar-records-only.config.json
 ```
 
-`calendar.config.json` mirrors a full event/RSVP AppView indexing shape: calendar events, RSVPs, profiles, follows/feeds, query indexes, relation counts, and event full-text search. Removed product modules and read-only pipeline handlers are intentionally absent because they do not participate in indexing.
+`calendar.config.json` mirrors a full event/RSVP AppView indexing shape: calendar events, RSVPs, profiles, query indexes, relation counts, and event full-text search. Removed product modules and read-only pipeline handlers are intentionally absent because they do not participate in indexing.
 
 To run the same full workload with strict runtime Lexicon validation and canonical DAG-CBOR CID verification enabled:
 
@@ -193,7 +192,7 @@ This benchmark app pins Wrangler 4.84.1 and its compatible Workers types. Wrangl
 
 Do not update the benchmark runtime as ordinary dependency housekeeping. Rebaseline it deliberately, record both Wrangler and workerd versions, and run old/new Contrail code under the same runtime before attributing a change to Contrail. Every new result includes Node, Wrangler, and workerd versions for this reason.
 
-For a narrow source/storage comparison, `calendar-records-only.config.json` indexes only calendar events and RSVPs. It explicitly disables profiles, follows, feeds, FTS, relation counts, field-query indexes, and Constellation. The retained [`calendar-records-only-comparison.json`](baselines/calendar-records-only-comparison.json) compares this workload with HappyView using matched 100-resolution, 10-PDS, and 3-DID limits; it also records Contrail's validated 20-PDS D1 setting.
+For a narrow source/storage comparison, `calendar-records-only.config.json` indexes only calendar events and RSVPs. It explicitly disables profiles, follows, FTS, relation counts, field-query indexes. The retained [`calendar-records-only-comparison.json`](baselines/calendar-records-only-comparison.json) compares this workload with HappyView using matched 100-resolution, 10-PDS, and 3-DID limits; it also records Contrail's validated 20-PDS D1 setting.
 
 ## Comparing concurrency
 

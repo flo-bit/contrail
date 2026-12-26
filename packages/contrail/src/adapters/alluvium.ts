@@ -18,10 +18,8 @@ import {
   type ZstdDecompress,
 } from "./zstd-frames";
 import {
-  DEFAULT_FOLLOW_SHORT,
   getDependentNsids,
   getDiscoverableNsids,
-  nsidForShortName,
   recordsTableName,
   resolveConfig,
   type ContrailConfig,
@@ -875,18 +873,6 @@ export async function loadAlluviumExport(
       getDependentNsids(config).length > 0
         ? await loadKnownActorDids(db, config)
         : undefined;
-    // On a fresh database, feed fan-out joins against each feed's follow table.
-    // When none of the configured follow collections are in this export (e.g.
-    // app.bsky.graph.follow, which Alluvium excludes), those tables stay empty
-    // throughout the load so per-record fan-out statements would be pure no-ops.
-    const hasExportedFollowCollection = Object.values(config.feeds ?? {}).some(
-      (feedConfig) => {
-        const followShort = feedConfig.follow ?? DEFAULT_FOLLOW_SHORT;
-        const followNsid = nsidForShortName(config, followShort);
-        return followNsid !== undefined && collectionSet.has(followNsid);
-      },
-    );
-
     const commitBatch = async (
       batch: ExportRecord[],
       sourceTimeUs: number,
@@ -924,7 +910,6 @@ export async function loadAlluviumExport(
       const result = await ingestRecords(db, events, config, {
         knownDids,
         skipDerivedProjections: true,
-        skipFeedFanout: !hasExportedFollowCollection,
         authoritativeSourceObservation: true,
         freshBulkLoad: true,
         // A resumable bootstrap can wait: retry `excludeRepos.pds` lookups with

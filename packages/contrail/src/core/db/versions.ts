@@ -123,6 +123,16 @@ export function compareRecordVersions(
   ) {
     return comparePositionStrings(left.source_revision, right.source_revision);
   }
+  // The same commit seen again. Another service witnesses it at another time,
+  // which must not make it look newer. Policy decisions differ in operation.
+  if (
+    left.source_revision !== null &&
+    left.source_revision === right.source_revision &&
+    left.operation === right.operation &&
+    (left.operation === "delete" || left.cid === right.cid)
+  ) {
+    return 0;
+  }
   if (left.source_time_us !== right.source_time_us) {
     return left.source_time_us < right.source_time_us ? -1 : 1;
   }

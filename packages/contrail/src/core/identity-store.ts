@@ -1,7 +1,7 @@
 import type { ResolvedIdentity } from "./client";
 import { pdsExcluded, rememberRepositoryHost, repositoryExcludedByDid, rulesFor } from "./exclusion-rules";
 import { labelBackfillEnqueueStatements } from "./moderation";
-import type { ContrailConfig, Database } from "./types";
+import type { ContrailConfig, Database, Statement } from "./types";
 
 /** A lookup attempt throttles retries, but only fields actually returned by
  * the resolver gain freshness. NULL clocks on pre-upgrade rows inherit the
@@ -56,4 +56,30 @@ export async function saveIdentity(
     const known = rules?.known.get(did);
     if (rules && known && !rules.hosts.has(known)) rules.known.delete(did);
   }
+}
+
+/** Rows for authors that have none, for the batch that stores their records.
+ * The row is what makes an actor known to followers, labels and account
+ * events. Its handle and PDS are looked up afterwards, by the cycle or by the
+ * first read that needs them: the row counts as stale from the start. An
+ * existing row is left alone. */
+export function identityPlaceholderStatements(
+  db: Database,
+  dids: string[],
+  config?: ContrailConfig,
+): Statement[] {
+  if (dids.length === 0) return [];
+  const statements = labelBackfillEnqueueStatements(db, dids, config, true);
+  // D1 allows 100 parameters a statement.
+  for (let index = 0; index < dids.length; index += 100) {
+    const chunk = dids.slice(index, index + 100);
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO identities (did, resolved_at) VALUES ${chunk.map(() => "(?, 0)").join(", ")} ON CONFLICT(did) DO NOTHING`,
+        )
+        .bind(...chunk),
+    );
+  }
+  return statements;
 }

@@ -3,7 +3,7 @@ import { getPDS } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { refreshStaleIdentities } from "../src/core/identity";
 import { createTestDbWithSchema } from "./helpers";
-import type { Database } from "../src/index";
+import type { ContrailConfig, Database } from "../src/index";
 import type { Did } from "@atcute/lexicons";
 
 // Root-cause coverage for PR #42: identities that end up with a PDS but no
@@ -12,6 +12,18 @@ import type { Did } from "@atcute/lexicons";
 
 const DID = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" as Did;
 const PDS = "https://pds.example.host.bsky.network";
+
+// When the resolver gives no answer, the PLC directory is asked next, with a
+// `fetch` the spy below does not replace. No directory in tests.
+const NO_DIRECTORY = {
+  networkOverrides: {
+    resolver: {
+      resolve: async () => {
+        throw new Error("no DID documents in tests");
+      },
+    },
+  },
+} as unknown as ContrailConfig;
 
 let db: Database;
 let fetchSpy: ReturnType<typeof vi.spyOn>;
@@ -72,7 +84,7 @@ describe("getPDS heals a PDS-but-no-handle row", () => {
     await seedIdentity(DID, null, PDS, Date.now());
     fetchSpy.mockRejectedValue(new Error("slingshot down"));
 
-    const pds = await getPDS(DID, db);
+    const pds = await getPDS(DID, db, NO_DIRECTORY);
 
     expect(pds).toBe(PDS); // known PDS still returned
     expect((await readIdentity(DID))?.handle).toBeNull();

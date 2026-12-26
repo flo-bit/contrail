@@ -228,9 +228,29 @@ describe("schema fingerprint gate", () => {
     expect(await getMeta(real, FTS_FINGERPRINTS_KEY)).toBe("{}");
   });
 
-  it("does not rebuild FTS or re-run legacy migrations when dropping feeds on a populated DB", async () => {
+  it("rejects retired settings and leaves legacy caches and pending work inert", async () => {
+    const base = { namespace: "com.example", profiles: [], collections: { event: { collection: "com.example.event" } } };
+    for (const old of [{ feeds: {} }, { constellation: false }, { serviceAuth: { methods: ["getFeed"] } }]) {
+      expect(() => resolveConfig({ ...base, ...old } as any)).toThrow(/syncGraph/);
+    }
+    const db = createSqliteDatabase(":memory:");
+    const config = resolveConfig(base);
+    await initSchema(db, config);
+    expect(await db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'feed_%' OR name = 'records_follow'").first()).toBeNull();
+    await db.prepare("CREATE TABLE feed_items (actor TEXT)").run();
+    await db.prepare("INSERT INTO feed_items VALUES ('legacy')").run();
+    await db.prepare("INSERT INTO _contrail_meta (key, value) VALUES ('follower-backfill:old', 'pending')").run();
+    const recording = recordingDb(db);
+    await initSchema(recording.db, resolveConfig({ ...base, graphs: true }));
+    expect(await db.prepare("SELECT name FROM sqlite_master WHERE name = 'graph_edges'").first()).toBeTruthy();
+    expect(recording.prepares.join("\n")).not.toMatch(/feed_items|follower-backfill/);
+    expect(await db.prepare("SELECT actor FROM feed_items").first()).toEqual({ actor: "legacy" });
+    expect(await db.prepare("SELECT value FROM _contrail_meta WHERE key = 'follower-backfill:old'").first()).toEqual({ value: "pending" });
+  });
+
+  it("does not rebuild FTS or re-run legacy migrations when dropping a follow collection on a populated DB", async () => {
     const real = createSqliteDatabase(":memory:");
-    const withFeeds = resolveConfig({
+    const withFollow = resolveConfig({
       namespace: "com.example",
       profiles: [],
       collections: {
@@ -243,12 +263,10 @@ describe("schema fingerprint gate", () => {
           collection: "community.lexicon.calendar.rsvp",
           queryable: { status: {} },
         },
-      },
-      feeds: {
-        following: { targets: ["event"], maxItems: 50 },
+        follow: { collection: "app.bsky.graph.follow", discover: false, subjectField: "subject", methods: [] },
       },
     });
-    await initSchema(real, withFeeds);
+    await initSchema(real, withFollow);
 
     await ingestRecords(
       real,
@@ -270,12 +288,12 @@ describe("schema fingerprint gate", () => {
           time_us: 11_000,
         }),
       ],
-      withFeeds,
+      withFollow,
     );
     await saveCursor(real, 42_000);
 
-    // Drop `feeds` completely without touching `event.searchable`.
-    const withoutFeeds = resolveConfig({
+    // Drop `follow` completely without touching `event.searchable`.
+    const withoutFollow = resolveConfig({
       namespace: "com.example",
       profiles: [],
       collections: {
@@ -292,7 +310,7 @@ describe("schema fingerprint gate", () => {
     });
 
     const upgraded = recordingDb(real);
-    await initSchema(upgraded.db, withoutFeeds);
+    await initSchema(upgraded.db, withoutFollow);
 
     const sqlLog = upgraded.prepares.join("\n");
     expect(sqlLog).not.toMatch(/DELETE FROM fts_|INSERT INTO fts_/i);
@@ -301,7 +319,7 @@ describe("schema fingerprint gate", () => {
 
     // Records, search, and cursor remain intact.
     expect(await getLastCursor(real)).toBe(42_000);
-    const found = await queryRecords(real, withoutFeeds, {
+    const found = await queryRecords(real, withoutFollow, {
       collection: "event",
       search: "Berlin",
     });
@@ -312,7 +330,7 @@ describe("schema fingerprint gate", () => {
 
     // Next cold start returns to the 1-query steady state.
     const steady = recordingDb(real);
-    await initSchema(steady.db, withoutFeeds);
+    await initSchema(steady.db, withoutFollow);
     expect(steady.prepares).toHaveLength(1);
   });
 
@@ -428,9 +446,9 @@ describe("schema fingerprint gate", () => {
     );
   });
 
-  it("stamps FTS and legacy markers during fast upgrade paths so a follow-up feed removal skips rebuilds", async () => {
+  it("stamps FTS and legacy markers during fast upgrade paths so a follow-up collection removal skips rebuilds", async () => {
     const real = createSqliteDatabase(":memory:");
-    const withFeeds = resolveConfig({
+    const withFollow = resolveConfig({
       namespace: "com.example",
       profiles: [],
       collections: {
@@ -438,12 +456,10 @@ describe("schema fingerprint gate", () => {
           collection: "community.lexicon.calendar.event",
           searchable: ["name"],
         },
-      },
-      feeds: {
-        following: { targets: ["event"], maxItems: 50 },
+        follow: { collection: "app.bsky.graph.follow", discover: false, subjectField: "subject", methods: [] },
       },
     });
-    await initSchema(real, withFeeds);
+    await initSchema(real, withFollow);
     await ingestRecords(
       real,
       [
@@ -456,7 +472,7 @@ describe("schema fingerprint gate", () => {
           time_us: 1000,
         }),
       ],
-      withFeeds,
+      withFollow,
     );
 
     // Simulate a pre-marker DB on the prior fast-path fingerprint (e.g. 0.31/0.32).
@@ -470,13 +486,13 @@ describe("schema fingerprint gate", () => {
 
     // Step 1: upgrade via fast path — must stamp FTS and legacy markers without rebuild.
     const fastUpgrade = recordingDb(real);
-    await initSchema(fastUpgrade.db, withFeeds);
+    await initSchema(fastUpgrade.db, withFollow);
     expect(fastUpgrade.prepares.join("\n")).not.toMatch(/DELETE FROM fts_|INSERT INTO fts_/i);
     expect(await getMeta(real, FTS_FINGERPRINTS_KEY)).toBeTruthy();
     expect(await getMeta(real, LEGACY_MIGRATIONS_KEY)).toBeTruthy();
 
-    // Step 2: drop feeds — must still skip FTS rebuild and legacy version seeding.
-    const withoutFeeds = resolveConfig({
+    // Step 2: drop follow: must still skip FTS rebuild and legacy version seeding.
+    const withoutFollow = resolveConfig({
       namespace: "com.example",
       profiles: [],
       collections: {
@@ -486,20 +502,20 @@ describe("schema fingerprint gate", () => {
         },
       },
     });
-    const dropFeeds = recordingDb(real);
-    await initSchema(dropFeeds.db, withoutFeeds);
-    const dropSql = dropFeeds.prepares.join("\n");
+    const dropFollow = recordingDb(real);
+    await initSchema(dropFollow.db, withoutFollow);
+    const dropSql = dropFollow.prepares.join("\n");
     expect(dropSql).not.toMatch(/DELETE FROM fts_|INSERT INTO fts_/i);
     expect(dropSql).not.toMatch(/UPDATE record_versions|INSERT INTO record_versions/i);
     expect(
-      (await queryRecords(real, withoutFeeds, { collection: "event", search: "FastPathEvent" }))
+      (await queryRecords(real, withoutFollow, { collection: "event", search: "FastPathEvent" }))
         .records,
     ).toHaveLength(1);
   });
 
   it("stamps decoupled markers on the steady path for pre-existing marker-less databases", async () => {
     const real = createSqliteDatabase(":memory:");
-    const withFeeds = resolveConfig({
+    const withFollow = resolveConfig({
       namespace: "com.example",
       profiles: [],
       collections: {
@@ -507,12 +523,10 @@ describe("schema fingerprint gate", () => {
           collection: "community.lexicon.calendar.event",
           searchable: ["name"],
         },
-      },
-      feeds: {
-        following: { targets: ["event"], maxItems: 50 },
+        follow: { collection: "app.bsky.graph.follow", discover: false, subjectField: "subject", methods: [] },
       },
     });
-    await initSchema(real, withFeeds);
+    await initSchema(real, withFollow);
     await ingestRecords(
       real,
       [
@@ -525,7 +539,7 @@ describe("schema fingerprint gate", () => {
           time_us: 1000,
         }),
       ],
-      withFeeds,
+      withFollow,
     );
 
     // Simulate a database created by 0.32.1 (current schema_fingerprint, no markers yet).
@@ -536,18 +550,18 @@ describe("schema fingerprint gate", () => {
 
     // First init on the steady path stamps both markers once without rebuilding.
     const firstSteady = recordingDb(real);
-    await initSchema(firstSteady.db, withFeeds);
+    await initSchema(firstSteady.db, withFollow);
     expect(firstSteady.prepares.join("\n")).not.toMatch(/DELETE FROM fts_|INSERT INTO fts_|UPDATE record_versions/i);
     expect(await getMeta(real, FTS_FINGERPRINTS_KEY)).toBeTruthy();
     expect(await getMeta(real, LEGACY_MIGRATIONS_KEY)).toBeTruthy();
 
     // Subsequent steady-state init is back to a single read.
     const secondSteady = recordingDb(real);
-    await initSchema(secondSteady.db, withFeeds);
+    await initSchema(secondSteady.db, withFollow);
     expect(secondSteady.prepares).toHaveLength(1);
 
-    // Dropping feeds now skips both FTS rebuild and legacy record_versions seeding.
-    const withoutFeeds = resolveConfig({
+    // Dropping follow now skips both FTS rebuild and legacy record_versions seeding.
+    const withoutFollow = resolveConfig({
       namespace: "com.example",
       profiles: [],
       collections: {
@@ -558,12 +572,12 @@ describe("schema fingerprint gate", () => {
       },
     });
     const dropped = recordingDb(real);
-    await initSchema(dropped.db, withoutFeeds);
+    await initSchema(dropped.db, withoutFollow);
     const dropSql = dropped.prepares.join("\n");
     expect(dropSql).not.toMatch(/DELETE FROM fts_|INSERT INTO fts_/i);
     expect(dropSql).not.toMatch(/UPDATE record_versions|INSERT INTO record_versions/i);
     expect(
-      (await queryRecords(real, withoutFeeds, { collection: "event", search: "PreExistingEvent" }))
+      (await queryRecords(real, withoutFollow, { collection: "event", search: "PreExistingEvent" }))
         .records,
     ).toHaveLength(1);
   });

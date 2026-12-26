@@ -83,7 +83,7 @@ function version(name: string, from: string) {
 
 async function main() {
   if (values.help) {
-    console.log(`Local-only deterministic D1 row-cost benchmark\n\nUsage: pnpm bench:cost [options]\n  --profile ci|default|heavy       Default: 1k/10k posts, 100 actors, 50 operations\n  --preset core|moderation|full|all Default: full (profiles, feeds, moderation)\n  --sizes 1000,10000 --actors 100 --operations 50 --seed 42\n  --baseline FILE                 Fail when a reviewed ceiling is exceeded\n  --write-baseline FILE           Explicitly generate reviewed ceilings\n  --output FILE                   JSON report (default: results/cost-latest.json)\n  --projection FILE               JSON { days: 30, dailyUnits: { phase: unitsPerDay } }\n  --timeout MS                    Per-fixture request timeout (default: 300000)\n\nMeasures local D1 metadata; remote billing equivalence is not yet calibrated.`);
+    console.log(`Local-only deterministic D1 row-cost benchmark\n\nUsage: pnpm bench:cost [options]\n  --profile ci|default|heavy       Default: 1k/10k posts, 100 actors, 50 operations\n  --preset core|moderation|full|all Default: full (profiles, moderation)\n  --sizes 1000,10000 --actors 100 --operations 50 --seed 42\n  --baseline FILE                 Fail when a reviewed ceiling is exceeded\n  --write-baseline FILE           Explicitly generate reviewed ceilings\n  --output FILE                   JSON report (default: results/cost-latest.json)\n  --projection FILE               JSON { days: 30, dailyUnits: { phase: unitsPerDay } }\n  --timeout MS                    Per-fixture request timeout (default: 300000)\n\nMeasures local D1 metadata; remote billing equivalence is not yet calibrated.`);
     return;
   }
   const profiles: Record<string, { sizes: number[]; actors: number; operations: number }> = {
@@ -126,9 +126,6 @@ async function main() {
     for (const kind of ["setup", "workload", "verification"] as const) console.log(`${kind}: ${JSON.stringify(sumCosts(run.phases.filter((phase) => phase.kind === kind)))}`);
   }
   report.scaling = observeScaling(report);
-  for (const observation of report.scaling.filter((entry) => entry.expectation === "investigate" && entry.grewMaterially)) {
-    console.warn(`Investigate scaling: ${observation.preset} ${observation.phase}, ${observation.smallPosts} → ${observation.largePosts} posts, reads/unit ${observation.readPerUnit.map((n) => n.toFixed(2)).join(" → ")}, writes/unit ${observation.writtenPerUnit.map((n) => n.toFixed(2)).join(" → ")}`);
-  }
   if (values.projection) {
     const projection = JSON.parse(await readFile(resolve(values.projection), "utf8")) as { days: number; dailyUnits: Record<string, number> };
     report.projections = report.runs.map((run) => ({ fixture: run.fixture, ...projectUsage(run, projection.dailyUnits, projection.days) }));

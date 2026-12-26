@@ -50,6 +50,7 @@ export default {
 | `searchable: ["name", ...]` | `search` | Full-text search (D1, PostgreSQL, SQLite with FTS5) |
 | `relations.rsvps` | `rsvpsCountMin`, `hydrateRsvps` | Counts and hydrates child records pointing at this record |
 | `groups.going` | `rsvpsGoingCountMin` | Count filter for one grouped relation value |
+| *(top level)* `graphs: true` | `networkOf`, `graph` | Only records by accounts a DID follows. See [Graphs](./advanced/graphs.md) |
 | `references.event` | `hydrateEvent` | Hydrates the current indexed target record at `field` (not historical strongRef CIDs) |
 
 Dotted field paths become camelCase (`subject.uri` → `subjectUri`). Every `listRecords` method also supports `actor` (DID or handle), `sort`, `order`, `limit` (1–200, default 50), `cursor`, and `profiles`.

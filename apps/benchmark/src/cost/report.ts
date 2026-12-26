@@ -136,7 +136,7 @@ export interface ScalingObservation {
   largePosts: number;
   readPerUnit: [number, number];
   writtenPerUnit: [number, number];
-  expectation: "flat" | "investigate" | "data-dependent";
+  expectation: "flat" | "data-dependent";
   grewMaterially: boolean;
 }
 
@@ -145,7 +145,6 @@ export interface ScalingObservation {
  * explicitly data-dependent semantics and must not be advertised as flat. */
 export function observeScaling(report: CostReport): ScalingObservation[] {
   const observations: ScalingObservation[] = [];
-  const candidates = ["query.feed", "maintenance.feed-sweep"];
   for (const small of report.runs) {
     const matches = report.runs.filter((run) => run.fixture.posts > small.fixture.posts &&
       run.fixture.preset === small.fixture.preset && run.fixture.actors === small.fixture.actors &&
@@ -158,7 +157,7 @@ export function observeScaling(report: CostReport): ScalingObservation[] {
       observations.push({
         preset: small.fixture.preset, phase: before.name, smallPosts: small.fixture.posts, largePosts: large.fixture.posts,
         readPerUnit: read, writtenPerUnit: written,
-        expectation: FLAT_COST_PHASES.includes(before.name) ? "flat" : candidates.includes(before.name) ? "investigate" : "data-dependent",
+        expectation: FLAT_COST_PHASES.includes(before.name) ? "flat" : "data-dependent",
         grewMaterially: read[1] > read[0] * 3 + 16 || written[1] > written[0] * 3 + 16,
       });
     }

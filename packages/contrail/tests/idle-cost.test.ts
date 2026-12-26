@@ -40,11 +40,11 @@ import {
   initSchema,
   resolveConfig,
   retryPendingBackfills,
-  runIngestCycle,
   runPersistent,
   type Database,
   type Statement,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { finishBackfillRun, tryStartBackfillRun } from "../src/core/status";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { TEST_POSTGRES, createTestDb } from "./helpers";
@@ -54,7 +54,6 @@ const quiet = { log() {}, warn() {}, error() {} };
 const CONFIG = resolveConfig({
   namespace: "com.example",
   profiles: [],
-  constellation: false,
   orderedSource: { source: "jetstream", epoch: "idle-cost" },
   collections: { event: { collection: EVENT } },
   logger: quiet,
@@ -345,9 +344,10 @@ describe("steady-state cost of recurring background work", () => {
       expect(idle.writes).toEqual([]);
       expect(await getLastCursor(db)).toBe(149);
 
-      // A crash before the checkpoint replays the same source range.
+      // Restore an earlier checkpoint in this fixture to measure replay.
+      // Moving only time_us would instead simulate a legacy writer.
       await db.batch([
-        db.prepare("UPDATE cursor SET time_us = 99"),
+        db.prepare("UPDATE cursor SET time_us = 99, written_cursor = 99"),
         db.prepare("UPDATE source_position SET cursor = '99'"),
       ]);
       const replay = await measure(db, () => runIngestCycle(db, CONFIG, budget));

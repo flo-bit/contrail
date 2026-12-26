@@ -519,7 +519,6 @@ async function backfillUserAttempt(
         .bind(nextCursor ?? null, pageDone ? 1 : 0, now, did, collection);
       const result = await ingestRecords(db, events, config, {
         skipReplayDetection: options?.skipReplayDetection,
-        skipFeedFanout: true,
         knownDids: options?.knownDids,
         skipDerivedProjections: options?.skipDerivedProjections,
         // listRecords is an authoritative current-source observation and

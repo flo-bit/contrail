@@ -1,4 +1,5 @@
 import { isDid, parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
+import type { ProjectionCheckpoint } from "./db/projections";
 import { MODERATION_ACTION_NSID, parseModerationAction } from "./moderation";
 import type {
   ContrailConfig,
@@ -49,7 +50,7 @@ export interface RecordEventInput {
   operation: "create" | "update" | "delete";
   cid?: string | null;
   value?: unknown;
-  /** Record/application time used by query and feed ordering. */
+  /** Record/application time used by query ordering. */
   timeUs: number;
   indexedAt?: number;
   /** Source ordering metadata. Defaults to a local observation. */
@@ -136,7 +137,6 @@ export interface IngestWarningSamples {
 
 export interface IngestRecordsOptions {
   skipReplayDetection?: boolean;
-  skipFeedFanout?: boolean;
   /** Skip FTS and relation-count maintenance for a bulk load that will rebuild
    * both projections once canonical records are durable. */
   skipDerivedProjections?: boolean;
@@ -150,6 +150,10 @@ export interface IngestRecordsOptions {
   knownActorCache?: Set<string>;
   /** Statements committed after projection in the same database batch. */
   trailingStatements?: Statement[];
+  /** @internal Further statements for the same batch, from what it admits:
+   * the accepted events and the actors they make known. Called once for every
+   * attempt of the projection, so it must only build statements. */
+  admittedStatements?: (accepted: IngestEvent[], discoveredDids: string[]) => Statement[];
   /** Private extensions own their version state and must never touch public tables. */
   projection?: IngestProjection;
   skipDiagnostics?: boolean;
@@ -256,6 +260,15 @@ export async function ingestRecords(
   config: ContrailConfig,
   options: IngestRecordsOptions = {},
 ): Promise<IngestRecordsResult> {
+  return processRecords(db, events, config, options);
+}
+
+export async function processRecords(
+  db: Database,
+  events: IngestEvent[],
+  config: ContrailConfig,
+  options: IngestRecordsOptions & { checkpoint?: ProjectionCheckpoint },
+): Promise<IngestRecordsResult> {
   let accepted: IngestEvent[] = [];
   const policyExcluded = new Set<IngestEvent>();
   const dropped: IngestDropCounts = {
@@ -340,20 +353,20 @@ export async function ingestRecords(
     candidates.push({ event, shortName, record });
   }
 
-  // A backfill page contains one collection. When that collection is dependent
-  // and the caller supplied the complete actor set, reject out-of-scope rows
-  // before expensive Lexicon/CID work. Mixed live batches keep the two-pass path
-  // below so a discoverable record can still admit a dependent sibling.
-  const hasDiscoverableMutation = candidates.some(({ event, shortName }) => {
+  // A backfill page contains one collection. With a caller-supplied
+  // complete actor set, reject out-of-scope rows before Lexicon/CID work.
+  const hasDiscoverableMutation = options.knownDids && candidates.some(({ event, shortName }) => {
     const collection = config.collections[shortName];
     return event.operation !== "delete" && collection && collectionAcquisition(collection).mode === "discover";
   });
-  let knownDids = options.knownDids;
-  if (!knownDids && options.knownActorCache) {
-    await cacheKnownActors(db, config, candidates, options.knownActorCache);
-    knownDids = options.knownActorCache;
-  }
-  if (knownDids && !hasDiscoverableMutation) {
+  const cache = options.knownDids ? undefined : options.knownActorCache;
+  const knownDids = options.knownDids ?? cache;
+  // Live admission confirms missing actors after the version read, when
+  // the evidence behind a peer's winning version is visible. Only PDS
+  // policy needs actor scope earlier to decide which hosts to resolve.
+  const earlyLookup = excludesByPds(config);
+  if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache);
+  if (knownDids && !cache && !hasDiscoverableMutation) {
     candidates = candidates.filter(({ event, shortName, record }) => {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) return true;
       const collection = config.collections[shortName];
@@ -381,13 +394,10 @@ export async function ingestRecords(
   // CID hashing is asynchronous. Validate a bounded ingest batch in parallel,
   // while preserving source order when applying admission decisions below.
   const validationFailures = await Promise.all(
-    candidates.map(({ event, record }) =>
-      record ? validateCanonicalRecord(config, event, record) : null,
-    ),
+    candidates.map(({ event, record }) => record ? validateCanonicalRecord(config, event, record) : null),
   );
 
   const quietExclusions = new Set<IngestEvent>();
-  const ordinaryUris = new Set<string>();
   for (let index = 0; index < candidates.length; index++) {
     const { event, shortName, record } = candidates[index];
     const failure = validationFailures[index];
@@ -399,7 +409,7 @@ export async function ingestRecords(
     const collection = config.collections[shortName];
     const filter = collection?.recordFilter;
     if (record && filter) {
-      let keep = false;
+      let keep: boolean;
       try {
         keep = filter(record);
       } catch (error) {
@@ -408,6 +418,7 @@ export async function ingestRecords(
           options.warningSamples,
           `[ingest] recordFilter threw for ${event.uri}: ${error}`,
         );
+        keep = false;
       }
       if (!keep) {
         dropped.recordFilter++;
@@ -421,7 +432,6 @@ export async function ingestRecords(
       }
     }
     accepted.push(event);
-    ordinaryUris.add(event.uri);
   }
 
   // The PDS rule runs last, so only authors with something to store cost a
@@ -465,7 +475,6 @@ export async function ingestRecords(
     if (excluded.size > 0) {
       accepted = accepted.filter((event) => {
         if (!excluded.has(event.did) || event.collection === MODERATION_ACTION_NSID) return true;
-        ordinaryUris.delete(event.uri);
         if (!policyExcluded.has(event)) dropped.excludedRepository++;
         return false;
       });
@@ -508,16 +517,16 @@ export async function ingestRecords(
     const predecessors =
       options.projection || freshBulk
         ? new Map()
-        : await lookupRecordVersions(
-          db,
-          accepted.map((event) => event.uri),
-        );
-    // Keep the exclusion if there is a version to retract, including a put
-    // earlier in the same batch. Recheck on each projection retry.
-    const projectable = quietExclusions.size
-      ? accepted.filter((event) => !quietExclusions.has(event) ||
-          ordinaryUris.has(event.uri) || predecessors.has(event.uri))
-      : accepted;
+        : await lookupRecordVersions(db, accepted.map((event) => event.uri));
+    // A quiet policy rejection only retracts an existing version or a
+    // competing mutation. Recheck if scope removes that competitor below.
+    const withRetractions = (events: IngestEvent[]) => {
+      if (!quietExclusions.size) return events;
+      const ordinary = new Set(events.filter((event) => !policyExcluded.has(event)).map((event) => event.uri));
+      return events.filter((event) => !quietExclusions.has(event) ||
+        ordinary.has(event.uri) || predecessors.has(event.uri));
+    };
+    const projectable = withRetractions(accepted);
     const requestedAtUs =
       options.authoritativeSourceObservation && !freshBulk && !options.projection
         ? options.sourceRequestedAtUs
@@ -534,25 +543,25 @@ export async function ingestRecords(
               ),
           );
     attemptDropped.superseded += projectable.length - current.length;
-    const ordered =
-      options.authoritativeSourceObservation || freshBulk
-        ? selectAuthoritativeMutations(current)
-        : options.projection
-          ? await options.projection.selectCurrent(db, projectable)
-          : selectMutationWinners(projectable, predecessors);
-    attemptDropped.superseded += ordered.superseded;
+    const select = (events: IngestEvent[]) => options.authoritativeSourceObservation || freshBulk
+      ? selectAuthoritativeMutations(events)
+      : selectMutationWinners(events, predecessors);
+    // Discoverable URIs never depend on subject/actor admission. Their
+    // winners establish scope even when a dependent record came first.
+    const initial = options.projection && !options.authoritativeSourceObservation
+      ? await options.projection.selectCurrent(db, projectable)
+      : select(current);
 
-    const projectionExclusions = ordered.applied.filter((event) =>
-      policyExcluded.has(event),
-    );
-    const admitted = ordered.applied.filter(
-      (event) => !policyExcluded.has(event),
-    );
+    // Confirm missing actors before dependent admission on *each* attempt,
+    // including a successful superseded replay after a projection conflict.
+    if (cache && (!earlyLookup || initial.superseded)) {
+      await cacheKnownActors(db, config, candidates, cache);
+    }
 
     const effectiveKnownDids = knownDids ? new Set(knownDids) : undefined;
     const discoveredDids: string[] = [];
     if (effectiveKnownDids) {
-      for (const event of admitted) {
+      for (const event of initial.applied) {
         if (event.operation === "delete") continue;
         const shortName = resolveCollectionKey(config, event.collection);
         const collection = shortName ? config.collections[shortName] : undefined;
@@ -564,8 +573,13 @@ export async function ingestRecords(
       }
     }
 
+    // A dependent put outside scope cannot suppress a valid delete or
+    // another eligible version of the same URI. Check all candidates in a
+    // scoped batch, regardless of unrelated discoverable traffic.
+    const scoped = effectiveKnownDids && !options.projection;
+    const toCheck = scoped ? current : initial.applied;
     const actorFiltered: IngestEvent[] = [];
-    for (const event of admitted) {
+    for (const event of toCheck) {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID || !effectiveKnownDids) {
         actorFiltered.push(event);
         continue;
@@ -582,13 +596,14 @@ export async function ingestRecords(
     if (options.projection && projectionRequiresPublicSubjects(config)) {
       throw new TypeError("Isolated projections cannot use public subject admission");
     }
-    const subjectFiltered = await filterUnknownSubjects(
-      db,
-      config,
-      actorFiltered,
-      effectiveKnownDids,
-      attemptDropped,
-    );
+    const eligible = await filterUnknownSubjects(db, config, actorFiltered, effectiveKnownDids, attemptDropped);
+    // Reuse the initial selection when scope removed nothing. Otherwise
+    // run the same in-memory comparison against the same predecessors.
+    const ordered = eligible.length === toCheck.length ? initial
+      : scoped ? select(withRetractions(eligible)) : { applied: eligible, superseded: initial.superseded };
+    attemptDropped.superseded += ordered.superseded;
+    const projectionExclusions = ordered.applied.filter((event) => policyExcluded.has(event));
+    const subjectFiltered = ordered.applied.filter((event) => !policyExcluded.has(event));
     const projectionEvents = [...subjectFiltered, ...projectionExclusions];
     const diagnosticCounts: IngestDiagnosticCounts = {
       unknown_collection: attemptDropped.unknownCollection,
@@ -609,6 +624,7 @@ export async function ingestRecords(
         : ingestDiagnosticsStatement(db, diagnosticCounts);
     const trailingStatements = [
       ...(diagnostics ? [diagnostics] : []),
+      ...(options.admittedStatements?.(subjectFiltered, discoveredDids) ?? []),
       ...(options.trailingStatements ?? []),
     ];
 
@@ -626,8 +642,9 @@ export async function ingestRecords(
           sourceOrderingChecked: true,
           predecessors,
         });
-      } else if (trailingStatements.length > 0) {
-        await db.batch(trailingStatements);
+      } else {
+        if (options.checkpoint) trailingStatements.push(...options.checkpoint());
+        if (trailingStatements.length) await db.batch(trailingStatements);
       }
     } catch (error) {
       if (isProjectionConflictError(error) && attempt < maximumAttempts) {
@@ -727,7 +744,7 @@ async function filterUnknownSubjects(
 
   if (subjectsByEvent.size === 0) return events;
 
-  const known = knownDids ? new Set(knownDids) : await loadKnownDids(db, subjects);
+  const known = knownDids ?? await loadKnownDids(db, subjects);
   const accepted: IngestEvent[] = [];
   for (const event of events) {
     const subject = subjectsByEvent.get(event);
@@ -755,11 +772,13 @@ async function cacheKnownActors(
 ): Promise<void> {
   const missing = new Set<string>();
   for (const { event, shortName, record } of candidates) {
-    if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) continue;
+    if (event.collection === MODERATION_ACTION_NSID) continue;
     const collection = config.collections[shortName];
     if (!collection) continue;
     const mode = collectionAcquisition(collection).mode;
-    if (mode !== "known" && mode !== "discover") continue;
+    // Confirm an existing discoverable author before deleting their last
+    // record. Only a storage hit counts, never the delete itself.
+    if (mode !== "discover" && (mode !== "known" || event.operation === "delete")) continue;
     if (!cache.has(event.did)) missing.add(event.did);
     if (mode !== "known" || !collection.subjectField || !record) continue;
     const subject = getNestedValue(record, collection.subjectField);

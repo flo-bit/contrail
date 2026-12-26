@@ -2,14 +2,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { ContrailConfig, Database } from "../src/index";
 import type { PersistentJetstreamSubscription } from "../src/core/persistent";
 import { resolveConfig } from "../src/index";
-import { FEED_PRUNE_RECOVERY_INTERVAL_MS, FEED_PRUNE_SWEEP_ACTORS } from "../src/core/maintenance";
 import {
   createTestDb,
   createTestDbWithSchema,
-  feedUris,
-  GROWN_FEED,
-  seedFollow,
-  seedGrownFeed,
   TEST_CONFIG,
 } from "./helpers";
 import { runPersistent } from "../src/index";
@@ -257,7 +252,7 @@ describe("runPersistent", () => {
   it("keeps scoped publishers independent of known actors and checkpoints filtered traffic", async () => {
     const items = "app.bsky.graph.listitem";
     const config = resolveConfig({
-      namespace: "com.example", profiles: [], constellation: false,
+      namespace: "com.example", profiles: [],
       collections: { item: { collection: items, repos: ["did:plc:bot"] } },
     });
     const localDb = createTestDb();
@@ -634,171 +629,10 @@ describe("runPersistent", () => {
     await promise;
   });
 
-  it("runs the recovery feed sweep on a fully idle stream", async () => {
-    // Regression: the feed sweep used to sit behind flush()'s early return when
-    // the buffer was empty, so over-cap rows (a lowered cap, a bulk import)
-    // never drained while Jetstream was quiet. The recovery clock starts at 0,
-    // so the recovery sweep is due on the first idle timer flush.
-    const EVENT = "community.lexicon.calendar.event";
-    const feedConfig = resolveConfig({
-      namespace: "com.example",
-      collections: { event: { collection: EVENT } },
-      feeds: { main: { targets: [{ collection: "event", maxItems: 2 }] } },
-    });
-    const feedDb = createTestDb();
-    await initSchema(feedDb, feedConfig);
-
-    // Seed five rows for one actor against a cap of two — over cap, predating
-    // any ingest. No events will ever flow on this run.
-    for (let i = 0; i < 5; i++) {
-      await feedDb
-        .prepare(
-          "INSERT INTO feed_items (actor, uri, collection, time_us) VALUES (?, ?, ?, ?)"
-        )
-        .bind("did:plc:alice", `at://did:plc:alice/${EVENT}/${i}`, EVENT, 1000 + i)
-        .run();
-    }
-
-    const controller = new AbortController();
-    const promise = runPersistent(feedDb, feedConfig, {
-      batchSize: 100,
-      flushIntervalMs: 50,
-      signal: controller.signal,
-      createSubscription: () => mockSubscription([]) as any,
-    });
-
-    await new Promise((r) => setTimeout(r, 300));
-    controller.abort();
-    await promise;
-
-    const res = await feedDb
-      .prepare(
-        "SELECT COUNT(*) AS n FROM feed_items WHERE actor = ? AND collection = ?"
-      )
-      .bind("did:plc:alice", EVENT)
-      .first<{ n: number }>();
-    expect(Number(res?.n)).toBe(2);
-  });
-
-  it("prunes the feeds a flushed batch grew, and no others", async () => {
-    const EVENT = "community.lexicon.calendar.event";
-    const feedConfig = resolveConfig({
-      namespace: "com.example",
-      constellation: false,
-      collections: { event: { collection: EVENT } },
-      feeds: { main: { targets: [{ collection: "event", maxItems: 2 }] } },
-    });
-    const feedDb = createTestDb();
-    await initSchema(feedDb, feedConfig);
-    await seedGrownFeed(feedDb, EVENT);
-    const { author, follower, bystander } = GROWN_FEED;
-
-    // The loop keeps its recovery clock in memory, starting at 0. Pin the clock
-    // inside the first recovery interval, so that pass isn't due and can't trim
-    // feeds itself.
-    const now = vi.spyOn(Date, "now").mockReturnValue(FEED_PRUNE_RECOVERY_INTERVAL_MS - 1);
-    try {
-      const controller = new AbortController();
-      const promise = runPersistent(feedDb, feedConfig, {
-        batchSize: 100,
-        flushIntervalMs: 50,
-        signal: controller.signal,
-        createSubscription: () =>
-          mockSubscription([
-            {
-              kind: "commit",
-              did: author,
-              time_us: 5000,
-              commit: {
-                collection: EVENT,
-                operation: "create",
-                rkey: "new",
-                cid: "cidnew",
-                record: { name: "New", startsAt: "2026-04-01T10:00:00Z", mode: "online" },
-              },
-            },
-          ]) as any,
-      });
-      await new Promise((r) => setTimeout(r, 300));
-      controller.abort();
-      await promise;
-    } finally {
-      now.mockRestore();
-    }
-
-    const aliceFeed = await feedUris(feedDb, follower, EVENT);
-    expect(aliceFeed).toHaveLength(2);
-    expect(aliceFeed[0]).toBe(`at://${author}/${EVENT}/new`);
-    expect(await feedUris(feedDb, bystander, EVENT)).toHaveLength(5);
-  });
-
-  it("sweeps a slice when a flushed batch grew more feeds than the prune's budget", async () => {
-    const EVENT = "community.lexicon.calendar.event";
-    const feedConfig = resolveConfig({
-      namespace: "com.example",
-      constellation: false,
-      collections: { event: { collection: EVENT } },
-      feeds: { main: { targets: [{ collection: "event", maxItems: 2 }] } },
-    });
-    const feedDb = createTestDb();
-    await initSchema(feedDb, feedConfig);
-    // The budget is FEED_PRUNE_SWEEP_ACTORS feeds per capped collection, and
-    // there is one, so one more follower than that overflows it.
-    const author = "did:plc:bob";
-    for (let i = 0; i <= FEED_PRUNE_SWEEP_ACTORS; i++) {
-      await seedFollow(feedDb, `f-${String(i).padStart(4, "0")}`, author);
-    }
-    // Over cap and unrelated to bob, first in actor order: only a sweep slice
-    // reaches it.
-    const bystander = "a-bystander";
-    for (let i = 0; i < 5; i++) {
-      await feedDb
-        .prepare("INSERT INTO feed_items (actor, uri, collection, time_us) VALUES (?, ?, ?, ?)")
-        .bind(bystander, `at://did:plc:old/${EVENT}/${i}`, EVENT, 1000 + i)
-        .run();
-    }
-
-    // As above: keep the in-memory recovery pass from coming due.
-    const now = vi.spyOn(Date, "now").mockReturnValue(FEED_PRUNE_RECOVERY_INTERVAL_MS - 1);
-    try {
-      const controller = new AbortController();
-      const promise = runPersistent(feedDb, feedConfig, {
-        batchSize: 100,
-        flushIntervalMs: 50,
-        signal: controller.signal,
-        createSubscription: () =>
-          mockSubscription([
-            {
-              kind: "commit",
-              did: author,
-              time_us: 5000,
-              commit: {
-                collection: EVENT,
-                operation: "create",
-                rkey: "new",
-                cid: "cidnew",
-                record: { name: "New", startsAt: "2026-04-01T10:00:00Z", mode: "online" },
-              },
-            },
-          ]) as any,
-      });
-      await new Promise((r) => setTimeout(r, 500));
-      controller.abort();
-      await promise;
-    } finally {
-      now.mockRestore();
-    }
-
-    // The fan-out reached every follower, so the batch did overflow.
-    expect(await feedUris(feedDb, `f-${String(FEED_PRUNE_SWEEP_ACTORS).padStart(4, "0")}`, EVENT)).toHaveLength(1);
-    expect(await feedUris(feedDb, bystander, EVENT)).toHaveLength(2);
-  });
-
   it("retains dependent commits that arrive while a newly discovered actor's flush is in flight", async () => {
     const config = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       collections: {
         event: { collection: "com.example.event" },
         rsvp: { collection: "com.example.rsvp", discover: false },
@@ -910,7 +744,6 @@ describe("runPersistent", () => {
     const config = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       collections: {
         event: { collection: "com.example.event" },
         rsvp: { collection: "com.example.rsvp", discover: false },
@@ -1037,7 +870,6 @@ describe("runPersistent", () => {
     const config = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       collections: {
         event: { collection: "com.example.event" },
         rsvp: { collection: "com.example.rsvp", discover: false },
