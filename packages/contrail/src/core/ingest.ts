@@ -1,4 +1,5 @@
 import { isDid, parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
+import type { ProjectionCheckpoint } from "./db/projections";
 import { MODERATION_ACTION_NSID, parseModerationAction, type AccountUpdate } from "./moderation";
 import type {
   ContrailConfig,
@@ -323,7 +324,7 @@ export async function processRecords(
   db: Database,
   events: IngestEvent[],
   config: ContrailConfig,
-  options: IngestRecordsOptions,
+  options: IngestRecordsOptions & { checkpoint?: ProjectionCheckpoint },
   checks?: ReadChecks,
   preview?: Map<string, IngestEvent>,
 ): Promise<IngestRecordsResult> {
@@ -411,21 +412,21 @@ export async function processRecords(
     candidates.push({ event, shortName, record });
   }
 
-  // A backfill page contains one collection. When that collection is dependent
-  // and the caller supplied the complete actor set, reject out-of-scope rows
-  // before expensive Lexicon/CID work. Mixed live batches keep the two-pass path
-  // below so a discoverable record can still admit a dependent sibling.
-  const hasDiscoverableMutation = candidates.some(({ event, shortName }) => {
+  // A backfill page contains one collection. With a caller-supplied
+  // complete actor set, reject out-of-scope rows before Lexicon/CID work.
+  // Live batches always take the same path, even in a narrowed preview.
+  const hasDiscoverableMutation = options.knownDids && candidates.some(({ event, shortName }) => {
     const collection = config.collections[shortName];
     return event.operation !== "delete" && collection && collectionAcquisition(collection).mode === "discover";
   });
   const cache = options.knownDids ? undefined : options.knownActorCache;
   const knownDids = options.knownDids ?? cache;
-  // Mixed live batches can defer confirmation until the version read, so
-  // the evidence behind a peer's winning version is already visible.
-  const earlyLookup = !hasDiscoverableMutation || excludesByPds(config);
+  // Live admission confirms missing actors after the version read, when
+  // the evidence behind a peer's winning version is visible. Only PDS
+  // policy needs actor scope earlier to decide which hosts to resolve.
+  const earlyLookup = excludesByPds(config);
   if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache);
-  if (knownDids && !hasDiscoverableMutation) {
+  if (knownDids && !cache && !hasDiscoverableMutation) {
     candidates = candidates.filter(({ event, shortName, record }) => {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) return true;
       const collection = config.collections[shortName];
@@ -612,31 +613,25 @@ export async function processRecords(
               ),
           );
     attemptDropped.superseded += projectable.length - current.length;
-    const ordered =
-      options.authoritativeSourceObservation || freshBulk
-        ? selectAuthoritativeMutations(current)
-        : options.projection
-          ? await options.projection.selectCurrent(db, projectable)
-          : selectMutationWinners(projectable, predecessors, preview);
-    attemptDropped.superseded += ordered.superseded;
+    const select = (events: IngestEvent[]) => options.authoritativeSourceObservation || freshBulk
+      ? selectAuthoritativeMutations(events)
+      : selectMutationWinners(events, predecessors, preview);
+    // Discoverable URIs never depend on subject/actor admission. Their
+    // winners establish scope even when a dependent record came first.
+    const initial = options.projection && !options.authoritativeSourceObservation
+      ? await options.projection.selectCurrent(db, projectable)
+      : select(current);
 
     // Confirm missing actors before dependent admission on *each* attempt,
     // including a successful superseded replay after a projection conflict.
-    if (cache && hasDiscoverableMutation && (!earlyLookup || ordered.superseded)) {
+    if (cache && (!earlyLookup || initial.superseded)) {
       await cacheKnownActors(db, config, candidates, cache);
     }
-
-    const projectionExclusions = ordered.applied.filter((event) =>
-      policyExcluded.has(event),
-    );
-    const admitted = ordered.applied.filter(
-      (event) => !policyExcluded.has(event),
-    );
 
     const effectiveKnownDids = knownDids ? new Set(knownDids) : undefined;
     const discoveredDids: string[] = [];
     if (effectiveKnownDids) {
-      for (const event of admitted) {
+      for (const event of initial.applied) {
         if (event.operation === "delete") continue;
         const shortName = resolveCollectionKey(config, event.collection);
         const collection = shortName ? config.collections[shortName] : undefined;
@@ -648,8 +643,13 @@ export async function processRecords(
       }
     }
 
+    // A dependent put outside scope cannot suppress a valid delete or
+    // another eligible version of the same URI. Check all candidates in a
+    // scoped batch, regardless of unrelated discoverable traffic.
+    const scoped = effectiveKnownDids && !options.projection;
+    const toCheck = scoped ? current : initial.applied;
     const actorFiltered: IngestEvent[] = [];
-    for (const event of admitted) {
+    for (const event of toCheck) {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID || !effectiveKnownDids) {
         actorFiltered.push(event);
         continue;
@@ -666,13 +666,14 @@ export async function processRecords(
     if (options.projection && projectionRequiresPublicSubjects(config)) {
       throw new TypeError("Isolated projections cannot use public subject admission");
     }
-    const subjectFiltered = await filterUnknownSubjects(
-      db,
-      config,
-      actorFiltered,
-      effectiveKnownDids,
-      attemptDropped,
-    );
+    const eligible = await filterUnknownSubjects(db, config, actorFiltered, effectiveKnownDids, attemptDropped);
+    // Reuse the initial selection when scope removed nothing. Otherwise
+    // run the same in-memory comparison against the same predecessors.
+    const ordered = eligible.length === toCheck.length ? initial
+      : scoped ? select(eligible) : { applied: eligible, superseded: initial.superseded };
+    attemptDropped.superseded += ordered.superseded;
+    const projectionExclusions = ordered.applied.filter((event) => policyExcluded.has(event));
+    const subjectFiltered = ordered.applied.filter((event) => !policyExcluded.has(event));
     const projectionEvents = [...subjectFiltered, ...projectionExclusions];
     if (preview) {
       // Carry exactly what this chunk would project, including policy
@@ -717,8 +718,9 @@ export async function processRecords(
           sourceOrderingChecked: true,
           predecessors,
         });
-      } else if (trailingStatements.length > 0) {
-        await db.batch(trailingStatements);
+      } else {
+        if (options.checkpoint) trailingStatements.push(...options.checkpoint());
+        if (trailingStatements.length) await db.batch(trailingStatements);
       }
     } catch (error) {
       if (isProjectionConflictError(error) && attempt < maximumAttempts) {
@@ -818,7 +820,7 @@ async function filterUnknownSubjects(
 
   if (subjectsByEvent.size === 0) return events;
 
-  const known = knownDids ? new Set(knownDids) : await loadKnownDids(db, subjects);
+  const known = knownDids ?? await loadKnownDids(db, subjects);
   const accepted: IngestEvent[] = [];
   for (const event of events) {
     const subject = subjectsByEvent.get(event);

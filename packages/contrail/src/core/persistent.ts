@@ -19,7 +19,7 @@ import {
   namespacedEpoch,
   saveRejected,
 } from "./db";
-import { ingestRecords } from "./ingest";
+import { processRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
 import { repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
@@ -363,7 +363,7 @@ async function streamAndFlush(
       const lastCursor = session.provable
         ? (checkpoint ?? session.committed ?? initialCursor!)
         : Math.max(checkpoint ?? 0, ...batch.map((event) => Number(event.source?.cursor)));
-      let ingestResult: Awaited<ReturnType<typeof ingestRecords>>;
+      let ingestResult: Awaited<ReturnType<typeof processRecords>>;
       const early = takeExcludedDiagnostics();
       try {
         const knownBefore = await knownAccountDids(db, config, accountBatch.map((u) => u.did));
@@ -371,11 +371,11 @@ async function streamAndFlush(
         // A local candidate keeps the event for the post-projection SQL
         // check. It cannot grant eligibility on its own.
         const accounts = accountBatch.filter((u) => knownBefore.has(u.did) || local.has(u.did));
-        ingestResult = await ingestRecords(db, batch, config, {
+        ingestResult = await processRecords(db, batch, config, {
           knownActorCache: knownDids,
-          trailingStatements: [
+          checkpoint: (removed) => [
             ...early.statements,
-            ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, knownBefore),
+            ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, knownBefore, removed),
             ...jetstreamCheckpointStatements(db, config, lastCursor, position, fence),
           ],
         });

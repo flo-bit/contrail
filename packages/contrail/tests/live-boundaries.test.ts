@@ -189,6 +189,170 @@ describe.each(["scheduled", "persistent"] as const)("ordered account evidence, %
   });
 });
 
+describe.each(["scheduled", "persistent"] as const)("guarded lifecycle predecessors, %s", (mode) => {
+  const ITEM = "example.local.item";
+  it.each(["local", "peer", "put conflict", "delete conflict", "tombstone"])("scoped deletion: %s", async (kind) => {
+    const { db, config, hidden, state, visible } = await start({
+      collections: { ...configuration().collections, item: { collection: ITEM, repos: [X] } },
+    });
+    const item = put(2, X, ITEM);
+    const tombstone = kind === "tombstone";
+    const deleteOnly = kind === "delete conflict" || tombstone;
+    const runPeer = async () => {
+      const original = source.open;
+      await consume("scheduled", db, config, [tombstone ? remove(2, X, ITEM, "r2") : item]);
+      source.open = original;
+    };
+    const events = [...(deleteOnly ? [] : [item, ...filler.slice(1)]), account(54, false, 90), remove(55, X, ITEM, "r2")];
+    let attempts = 0, versionReads = 0, existingReads = 0;
+    const writer: Database = { ...db, prepare(sql) {
+      const statement = db.prepare(sql);
+      if (sql.startsWith("SELECT uri, cid,") && sql.includes("FROM records_item WHERE uri IN")) existingReads++;
+      if (!sql.includes("FROM record_versions WHERE uri IN")) return statement;
+      return { ...statement, bind: (...values) => {
+        const bound = statement.bind(...values);
+        return { ...bound, all: async <T,>() => {
+          if (++versionReads === 1 && kind === "peer") await runPeer();
+          return bound.all<T>();
+        } };
+      } };
+    }, async batch(work) {
+      if (++attempts === 1 && (kind.endsWith("conflict") || tombstone)) await runPeer();
+      return db.batch(work);
+    } };
+    await consume(mode, writer, config, events);
+    expect(await getLastCursor(db)).toBe(55);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toBeNull();
+    expect(await db.prepare("SELECT operation, source_revision FROM record_versions WHERE uri = ?").bind(`at://${X}/${ITEM}/r2`).first())
+      .toEqual({ operation: "delete", source_revision: put(55).commit.rev });
+    const before = [await state(), await hidden()];
+    await consume(mode, db, config, [put(56, X, ITEM), put(57, X, REPLY)]);
+    expect(await getLastCursor(db)).toBe(57);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toEqual({ did: X });
+    expect(await db.prepare("SELECT did FROM records_reply").first()).toBeNull();
+    expect(await db.prepare("SELECT did FROM identities WHERE did = ?").bind(X).first()).toBeNull();
+    expect({ before, visible: (await visible("item")).length }).toEqual(tombstone
+      ? { before: [null, false], visible: 1 } : { before: [{ active: 0 }, true], visible: 0 });
+    expect(attempts).toBe(kind === "put conflict" ? 3 : 2);
+    expect(versionReads).toBe(attempts);
+    expect(existingReads).toBe(kind === "peer" ? 1 : 2);
+  });
+});
+
+describe("scheduled lifecycle evidence across multiple cuts", () => {
+  it.each([false, true])("carries the committed deletion's predecessor into an account-only tail, peer=%s", async (peer) => {
+    const ITEM = "example.local.item";
+    const { db, config, hidden, state, visible } = await start({
+      collections: { ...configuration().collections, item: { collection: ITEM, repos: [X] } },
+    });
+    const item = put(2, X, ITEM);
+    const events = [item, ...filler.slice(1), remove(54, X, ITEM, "r2"),
+      ...filler.slice(1).map((e) => put(e.seq + 50, e.did)), account(104, false, 90)];
+    let raced = false;
+    const writer: Database = { ...db, async batch(work) {
+      if (!raced && peer) {
+        raced = true;
+        await consume("scheduled", db, config, [item]);
+      }
+      return db.batch(work);
+    } };
+    await consume("scheduled", writer, config, events);
+    expect(await getLastCursor(db)).toBe(104);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toBeNull();
+    await consume("scheduled", db, config, [put(105, X, ITEM)]);
+    expect([await state(), await hidden(), await visible("item")]).toEqual([{ active: 0 }, true, []]);
+  });
+});
+
+describe("subject admission before selection", () => {
+  const Y = "did:plc:known";
+  const Z = "did:plc:unknown";
+  const directed = (seq: number, revision: number, author: string, subject: string) => {
+    const event = put(seq, author, REPLY);
+    return { ...event, commit: { ...event.commit, rkey: author === X ? "shared" : event.commit.rkey,
+      rev: put(revision).commit.rev, record: { subject } } };
+  };
+  it("checks a full batch of unknown subjects once, without projecting their puts", async () => {
+    const filter = vi.fn(() => true);
+    const { db, config } = await start({
+      collections: { post: { collection: POST }, reply: { collection: REPLY, discover: false, subjectField: "subject", recordFilter: filter } },
+    });
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(Y).run();
+    let versionReads = 0, actorReads = 0;
+    const traced: Database = { ...db, prepare(sql) {
+      if (sql.includes("FROM record_versions WHERE uri IN")) versionReads++;
+      if (sql.includes("SELECT v.value AS did FROM")) actorReads++;
+      return db.prepare(sql);
+    } };
+    await consume("scheduled", traced, config, filler.map(({ seq, did }) => directed(seq, seq, Y, did)));
+    expect(await getLastCursor(db)).toBe(53);
+    expect(await db.prepare("SELECT did FROM records_reply").first()).toBeNull();
+    expect(await db.prepare("SELECT uri FROM record_versions").first()).toBeNull();
+    expect({ versionReads, actorReads, filters: filter.mock.calls.length }).toEqual({ versionReads: 1, actorReads: 2, filters: 50 });
+  });
+
+  it.each(["discoverable", "dependent"])("does not let %s filler change a dependent winner or hide", async (kind) => {
+    for (const split of ["same", "continuous", "restart"]) for (const newer of [false, true]) {
+      const { db, config, state, hidden, visible } = await start({
+        collections: { post: { collection: POST }, reply: { collection: REPLY, discover: false, subjectField: "subject" } },
+      });
+      await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(Y).run();
+      await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+      const fill = filler.slice(2, split === "same" ? 49 : 50).map((e) => kind === "discoverable" ? e : directed(e.seq, e.seq, Y, Y));
+      const late = directed(54, newer ? 6 : 2, X, Y);
+      sequence([account(3, false, 90), remove(4, X, REPLY, "shared"), directed(5, 5, X, Z), ...fill, late]);
+      const version = () => db.prepare("SELECT operation, source_revision FROM record_versions WHERE uri = ?").bind(`at://${X}/${REPLY}/shared`).first();
+      let before;
+      const observed: Database = { ...db, async batch(work) {
+        const result = await db.batch(work);
+        if (await getLastCursor(db) === 53) {
+          before = { version: await version(), state: await state(), hidden: await hidden() };
+          if (split === "restart") throw new Error("restart before late put");
+        }
+        return result;
+      } };
+      const cycle = runIngestCycle(observed, config, { schemaInitialized: true });
+      if (split === "restart") {
+        await expect(cycle).rejects.toThrow("restart before late put");
+        expect(await getLastCursor(db)).toBe(53);
+        await runIngestCycle(db, config);
+      } else await cycle;
+      expect(await getLastCursor(db)).toBe(54);
+      const deletion = { operation: "delete", source_revision: put(4).commit.rev };
+      const hold = { state: newer ? { active: 0 } : null, hidden: newer };
+      const stored = !!await db.prepare("SELECT did FROM records_reply WHERE did = ?").bind(X).first();
+      expect({ version: await version(), state: await state(), hidden: await hidden(), stored, visible: (await visible()).length }, `${split} newer=${newer}`)
+        .toEqual({ version: newer ? { operation: "create", source_revision: late.commit.rev } : deletion, ...hold, stored: newer, visible: 0 });
+      if (split !== "same") expect(before).toEqual({ version: deletion, ...hold });
+    }
+  });
+});
+
+describe.each(["scheduled", "persistent"] as const)("same-batch subject discovery, %s", (mode) => {
+  it.each(["absent", "rejected", "accepted"])("selects the newest eligible mutation when a subject is %s", async (kind) => {
+    const subject = "did:plc:subject";
+    const { db, config, hidden, visible } = await start({
+      collections: { ...configuration().collections, reply: { collection: REPLY, discover: false, subjectField: "subject" } },
+    });
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    const reply = put(5, X, REPLY);
+    const newer = { ...reply, commit: { ...reply.commit, record: { subject } } };
+    const unrelated = put(6, "did:plc:unrelated");
+    const discover = kind === "absent" ? unrelated : put(6, subject, POST, kind === "rejected");
+    await consume(mode, db, config, [account(3, false, 90), remove(4, X, REPLY, "r5"), newer, discover]);
+    const version = () => db.prepare("SELECT operation, source_revision FROM record_versions WHERE uri = ?").bind(`at://${X}/${REPLY}/r5`).first();
+    const expected = kind === "accepted" ? { operation: "create", source_revision: reply.commit.rev }
+      : { operation: "delete", source_revision: put(4).commit.rev };
+    expect(await version()).toEqual(expected);
+    expect(await hidden()).toBe(kind === "accepted");
+    const stale = { ...newer, ...stamp(7), commit: { ...newer.commit, rev: put(2).commit.rev, record: { subject: discover.did } } };
+    await consume(mode, db, config, [stale]);
+    expect(await getLastCursor(db)).toBe(7);
+    expect(await version()).toEqual(expected);
+    expect(await visible()).toEqual([]);
+  });
+});
+
 describe("same-service peer discovery", () => {
   it("batches missing actor probes and reuses confirmed membership", async () => {
     const { db, config } = await start();

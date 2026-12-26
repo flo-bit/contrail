@@ -239,6 +239,8 @@ function buildRecordMutationStatements(
   return statements;
 }
 
+export type ProjectionCheckpoint = (removedAuthors?: ReadonlySet<string>) => Statement[];
+
 export async function projectEvents(
   db: Database,
   events: IngestEvent[],
@@ -256,6 +258,8 @@ export async function projectEvents(
     existing?: Map<string, ExistingRecordInfo>;
     /** Statements committed after projection in the same database batch. */
     trailingStatements?: Statement[];
+    /** Live checkpoint based on the actual rows this guarded attempt removes. */
+    checkpoint?: ProjectionCheckpoint;
     /** Internal: ingestRecords already checked durable source order. */
     sourceOrderingChecked?: boolean;
     /** Durable versions observed while selecting source winners. */
@@ -297,7 +301,7 @@ export async function projectEvents(
   // map can predate that selection and would make derived changes incorrect
   // even when the optimistic token guard itself succeeds.
   const needExistingState =
-    !freshBulk && (!options?.skipReplayDetection || hasCountingRelations);
+    !freshBulk && (!options?.skipReplayDetection || hasCountingRelations || !!options?.checkpoint);
   const existingMap = needExistingState
     ? await lookupExistingRecords(db, events, hasCountingRelations, config)
     : new Map<string, ExistingRecordInfo>();
@@ -306,6 +310,7 @@ export async function projectEvents(
   // Keep only the final storage mutation for a URI within this atomic batch.
   // Derived projections still inspect every admitted event below.
   const storageMutations = new Map<string, StorageMutation>();
+  let removedAuthors: Set<string> | undefined;
 
   // Collect all count recount targets across the batch, deduplicated
   const countTargets = new Map<string, CountTarget>();
@@ -321,6 +326,11 @@ export async function projectEvents(
     }
     const table = recordsTableName(short);
     storageMutations.set(`${table}\0${e.uri}`, { event: e, table });
+    // This very URI is guarded below. A peer can win its put before this
+    // attempt, or force a fresh lookup on retry. A tombstone is not a row.
+    if (options?.checkpoint && e.operation === "delete" && existingMap.has(e.uri)) {
+      (removedAuthors ??= new Set()).add(e.did);
+    }
 
     const runDerived = !options?.skipDerivedProjections;
     // Lazily parse event.record on first consumer demand: zero parses when no
@@ -395,6 +405,7 @@ export async function projectEvents(
     batch.push(...options.trailingStatements);
   }
 
+  if (options?.checkpoint) batch.push(...options.checkpoint(removedAuthors));
   await db.batch(batch);
   return selection;
 }

@@ -1285,20 +1285,21 @@ async function ingestCycle(
         : null;
       // Handle changes are UPDATE-only, so those of unknown actors are no-ops.
       const updatedAt = Date.now();
-      const trailingStatements = [
+      const checkpoint = (removed?: ReadonlySet<string>) => [
         ...chunk.identityUpdates.map(([did, handle]) =>
           applyIdentityEventStatement(db, did, handle, updatedAt),
         ),
         ...(lastCursor !== null
           ? [
               ...(excluded ? [excluded] : []),
-              ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch, fence.namespace !== null, drained.knownBefore),
+              ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch, fence.namespace !== null, drained.knownBefore, removed),
               ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
             ]
           : namespaceGuardStatements(db, fence)),
       ];
       if (chunk.events.length > 0) {
         let batchAuthors: string[] = [];
+        let removedAuthors: ReadonlySet<string> | undefined;
         const result = await processRecords(db, chunk.events, config, {
           knownActorCache: knownDids,
           warningSamples,
@@ -1313,16 +1314,21 @@ async function ingestCycle(
               config,
             );
           },
-          trailingStatements,
+          checkpoint: (removed) => {
+            removedAuthors = removed;
+            return checkpoint(removed);
+          },
         }, checks);
         for (const did of batchAuthors) {
           if (authors.size < MAX_REMEMBERED_AUTHORS) authors.add(did);
         }
-        // Later parts of this read have already done their account lookup.
-        // Include data committed since then, even a scoped publisher's only
-        // row that the next batch may delete. This is not actor discovery.
-        if (chunks.length > 1) for (const event of result.accepted) {
-          if (event.operation !== "delete" && event.collection !== MODERATION_ACTION_NSID) drained.knownBefore.add(event.did);
+        // Later chunks already did their lookup. Carry only the successful
+        // attempt's evidence, never that of a rolled-back projection.
+        if (chunks.length > 1) {
+          if (removedAuthors) for (const did of removedAuthors) drained.knownBefore.add(did);
+          for (const event of result.accepted) {
+            if (event.operation !== "delete" && event.collection !== MODERATION_ACTION_NSID) drained.knownBefore.add(event.did);
+          }
         }
         acceptedMutations += result.accepted.length;
         addDropCounts(dropped, result.dropped);
@@ -1330,7 +1336,7 @@ async function ingestCycle(
           for (const did of result.discoveredDids) knownDids.add(did);
         }
       } else {
-        await db.batch(trailingStatements);
+        await db.batch(checkpoint());
       }
       batchesCommitted++;
       savedCandidates += chunk.events.length;

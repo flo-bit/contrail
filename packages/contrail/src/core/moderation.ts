@@ -582,6 +582,7 @@ export function accountUpdateStatements(
   epoch: string | null = config.orderedSource?.epoch ?? null,
   afterMove = epoch !== (config.orderedSource?.epoch ?? null),
   knownBefore?: ReadonlySet<string>,
+  removedAuthors?: ReadonlySet<string>,
 ): Statement[] {
   if (!updates.length) return [];
   const knownChecks = [
@@ -605,7 +606,7 @@ export function accountUpdateStatements(
   // Apply the original transitions in order. The transaction may already
   // have deleted an actor's last row. Evidence observed before projection
   // still counts for lifecycle, never for dependent collection discovery.
-  const eligible = (u: AccountUpdate) => u.arriving || knownBefore?.has(u.did);
+  const eligible = (u: AccountUpdate) => u.arriving || knownBefore?.has(u.did) || removedAuthors?.has(u.did);
   stmts.push(...updates.map((u) =>
     db
       .prepare(
