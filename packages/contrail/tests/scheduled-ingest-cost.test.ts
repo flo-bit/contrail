@@ -82,7 +82,6 @@ function setup() {
   const config = resolveConfig({
     ...TEST_CONFIG,
     profiles: [],
-    constellation: false,
     orderedSource: { source: "jetstream", epoch: "cost" },
     // The fallback to the PLC directory uses the real `fetch`. Nothing here may
     // reach the network.

@@ -9,7 +9,6 @@ export default {
     const config = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       orderedSource: { source: "jetstream", epoch: "workerd-alluvium" },
       collections: { event: { collection: "community.lexicon.calendar.event" } },
     });

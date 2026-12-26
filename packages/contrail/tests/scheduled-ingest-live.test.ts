@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 // A live stream: records arrive at a steady rate, every one by an author nobody
 // has looked up yet, and a cycle runs once a minute. The socket stays open, so
 // a cycle reads for its whole time to read, saves, and then looks authors up
-// and asks Constellation in what is left of its deadline. The question is
+// in what is left of its deadline. The question is
 // whether records keep up, how long a cycle takes, and what waits.
 //
 // Time is simulated: only the clock moves. A database call takes `dbMs`. A
@@ -64,24 +64,19 @@ import { TEST_POSTGRES, createTestDb } from "./helpers";
 import { virtualLatency } from "./virtual-latency";
 
 const EVENT = "com.example.event";
-const FOLLOW = "app.bsky.graph.follow";
 const T0 = Date.parse("2026-12-25T00:00:00Z");
 const MINUTE = 60_000;
 /** The time a cycle reads by default, as a number so that this file also runs
  * on earlier commits. */
 const DRAIN_MS = 25_000;
 
-function setup(feeds: boolean) {
+function setup() {
   const lines: string[] = [];
   const push = (...values: unknown[]) => void lines.push(values.map(String).join(" "));
   const config = resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: feeds ? { enabled: true } : false,
-    collections: feeds
-      ? { event: { collection: EVENT }, follow: { collection: FOLLOW, discover: false } }
-      : { event: { collection: EVENT } },
-    ...(feeds ? { feeds: { home: { targets: ["event"] } } } : {}),
+    collections: { event: { collection: EVENT } },
     // The fallback to the PLC directory uses the real `fetch`, whatever the
     // tests stub. Nothing here may reach the network.
     networkOverrides: {
@@ -140,35 +135,16 @@ function paced(inner: Database, ms: number, tally: { db: number }): Database {
   };
 }
 
-/** The resolver and Constellation. `identityMs: "hangs"` never answers: such a
+/** The resolver. `identityMs: "hangs"` never answers: such a
  * request ends when its abort signal would fire, after five seconds. */
-const TID_CHARS = "234567abcdefghijklmnopqrstuvwxyz";
-/** A valid record key for a follow, another for every number. */
-const tid = (n: number) =>
-  "3lmb45" + Array.from({ length: 5 }, (_, k) => TID_CHARS[Math.floor(n / 32 ** (4 - k)) % 32]).join("") + "22";
-const follower = (n: number) => author(800_000 + n);
-
-function network(identityMs: number | "hangs", constellationMs: number | "fails", fullPages = false) {
-  const seen = { identity: 0, constellation: 0 };
+function network(identityMs: number | "hangs") {
+  const seen = { identity: 0 };
   /** Requests that are open together overlap, and the fastest ends first. */
   const elapse = virtualLatency();
   vi.stubGlobal("fetch", async (input: unknown, init?: { signal?: AbortSignal }) => {
     const url = new URL(String((input as { url?: string })?.url ?? input));
     const did = url.searchParams.get("identifier");
-    if (!did) {
-      seen.constellation++;
-      if (constellationMs === "fails") {
-        await elapse(100);
-        return new Response("down", { status: 503 });
-      }
-      await elapse(constellationMs);
-      if (!fullPages) return Response.json({ links: [] });
-      // One full page of followers, each follow with its own key.
-      const subject = Number(url.searchParams.get("subject")!.replace(/\D/g, "")) || 0;
-      return Response.json({
-        links: Array.from({ length: 100 }, (_, n) => ({ did: follower(n), rkey: tid(subject * 100 + n) })),
-      });
-    }
+    if (!did) throw new Error(`Unexpected request: ${url}`);
     seen.identity++;
     if (identityMs === "hangs") {
       await elapse(5_000);
@@ -189,13 +165,7 @@ interface Scenario {
   /** New authors, and records, a minute. */
   rate: number;
   identityMs: number | "hangs";
-  feeds?: boolean;
-  /** With feeds: every new actor has one full page of followers, and this many
-   * of them are known here, so their follows are stored. */
-  knownFollowers?: number;
   maxCandidates?: number;
-  /** Latency of a Constellation request, 100 ms if not set. */
-  constellationMs?: number | "fails";
   ticks?: number;
 }
 
@@ -212,27 +182,15 @@ interface Result {
   /** Saved records whose author has no identity at the end. */
   authors_without_identity: number;
   lookups_skipped: number;
-  /** Actors still waiting for their followers at the end. */
-  follower_backfills_waiting: number;
-  constellation_requests: number;
   last_stop: string | undefined;
-  /** Follows stored from Constellation, and the records stored. */
-  follows?: number;
-  stored?: number;
 }
 
 async function live(scenario: Scenario): Promise<Result> {
-  const { rate, identityMs, feeds = false, knownFollowers, maxCandidates, constellationMs = 100, ticks = 30 } = scenario;
-  const { config, summary } = setup(feeds);
+  const { rate, identityMs, maxCandidates, ticks = 30 } = scenario;
+  const { config, summary } = setup();
   const inner = createTestDb();
   await initSchema(inner, config);
-  for (let n = 0; n < (knownFollowers ?? 0); n++) {
-    await inner
-      .prepare("INSERT INTO identities (did, handle, pds, resolved_at, attempted_at) VALUES (?, ?, ?, ?, ?)")
-      .bind(follower(n), `known${n}.test`, "https://pds.test", T0 + 1e9, T0 + 1e9)
-      .run();
-  }
-  const seen = network(identityMs, constellationMs, knownFollowers !== undefined);
+  const seen = network(identityMs);
   source.events = Array.from({ length: rate * (ticks + 3) }, (_, index) =>
     commit(index + 1, author(index)),
   );
@@ -252,7 +210,7 @@ async function live(scenario: Scenario): Promise<Result> {
     end = start + DRAIN_MS;
     const tally = { db: 0 };
     const connectionsBefore = source.connections;
-    const fetchesBefore = seen.identity + seen.constellation;
+    const fetchesBefore = seen.identity;
     await runIngestCycle(
       paced(inner, 5, tally),
       config,
@@ -264,7 +222,7 @@ async function live(scenario: Scenario): Promise<Result> {
     seconds.push(Math.round((now - start) / 100) / 10);
     behind.push(Math.max(0, Math.floor(((now - T0) / MINUTE) * rate) - cursor));
     maxDb = Math.max(maxDb, tally.db);
-    maxFetches = Math.max(maxFetches, seen.identity + seen.constellation - fetchesBefore);
+    maxFetches = Math.max(maxFetches, seen.identity - fetchesBefore);
     maxReads = Math.max(maxReads, source.connections - connectionsBefore);
     skipped += summary()?.identity_lookups_skipped ?? 0;
   }
@@ -283,15 +241,7 @@ async function live(scenario: Scenario): Promise<Result> {
       (await count("SELECT COUNT(*) AS n FROM records_event")) -
       (await count("SELECT COUNT(*) AS n FROM identities WHERE handle LIKE 'h%'")),
     lookups_skipped: skipped,
-    follower_backfills_waiting: await count("SELECT COUNT(*) AS n FROM _contrail_meta WHERE key LIKE 'follower-backfill:%'"),
-    constellation_requests: seen.constellation,
     last_stop: summary()?.stop_reason,
-    ...(knownFollowers !== undefined
-      ? {
-          follows: await count("SELECT COUNT(*) AS n FROM records_follow"),
-          stored: await count("SELECT COUNT(*) AS n FROM records_event"),
-        }
-      : {}),
   };
 }
 
@@ -342,31 +292,10 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
     ["150 a minute, lookup 100 ms, explicit cap 250", { rate: 150, identityMs: 100, maxCandidates: 250 }],
     ["300 a minute, lookup 100 ms", { rate: 300, identityMs: 100 }],
     ["450 a minute, lookup 100 ms", { rate: 450, identityMs: 100 }],
-    ["100 a minute, lookup 100 ms, feeds", { rate: 100, identityMs: 100, feeds: true }],
-    ["150 a minute, lookup 100 ms, feeds", { rate: 150, identityMs: 100, feeds: true }],
-    ["200 a minute, lookup 100 ms, feeds", { rate: 200, identityMs: 100, feeds: true }],
   ])("%s: keeps up, and everyone is looked up", async (name, scenario) => {
     const result = (measured[name] = await live(scenario));
     keepsUp(result, scenario.rate);
-    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0, follower_backfills_waiting: 0 });
-  });
-
-  // With feeds, an actor whose followers are known here costs more: storing
-  // the follows of a page and pruning their feeds. That work now follows
-  // saving, so it does not decide whether records keep up.
-  it.each<[string, Scenario, number]>([
-    ["100 a minute, feeds, a page of followers, none known", { rate: 100, identityMs: 100, feeds: true, knownFollowers: 0 }, 0],
-    ["150 a minute, feeds, a page of followers, none known", { rate: 150, identityMs: 100, feeds: true, knownFollowers: 0 }, 0],
-    ["100 a minute, feeds, a page of followers, 10 known", { rate: 100, identityMs: 100, feeds: true, knownFollowers: 10 }, 10],
-    ["75 a minute, feeds, a page of followers, 100 known", { rate: 75, identityMs: 100, feeds: true, knownFollowers: 100 }, 100],
-    ["150 a minute, feeds, a page of followers, 100 known", { rate: 150, identityMs: 100, feeds: true, knownFollowers: 100 }, 100],
-  ])("%s: keeps up, and the follows are stored", async (name, scenario, known) => {
-    const result = (measured[name] = await live(scenario));
-    keepsUp(result, scenario.rate);
-    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0, follower_backfills_waiting: 0 });
-    // Each actor was asked for once, and each follow is stored once.
-    expect(result.constellation_requests).toBe(result.stored);
-    expect(result.follows).toBe(result.stored! * known);
+    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0 });
   });
 
   it.each<[string, Scenario]>([
@@ -382,22 +311,4 @@ describe.skipIf(TEST_POSTGRES)("a live stream of new authors, one cycle a minute
     expect(result.lookups_skipped).toBeGreaterThan(0);
   });
 
-  it.each<[string, Scenario]>([
-    ["150 a minute, feeds, Constellation takes 5 s", { rate: 150, identityMs: 100, feeds: true, knownFollowers: 10, constellationMs: 5_000 }],
-    ["150 a minute, feeds, Constellation fails", { rate: 150, identityMs: 100, feeds: true, knownFollowers: 10, constellationMs: "fails" }],
-  ])("%s: records and lookups keep up, the follower backfill waits", async (name, scenario) => {
-    const result = (measured[name] = await live(scenario));
-    keepsUp(result, scenario.rate);
-    expect(result).toMatchObject({ authors_without_identity: 0, lookups_skipped: 0 });
-    // What could not be asked for is still marked, not lost.
-    expect(result.follower_backfills_waiting).toBeGreaterThan(0);
-    if (scenario.constellationMs === "fails") {
-      // A service that is down is asked a few times a cycle, not once an actor.
-      expect(result.constellation_requests).toBeLessThanOrEqual(30 * 6);
-      expect(result.follows).toBe(0);
-    } else {
-      // Four at a time for about 24 s: some 16 to 20 actors a cycle.
-      expect(result.follows).toBeGreaterThan(30 * 12 * 10);
-    }
-  });
 });

@@ -24,7 +24,6 @@ const logger = { log() {}, warn() {}, error() {} };
 const config = resolveConfig({
   namespace: "com.example",
   profiles: [],
-  constellation: false,
   notify: true,
   logger,
   moderation: { moderators: [ATTACKER], reports: false },

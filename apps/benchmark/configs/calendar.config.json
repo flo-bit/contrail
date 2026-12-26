@@ -43,13 +43,5 @@
         }
       }
     }
-  },
-  "feeds": {
-    "network": {
-      "targets": [
-        { "collection": "event", "maxItems": 100 },
-        { "collection": "rsvp", "maxItems": 250 }
-      ]
-    }
   }
 }

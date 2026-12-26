@@ -85,7 +85,6 @@ function build(env) {
 			projection: {
 				namespace: 'test.contrail.groups',
 				profiles: [],
-				constellation: false,
 				collections: { event: { collection: EVENT, validate: true } },
 				validation: { verifyCid: true, strict: true }
 			},

@@ -211,9 +211,6 @@ function publicTopLevelMethods(config: ContrailConfig): string[] {
   if ((config.profiles?.length ?? 0) > 0) {
     methods.push(`${config.namespace}.getProfile`);
   }
-  if (config.feeds && Object.keys(config.feeds).length > 0) {
-    methods.push(`${config.namespace}.getFeed`);
-  }
   return methods;
 }
 
@@ -227,7 +224,7 @@ function publicServiceAuth(
       id: method === "createReport" ? "com.atproto.moderation.createReport"
         : method === "listReports" || method === "resolveReport" ? `${config.namespace}.moderation.${method}`
         : `${config.namespace}.${method}`,
-      type: method === "getFeed" || method === "listReports" ? "query" : "procedure",
+      type: method === "listReports" ? "query" : "procedure",
     }))
     .sort((left, right) => compareCanonical(left.id, right.id));
   const { serviceDid, audience } = parseServiceAudience(

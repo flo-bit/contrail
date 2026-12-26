@@ -11,8 +11,8 @@ const endpoint = "https://api.example.com";
 const serviceDid = "did:web:api.example.com";
 const serviceAudience = "did:web:api.example.com#contrail";
 const serviceScope =
-  "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed";
-const method = "com.example.getFeed";
+  "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes";
+const method = "com.example.getNotes";
 const notifyMethod = "com.example.notifyOfUpdate";
 const collection = "community.example.event";
 const digest = `sha256:${"a".repeat(64)}`;
@@ -83,7 +83,7 @@ describe("public service client", () => {
         serviceDid,
         serviceAudience,
         scope:
-          "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getFeed",
+          "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getNotes",
         protectedMethods: [method],
       }),
     ).toThrow("different service audience");
@@ -95,7 +95,7 @@ describe("public service client", () => {
       serviceDid,
       serviceAudience,
       scope:
-        "rpc?lxm=com.example.getFeed&aud=did:web:api.example.com%23contrail",
+        "rpc?lxm=com.example.getNotes&aud=did:web:api.example.com%23contrail",
       protectedMethods: [method],
     });
     expect(client.scope).toBe(serviceScope);
@@ -247,10 +247,10 @@ describe("public service client", () => {
     expect(publicClient.authenticated(pds.client)).toBe(client);
 
     const first = await (client as any).get(method, {
-      params: { actor: "did:plc:test", feed: "network" },
+      params: { actor: "did:plc:test" },
     });
     const second = await (client as any).get(method, {
-      params: { actor: "did:plc:test", feed: "network" },
+      params: { actor: "did:plc:test" },
     });
 
     expect(first.ok).toBe(true);
@@ -494,7 +494,7 @@ describe("public service client", () => {
       serviceDid,
       audience: serviceAudience,
       scope:
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.notifyOfUpdate",
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.notifyOfUpdate",
       methods: [
         { id: method, type: "query" },
         { id: notifyMethod, type: "procedure" },
@@ -566,7 +566,7 @@ describe("public service client", () => {
       serviceDid,
       serviceAudience,
       scope:
-        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getFeed&lxm=com.example.notifyOfUpdate",
+        "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.getNotes&lxm=com.example.notifyOfUpdate",
       protectedMethods: [method, notifyMethod],
       serviceMethods: [method, notifyMethod],
       collections: [collection],
@@ -581,8 +581,8 @@ describe("public service client", () => {
         record: { $type: collection, name: "Test event" },
       },
     });
-    const feed = await (client as any).get(method, {
-      params: { actor: "did:plc:test", feed: "network" },
+    const notes = await (client as any).get(method, {
+      params: { actor: "did:plc:test" },
     });
     const record = await client.get("com.atproto.repo.getRecord", {
       params: {
@@ -593,7 +593,7 @@ describe("public service client", () => {
     });
 
     expect(write.ok).toBe(true);
-    expect(feed.ok).toBe(true);
+    expect(notes.ok).toBe(true);
     expect(record.ok).toBe(true);
     expect(notificationError).not.toHaveBeenCalled();
 
@@ -708,7 +708,7 @@ describe("public service client", () => {
       serviceDid,
       audience: "did:web:api.example.com#other",
       scope:
-        "rpc?aud=did:web:api.example.com%23other&lxm=com.example.getFeed",
+        "rpc?aud=did:web:api.example.com%23other&lxm=com.example.getNotes",
       methods: [{ id: method, type: "query" }],
     };
     const fetcher = vi.fn(async (input: RequestInfo | URL) =>
@@ -745,7 +745,7 @@ describe("public service client", () => {
       serviceDid: "did:web:other.example.com",
       serviceAudience: "did:web:other.example.com#contrail",
       scope:
-        "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getFeed",
+        "rpc?aud=did:web:other.example.com%23contrail&lxm=com.example.getNotes",
       protectedMethods: [method],
       fetch: fetcher,
     });

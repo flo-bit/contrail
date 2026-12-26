@@ -136,7 +136,6 @@ function config(orderedSource = true) {
   return resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
     ...(orderedSource
       ? { orderedSource: { source: SOURCE.id, epoch: SOURCE.epoch } }
       : {}),
@@ -748,7 +747,6 @@ describe("Alluvium export bootstrap", () => {
     const resolved = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       orderedSource: { source: SOURCE.id, epoch: SOURCE.epoch },
       collections: {
         event: {
@@ -806,7 +804,6 @@ describe("Alluvium export bootstrap", () => {
     const resolved = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       orderedSource: { source: SOURCE.id, epoch: SOURCE.epoch },
       collections: {
         event: {
@@ -1052,18 +1049,12 @@ describe("Alluvium export bootstrap", () => {
     expect(afterReset?.counts).toBeUndefined();
   });
 
-  it("commits each Alluvium loading batch in one db.batch() round-trip using json_each without pre-insert SELECTs, guards, or unused feed fanout", async () => {
+  it("commits each Alluvium loading batch in one db.batch() round-trip using json_each without pre-insert SELECTs or guards", async () => {
     expect(DEFAULT_D1_BATCH_SIZE).toBe(250);
     const resolved = resolveConfig({
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       orderedSource: { source: SOURCE.id, epoch: SOURCE.epoch },
-      feeds: {
-        following: {
-          targets: ["event"],
-        },
-      },
       collections: {
         event: {
           collection: EVENT,
@@ -1077,8 +1068,8 @@ describe("Alluvium export bootstrap", () => {
     const rawDb = await freshDb(resolved);
 
     // 25 events (including numeric-looking rkey + quotes + emoji) so multi-row VALUES
-    // would have needed 2 record inserts + 4 version inserts + 25 feed inserts = 31 statements,
-    // whereas json_each + freshBulkLoad + skipFeedFanout needs just 3 statements total!
+    // would have needed 2 record inserts + 4 version inserts = 6 statements,
+    // whereas json_each + freshBulkLoad needs just 3 statements total!
     const bulkRows: Row[] = Array.from({ length: 25 }, (_, i) => ({
       collection: EVENT,
       rkey: i === 0 ? "123456" : `e${String(i).padStart(3, "0")}`,

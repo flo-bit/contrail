@@ -27,7 +27,6 @@ export const spaces = createSpacesWorker({
 		namespace: 'works.atmo.status.index',
 		// No public profiles are indexed: people are named by `people` below.
 		profiles: [],
-		constellation: false,
 		collections: { current: { collection: STATUS, validate: true } },
 		validation: { verifyCid: true, strict: true }
 	},

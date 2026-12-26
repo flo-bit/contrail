@@ -122,7 +122,7 @@ describe("initSchema with extra schemas — real DDL errors surface", () => {
     ).rejects.toThrow("synthetic DDL failure");
   });
 
-  it("treats a config without spaces/labels/feeds the same way (sanity)", async () => {
+  it("treats a config without spaces/labels the same way (sanity)", async () => {
     // Minimal config with no relations — should still init cleanly twice.
     const minimal = resolveConfig({
       namespace: "com.example",

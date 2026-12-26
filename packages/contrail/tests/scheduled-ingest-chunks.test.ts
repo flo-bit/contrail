@@ -69,7 +69,6 @@ function setup(dependent = false) {
   const config = resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
     orderedSource: { source: "jetstream", epoch: "chunks" },
     collections: dependent
       ? { event: { collection: EVENT }, follow: { collection: FOLLOW, discover: false } }

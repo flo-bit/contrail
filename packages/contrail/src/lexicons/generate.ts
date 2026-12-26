@@ -19,7 +19,6 @@ import {
   getCollectionMethods,
   getDefaultGraph,
   getGraphs,
-  normalizeFeedTarget,
   resolveConfig,
 } from "../core/types.js";
 
@@ -515,132 +514,6 @@ function renderBundleIndex(
   );
 }
 
-function feedLexicon(
-  config: ContrailConfig,
-  sourceDirs: string[],
-): object | null {
-  if (!config.feeds || Object.keys(config.feeds).length === 0) return null;
-  const targets = [
-    ...new Set(
-      Object.values(config.feeds).flatMap((feed) =>
-        feed.targets.map((target) => normalizeFeedTarget(target).collection),
-      ),
-    ),
-  ].sort();
-  const targetNsids = targets
-    .map((target) => config.collections[target]?.collection)
-    .filter((value): value is string => typeof value === "string");
-  const parameters: Record<string, any> = {
-    feed: {
-      type: "string",
-      knownValues: Object.keys(config.feeds).sort(),
-    },
-    actor: {
-      type: "string",
-      format: "at-identifier",
-      description: "DID or handle whose feed should be queried",
-    },
-    collection: {
-      type: "string",
-      knownValues: targetNsids,
-    },
-    limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
-    cursor: { type: "string" },
-  };
-  if ((config.profiles?.length ?? 0) > 0) {
-    parameters.profiles = { type: "boolean" };
-  }
-  const graphsEnabled = Object.keys(getGraphs(config)).length > 0;
-  const recordDefinitions: Record<string, any> = {};
-  const recordRefs: string[] = [];
-  const hydrateDefinitions: Record<string, any> = {};
-  for (const target of targets) {
-    const collection = config.collections[target];
-    if (!collection) continue;
-    const relations = relationDefinitions(sourceDirs, config, collection);
-    const references = referenceDefinitions(config, collection);
-    const targetParams = listParameters(
-      config,
-      collection,
-      relations,
-      references,
-      "full",
-    );
-    for (const [name, value] of Object.entries(targetParams)) {
-      if (["limit", "cursor", "actor", "profiles"].includes(name)) continue;
-      // getFeed has its own membership; it does not take graph parameters.
-      if (graphsEnabled && (GRAPH_QUERY_PARAMS as readonly string[]).includes(name)) continue;
-      if (name === "sort" && parameters.sort) {
-        parameters.sort.knownValues = [
-          ...new Set([
-            ...(parameters.sort.knownValues ?? []),
-            ...((value as any).knownValues ?? []),
-          ]),
-        ].sort();
-      } else {
-        parameters[name] ??= value;
-      }
-    }
-    const definition = `feedRecord${capitalize(target.replace(/[^a-zA-Z0-9]/g, "_"))}`;
-    recordDefinitions[definition] = recordDefinition(
-      sourceDirs,
-      collection.collection ?? target,
-      relations,
-      references,
-    );
-    recordRefs.push(`#${definition}`);
-    Object.assign(
-      hydrateDefinitions,
-      hydrationDefinitions(sourceDirs, relations, references),
-    );
-  }
-  if (recordRefs.length === 0) {
-    throw new Error(
-      "configured feeds require at least one valid target collection",
-    );
-  }
-  const recordItems =
-    recordRefs.length === 1
-      ? { type: "ref", ref: recordRefs[0] }
-      : { type: "union", refs: recordRefs };
-  const outputProperties: Record<string, any> = {
-    records: { type: "array", items: recordItems },
-    cursor: { type: "string" },
-  };
-  if ((config.profiles?.length ?? 0) > 0) {
-    outputProperties.profiles = {
-      type: "array",
-      items: { type: "ref", ref: "#profileEntry" },
-    };
-  }
-  return {
-    lexicon: 1,
-    id: `${config.namespace}.getFeed`,
-    defs: {
-      main: {
-        type: "query",
-        description: "Get a configured personalized feed",
-        parameters: {
-          type: "params",
-          required: ["feed", "actor"],
-          properties: parameters,
-        },
-        output: {
-          encoding: "application/json",
-          schema: {
-            type: "object",
-            required: ["records"],
-            properties: outputProperties,
-          },
-        },
-      },
-      ...recordDefinitions,
-      ...hydrateDefinitions,
-      ...profileDefinitions(config, sourceDirs),
-    },
-  };
-}
-
 function customMethodIds(config: ContrailConfig): string[] {
   const values: string[] = [];
   for (const [alias, collection] of Object.entries(config.collections)) {
@@ -831,8 +704,6 @@ function buildGeneratedLexicons(
       },
     });
   }
-  const feed = feedLexicon(config, sourceDirs);
-  if (feed) emit(`${config.namespace}.getFeed`, feed);
   if (
     config.notify &&
     (surface === "full" ||

@@ -37,14 +37,7 @@ import { ingestDiagnosticsStatement } from "./diagnostics";
 import { sleepAbortable } from "./scheduling";
 import { isDid } from "@atcute/lexicons/syntax";
 import {
-  drainPendingFollowerBackfills,
-  followerBackfillEnabled,
-  pendingFollowerBackfillStatements,
-  type FollowerBackfillDrain,
-} from "./constellation";
-import {
   maybeOptimize,
-  runGatedFeedPrune,
 } from "./maintenance";
 import { findTakeover, forgetTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
 import {
@@ -60,13 +53,8 @@ import {
 } from "./live-ingest";
 
 export {
-  FEED_PRUNE_SWEEP_ACTORS,
-  FEED_PRUNE_RECOVERY_INTERVAL_MS,
   OPTIMIZE_LAST_MS_KEY,
   maybeOptimize,
-  runFeedPruneSlice,
-  runGrownFeedPrune,
-  runGatedFeedPrune,
 } from "./maintenance";
 
 import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type AccountUpdate } from "./moderation";
@@ -1236,7 +1224,6 @@ async function ingestCycle(
   // to follows, labels and account events. Handles and PDS are looked up after
   // the cycle has saved, see below.
   const authors = new Set<string>();
-  const backfillsFollowers = followerBackfillEnabled(config);
 
   // Summed over the reads of the cycle.
   const total = {
@@ -1317,7 +1304,6 @@ async function ingestCycle(
     // service.
     const committed = session.committed;
     saved = committed;
-    const accepted: IngestEvent[] = [];
     let outOfTime = false;
     for (const chunk of chunks) {
       const { lastCursor } = chunk;
@@ -1362,29 +1348,22 @@ async function ingestCycle(
           knownActorCache: knownDids,
           warningSamples,
           exclusionLookup,
-          // In the transaction of the records: the identity rows of their
-          // authors, and with feeds a marker for every actor they make known,
-          // whose followers are asked for after the cycle has saved.
-          admittedStatements: (admitted, discoveredDids) => {
+          // Save identity placeholders with the records, but never for an
+          // undecided repository under a PDS exclusion rule.
+          admittedStatements: (admitted) => {
             batchAuthors = [...new Set(admitted.map((event) => event.did))].filter((did) => isDid(did) && !authors.has(did));
-            return [
-              // Not for an author whose PDS is not known under a PDS rule: it
-              // may be excluded, and such a repository has no identity here.
-              // Its lookup after saving creates the row, or does not.
-              ...identityPlaceholderStatements(
-                db,
-                batchAuthors.filter((did) => cachedRepositoryDecision(config, did) === "admitted"),
-                config,
-              ),
-              ...(backfillsFollowers ? pendingFollowerBackfillStatements(db, discoveredDids) : []),
-            ];
+            return identityPlaceholderStatements(
+              db,
+              batchAuthors.filter((did) => cachedRepositoryDecision(config, did) === "admitted"),
+              config,
+            );
           },
           trailingStatements,
         });
         for (const did of batchAuthors) {
           if (authors.size < MAX_REMEMBERED_AUTHORS) authors.add(did);
         }
-        accepted.push(...result.accepted);
+        acceptedMutations += result.accepted.length;
         addDropCounts(dropped, result.dropped);
         if (knownDids) {
           for (const did of result.discoveredDids) knownDids.add(did);
@@ -1401,28 +1380,6 @@ async function ingestCycle(
         fence = { namespace: fence.namespace };
       }
     }
-
-    // Prune feed_items to per-collection caps. Every statement is index-backed and
-    // O(cap) (see sweepFeedItems), so it can never exhaust D1's per-query CPU
-    // budget and reset the shared DO — unlike the old global window+anti-join.
-    //
-    // A feed only goes over cap right after a row is inserted, and on this path
-    // rows are inserted by this batch's fan-out and follow backfill (Constellation
-    // prunes its own backfill). So we prune the feeds this batch grew, and
-    // nothing on ticks that ingested nothing feed-relevant — the overwhelming
-    // majority.
-    //
-    // The cron isolate recycles each tick, so the recovery sweep's cursor and
-    // clock live in the DB. The clock tracks when a *full pass* over every actor
-    // last completed, not the last slice: while a pass is overdue we keep slicing
-    // every tick (bounded cost) until the cursor wraps, then reset the clock. So a
-    // feed the grown-feed prune didn't reach (including one a failed Constellation
-    // backfill grew), a lowered cap, or a bulk import all drain within one
-    // recovery interval plus the pass's lap time.
-    //
-    // After every read, so that what a read stored is released before the next.
-    if (config.feeds) await runGatedFeedPrune(db, config, accepted);
-    acceptedMutations += accepted.length;
 
     // Read again, from the saved position? Only when all of this holds:
     // - Everything read was saved.
@@ -1445,34 +1402,17 @@ async function ingestCycle(
     position = await getLivePosition(db, services);
   }
 
-  // What follows saving, in the time that is left. Neither holds up a record
-  // or a position, and a cycle that ends before or during it loses nothing:
-  // - Handles and PDS of the authors whose identity is missing or stale. One
-  //   that is not looked up keeps its row, and the next record of the author
-  //   or the first profile read looks it up.
-  // - Followers from Constellation for actors that became known, in this cycle
-  //   or an earlier one. Their markers are in the database until it is done.
+  // Enrich after saving. A later record or profile read can retry skipped authors.
   const lookups: IdentityLookups = { deadline, made: 0, skipped: 0, failed: 0 };
   let identityRefreshFailures = 0;
-  let followers: FollowerBackfillDrain = { completed: 0, deferred: 0, retired: 0, failures: 0, inserted: 0, errors: [] };
-  await Promise.all([
-    authors.size > 0 && Date.now() < deadline
-      ? refreshStaleIdentities(db, [...authors], config, lookups).catch((error) => {
-          identityRefreshFailures++;
-          sample(`identity refresh failed: ${String(error)}`);
-        })
-      : undefined,
-    backfillsFollowers
-      ? // The `excludeRepos.pds` lookups of followers share the allowance of the cycle.
-        drainPendingFollowerBackfills(db, config, deadline, { budget: exclusionLookup.budget, deadline }).then(
-          (result) => {
-            followers = result;
-            for (const message of result.errors) sample(message);
-          },
-          (error) => sample(`follower backfill failed: ${String(error)}`),
-        )
-      : undefined,
-  ]);
+  if (authors.size > 0 && Date.now() < deadline) {
+    try {
+      await refreshStaleIdentities(db, [...authors], config, lookups);
+    } catch (error) {
+      identityRefreshFailures++;
+      sample(`identity refresh failed: ${String(error)}`);
+    }
+  }
 
   // Opt-in planner-stat maintenance (gated + persisted cadence; no-op unless
   // config.maintenance.optimize is set).
@@ -1516,11 +1456,6 @@ async function ingestCycle(
     identity_lookups: lookups.made,
     identity_lookups_skipped: lookups.skipped,
     identity_refresh_failures: identityRefreshFailures + lookups.failed,
-    follower_backfills_completed: followers.completed,
-    follower_backfills_deferred: followers.deferred,
-    follower_backfills_retired: followers.retired,
-    constellation_inserted: followers.inserted,
-    constellation_failures: followers.failures,
     connections: total.connections,
     connection_closes: total.connectionCloses,
     connection_errors: total.connectionErrors,

@@ -2,8 +2,7 @@ import type { ContrailConfig, Database, IngestEvent } from "@atmo-dev/contrail";
 import {
   ingestRecords, initSchema, queryRecords, resolveConfig, MODERATION_ACTION_NSID, visibleRecordSql,
 } from "../../../../packages/contrail/src/index";
-import { saveCursorStatement, getLastCursor, sweepFeedItems } from "../../../../packages/contrail/src/core/db/records";
-import { buildFeedTargetCaps } from "../../../../packages/contrail/src/core/types";
+import { saveCursorStatement, getLastCursor } from "../../../../packages/contrail/src/core/db/records";
 import { applyLabels, type IncomingLabel } from "../../../../packages/contrail/src/core/labels/apply";
 import { accountUpdateStatements, initModerationReports } from "../../../../packages/contrail/src/core/moderation";
 import { runModerationCycle, runModerationRecounts } from "../../../../packages/contrail/src/core/moderation-sync";
@@ -92,7 +91,7 @@ export async function runCostSuite(raw: Database, options: FixtureOptions) {
   }
   async function storage() {
     const result: Record<string, number> = {};
-    for (const table of ["records_post", "records_reaction", "records_comment", "record_versions", "labels", "moderation_hidden", "identities", ...(full ? ["feed_items"] : []), ...(moderated ? ["moderation_reports", "moderation_report_limits"] : [])]) {
+    for (const table of ["records_post", "records_reaction", "records_comment", "record_versions", "labels", "moderation_hidden", "identities", ...(moderated ? ["moderation_reports", "moderation_report_limits"] : [])]) {
       result[table] = (await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
     }
     return result;
@@ -226,15 +225,6 @@ export async function runCostSuite(raw: Database, options: FixtureOptions) {
         assertions++;
       }
     });
-    if (full) await measure("query.feed", "workload", options.operations, "request", async () => {
-      for (let i = 0; i < options.operations; i++) {
-        const result = await queryRecords(db, config, { collection: "post", limit: 20, source: {
-          joins: "JOIN feed_items f ON f.uri = r.uri", conditions: ["f.actor = ?"], params: [actor(1)],
-        } });
-        check(result.records.length > 0 && result.records.length <= 20, "feed page");
-        assertions++;
-      }
-    });
     await measure("query.hydrate", "workload", options.operations, "request", async () => {
       for (let i = 0; i < options.operations; i++) {
         const result = await runPipeline(db, config, "post", new URLSearchParams({
@@ -306,10 +296,6 @@ export async function runCostSuite(raw: Database, options: FixtureOptions) {
         const result = await runModerationCycle(db, config, Date.now() + 60_000, { reconcile: false });
         check(!result.backfilled && !result.recountPages, "idle maintenance has no pending work");
       }
-    });
-    if (full) await measure("maintenance.feed-sweep", "workload", 1, "page", async () => {
-      const result = await sweepFeedItems(db, buildFeedTargetCaps(config), null, 5);
-      meter.note("rowsPruned", result.pruned);
     });
 
     const beforeFlood = await measure("verify.storage-before-flood", "verification", 1, "snapshot", storage);

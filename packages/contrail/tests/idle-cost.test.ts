@@ -54,7 +54,6 @@ const quiet = { log() {}, warn() {}, error() {} };
 const CONFIG = resolveConfig({
   namespace: "com.example",
   profiles: [],
-  constellation: false,
   orderedSource: { source: "jetstream", epoch: "idle-cost" },
   collections: { event: { collection: EVENT } },
   logger: quiet,

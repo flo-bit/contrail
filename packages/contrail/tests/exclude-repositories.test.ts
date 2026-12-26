@@ -61,7 +61,7 @@ const HANDLES: Record<string, string> = { "bridged.brid.gy": BRIDGED, "bulk.test
 
 function config(excludeRepos: ContrailConfig["excludeRepos"] = { dids: [BULK, SEEDED], pds: [BRIDGY] }) {
   return resolveConfig({
-    namespace: "com.example", profiles: [], constellation: false, notify: true,
+    namespace: "com.example", profiles: [], notify: true,
     relays: ["https://relay.test"],
     // When the resolver gives no answer, the PLC directory is asked next, with
     // a `fetch` the spies below do not replace. No directory in tests.
@@ -467,16 +467,15 @@ describe("excludeRepos", () => {
     expect(await stored(db)).toEqual({ records: [], versions: [], identities: [], backfills: [] });
   });
 
-  it("getProfile and getFeed store nothing for excluded repositories", async () => {
+  it("getProfile stores nothing for excluded repositories", async () => {
     const resolved = resolveConfig({
-      namespace: "com.example", constellation: false, relays: [],
+      namespace: "com.example", relays: [],
       excludeRepos: { dids: [BULK], pds: [BRIDGY] },
       labels: { sources: [{ did: "did:plc:labeler", endpoint: "https://labels.test", subjects: "known" }] },
       collections: {
         event: { collection: EVENT },
         follow: { collection: "app.bsky.graph.follow", discover: false, subjectField: "subject" },
       },
-      feeds: { network: { follow: "follow", targets: ["event"] } },
     });
     const db = await setup(resolved);
     const { pdsRequests } = network();
@@ -484,13 +483,11 @@ describe("excludeRepos", () => {
     for (const actor of [BULK, BRIDGED, "bridged.brid.gy"]) {
       const profile = await app.request(`/xrpc/com.example.getProfile?actor=${actor}`);
       expect(profile.status).toBe(404);
-      const feed = await app.request(`/xrpc/com.example.getFeed?feed=network&actor=${actor}`);
-      expect((await feed.json<{ records: unknown[] }>()).records).toEqual([]);
     }
     expect(pdsRequests).toEqual([]);
     const count = async (table: string) =>
       Number((await db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).first<{ c: number }>())!.c);
-    for (const table of ["identities", "label_backfill_queue", "feed_backfills", "backfills", "account_state"]) {
+    for (const table of ["identities", "label_backfill_queue", "backfills", "account_state"]) {
       expect([table, await count(table)]).toEqual([table, 0]);
     }
     expect(await count("_contrail_meta WHERE key LIKE 'profile-miss:%'")).toBe(0);

@@ -49,7 +49,7 @@ export interface RecordEventInput {
   operation: "create" | "update" | "delete";
   cid?: string | null;
   value?: unknown;
-  /** Record/application time used by query and feed ordering. */
+  /** Record/application time used by query ordering. */
   timeUs: number;
   indexedAt?: number;
   /** Source ordering metadata. Defaults to a local observation. */
@@ -136,7 +136,6 @@ export interface IngestWarningSamples {
 
 export interface IngestRecordsOptions {
   skipReplayDetection?: boolean;
-  skipFeedFanout?: boolean;
   /** Skip FTS and relation-count maintenance for a bulk load that will rebuild
    * both projections once canonical records are durable. */
   skipDerivedProjections?: boolean;

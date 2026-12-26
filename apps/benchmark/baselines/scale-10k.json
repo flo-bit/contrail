@@ -156,20 +156,6 @@
           "rowsReadPerRequest": null,
           "p50Ms": 0.339
         },
-        "feed.hot": {
-          "fingerprint": "4a77cf4caec862f2",
-          "statementsPerRequest": 3,
-          "rowsReturnedPerRequest": 26,
-          "rowsReadPerRequest": null,
-          "p50Ms": 0.832
-        },
-        "feed.cold": {
-          "fingerprint": "05fdfc8c35221bcd",
-          "statementsPerRequest": 3,
-          "rowsReturnedPerRequest": 2,
-          "rowsReadPerRequest": null,
-          "p50Ms": 0.121
-        },
         "profile.get": {
           "fingerprint": "b2cda24fb4849308",
           "statementsPerRequest": 5,
@@ -331,20 +317,6 @@
           "rowsReturnedPerRequest": 36,
           "rowsReadPerRequest": 147,
           "p50Ms": 7.172
-        },
-        "feed.hot": {
-          "fingerprint": "4a77cf4caec862f2",
-          "statementsPerRequest": 3,
-          "rowsReturnedPerRequest": 26,
-          "rowsReadPerRequest": 1785.5,
-          "p50Ms": 10.148
-        },
-        "feed.cold": {
-          "fingerprint": "05fdfc8c35221bcd",
-          "statementsPerRequest": 3,
-          "rowsReturnedPerRequest": 2,
-          "rowsReadPerRequest": 7,
-          "p50Ms": 9.148
         },
         "profile.get": {
           "fingerprint": "b2cda24fb4849308",

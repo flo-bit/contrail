@@ -36,7 +36,7 @@ function config(): ContrailConfig {
     notify: true,
     serviceAuth: {
       audience,
-      methods: ["getFeed", "notifyOfUpdate"],
+      methods: ["notifyOfUpdate"],
       resolver: {
         async resolve(did) {
           return {
@@ -63,7 +63,6 @@ function config(): ContrailConfig {
         methods: [],
       },
     },
-    feeds: { network: { targets: ["event"] } },
   };
 }
 
@@ -82,12 +81,6 @@ async function setup(): Promise<{
       .bind(did, "https://pds.example.com", Date.now())
       .run();
   }
-  await db
-    .prepare(
-      "INSERT INTO feed_backfills (actor, feed, completed) VALUES (?, 'network', 1)",
-    )
-    .bind(issuer)
-    .run();
   return { db, app: createApp(db, resolved) };
 }
 
@@ -131,14 +124,14 @@ describe("AT Protocol service auth", () => {
 
   it("requires exact audience and method-bound tokens", async () => {
     const { app } = await setup();
-    const url = `https://api.example.com/xrpc/com.example.getFeed?feed=network&actor=${issuer}`;
+    const url = `https://api.example.com/xrpc/com.example.notifyOfUpdate`;
 
-    const missing = await app.fetch(new Request(url));
+    const missing = await app.fetch(new Request(url, { method: "POST" }));
     expect(missing.status).toBe(401);
     expect(missing.headers.get("www-authenticate")).toContain("Bearer");
 
     const wrongMethod = await app.fetch(
-      authorized(url, await token("com.example.notifyOfUpdate")),
+      authorized(url, await token("com.example.syncGraph"), { method: "POST" }),
     );
     expect(wrongMethod.status).toBe(401);
     expect(wrongMethod.headers.get("www-authenticate")).toContain(
@@ -148,9 +141,10 @@ describe("AT Protocol service auth", () => {
     const wrongAudience = await app.fetch(
       authorized(
         url,
-        await token("com.example.getFeed", {
+        await token("com.example.notifyOfUpdate", {
           aud: "did:web:other.example.com#contrail" as AtprotoAudience,
         }),
+        { method: "POST" },
       ),
     );
     expect(wrongAudience.status).toBe(401);
@@ -158,33 +152,13 @@ describe("AT Protocol service auth", () => {
     const wrongFragment = await app.fetch(
       authorized(
         url,
-        await token("com.example.getFeed", {
+        await token("com.example.notifyOfUpdate", {
           aud: "did:web:api.example.com#other" as AtprotoAudience,
         }),
+        { method: "POST" },
       ),
     );
     expect(wrongFragment.status).toBe(401);
-  });
-
-  it("binds a personalized feed to the token issuer", async () => {
-    const { app } = await setup();
-    const jwt = await token("com.example.getFeed");
-
-    const allowed = await app.fetch(
-      authorized(
-        `https://api.example.com/xrpc/com.example.getFeed?feed=network&actor=${issuer}`,
-        jwt,
-      ),
-    );
-    expect(allowed.status).toBe(200);
-
-    const forbidden = await app.fetch(
-      authorized(
-        `https://api.example.com/xrpc/com.example.getFeed?feed=network&actor=${other}`,
-        jwt,
-      ),
-    );
-    expect(forbidden.status).toBe(403);
   });
 
   it("caches DID documents and honors signing-key refreshes", async () => {

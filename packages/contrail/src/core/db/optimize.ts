@@ -7,8 +7,7 @@ import { getDialect, isPostgresDialect } from "../dialect";
  *
  * SQLite/D1 only. Runs a CPU-bounded `PRAGMA optimize`: `analysis_limit` caps
  * the rows sampled per run so it can't exceed D1's per-query CPU budget and
- * reset the shared Durable Object — the same guardrail the feed prune needs (a
- * raw unbounded `ANALYZE` on a large table is exactly that failure mode).
+ * reset the shared Durable Object.
  * `PRAGMA optimize` only reanalyzes tables whose stats are stale, so it's a
  * near-no-op once warmed; the first call on a never-analyzed DB does the bulk
  * of the work, which `analysis_limit` bounds.

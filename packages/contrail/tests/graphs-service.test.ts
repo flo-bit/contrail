@@ -367,25 +367,6 @@ describe("graph Lexicons", () => {
     expect(() => withPipeline({ graph: { type: "string" }, networkOf: { type: "integer" } }, false)).not.toThrow();
   });
 
-  it("keeps graph and networkOf field filters in getFeed while graphs are off, and drops the graph ones when on", () => {
-    const { serviceAuth: _auth, graphs: _graphs, ...base } = config();
-    const feedConfig = (field: string, graphs?: true): ContrailConfig => ({
-      ...base,
-      ...(graphs ? { graphs } : {}),
-      constellation: false,
-      collections: { post: { collection: "com.example.post", queryable: { [field]: {} } } },
-      feeds: { network: { targets: ["post"] } },
-    });
-    const feedParams = (cfg: ContrailConfig) =>
-      (bundle(cfg).generated["com.example.getFeed"] as any).defs.main.parameters.properties;
-    expect(feedParams(feedConfig("graph")).graph).toMatchObject({ type: "string", description: "Filter by graph" });
-    expect(feedParams(feedConfig("network.of")).networkOf).toMatchObject({ type: "string" });
-    const on = feedParams(feedConfig("topic", true));
-    expect(on.topic).toBeDefined();
-    expect(on.graph).toBeUndefined();
-    expect(on.networkOf).toBeUndefined();
-  });
-
   it("names the default graph, and changes nothing while graphs are off", () => {
     const single = bundle({ ...config(), graphs: true });
     const params = (single.generated["com.example.post.listRecords"] as any).defs.main.parameters.properties;

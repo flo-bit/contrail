@@ -22,9 +22,9 @@ describe("sqliteDialect", () => {
   });
 
   it("wraps statement with OR IGNORE", () => {
-    const sql = "INSERT INTO feed_items (actor, uri) SELECT ?, ? FROM t WHERE x = ?";
+    const sql = "INSERT INTO entries (actor, uri) SELECT ?, ? FROM t WHERE x = ?";
     expect(sqliteDialect.insertOrIgnore(sql)).toBe(
-      "INSERT OR IGNORE INTO feed_items (actor, uri) SELECT ?, ? FROM t WHERE x = ?"
+      "INSERT OR IGNORE INTO entries (actor, uri) SELECT ?, ? FROM t WHERE x = ?"
     );
   });
 
@@ -109,9 +109,9 @@ describe("postgresDialect", () => {
   });
 
   it("appends ON CONFLICT DO NOTHING", () => {
-    const sql = "INSERT INTO feed_items (actor, uri) SELECT ?, ? FROM t WHERE x = ?";
+    const sql = "INSERT INTO entries (actor, uri) SELECT ?, ? FROM t WHERE x = ?";
     expect(postgresDialect.insertOrIgnore(sql)).toBe(
-      "INSERT INTO feed_items (actor, uri) SELECT ?, ? FROM t WHERE x = ? ON CONFLICT DO NOTHING"
+      "INSERT INTO entries (actor, uri) SELECT ?, ? FROM t WHERE x = ? ON CONFLICT DO NOTHING"
     );
   });
 

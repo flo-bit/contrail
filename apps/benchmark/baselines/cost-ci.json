@@ -241,17 +241,6 @@
           }
         },
         {
-          "name": "query.feed",
-          "kind": "workload",
-          "units": 8,
-          "unit": "request",
-          "ceilings": {
-            "rowsRead": 393,
-            "rowsWritten": 0,
-            "statements": 11
-          }
-        },
-        {
           "name": "query.hydrate",
           "kind": "workload",
           "units": 8,
@@ -469,17 +458,6 @@
             "rowsRead": 50,
             "rowsWritten": 0,
             "statements": 20
-          }
-        },
-        {
-          "name": "maintenance.feed-sweep",
-          "kind": "workload",
-          "units": 1,
-          "unit": "page",
-          "ceilings": {
-            "rowsRead": 118,
-            "rowsWritten": 0,
-            "statements": 9
           }
         },
         {
@@ -747,17 +725,6 @@
           }
         },
         {
-          "name": "query.feed",
-          "kind": "workload",
-          "units": 8,
-          "unit": "request",
-          "ceilings": {
-            "rowsRead": 2857,
-            "rowsWritten": 0,
-            "statements": 11
-          }
-        },
-        {
           "name": "query.hydrate",
           "kind": "workload",
           "units": 8,
@@ -975,17 +942,6 @@
             "rowsRead": 50,
             "rowsWritten": 0,
             "statements": 20
-          }
-        },
-        {
-          "name": "maintenance.feed-sweep",
-          "kind": "workload",
-          "units": 1,
-          "unit": "page",
-          "ceilings": {
-            "rowsRead": 673,
-            "rowsWritten": 0,
-            "statements": 9
           }
         },
         {

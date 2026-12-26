@@ -54,7 +54,6 @@ const quiet = { log() {}, warn() {}, error() {} };
 const CONFIG = resolveConfig({
   namespace: "com.example",
   profiles: [],
-  constellation: false,
   jetstreams: ["https://one.example"],
   orderedSource: { source: "jetstream", epoch: "e" },
   collections: { event: { collection: EVENT } },

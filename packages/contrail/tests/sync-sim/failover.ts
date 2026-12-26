@@ -331,7 +331,6 @@ export function failoverConfig(hosts: string[], rsvp = true) {
   return resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
     logger: quiet,
     jetstreams: hosts.map((host) => `https://${host}`),
     orderedSource: { source: "jetstream", epoch: "sim" },

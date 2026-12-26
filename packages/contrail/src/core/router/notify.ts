@@ -5,7 +5,6 @@ import { shortNameForNsid, repositoryAllowed } from "../types";
 import { lookupExistingRecords } from "../db/records";
 import { cachedRepositoryDecision, pdsExcluded, saveRepositoryHost } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
-import { runGatedFeedPrune } from "../maintenance";
 import { getPDSUnchecked } from "../client";
 import type { Did, Nsid } from "@atcute/lexicons";
 import { parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
@@ -308,17 +307,6 @@ export async function processNotifyUris(
   const appliedEvents = events.length > 0
     ? (await ingestRecords(db, events, config)).accepted
     : [];
-
-  // The shared ingest path fans these records into feed_items exactly like the cron and
-  // persistent ingest paths, so prune here too — otherwise a notify-only
-  // deployment (no jetstream loop) would never sweep. Run the recovery-aware
-  // gate on every call, not only when records changed: a notify-only deployment
-  // that receives no-op notifications (a same-CID re-notify produces no events)
-  // must still be able to advance an overdue recovery pass. Only the feeds this
-  // call's applied records grew are pruned outside that pass.
-  if (config.feeds) {
-    await runGatedFeedPrune(db, config, appliedEvents);
-  }
 
   return {
     indexed: appliedEvents.filter(

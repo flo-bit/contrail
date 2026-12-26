@@ -34,7 +34,7 @@ interface ValidationContext {
   allowCidlessSources: ReadonlySet<string>;
 }
 
-const DEFAULT_CIDLESS_SOURCES = ["local", "legacy-caller", "constellation"];
+const DEFAULT_CIDLESS_SOURCES = ["local", "legacy-caller"];
 const contexts = new WeakMap<ContrailConfig, ValidationContext>();
 const runtimeLexicons = new WeakMap<ContrailConfig, LexiconDoc[]>();
 const providers = new WeakMap<ContrailConfig, RecordValidationProvider>();

@@ -1,16 +1,6 @@
-/** Barrel re-exporting Contrail's record storage modules (`counts`, `feeds`,
+/** Barrel re-exporting Contrail's record storage modules (`counts`,
  * `cursors`, `versions`, `projections`, and `query`). */
 export { childRecountStatements } from "./counts";
-export {
-  getFeedPruneCursor,
-  pruneActorFeed,
-  pruneFeedItems,
-  pruneGrownFeeds,
-  saveFeedPruneCursor,
-  sweepFeedItems,
-  type FeedSweepResult,
-  type GrownFeedPruneResult,
-} from "./feeds";
 export {
   JETSTREAM_V2_SERVICE_META_KEY,
   assertJetstreamServiceCompatibility,

@@ -120,7 +120,7 @@ lists `openInvariants`, the exact invariant codes it violates.
 
 - Single writer per database, no concurrent projectors. The concurrent form of
   the finding is modelled as an interleaving, not as real concurrency.
-- Feeds, moderation, labels, account events, validation, and the scheduled
+- Moderation, labels, account events, validation, and the scheduled
   (`runIngestCycle`) path are not modelled.
 - No dependent collections, so known-actor buffering in `runPersistent` is
   never exercised.

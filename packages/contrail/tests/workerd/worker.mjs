@@ -18,7 +18,6 @@ function getWorker(env) {
     {
       namespace: "com.example",
       profiles: [],
-      constellation: false,
       jetstreams: [jetstream],
       // The author of the stored record is looked up. The local mock answers
       // for the resolver (404, no identity), and there is no directory.

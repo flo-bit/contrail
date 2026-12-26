@@ -391,11 +391,10 @@ describe("createWorker", () => {
     expect(await response.json()).toEqual({ cursor: 1_234_000 });
   });
 
-  it("keeps profiles, feeds, custom queries, and configured notify routes", async () => {
+  it("keeps profiles, custom queries, and configured notify routes", async () => {
     const config: ContrailConfig = {
       ...MINIMAL_CONFIG,
       profiles: [{ collection: "com.example.profile", shortName: "profile" }],
-      feeds: { network: { targets: ["event"] } },
       notify: "secret",
       collections: {
         event: {
@@ -409,7 +408,6 @@ describe("createWorker", () => {
     const lexicons = queryLexicons(
       "com.example.getCursor",
       "com.example.getProfile",
-      "com.example.getFeed",
       "com.example.event.getRecord",
       "com.example.event.listRecords",
       "com.example.event.featured",
@@ -433,7 +431,7 @@ describe("createWorker", () => {
       new Request("https://api.example.com/xrpc/com.example.getFeed"),
       env,
     );
-    expect(feed.status).toBe(400);
+    expect(feed.status).toBe(404);
     const custom = await worker.fetch(
       new Request("https://api.example.com/xrpc/com.example.event.featured"),
       env,
@@ -450,7 +448,6 @@ describe("createWorker", () => {
       expect.arrayContaining([
         "com.example.getCursor",
         "com.example.getProfile",
-        "com.example.getFeed",
         "com.example.event.featured",
       ]),
     );

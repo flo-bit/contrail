@@ -1,7 +1,6 @@
 {
   "namespace": "rsvp.atmo",
   "profiles": [],
-  "constellation": false,
   "collections": {
     "event": {
       "collection": "community.lexicon.calendar.event",

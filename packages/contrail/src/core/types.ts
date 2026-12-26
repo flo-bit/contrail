@@ -81,25 +81,6 @@ export type PipelineQueryHandler = (
   config: ContrailConfig
 ) => Promise<RecordSource>;
 
-export interface FeedTargetConfig {
-  /** Short name of the target collection. */
-  collection: string;
-  /** Per-target item cap. Falls back to FeedConfig.maxItems if unset. */
-  maxItems?: number;
-}
-
-export interface FeedConfig {
-  /** Short name of the follow collection. Defaults to "follow"
-   *  (auto-added with NSID `app.bsky.graph.follow`, `discover: false`). */
-  follow?: string;
-  /** Target collections to fan out to. Each entry is either a short name
-   *  or `{ collection, maxItems? }` for per-target caps. */
-  targets: (string | FeedTargetConfig)[];
-  /** Default per-target item cap when a target doesn't specify its own
-   *  (default: 200). Oldest items per (actor, collection) are pruned. */
-  maxItems?: number;
-}
-
 /** One DID-to-DID relationship: records of `collection` in an actor's own
  *  repository, each naming one other account. */
 export interface GraphConfig {
@@ -185,46 +166,7 @@ export function getDefaultGraph(config: ContrailConfig): string | undefined {
   return resolved?.graphs ? resolved.defaultGraph : normalizeGraphs(config.graphs).defaultGraph;
 }
 
-export const DEFAULT_FEED_MAX_ITEMS = 200;
 export const DEFAULT_FOLLOW_NSID = "app.bsky.graph.follow";
-export const DEFAULT_FOLLOW_SHORT = "follow";
-
-/** Normalize a feed target entry to FeedTargetConfig. */
-export function normalizeFeedTarget(
-  t: string | FeedTargetConfig
-): FeedTargetConfig {
-  return typeof t === "string" ? { collection: t } : t;
-}
-
-/** Resolve a feed's per-target item cap, falling back to FeedConfig.maxItems then global default. */
-export function feedTargetMaxItems(
-  feed: FeedConfig,
-  target: FeedTargetConfig
-): number {
-  return target.maxItems ?? feed.maxItems ?? DEFAULT_FEED_MAX_ITEMS;
-}
-
-/** Build a Map<target-NSID, maxItems> across all configured feeds, taking the
- *  largest cap if the same target collection appears in multiple feeds. */
-export function buildFeedTargetCaps(
-  config: ContrailConfig
-): Map<string, number> {
-  const caps = new Map<string, number>();
-  if (!config.feeds) return caps;
-  for (const feed of Object.values(config.feeds)) {
-    for (const t of feed.targets) {
-      const target = normalizeFeedTarget(t);
-      const colCfg = config.collections[target.collection];
-      if (!colCfg) continue;
-      const cap = feedTargetMaxItems(feed, target);
-      const nsid = colCfg.collection ?? target.collection;
-      const existing = caps.get(nsid) ?? 0;
-      if (cap > existing) caps.set(nsid, cap);
-    }
-  }
-  return caps;
-}
-
 export type CollectionMethod = "listRecords" | "getRecord";
 export const DEFAULT_COLLECTION_METHODS: CollectionMethod[] = [
   "listRecords",
@@ -397,7 +339,7 @@ export interface OrderedSourceConfig {
   epoch: string;
 }
 
-export type AtprotoServiceAuthMethod = "getFeed" | "notifyOfUpdate" | "syncGraph" | "createReport" | "listReports" | "resolveReport";
+export type AtprotoServiceAuthMethod = "notifyOfUpdate" | "syncGraph" | "createReport" | "listReports" | "resolveReport";
 
 export interface AtprotoServiceAuthConfig {
   /** Exact fragmented service reference used as the OAuth and JWT audience. */
@@ -464,7 +406,6 @@ export interface ContrailConfig {
    * cursor is persisted atomically with projected mutations and may be exposed
    * to clients as a cache invalidation coordinate. */
   orderedSource?: OrderedSourceConfig;
-  feeds?: Record<string, FeedConfig>;
   /** Opt-in DID-to-DID relationships (follows and the like). Adds the
    *  `networkOf` and `graph` parameters to `listRecords` and pipeline queries:
    *  records are filtered at read time to authors the given actor points at.
@@ -484,12 +425,6 @@ export interface ContrailConfig {
    *  responses gated by the caller's `atproto-accept-labelers` header. */
   labels?: import("./labels").LabelsConfig;
   moderation?: import("./moderation").ModerationConfig;
-  /** Constellation-backed reverse-follower lookup (default: enabled).
-   *  When a DID is first seen producing a discoverable record, contrail
-   *  queries Constellation for follow records pointing at that DID and
-   *  ingests synthesized rows for any follower already in our identities
-   *  table. Lets newcomers immediately appear in existing users' feeds. */
-  constellation?: ConstellationConfig | false;
   /** Network overrides for private-network or test deployments.
    *  All subfields default to current public-internet behavior;
    *  omitting `networkOverrides` entirely preserves current behavior.
@@ -565,18 +500,6 @@ export function optimizeAnalysisLimit(config: ContrailConfig): number {
   return DEFAULT_ANALYSIS_LIMIT;
 }
 
-export interface ConstellationConfig {
-  /** Override the default Constellation instance URL. */
-  url?: string;
-  /** Sent as the User-Agent header per Constellation's request that
-   *  callers identify themselves. Defaults to `contrail/<namespace>`. */
-  userAgent?: string;
-  /** Set false to disable lookups while keeping the table around. */
-  enabled?: boolean;
-}
-
-export const DEFAULT_CONSTELLATION_URL = "https://constellation.microcosm.blue";
-
 export interface ResolvedRelation {
   /** Short name of the child collection. */
   collection: string;
@@ -603,6 +526,10 @@ export interface ResolvedContrailConfig extends ContrailConfig {
  * Resolve config: apply defaults, auto-add profile collections, compute queryable maps.
  */
 export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
+  if ("feeds" in config || "constellation" in config ||
+      (Array.isArray(config.serviceAuth?.methods) && config.serviceAuth.methods.some((m: string) => m === "getFeed"))) {
+    throw new TypeError("feeds, getFeed and constellation were removed. Remove these settings, declare any follow collection explicitly and migrate to syncGraph + networkOf (docs/advanced/graphs.md).");
+  }
   // Before moderation setup, so the overlap is reported as the cause.
   const excludedModerator = Array.isArray(config.excludeRepos?.dids)
     ? config.moderation?.moderators?.find((did) => config.excludeRepos!.dids!.includes(did))
@@ -628,7 +555,7 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
     ) {
       throw new TypeError("serviceAuth.methods must contain unique methods");
     }
-    if (config.serviceAuth.methods.some((m) => !["getFeed", "notifyOfUpdate", "syncGraph", "createReport", "listReports", "resolveReport"].includes(m))) {
+    if (config.serviceAuth.methods.some((m) => !["notifyOfUpdate", "syncGraph", "createReport", "listReports", "resolveReport"].includes(m))) {
       throw new TypeError("Unknown serviceAuth method");
     }
     if (config.serviceAuth.methods.includes("syncGraph") && !config.graphs) {
@@ -637,12 +564,6 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
     if (config.serviceAuth.methods.some((m) => ["createReport", "listReports", "resolveReport"].includes(m)) &&
         (!config.moderation || config.moderation.reports === false)) {
       throw new TypeError("Report serviceAuth methods require moderation reports");
-    }
-    if (
-      config.serviceAuth.methods.includes("getFeed") &&
-      (!config.feeds || Object.keys(config.feeds).length === 0)
-    ) {
-      throw new TypeError("serviceAuth cannot protect getFeed without configured feeds");
     }
     if (
       config.serviceAuth.methods.includes("notifyOfUpdate") &&
@@ -735,30 +656,6 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
     }
   }
 
-  // Auto-add a follow collection for any feed that doesn't declare one.
-  // Default short name `follow` → `app.bsky.graph.follow`, with a `subject`
-  // filter so we only persist follows pointing at known DIDs.
-  const feeds = config.feeds;
-  if (feeds) {
-    const usedFollowShorts = new Set<string>();
-    for (const [, feed] of Object.entries(feeds)) {
-      const shortName = feed.follow ?? DEFAULT_FOLLOW_SHORT;
-      usedFollowShorts.add(shortName);
-    }
-    for (const short of usedFollowShorts) {
-      if (!collections[short]) {
-        collections[short] = {
-          collection: DEFAULT_FOLLOW_NSID,
-          discover: false,
-          subjectField: "subject",
-          // Feed internals should not create public collection methods unless
-          // the collection was explicitly declared by the application.
-          methods: [],
-        };
-      }
-    }
-  }
-
   // Re-resolving a config must not retain records-backed trust from an old
   // moderator list. Such sources are always derived from current policy.
   let labels = config.labels ? { ...config.labels, sources: config.labels.sources.filter((s) => !s.records) } : undefined;
@@ -847,39 +744,6 @@ function _resolveQueryableMaps(config: ContrailConfig): ResolvedMaps {
   return { queryable, relations, nsidToShort };
 }
 
-export function getFeedFollowShortNames(config: ContrailConfig): string[] {
-  if (!config.feeds) return [];
-  return [
-    ...new Set(
-      Object.values(config.feeds).map((f) => f.follow ?? DEFAULT_FOLLOW_SHORT)
-    ),
-  ];
-}
-
-/** Alias for getFeedFollowShortNames. */
-export const getFeedFollowCollections = getFeedFollowShortNames;
-
-/**
- * NSIDs whose ingest can mutate `feed_items`: feed *target* collections (a
- * create/update fans out to followers, a delete tears the item down) and feed
- * *follow* collections (a follow backfills the follower's feed, an unfollow
- * removes it). These are the only records that can push a feed over its cap, so
- * a tick that ingested none of them cannot have created prune work — callers use
- * this to skip the feed sweep on idle ticks. Returns an empty set when no feeds
- * are configured. */
-export function getFeedMutatingNsids(config: ContrailConfig): Set<string> {
-  const nsids = new Set<string>();
-  if (!config.feeds) return nsids;
-  for (const targetNsid of buildFeedTargetCaps(config).keys()) {
-    nsids.add(targetNsid);
-  }
-  for (const short of getFeedFollowShortNames(config)) {
-    const nsid = nsidForShortName(config, short);
-    if (nsid) nsids.add(nsid);
-  }
-  return nsids;
-}
-
 // Record types
 
 export interface RecordRow {
@@ -914,7 +778,7 @@ export interface IngestEvent {
   operation: "create" | "update" | "delete";
   cid: string | null;
   record: string | null;
-  /** Record/application time used by queries and feeds. */
+  /** Record/application time used by queries. */
   time_us: number;
   /** Local projection time. */
   indexed_at: number;
@@ -1006,25 +870,6 @@ export function validateConfig(config: ContrailConfig): void {
         if ((GRAPH_QUERY_PARAMS as readonly string[]).includes(param)) {
           throw new Error(
             `Queryable field "${field}" in "${short}" collides with the "${param}" graph parameter; rename the field or disable graphs`,
-          );
-        }
-      }
-    }
-  }
-
-  if (config.feeds) {
-    for (const [feedName, feed] of Object.entries(config.feeds)) {
-      const followShort = feed.follow ?? DEFAULT_FOLLOW_SHORT;
-      if (!config.collections[followShort]) {
-        throw new Error(
-          `Feed "${feedName}" references unknown follow collection "${followShort}"`
-        );
-      }
-      for (const t of feed.targets) {
-        const targetShort = normalizeFeedTarget(t).collection;
-        if (!config.collections[targetShort]) {
-          throw new Error(
-            `Feed "${feedName}" references unknown target collection "${targetShort}"`
           );
         }
       }

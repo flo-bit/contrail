@@ -580,18 +580,6 @@ describe("networkOf reads", () => {
   });
 });
 
-describe("alongside feeds", () => {
-  it("getFeed refuses graph parameters instead of ignoring them, and is otherwise unchanged", async () => {
-    const { list } = await setup({ graphs: true, feeds: { network: { targets: ["post"] } }, constellation: false });
-    await db.prepare("INSERT INTO feed_backfills (actor, feed, completed) VALUES (?, 'network', 1)").bind(alice).run();
-    expect((await list(`feed=network&actor=${alice}`, "getFeed")).status).toBe(200);
-    const refused = await list(`feed=network&actor=${alice}&networkOf=${alice}`, "getFeed");
-    expect(refused.status).toBe(400);
-    expect(refused.body.error).toBe("InvalidGraphQuery");
-    expect(pds.requests).toEqual([]);
-  });
-});
-
 describe("syncGraph", () => {
   it("reads every page, keeps unknown targets, drops duplicates and non-DIDs", async () => {
     const { contrail, list } = await setup();

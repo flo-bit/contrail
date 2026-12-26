@@ -48,7 +48,6 @@ const CONFIG = resolveConfig({
       collection: "com.example.follow", discover: false, subjectField: "subject", queryable: { subject: {} },
     },
   },
-  feeds: { following: { follow: "follow", targets: ["post"], maxItems: 20 } },
 });
 
 // Captured from the unmodified v17 initializer at ec26161, not computed by
@@ -88,7 +87,6 @@ async function indexDefinitions(db: Database) {
 
 async function expectReadIndexes(db: Database) {
   const indexes = await indexDefinitions(db);
-  expect(indexes.has("idx_feed_uri")).toBe(true);
   for (const [collection, field] of EQUALITY_FIELDS) {
     const name = `idx_${collection}_${field.replaceAll(".", "_")}`;
     expect(indexes.has(`${name}_time_uri`)).toBe(true);
@@ -114,7 +112,6 @@ async function seed(db: Database) {
 
 async function downgradeIndexes(db: Database) {
   const dialect = TEST_POSTGRES ? postgresDialect : sqliteDialect;
-  await db.prepare("DROP INDEX idx_feed_uri").run();
   for (const [collection, field] of EQUALITY_FIELDS) {
     const name = `idx_${collection}_${field.replaceAll(".", "_")}`;
     await db.prepare(`DROP INDEX ${name}_time_uri`).run();
@@ -128,7 +125,6 @@ async function snapshot(db: Database) {
     versions: (await db.prepare("SELECT * FROM record_versions ORDER BY uri").all()).results,
     hidden: (await db.prepare("SELECT * FROM moderation_hidden ORDER BY subject").all()).results,
     cursor: await db.prepare("SELECT * FROM cursor").first(),
-    feeds: (await db.prepare("SELECT * FROM feed_items ORDER BY actor, uri").all()).results,
     labels: (await db.prepare("SELECT * FROM labels ORDER BY src, uri, val").all()).results,
     fts: hasSearch ? (await db.prepare(TEST_POSTGRES
       ? "SELECT uri, search_vector::text FROM records_post ORDER BY uri"
@@ -146,7 +142,6 @@ async function expectIndexOnlyUpgrade(db: Database) {
   expect(await snapshot(db)).toEqual(before);
   const sql = recorded.calls.map((call) => call.sql).join("\n");
   expect(sql).not.toMatch(/(?:INSERT INTO|UPDATE) record_versions|(?:DELETE FROM|INSERT INTO) fts_|ALTER TABLE|UPDATE records_/i);
-  expect(sql).toContain("CREATE INDEX IF NOT EXISTS idx_feed_uri");
   const current = await getMeta(db, "schema_fingerprint");
   expect(current).not.toBe(LEGACY_FINGERPRINT);
   const warm = recordingDb(db);
@@ -185,7 +180,6 @@ describe("bounded record read indexes", () => {
       uri: "at://did:plc:author/com.example.reply/r", did: "did:plc:author", collection: "com.example.reply", rkey: "r",
       record: { subject: { uri: posts[0]!.uri } }, time_us: 2_000_000,
     })], CONFIG);
-    await db.prepare("INSERT INTO feed_items (actor, uri, collection, time_us) VALUES ('did:plc:reader', ?, 'com.example.post', 1)").bind(posts[0]!.uri).run();
     await db.prepare("INSERT INTO labels (src, uri, val, cts) VALUES ('did:plc:labeler', ?, 'warn', 1000)").bind(posts[0]!.uri).run();
     await db.prepare("INSERT INTO cursor (id, time_us) VALUES (1, 123)").run();
     await db.prepare("INSERT INTO moderation_hidden (subject, kind) VALUES (?, 'label')").bind(posts[1]!.uri).run();
@@ -288,19 +282,6 @@ describe("bounded record read indexes", () => {
     expect(range.records).toHaveLength(8);
   });
 
-  it("deletes every feed copy of a record without touching unrelated items", async () => {
-    const db = createTestDb();
-    await initSchema(db, CONFIG);
-    const posts = await seed(db);
-    for (const actor of ["did:plc:one", "did:plc:two", "did:plc:three"]) {
-      await db.batch(posts.slice(0, 2).map((post) => db.prepare("INSERT INTO feed_items (actor, uri, collection, time_us) VALUES (?, ?, 'com.example.post', 1)").bind(actor, post.uri)));
-    }
-    await ingestRecords(db, [{ ...posts[0]!, operation: "delete", record: null, cid: null, time_us: 2_000_000 }], CONFIG);
-    const rows = await db.prepare("SELECT uri FROM feed_items").all<{ uri: string }>();
-    expect(rows.results).toHaveLength(3);
-    expect(rows.results.every((row) => row.uri === posts[1]!.uri)).toBe(true);
-  });
-
   it.skipIf(TEST_POSTGRES)("uses the equality ordering and URI deletion indexes without a temporary sort", async () => {
     const db = createTestDb();
     await initSchema(db, CONFIG);
@@ -314,7 +295,5 @@ describe("bounded record read indexes", () => {
       expect(details).toContain("idx_post_category_time_uri");
       expect(details).not.toContain("USE TEMP B-TREE");
     }
-    const plan = await db.prepare("EXPLAIN QUERY PLAN DELETE FROM feed_items WHERE uri = ?").bind("at://example").all<{ detail: string }>();
-    expect(plan.results.some((row) => row.detail.includes("SEARCH feed_items USING INDEX idx_feed_uri"))).toBe(true);
   });
 });

@@ -79,19 +79,17 @@ const T0 = Date.parse("2026-12-25T00:00:00Z");
 const LIMIT_ERROR = "Too many API requests by single worker invocation.";
 
 function setup(
-  options: { dependent?: boolean; feeds?: boolean; jetstreams?: string[]; directory?: { asked: number }; excludePds?: boolean } = {},
+  options: { dependent?: boolean; jetstreams?: string[]; directory?: { asked: number }; excludePds?: boolean } = {},
 ) {
   const lines: string[] = [];
   const push = (...values: unknown[]) => void lines.push(values.map(String).join(" "));
   const config = resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: options.feeds ? { enabled: true } : false,
     orderedSource: { source: "jetstream", epoch: "reads" },
-    collections: options.dependent || options.feeds
+    collections: options.dependent
       ? { event: { collection: EVENT }, follow: { collection: FOLLOW, discover: false } }
       : { event: { collection: EVENT } },
-    ...(options.feeds ? { feeds: { home: { targets: ["event"] } } } : {}),
     ...(options.jetstreams ? { jetstreams: options.jetstreams } : {}),
     ...(options.excludePds ? { excludeRepos: { pds: ["other.test"] } } : {}),
     // The fallback to the PLC directory uses the real `fetch`. Nothing here may
@@ -167,12 +165,9 @@ const identity = (seq: number, did: string, handle: string) => ({
 const backlog = (count: number, from = 1) =>
   Array.from({ length: count }, (_, index) => commit(from + index));
 
-/** The seven authors of `backlog` have a fresh identity: no lookups. And so
- * have `followers` of those Constellation names. */
-async function knownAuthors(db: Database, followers = 0) {
+async function knownAuthors(db: Database) {
   const dids = [
     ...Array.from({ length: AUTHORS }, (_, n) => author(n)),
-    ...Array.from({ length: followers }, (_, n) => follower(n)),
   ];
   for (const [n, did] of dids.entries()) {
     await db
@@ -227,18 +222,10 @@ function metered(inner: Database, pace: Pace, tally: { db: number }): Database {
   };
 }
 
-const TID_CHARS = "234567abcdefghijklmnopqrstuvwxyz";
-/** A valid record key for a follow, another for every number. */
-const tid = (n: number) =>
-  "3lmb45" + Array.from({ length: 5 }, (_, k) => TID_CHARS[Math.floor(n / 32 ** (4 - k)) % 32]).join("") + "22";
-const follower = (n: number) => author(800_000 + n);
-
 /** The resolver, answering after `fetchMs` on the clock. Requests that are open
- * at the same time overlap. With `unresolved` it has no answer, so the
- * directory is asked. Constellation answers with one full page of followers,
- * each follow with its own key. */
+ * at the same time overlap. With `unresolved` it has no answer. */
 function resolver(fetchMs = 0, options: { unresolved?: boolean } = {}) {
-  const seen = { fetches: 0, constellation: 0 };
+  const seen = { fetches: 0 };
   vi.stubGlobal("fetch", async (input: unknown) => {
     seen.fetches++;
     const due = Date.now() + fetchMs;
@@ -251,11 +238,6 @@ function resolver(fetchMs = 0, options: { unresolved?: boolean } = {}) {
         ? new Response("{}", { status: 404 })
         : Response.json({ did, handle: `h${did.slice(-6)}.test`, pds: "https://pds.test" });
     }
-    seen.constellation++;
-    const subject = Number(params.get("subject")!.replace(/\D/g, "")) || 0;
-    return Response.json({
-      links: Array.from({ length: 100 }, (_, n) => ({ did: follower(n), rkey: tid(subject * 100 + n) })),
-    });
   });
   return seen;
 }

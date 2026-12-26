@@ -9,7 +9,6 @@ import {
   getDependentNsids,
   getDiscoverableNsids,
   repositoryAllowed,
-  buildFeedTargetCaps,
   jetstreamServices,
   resolveConfig,
 } from "./types";
@@ -24,13 +23,9 @@ import { ingestRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
 import { repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
-import { backfillFollowersFromConstellation } from "./constellation";
 import { createIngestState } from "./jetstream";
 import {
-  FEED_PRUNE_RECOVERY_INTERVAL_MS,
   maybeOptimize,
-  runFeedPruneSlice,
-  runGrownFeedPrune,
 } from "./maintenance";
 import {
   findTakeover,
@@ -69,10 +64,6 @@ const UNPROVEN_MS = 60_000;
  * failed connection. */
 const SEARCH_MS = 30_000;
 
-/** How often the long-lived persistent loop runs a bounded feed sweep. The
- *  process stays resident, so this in-memory throttle is reliable here (unlike
- *  the recycling cron isolate). */
-const FEED_SWEEP_INTERVAL_MS = 10_000;
 
 export interface PersistentJetstreamSubscription
   extends AsyncIterable<JetstreamLiveEvent> {
@@ -113,11 +104,6 @@ export async function runPersistent(
   const flushIntervalMs = options?.flushIntervalMs ?? 5_000;
   const signal = options?.signal;
   const state = createIngestState();
-  const feedState = {
-    lastFeedSweepMs: 0,
-    lastFullFeedPassMs: 0,
-    feedDirty: false,
-  };
   const services = jetstreamServices(config.jetstreams ?? []);
   const pooled = services.length > 1;
   if (pooled && options?.createSubscription) {
@@ -161,8 +147,6 @@ export async function runPersistent(
         signal,
         collections,
         knownDids,
-        newlyKnownDids: new Set<string>(),
-        feedState,
         log,
         createSubscription: options?.createSubscription,
       });
@@ -215,22 +199,12 @@ export async function runPersistent(
   log.log("Persistent ingestion stopped");
 }
 
-interface PersistentFeedState {
-  lastFeedSweepMs: number;
-  lastFullFeedPassMs: number;
-  feedDirty: boolean;
-}
-
 interface StreamOptions {
   batchSize: number;
   flushIntervalMs: number;
   signal?: AbortSignal;
   collections: string[];
   knownDids?: Set<string>;
-  /** DIDs that crossed from unknown→known during this stream's lifetime.
-   *  Drained on each flush so Constellation reverse-lookups can run for them. */
-  newlyKnownDids?: Set<string>;
-  feedState: PersistentFeedState;
   log: Logger;
   createSubscription?: PersistentIngestOptions["createSubscription"];
 }
@@ -241,7 +215,7 @@ async function streamAndFlush(
   session: LiveSession,
   opts: StreamOptions,
 ): Promise<{ progressed: boolean; failure?: unknown }> {
-  const { batchSize, flushIntervalMs, signal, collections, knownDids, feedState, log } = opts;
+  const { batchSize, flushIntervalMs, signal, collections, knownDids, log } = opts;
   const { cursor } = session;
   let fence = session.fence;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
@@ -420,7 +394,6 @@ async function streamAndFlush(
       if (knownDids) {
         for (const did of discoveredDids) {
           knownDids.add(did);
-          opts.newlyKnownDids?.add(did);
         }
       }
       inFlightKnownDids = undefined;
@@ -429,42 +402,12 @@ async function streamAndFlush(
         await flushIdentities(identityEntries);
       }
 
-      // A feed can only go over cap right after this batch's fan-out or follow
-      // backfill, so prune the feeds it grew (see the cron path in
-      // jetstream.ts). If the fan-out overflowed the budget or the prune
-      // failed, the sweep below picks up the rest.
-      if (config.feeds) {
-        try {
-          if (await runGrownFeedPrune(db, config, accepted)) {
-            feedState.feedDirty = true;
-          }
-        } catch (err) {
-          log.warn(`Grown-feed prune failed: ${err}`);
-          feedState.feedDirty = true;
-        }
-      }
-
       const uniqueDids = [...new Set(accepted.map((e) => e.did))];
       if (uniqueDids.length > 0) {
         try {
           await refreshStaleIdentities(db, uniqueDids, config);
         } catch (err) {
           log.warn(`Identity refresh failed: ${err}`);
-        }
-      }
-
-      // Drain newly-known DIDs and ask Constellation for back-edges. It prunes
-      // the feeds its follows backfill; whatever a failed backfill leaves over
-      // cap waits for the recovery pass.
-      if (config.feeds && opts.newlyKnownDids && opts.newlyKnownDids.size > 0) {
-        const drained = [...opts.newlyKnownDids];
-        opts.newlyKnownDids.clear();
-        for (const subj of drained) {
-          try {
-            await backfillFollowersFromConstellation(db, config, subj);
-          } catch (err) {
-            log.warn(`[constellation] subject=${subj} failed: ${err}`);
-          }
         }
       }
 
@@ -495,40 +438,6 @@ async function streamAndFlush(
       }
     }
 
-    // Bounded, cursored feed prune (see sweepFeedItems / runFeedPruneSlice).
-    // Runs whether or not this tick had events: a batch whose grown-feed prune
-    // overflowed or failed is swept promptly (throttled by the sweep
-    // interval), and the recovery interval still fires on a fully idle
-    // stream — the timer drives this flush, and
-    // the old "return early when the buffer is empty" path starved recovery,
-    // so over-cap rows from a lowered cap or a bulk import never drained while
-    // the stream was quiet. The recovery clock tracks the last *completed*
-    // full pass (not the last slice), so an overdue pass keeps slicing each
-    // tick until the cursor wraps rather than advancing one slice per interval.
-    if (config.feeds) {
-      const caps = buildFeedTargetCaps(config);
-      if (caps.size > 0) {
-        const now = Date.now();
-        const dirtyDue =
-          feedState.feedDirty &&
-          now - feedState.lastFeedSweepMs > FEED_SWEEP_INTERVAL_MS;
-        const recoveryDue =
-          now - feedState.lastFullFeedPassMs > FEED_PRUNE_RECOVERY_INTERVAL_MS;
-        if (dirtyDue || recoveryDue) {
-          const { pruned, done } = await runFeedPruneSlice(db, config);
-          if (done) feedState.lastFullFeedPassMs = now;
-          if (dirtyDue) {
-            feedState.feedDirty = false;
-            feedState.lastFeedSweepMs = now;
-          }
-          if (pruned > 0) {
-            log.log(
-              `Pruned ${pruned} feed items (sweep, reason=${dirtyDue ? "dirty" : "recovery"})`,
-            );
-          }
-        }
-      }
-    }
   };
   const flush = (last = false): Promise<void> => {
     const work = flushPending.catch(() => {}).then(() => flushWork(last));

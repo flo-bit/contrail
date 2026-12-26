@@ -74,7 +74,6 @@ export function snowglobeNetwork(
 		},
 		slingshot: false,
 		ufo: false,
-		constellation: false,
 		appview: false,
 		cdn: false
 	});

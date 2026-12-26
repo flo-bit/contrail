@@ -252,9 +252,6 @@ function orderedQueryableIndexNames(config: ContrailConfig): Map<string, string>
       reserved.add(queryableIndexName(relation.collection, getRelationField(relation)));
     }
   }
-  for (const feed of Object.values(config.feeds ?? {})) {
-    reserved.add(queryableIndexName(feed.follow ?? "follow", "subject"));
-  }
   const ordered = new Map<string, string>();
   for (const name of names) {
     let candidate = `${name}_time_uri`;
@@ -457,47 +454,6 @@ export async function applyCountColumns(
       await runIdempotentDdl(db, spec.sql);
     }
   }
-}
-
-function buildFeedTables(config: ContrailConfig, dialect: SqlDialect): string[] {
-  if (!config.feeds || Object.keys(config.feeds).length === 0) return [];
-  const statements = [
-    `CREATE TABLE IF NOT EXISTS feed_items (
-      actor TEXT NOT NULL,
-      uri TEXT NOT NULL,
-      collection TEXT NOT NULL,
-      time_us ${dialect.bigintType} NOT NULL,
-      PRIMARY KEY (actor, uri)
-    )`,
-    "CREATE INDEX IF NOT EXISTS idx_feed_actor_coll_time ON feed_items(actor, collection, time_us DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_feed_actor_time ON feed_items(actor, time_us DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_feed_uri ON feed_items(uri)",
-    `CREATE TABLE IF NOT EXISTS feed_prune_cursor (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      actor TEXT
-    )`,
-    `CREATE TABLE IF NOT EXISTS feed_backfills (
-      actor TEXT NOT NULL,
-      feed TEXT NOT NULL,
-      completed INTEGER NOT NULL DEFAULT 0,
-      retries INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT,
-      started_at ${dialect.bigintType},
-      PRIMARY KEY (actor, feed)
-    )`,
-  ];
-
-  const followCollections = new Set(
-    Object.values(config.feeds).map((feed) => feed.follow ?? "follow"),
-  );
-  const equality = equalityIndexNames(config);
-  for (const collection of followCollections) {
-    if (equality.has(queryableIndexName(collection, "subject"))) continue;
-    statements.push(
-      `CREATE INDEX IF NOT EXISTS idx_${sanitizeName(collection)}_subject ON ${recordsTableName(collection)}(${dialect.indexExpression(dialect.jsonExtract("record", "subject"))})`,
-    );
-  }
-  return statements;
 }
 
 /** New indexes are installed before their redundant predecessors are removed.
@@ -740,7 +696,6 @@ interface MigrationOp {
   table: string;
   column: string;
   columnDef: string;
-  target?: "feeds";
 }
 
 const MIGRATIONS: MigrationOp[] = [
@@ -797,33 +752,13 @@ const MIGRATIONS: MigrationOp[] = [
   { table: "discovery", column: "last_error", columnDef: "TEXT" },
   { table: "discovery", column: "last_attempt_at", columnDef: "BIGINT" },
   { table: "discovery", column: "next_retry_at", columnDef: "BIGINT" },
-  {
-    table: "feed_backfills",
-    column: "retries",
-    columnDef: "INTEGER NOT NULL DEFAULT 0",
-    target: "feeds",
-  },
-  {
-    table: "feed_backfills",
-    column: "last_error",
-    columnDef: "TEXT",
-    target: "feeds",
-  },
-  {
-    table: "feed_backfills",
-    column: "started_at",
-    columnDef: "BIGINT",
-    target: "feeds",
-  },
 ];
 
 async function runMigrations(
   db: Database,
-  hasFeeds: boolean,
 ): Promise<boolean> {
   let migratedProjectionToken = false;
   for (const operation of MIGRATIONS) {
-    if (operation.target === "feeds" && !hasFeeds) continue;
     const added = await addColumnIfNotExists(
       db,
       operation.table,
@@ -891,7 +826,6 @@ function schemaFingerprint(
     base: string[];
     collections: string[];
     indexes: string[];
-    feeds: string[];
     fts: string[];
   },
 ): string {
@@ -902,7 +836,6 @@ function schemaFingerprint(
     ...ddl.base,
     ...ddl.collections,
     ...ddl.indexes,
-    ...ddl.feeds,
     ...ddl.fts,
     // Keep the empty-array slot previously produced by canonicalChangeDefinitions
     // so existing databases without changes retain their exact schema_fingerprint.
@@ -944,13 +877,11 @@ export async function initSchema(
     .filter(Boolean);
   const collections = buildCollectionTables(config, dialect);
   const indexes = buildDynamicIndexes(config, dialect);
-  const feeds = buildFeedTables(config, dialect);
   const fts = buildFtsTables(config, dialect);
   const baseFingerprint = schemaFingerprint(config, dialect, {
     base,
     collections,
     indexes,
-    feeds,
     fts,
   });
   const fingerprint = `${baseFingerprint}:backfills-pending-v1`;
@@ -1006,8 +937,7 @@ export async function initSchema(
       storedLegacyVersion !== LEGACY_MIGRATIONS_VERSION
     ) {
       // Stamp decoupled markers once for databases created by earlier releases
-      // already at this fingerprint, so a future unrelated config change (like
-      // dropping `feeds`) won't fall back to a full FTS/legacy rebuild.
+      // already at this fingerprint, so a future unrelated config change won't fall back to a full FTS/legacy rebuild.
       await stampDecoupledMarkers();
     }
     await applyRepositoryScopes();
@@ -1027,7 +957,7 @@ export async function initSchema(
     return;
   }
 
-  for (const statement of [...base, ...collections, ...indexes, ...feeds]) {
+  for (const statement of [...base, ...collections, ...indexes]) {
     await runIdempotentDdl(db, statement);
   }
   await retireSupersededQueryableIndexes(db, config);
@@ -1042,8 +972,7 @@ export async function initSchema(
 
   await applyFtsTables(db, config, dialect, storedFtsRaw, hasExistingV17Schema);
 
-  const hasFeeds = !!(config.feeds && Object.keys(config.feeds).length > 0);
-  const migratedProjectionToken = await runMigrations(db, hasFeeds);
+  const migratedProjectionToken = await runMigrations(db);
   // After the migrations: older databases gain `retry_exhausted` there.
   await runIdempotentDdl(db, BACKFILLS_PENDING_INDEX_DDL);
   await db

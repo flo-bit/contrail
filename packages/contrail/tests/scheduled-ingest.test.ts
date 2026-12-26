@@ -64,13 +64,12 @@ import {
   type Logger,
 } from "../src/index";
 import { runIngestCycle } from "./scheduled-cycle";
-import { runGatedFeedPrune } from "../src/core/maintenance";
 import {
   loadKnownActorDids,
   lookupKnownActorDids,
   saveJetstreamCursor,
 } from "../src/core/db/records";
-import { createTestDb, feedUris, GROWN_FEED, seedGrownFeed } from "./helpers";
+import { createTestDb } from "./helpers";
 
 const COLLECTION = "com.example.event";
 
@@ -95,7 +94,6 @@ function config(logger: Logger, dependent = false) {
   return resolveConfig({
     namespace: "com.example",
     profiles: [],
-    constellation: false,
     collections: dependent
       ? {
           event: { collection: COLLECTION },
@@ -139,7 +137,7 @@ describe("bounded scheduled ingest cycles", () => {
     const output = logger();
     const items = "app.bsky.graph.listitem";
     const configured = resolveConfig({
-      namespace: "com.example", profiles: [], constellation: false,
+      namespace: "com.example", profiles: [],
       collections: { event: { collection: COLLECTION }, item: { collection: items, repos: ["did:plc:bot"] } },
       logger: output.value,
     });
@@ -603,7 +601,7 @@ describe("scheduled known-actor lookup", () => {
     const db = createTestDb();
     const items = "app.bsky.graph.listitem";
     const configured = resolveConfig({
-      namespace: "com.example", profiles: [], constellation: false,
+      namespace: "com.example", profiles: [],
       collections: {
         event: { collection: COLLECTION },
         follow: { collection: FOLLOW, discover: false },
@@ -735,53 +733,5 @@ describe("scheduled known-actor lookup", () => {
     expect(await followers(db)).toEqual([
       { did: "did:plc:fresh", rkey: "dependent" },
     ]);
-  });
-});
-
-describe("scheduled ingest feed prune", () => {
-  beforeEach(() => {
-    source.initialCursor = 0;
-    source.requestedCursors = [];
-    source.events = [];
-  });
-
-  it("prunes the feeds the cycle's events grew, and no others", async () => {
-    const EVENT = "community.lexicon.calendar.event";
-    const feedConfig = resolveConfig({
-      namespace: "com.example",
-      profiles: [],
-      constellation: false,
-      collections: { event: { collection: EVENT } },
-      feeds: { main: { targets: [{ collection: "event", maxItems: 2 }] } },
-      logger: logger().value,
-    });
-    const db = createTestDb();
-    await initSchema(db, feedConfig);
-    // Complete a recovery pass on the empty table, so the next is not due.
-    await runGatedFeedPrune(db, feedConfig, []);
-    await seedGrownFeed(db, EVENT);
-    const { author, follower, bystander } = GROWN_FEED;
-    source.events = [
-      {
-        kind: "commit",
-        time_us: 1_000_001,
-        did: author,
-        commit: {
-          rev: "1",
-          collection: EVENT,
-          operation: "create",
-          rkey: "new",
-          cid: "bafy-new",
-          record: { $type: EVENT, name: "New" },
-        },
-      },
-    ];
-
-    await runIngestCycle(db, feedConfig, budget);
-
-    const aliceFeed = await feedUris(db, follower, EVENT);
-    expect(aliceFeed).toHaveLength(2);
-    expect(aliceFeed[0]).toBe(`at://${author}/${EVENT}/new`);
-    expect(await feedUris(db, bystander, EVENT)).toHaveLength(5);
   });
 });

@@ -65,7 +65,6 @@ export function makeFixture(options: FixtureOptions) {
     },
     ...(full ? {
       profiles: [NSIDS.profile],
-      feeds: { following: { follow: "follow", targets: ["post"], maxItems: 100 } },
     } : {}),
     ...(moderated ? {
       moderation: { moderators: [MODERATOR], reports: false },

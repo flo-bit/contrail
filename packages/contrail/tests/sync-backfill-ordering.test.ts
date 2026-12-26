@@ -560,7 +560,7 @@ describe("backfill page ordering against live ingestion", () => {
                 cid: null,
                 value: { ...V1, name: "synthetic" },
                 timeUs: T_NEWER * 1000,
-                source: { id: "constellation", time_us: T_NEWER * 1000, revision: "ev0", cursor: "ev0" },
+                source: { id: "local", time_us: T_NEWER * 1000, revision: "ev0", cursor: "ev0" },
               }),
             ],
             SIM_CONFIG,

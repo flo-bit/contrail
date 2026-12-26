@@ -56,8 +56,6 @@ export function scaleConfig(warnings: string[]): ContrailConfig {
       follow: { collection: NSIDS.follow, discover: false, subjectField: "subject" },
     },
     profiles: [NSIDS.profile],
-    feeds: { following: { follow: "follow", targets: ["post"], maxItems: 100 } },
-    constellation: false,
     logger: {
       log() {},
       warn(...args: unknown[]) { if (warnings.length < 20) warnings.push(args.join(" ").slice(0, 300)); },
@@ -224,13 +222,9 @@ export async function runScale(backend: Backend, options: RunOptions) {
     assertions++;
 
     // ---- Post-seed state the routes need so they never attempt network acquisition.
-    const feedHot = actorDid(2), feedCold = actorDid(oracle.coldAuthor.index + 1);
     await meter.measure(async () => {
       for (const did of [oracle.hotAuthor.did, oracle.coldAuthor.did]) for (const nsid of [NSIDS.post, NSIDS.profile]) {
         await db.prepare("INSERT INTO backfills (did, collection, completed) VALUES (?, ?, 1) ON CONFLICT DO NOTHING").bind(did, nsid).run();
-      }
-      for (const actor of [feedHot, feedCold]) {
-        await db.prepare("INSERT INTO feed_backfills (actor, feed, completed) VALUES (?, 'following', 1) ON CONFLICT DO NOTHING").bind(actor).run();
       }
     });
     const optimize = options.optimize ? await meter.measure(() => contrail.optimize()) : null;
@@ -247,7 +241,7 @@ export async function runScale(backend: Backend, options: RunOptions) {
         check(Number(row!.n) === expected, `records_${short} has ${row!.n}, expected ${expected}`);
         assertions++;
       }
-      for (const table of ["feed_items", "record_versions", "identities"]) {
+      for (const table of ["record_versions", "identities"]) {
         tables[table] = Number((await db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>())!.n);
       }
     });
@@ -348,10 +342,6 @@ export async function runScale(backend: Backend, options: RunOptions) {
         validate: ([page]) => { check(page!.status === 200 && page!.body.uri === oracle.coldPost.uri, "cold record"); check((page!.body.commentsCount ?? 0) === oracle.coldPost.comments && (page!.body.reactionsCount ?? 0) === oracle.coldPost.reactions, "cold counts"); } },
       { name: "reference.list", description: "20 comments each hydrating its parent post", run: one("comment.listRecords?limit=20&hydratePost=true"),
         validate: ([page]) => every(records(page!, 20, 20), (r) => r.post && typeof r.post === "object", "reference hydrated") },
-      { name: "feed.hot", description: "following feed of a follower of the hot author, 2 pages", run: walk(`getFeed?feed=following&actor=${feedHot}&limit=25`, 2),
-        validate: (pages) => { const lists = pages.map((page) => records(page, 25)); disjoint(lists); every(lists.flat(), (r) => r.did === actorDid(0) || r.did === actorDid(1), "feed authors are followed"); } },
-      { name: "feed.cold", description: "following feed of an actor following one cold author", run: one(`getFeed?feed=following&actor=${feedCold}&limit=25`),
-        validate: ([page]) => { const list = records(page!, 25); check(list.length === Math.min(25, oracle.coldAuthor.posts), "cold feed size"); every(list, (r) => r.did === oracle.coldAuthor.did, "feed author"); } },
       { name: "profile.get", description: "getProfile for the hot author", run: one(`getProfile?actor=${oracle.hotAuthor.did}`),
         validate: ([page]) => check(page!.status === 200 && JSON.stringify(page!.body).includes(oracle.hotAuthor.did), `profile ${page!.status}`) },
     ];
@@ -426,7 +416,7 @@ export async function runScale(backend: Backend, options: RunOptions) {
     const n = options.operations;
     const all = (accepted: number, dropped: Record<string, number>) => check(accepted === n && !Object.keys(dropped).length, `expected ${n} accepted, got ${accepted} ${JSON.stringify(dropped)}`);
     const created = Array.from({ length: n }, (_, i) => synth(actorDid(postAuthor(plan, i)), NSIDS.post, `new${i}`, postRecord(plan, i)));
-    await workload("ingest.create", "new posts from skewed authors (index, FTS, feed fan-out)", created.map((event) => toIngest(event)), all);
+    await workload("ingest.create", "new posts from skewed authors (index, FTS)", created.map((event) => toIngest(event)), all);
     const updated = Array.from({ length: n }, (_, i) => {
       const index = Math.floor(plan.posts / 4) + i;
       return synth(actorDid(postAuthor(plan, index)), NSIDS.post, `p${index}`, { ...postRecord(plan, index), text: `edited ${i} ${COMMON_TERM}` });

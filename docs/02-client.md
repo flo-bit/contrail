@@ -106,7 +106,7 @@ for (const event of res.data.records) {
 
 ### Protected methods (service auth)
 
-If the AppView protects methods (such as `getFeed` or `notifyOfUpdate`) with AT Protocol service auth, pass the values from `manifest.serviceAuth` (`/.well-known/contrail`) to `createPublicServiceClient` and request `serviceAuth.scope` during OAuth sign-in:
+If the AppView protects methods (such as `syncGraph` or `notifyOfUpdate`) with AT Protocol service auth, pass the values from `manifest.serviceAuth` (`/.well-known/contrail`) to `createPublicServiceClient` and request `serviceAuth.scope` during OAuth sign-in:
 
 ```ts
 const contrail = createPublicServiceClient({

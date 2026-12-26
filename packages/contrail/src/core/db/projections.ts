@@ -6,7 +6,6 @@ import type {
   Statement,
 } from "../types";
 import {
-  getFeedFollowShortNames,
   recordsTableName,
   resolveCollectionKey,
 } from "../types";
@@ -33,7 +32,6 @@ import {
   collectParentCountTargets,
   type CountTarget,
 } from "./counts";
-import { buildFeedStatements } from "./feeds";
 import {
   MAX_STATEMENT_BINDINGS,
   buildProjectionGuardStatements,
@@ -246,7 +244,6 @@ export async function projectEvents(
   config: ContrailConfig,
   options?: {
     skipReplayDetection?: boolean;
-    skipFeedFanout?: boolean;
     /** Skip FTS and relation-count maintenance during canonical bulk loading. */
     skipDerivedProjections?: boolean;
     /** @internal Fast path strictly for fresh unpublished single-writer bulk
@@ -288,7 +285,6 @@ export async function projectEvents(
     return selection;
   }
 
-  const followCollections = getFeedFollowShortNames(config);
   const hasCountingRelations =
     !options?.skipDerivedProjections &&
     Object.values(config.collections).some((collection) =>
@@ -296,28 +292,19 @@ export async function projectEvents(
         (relation) => relation.count !== false,
       ),
     );
-  const needRecordContent =
-    followCollections.length > 0 || hasCountingRelations;
-
   // Existing state must be read after predecessor selection. A caller-provided
   // map can predate that selection and would make derived changes incorrect
   // even when the optimistic token guard itself succeeds.
   const needExistingState =
-    !freshBulk && (!options?.skipReplayDetection || needRecordContent);
+    !freshBulk && (!options?.skipReplayDetection || hasCountingRelations);
   const existingMap = needExistingState
-    ? await lookupExistingRecords(db, events, needRecordContent, config)
+    ? await lookupExistingRecords(db, events, hasCountingRelations, config)
     : new Map<string, ExistingRecordInfo>();
 
   const batch: Statement[] = [];
   // Keep only the final storage mutation for a URI within this atomic batch.
   // Derived projections still inspect every admitted event below.
   const storageMutations = new Map<string, StorageMutation>();
-
-  // Build a record-content map for feed statements (needs string values)
-  const existingRecordStrings = new Map<string, string | null>();
-  for (const [uri, info] of existingMap) {
-    existingRecordStrings.set(uri, info.record);
-  }
 
   // Collect all count recount targets across the batch, deduplicated
   const countTargets = new Map<string, CountTarget>();
@@ -334,15 +321,7 @@ export async function projectEvents(
     const table = recordsTableName(short);
     storageMutations.set(`${table}\0${e.uri}`, { event: e, table });
 
-    // Feed fanout still needs replay detection
-    const existingInfo = existingMap.get(e.uri);
-    const isReplay =
-      e.operation === "delete"
-        ? existingInfo === undefined
-        : existingInfo?.cid === e.cid;
-
     const runDerived = !options?.skipDerivedProjections;
-    const runFeed = !isReplay && !options?.skipFeedFanout && !!config.feeds;
     // Lazily parse event.record on first consumer demand: zero parses when no
     // consumer needs the JSON body, and at most one parse when multiple do.
     let parsed = false;
@@ -366,20 +345,6 @@ export async function projectEvents(
         getRecord,
       );
       collectParentCountTargets(e, config, countTargets);
-    }
-
-    if (runFeed) {
-      batch.push(
-        ...buildFeedStatements(
-          db,
-          e,
-          config,
-          existingRecordStrings,
-          getRecord,
-        ),
-      );
-    }
-    if (runDerived) {
       batch.push(...buildFtsStatements(db, e, config, getRecord));
     }
   }

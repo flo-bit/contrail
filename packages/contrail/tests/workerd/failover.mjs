@@ -8,7 +8,6 @@ import { jetstreamCheckpointStatements } from "../../src/core/live-ingest.ts";
 const config = (env) => ({
   namespace: "com.example",
   profiles: [],
-  constellation: false,
   jetstreams: [env.EAST, env.WEST],
   // The author of the stored records is looked up. A local mock answers for the
   // resolver (no identity, whatever its state), and there is no directory.
