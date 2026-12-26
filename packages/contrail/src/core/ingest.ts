@@ -268,6 +268,9 @@ export async function ingestRecords(
 interface ReadChecks {
   validation: Map<IngestEvent, RecordValidationFailure | null>;
   filters: Map<IngestEvent, boolean>;
+  /** Durable hits belong to this read, even if an earlier batch removes
+   * their last row. Proposed discoveries belong only to the preview. */
+  confirmed?: Set<string>;
 }
 
 /** Account SQL already sees same-batch puts. Before bypassing its existence
@@ -282,7 +285,13 @@ export async function checkArrivals(
   const pending = new Set<string>();
   const relevant = new Set<string>();
   for (const chunk of chunks) {
-    if (pending.size) for (const event of chunk.events) {
+    for (const update of chunk.accountUpdates) {
+      if (update.arriving) pending.add(update.did);
+    }
+    // Even a put in the account's own chunk may rely on a subject whose
+    // last post an earlier chunk will remove. Confirm it before any writes.
+    if (chunk === chunks[0] || !pending.size) continue;
+    for (const event of chunk.events) {
       if (!pending.has(event.did) || event.operation === "delete") continue;
       relevant.add(event.did);
       const key = resolveCollectionKey(config, event.collection);
@@ -291,12 +300,9 @@ export async function checkArrivals(
       const subject = field && record && getNestedValue(record, field);
       if (typeof subject === "string" && isDid(subject)) relevant.add(subject);
     }
-    for (const update of chunk.accountUpdates) {
-      if (update.arriving) pending.add(update.did);
-    }
   }
   if (!pending.size) return;
-  const checks: ReadChecks = { validation: new Map(), filters: new Map() };
+  const checks: ReadChecks = { validation: new Map(), filters: new Map(), confirmed: options.knownActorCache };
   const knownActorCache = options.knownActorCache && new Set(options.knownActorCache);
   const lastPut = new Map<string, number>();
   const preview = new Map<string, IngestEvent>();
@@ -425,7 +431,8 @@ export async function processRecords(
   // the evidence behind a peer's winning version is visible. Only PDS
   // policy needs actor scope earlier to decide which hosts to resolve.
   const earlyLookup = excludesByPds(config);
-  if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache);
+  const confirmed = preview && checks?.confirmed;
+  if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache, confirmed);
   if (knownDids && !cache && !hasDiscoverableMutation) {
     candidates = candidates.filter(({ event, shortName, record }) => {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) return true;
@@ -461,7 +468,6 @@ export async function processRecords(
   );
 
   const quietExclusions = new Set<IngestEvent>();
-  const ordinaryUris = new Set<string>();
   for (let index = 0; index < candidates.length; index++) {
     const { event, shortName, record } = candidates[index];
     const failure = validationFailures[index];
@@ -500,7 +506,6 @@ export async function processRecords(
       }
     }
     accepted.push(event);
-    ordinaryUris.add(event.uri);
   }
 
   // The PDS rule runs last, so only authors with something to store cost a
@@ -544,7 +549,6 @@ export async function processRecords(
     if (excluded.size > 0) {
       accepted = accepted.filter((event) => {
         if (!excluded.has(event.did) || event.collection === MODERATION_ACTION_NSID) return true;
-        ordinaryUris.delete(event.uri);
         if (!policyExcluded.has(event)) dropped.excludedRepository++;
         return false;
       });
@@ -591,12 +595,15 @@ export async function processRecords(
           db,
           (preview ? accepted.filter((event) => !preview.has(event.uri)) : accepted).map((event) => event.uri),
         );
-    // Keep the exclusion if there is a version to retract, including a put
-    // earlier in the same batch. Recheck on each projection retry.
-    const projectable = quietExclusions.size
-      ? accepted.filter((event) => !quietExclusions.has(event) ||
-          ordinaryUris.has(event.uri) || preview?.has(event.uri) || predecessors.has(event.uri))
-      : accepted;
+    // A quiet policy rejection only retracts an existing version or a
+    // competing mutation. Recheck if scope removes that competitor below.
+    const withRetractions = (events: IngestEvent[]) => {
+      if (!quietExclusions.size) return events;
+      const ordinary = new Set(events.filter((event) => !policyExcluded.has(event)).map((event) => event.uri));
+      return events.filter((event) => !quietExclusions.has(event) ||
+        ordinary.has(event.uri) || preview?.has(event.uri) || predecessors.has(event.uri));
+    };
+    const projectable = withRetractions(accepted);
     const requestedAtUs =
       options.authoritativeSourceObservation && !freshBulk && !options.projection
         ? options.sourceRequestedAtUs
@@ -625,7 +632,7 @@ export async function processRecords(
     // Confirm missing actors before dependent admission on *each* attempt,
     // including a successful superseded replay after a projection conflict.
     if (cache && (!earlyLookup || initial.superseded)) {
-      await cacheKnownActors(db, config, candidates, cache);
+      await cacheKnownActors(db, config, candidates, cache, confirmed);
     }
 
     const effectiveKnownDids = knownDids ? new Set(knownDids) : undefined;
@@ -670,7 +677,7 @@ export async function processRecords(
     // Reuse the initial selection when scope removed nothing. Otherwise
     // run the same in-memory comparison against the same predecessors.
     const ordered = eligible.length === toCheck.length ? initial
-      : scoped ? select(eligible) : { applied: eligible, superseded: initial.superseded };
+      : scoped ? select(withRetractions(eligible)) : { applied: eligible, superseded: initial.superseded };
     attemptDropped.superseded += ordered.superseded;
     const projectionExclusions = ordered.applied.filter((event) => policyExcluded.has(event));
     const subjectFiltered = ordered.applied.filter((event) => !policyExcluded.has(event));
@@ -845,6 +852,7 @@ async function cacheKnownActors(
     record: Record<string, unknown> | null;
   }>,
   cache: Set<string>,
+  confirmed?: Set<string>,
 ): Promise<void> {
   const missing = new Set<string>();
   for (const { event, shortName, record } of candidates) {
@@ -861,7 +869,10 @@ async function cacheKnownActors(
     }
   }
   if (missing.size === 0) return;
-  for (const did of await lookupKnownActorDids(db, config, missing)) cache.add(did);
+  for (const did of await lookupKnownActorDids(db, config, missing)) {
+    cache.add(did);
+    confirmed?.add(did);
+  }
 }
 
 async function loadKnownDids(

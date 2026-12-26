@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  getLastCursor, getIngestDiagnostics, initSchema, queryRecords, resolveConfig, runIngestCycle, runPersistent, saveCursor,
+  createIngestEvent, getLastCursor, getIngestDiagnostics, ingestRecords, initSchema, queryRecords, resolveConfig, runIngestCycle, runPersistent, saveCursor,
   type ContrailConfig, type Database,
 } from "../src/index";
 import { assertJetstreamServiceCompatibility, getLivePosition } from "../src/core/db";
@@ -272,6 +272,165 @@ describe("subject admission before selection", () => {
     return { ...event, commit: { ...event.commit, rkey: author === X ? "shared" : event.commit.rkey,
       rev: put(revision).commit.rev, record: { subject } } };
   };
+  const subjectConfig = {
+    post: { collection: POST },
+    reply: { collection: REPLY, discover: false, subjectField: "subject" },
+  };
+  const seed = async (evidence: "only row" | "identity" | "second row") => {
+    const fixture = await start({ collections: subjectConfig });
+    const { db, config } = fixture;
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(Z).run();
+    // No identity placeholder: the post itself is acquisition evidence.
+    const post = (rkey: string) => createIngestEvent({
+      did: Y, rkey, operation: "create", collection: POST, value: {}, cid: rkey, timeUs: 1,
+    });
+    await ingestRecords(db, evidence === "second row" ? [post("first"), post("second")] : [post("first")], config);
+    expect(await db.prepare("SELECT did FROM identities WHERE did = ?").bind(Y).first()).toBeNull();
+    if (evidence === "identity") await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(Y).run();
+    return fixture;
+  };
+  const fill = (from: number) => Array.from({ length: 49 }, (_, n) => put(from + n, `did:plc:filler${from + n}`));
+  const threeChunks = [remove(2, Y, POST, "first"), ...fill(3), account(52, false, 90),
+    directed(53, 3, X, Y), ...fill(54), directed(103, 2, X, Z)];
+
+  describe.each(["only row", "identity", "second row"] as const)("after deleting a subject's post, %s", (evidence) => {
+    it.each([0, 51, 102])("keeps the hold and newest eligible version, restart=%i", async (restart) => {
+      const { db, config, hidden, visible } = await seed(evidence);
+      const observed = new Map<number, unknown>();
+      const snapshot = async () => {
+        const version = await db.prepare("SELECT operation, source_revision FROM record_versions WHERE uri = ?")
+          .bind(`at://${X}/${REPLY}/shared`).first();
+        const hold = await db.prepare("SELECT active, cursor, inactive_us FROM account_state WHERE did = ?").bind(X)
+          .first<{ active: number; cursor: number; inactive_us: number }>();
+        return {
+          version, hold: hold && [hold.active, Number(hold.cursor), Number(hold.inactive_us)],
+          hidden: await hidden(), visible: (await visible()).length,
+          row: await db.prepare("SELECT cid FROM records_reply WHERE did = ?").bind(X).first(),
+        };
+      };
+      sequence(threeChunks);
+      let interrupted = false;
+      let actorReads = 0, versionReads = 0, batches = 0;
+      const writer: Database = { ...db, prepare(sql) {
+        if (sql.includes("SELECT v.value AS did FROM")) actorReads++;
+        if (sql.includes("FROM record_versions WHERE uri IN")) versionReads++;
+        return db.prepare(sql);
+      }, async batch(work) {
+        batches++;
+        const result = await db.batch(work);
+        const cursor = await getLastCursor(db);
+        if (cursor === 102 || cursor === 103) observed.set(cursor, await snapshot());
+        if (cursor === restart && !interrupted) {
+          interrupted = true;
+          throw new Error("restart after commit");
+        }
+        return result;
+      } };
+      if (restart) {
+        await expect(runIngestCycle(writer, config, { schemaInitialized: true })).rejects.toThrow("restart after commit");
+        expect(await getLastCursor(db)).toBe(restart);
+      }
+      await runIngestCycle(writer, config, { schemaInitialized: true });
+      expect(await getLastCursor(db)).toBe(103);
+      expect(await db.prepare("SELECT did FROM records_post WHERE did = ? AND rkey = 'first'").bind(Y).first()).toBeNull();
+      const lost = restart === 51 && evidence === "only row";
+      const expected = (revision: 2 | 3 | 4 | null) => ({
+        version: revision ? { operation: "create", source_revision: put(revision).commit.rev } : null,
+        hold: [0, 52, (BASE + 90) * 1000], hidden: true, visible: 0,
+        row: revision ? { cid: ({ 2: "cid103", 3: "cid53", 4: "cid104" })[revision] } : null,
+      });
+      expect([observed.get(102), observed.get(103)]).toEqual([expected(lost ? null : 3), expected(lost ? 2 : 3)]);
+      if (!restart) expect({ actorReads, versionReads, batches }).toEqual({ actorReads: 5, versionReads: 5, batches: 3 });
+      // A fresh read cannot keep using evidence which only the earlier read saw.
+      await consume("scheduled", db, config, [directed(104, 4, X, Y)]);
+      expect(await snapshot()).toEqual(evidence === "only row" ? expected(lost ? 2 : 3) : expected(4));
+    });
+  });
+
+  it("does not grant lifecycle eligibility on a fresh read without a qualifying arrival", async () => {
+    const { db, config, hidden, state } = await seed("only row");
+    await consume("scheduled", db, config, threeChunks.filter((e) => e.seq <= 51));
+    expect(await getLastCursor(db)).toBe(51);
+    // Y is now unknown, X only has a backfill, and this read does not see the reply to Z.
+    await consume("scheduled", db, config, threeChunks.filter((e) => e.seq <= 102));
+    expect(await getLastCursor(db)).toBe(102);
+    expect(await db.prepare("SELECT did FROM records_reply").first()).toBeNull();
+    expect(await state()).toBeNull();
+    expect(await hidden()).toBe(false);
+  });
+
+  it("keeps the subject confirmation if the read itself ends after the account batch", async () => {
+    const { db, config, hidden, visible, state } = await seed("only row");
+    sequence(threeChunks);
+    await boundedCycle(db, config, { maxCandidates: 100 });
+    expect(await getLastCursor(db)).toBe(102);
+    const before = [await state(), await hidden(), await visible()];
+    await runIngestCycle(db, config);
+    expect(await getLastCursor(db)).toBe(103);
+    expect([before, await state(), await hidden(), await visible()]).toEqual([[{ active: 0 }, true, []], { active: 0 }, true, []]);
+    expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual({ cid: "cid53" });
+  });
+
+  it("admits the first reply to a confirmed subject in a later batch, but not in a fresh read", async () => {
+    const { db, config, hidden, visible, state } = await seed("only row");
+    sequence([account(2, false, 90), remove(3, Y, POST, "first"), ...fill(4), directed(53, 3, X, Y)]);
+    await runIngestCycle(db, config);
+    expect(await getLastCursor(db)).toBe(53);
+    expect([await state(), await hidden(), await visible()]).toEqual([{ active: 0 }, true, []]);
+    expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual({ cid: "cid53" });
+    await consume("scheduled", db, config, [directed(54, 4, X, Y)]);
+    expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual({ cid: "cid53" });
+  });
+
+  it.each(["future", "peer", "scoped", "excluded", "pds"])("does not share proposed discoveries or cache misses: %s", async (kind) => {
+    const ITEM = "example.local.item";
+    const { db, config, state, hidden, visible } = await start({
+      collections: kind === "scoped" ? { ...subjectConfig, item: { collection: ITEM, repos: [Y] } } : subjectConfig,
+      ...(kind === "excluded" ? { excludeRepos: { dids: [Y] } } : {}),
+      ...(kind === "pds" ? { excludeRepos: { pds: ["blocked.test"] } } : {}),
+    });
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    if (kind === "scoped") expect(await db.prepare("SELECT did FROM backfills WHERE collection = ?").bind(ITEM).first()).toEqual({ did: Y });
+    if (kind === "pds") await db.batch([X, Y, ...fill(4).map((e) => e.did)].map((did) =>
+      db.prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, ?, ?)").bind(did, did === Y ? "https://blocked.test" : "https://allowed.test", Date.now())));
+    const initial = directed(3, 3, X, kind === "peer" ? X : Y);
+    const late = directed(54, kind === "peer" ? 4 : 2, X, Y);
+    const candidate = kind === "peer" ? [] : [put(53, Y, kind === "scoped" ? ITEM : POST)];
+    sequence([account(2, false, 90), initial, ...fill(4), ...candidate, late]);
+    const writer: Database = { ...db, async batch(work) {
+      const result = await db.batch(work);
+      if (kind === "peer" && await getLastCursor(db) === 52) {
+        await ingestRecords(db, [createIngestEvent({
+          did: Y, rkey: "frompeer", operation: "create", collection: POST, value: {}, cid: "peer", timeUs: 1,
+        })], config);
+      }
+      return result;
+    } };
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    const admitted = kind === "future" || kind === "peer";
+    expect(await getLastCursor(db)).toBe(54);
+    expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual(admitted ? { cid: "cid54" } : null);
+    expect(await state()).toEqual(admitted ? { active: 0 } : null);
+    expect(await hidden()).toBe(admitted);
+    expect(await visible()).toEqual([]);
+  });
+
+  it.each([false, true])("omits a quiet filter tombstone unless there is an eligible put, known subject=%s", async (known) => {
+    const { db, config } = await start({ collections: { ...subjectConfig, reply: {
+      ...subjectConfig.reply, recordFilter: (r) => !r.reject, recordFilterTombstones: false,
+    } } });
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(X).run();
+    const first = directed(2, 2, X, known ? X : Z);
+    const last = directed(3, 3, X, X);
+    const rejected = { ...last, commit: { ...last.commit, record: { subject: X, reject: true } } };
+    await consume("scheduled", db, config, [first, rejected]);
+    expect(await getLastCursor(db)).toBe(3);
+    expect(await db.prepare("SELECT did FROM records_reply").first()).toBeNull();
+    expect(await db.prepare("SELECT operation, source_revision FROM record_versions WHERE uri = ?").bind(`at://${X}/${REPLY}/shared`).first())
+      .toEqual(known ? { operation: "delete", source_revision: last.commit.rev } : null);
+  });
+
   it("checks a full batch of unknown subjects once, without projecting their puts", async () => {
     const filter = vi.fn(() => true);
     const { db, config } = await start({
