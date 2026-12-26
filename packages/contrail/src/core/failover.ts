@@ -100,10 +100,12 @@ export function resumeSession(position: LivePosition, pooled: boolean): LiveSess
   };
 }
 
-/** Connected without new data is not an outage. A prior failure no longer
- * counts; an operator may nevertheless want to check a frozen stream. */
-export async function noteQuiet(db: Database, position: LivePosition, log: Logger) {
-  if (position.failingSince !== null || position.search) await saveFailingSince(db, position, null);
+/** Silence never initiates a search. A verified quiet connection ends a
+ * previous outage, but a missing inclusive proof or an outstanding unstamped
+ * prefix is not evidence of recovery. */
+export async function noteQuiet(db: Database, position: LivePosition, log: Logger, verified: boolean) {
+  const gap = position.witnessedSeq !== null && position.cursor !== null && position.witnessedSeq < position.cursor;
+  if (verified && !gap && (position.failingSince !== null || position.search)) await saveFailingSince(db, position, null);
   if (position.savedAt !== null && Date.now() - position.savedAt >= FAILOVER_AFTER_MS) {
     log.warn(`[ingest] no verified progress on ${position.service} since ${new Date(position.savedAt).toISOString()}; quiet or stalled, staying on this service`);
   }
@@ -279,10 +281,7 @@ export async function findTakeover(
   const { cursor, failingSince } = position;
   const { failure, log, signal, limitMs } = options;
   if (cursor === null) return null;
-  if (isIdleTimeout(failure)) {
-    await noteQuiet(db, position, log);
-    return null;
-  }
+  if (isIdleTimeout(failure)) return null;
   // Even a slow cron needs more than one failed attempt.
   if (failingSince === null) await saveFailingSince(db, position, Date.now());
   if (failingSince === null || Date.now() - failingSince < FAILOVER_AFTER_MS) return null;

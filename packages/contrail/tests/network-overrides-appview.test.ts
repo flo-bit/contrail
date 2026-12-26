@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createApp } from "../src/index";
 import { runIngestCycle } from "./scheduled-cycle";
-import {  } from "../src/index";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { createTestDbWithSchema, TEST_CONFIG } from "./helpers";
 import type { ContrailConfig } from "../src/index";
@@ -13,8 +12,8 @@ import type { ContrailConfig } from "../src/index";
 vi.mock("../src/core/jetstream-live", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/core/jetstream-live")>();
   class MockJetstreamSubscription {
-    cursor: number | null = null;
-    constructor(_opts: unknown) {}
+    cursor: number;
+    constructor(opts: { cursor?: number }) { this.cursor = opts.cursor ?? 0; }
     async *[Symbol.asyncIterator]() {
       yield {
         kind: "commit",

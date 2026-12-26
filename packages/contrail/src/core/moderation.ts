@@ -5,7 +5,7 @@ import type {
   IngestEvent,
   Statement,
 } from "./types";
-import { recordsTableName } from "./types";
+import { collectionAcquisition, recordsTableName, resolveCollectionKey } from "./types";
 import { getDialect, isPostgresDialect } from "./dialect";
 import type { SqlDialect } from "./dialect";
 import { batchedInQuery } from "./router/helpers";
@@ -13,6 +13,19 @@ import { MODERATION_ACTION_NSID } from "../moderation-contract";
 
 export { MODERATION_ACTION_NSID };
 export const BLUESKY_MODERATION_DID = "did:plc:ar7c4by46qjdydhdevvrndac";
+
+/** Identity rows themselves confer acquisition membership. Never widen a
+ * publisher scope, turn a tombstone into discovery or follow a moderator
+ * just because we applied their action. Dependent puts passed admission. */
+export function indexedAuthors(config: ContrailConfig, admitted: IngestEvent[]): string[] {
+  const authors = new Set<string>();
+  for (const event of admitted) {
+    if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID || !isDid(event.did)) continue;
+    const key = resolveCollectionKey(config, event.collection);
+    if (key && collectionAcquisition(config.collections[key]).mode !== "repos") authors.add(event.did);
+  }
+  return [...authors];
+}
 
 export interface ModerationConfig {
   moderators: string[];
@@ -39,6 +52,8 @@ export interface AccountUpdate {
   originUs?: number | null;
   /** A deactivation this activation followed in the same batch. */
   after?: AccountUpdate;
+  /** Earlier evidence of release after the last deactivation, at its own cursor. */
+  release?: AccountUpdate;
   cursor: number;
   /** The actor is not known yet, but a record of it follows in the same drain,
    * possibly in a later transaction. Stored without the check for a known
@@ -590,7 +605,11 @@ export function accountUpdateStatements(
   // Even within the new epoch, replay can bring older activations.
   const moved = afterMove ? 1 : 0;
   const held = `(account_state.active = 0 AND (account_state.held = 1 OR ${crossing}))`;
-  stmts.push(...updates.flatMap((u) => (u.after ? [u.after, u] : [u])).map((u) =>
+  const transitions = updates.flatMap((u) => {
+    const events = [u.after, u.release, u].filter((event): event is AccountUpdate => !!event);
+    return events.map((event) => ({ ...event, arriving: u.arriving }));
+  });
+  stmts.push(...transitions.map((u) =>
     db
       .prepare(
         `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us, held, inactive_us)

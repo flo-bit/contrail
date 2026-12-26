@@ -19,9 +19,9 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
     constructor(options: { cursor?: number }) {
       this.start = options.cursor ?? 0;
       this.cursor = this.start;
-      source.requestedCursors.push(this.start);
     }
     async *[Symbol.asyncIterator]() {
+      source.requestedCursors.push(this.start);
       let sent = 0;
       for (const event of source.events) {
         // V2 replay is inclusive at the server and de-duplicated by the client.
@@ -811,7 +811,7 @@ describe("several services, events without a witnessedAt", () => {
     expect(await rkeys(inner)).toEqual(expected(101, 2_100));
   });
 
-  it("stretches with and without: the position follows the proof once there is one", async () => {
+  it("stretches with and without: storage advances separately from proof", async () => {
     const { inner, config } = await proven();
     const witnessed = (seq: number) => seq === 221 || seq === 352;
     source.events = stretch(101, 432, witnessed);
@@ -821,23 +821,23 @@ describe("several services, events without a witnessedAt", () => {
         const row = await position(inner);
         saved.push([row.time_us!, row.witnessed_seq!]);
         // Never a position ahead of the records, proven or not.
-        expect(await rkeys(inner)).toEqual(expected(101, Math.min(432, 100 + 50 * saved.length)));
+        expect(await rkeys(inner)).toEqual(expected(101, row.time_us!));
       },
     });
 
     await runIngestCycle(db, config);
-    // Parts of 50: two before the first proof, then the proof is the position
-    // until the next one. Events after it are stored and read again.
+    // Every part saves its last event, separately from its newest proof.
     expect(saved).toEqual([
-      [150, 100], [200, 100], [221, 221], [221, 221], [221, 221], [352, 352], [352, 352],
+      [150, 100], [200, 100], [250, 221], [300, 221], [350, 221], [400, 352], [432, 352],
     ]);
     expect((await position(inner)).saved_at).toBe(T0);
 
-    // The rest came without a proof: it moves the position, unproven.
+    // Replayed events spend no candidate budget. A new stamp covers the tail.
     vi.setSystemTime(T0 + 60_000);
+    source.events.push(...stretch(433, 433, () => true));
     await runIngestCycle(db, config);
-    expect(await position(inner)).toMatchObject({ time_us: 432, witnessed_seq: 352, saved_at: T0 });
-    expect(await rkeys(inner)).toEqual(expected(101, 432));
+    expect(await position(inner)).toMatchObject({ time_us: 433, witnessed_seq: 433, saved_at: T0 + 60_000 });
+    expect(await rkeys(inner)).toEqual(expected(101, 433));
   });
 
   it("stretches with and without, cut after two writes including a new failure marker", async () => {
@@ -847,7 +847,7 @@ describe("several services, events without a witnessedAt", () => {
     // A part takes 21 seconds, and none is started after 40 of the 50.
     const after = await cycles(inner, config, 432, { writeMs: 21_000 }, {});
     expect(after.map((row) => [row.time_us, row.witnessed_seq])).toEqual([
-      [200, 100], [221, 221], [321, 221], [352, 352], [402, 352], [432, 352],
+      [200, 100], [300, 221], [400, 352], [432, 352],
     ]);
     expect(await rkeys(inner)).toEqual(expected(101, 432));
   });

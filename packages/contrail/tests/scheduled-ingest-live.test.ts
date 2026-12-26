@@ -28,9 +28,9 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
     constructor(options: { cursor?: number }) {
       this.start = options.cursor ?? 0;
       this.cursor = this.start;
-      source.connections++;
     }
     async *[Symbol.asyncIterator]() {
+      source.connections++;
       for (const event of source.events) {
         if (event.seq <= this.start) continue;
         if (source.live) {

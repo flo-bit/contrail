@@ -34,9 +34,9 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
       // A connection that has to prove where it starts sends that event again.
       this.inclusive = options.verify !== undefined;
       this.signal = options.signal;
-      source.connections.push(this.start);
     }
     async *[Symbol.asyncIterator]() {
+      source.connections.push(this.start);
       if (source.failFrom !== null && source.connections.length >= source.failFrom) {
         throw new Error("socket dropped");
       }

@@ -22,6 +22,7 @@ import {
 } from "../dialect";
 import {
   actionProjectionStatements,
+  indexedAuthors,
   labelBackfillEnqueueStatements,
   visibleRecordSql,
 } from "../moderation";
@@ -386,7 +387,7 @@ export async function projectEvents(
   batch.push(
     ...labelBackfillEnqueueStatements(
       db,
-      events.filter((e) => e.operation !== "delete").map((e) => e.did),
+      indexedAuthors(config, events),
       config,
     ),
   );

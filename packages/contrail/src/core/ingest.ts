@@ -1,5 +1,5 @@
 import { isDid, parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
-import { MODERATION_ACTION_NSID, parseModerationAction } from "./moderation";
+import { MODERATION_ACTION_NSID, parseModerationAction, type AccountUpdate } from "./moderation";
 import type {
   ContrailConfig,
   Database,
@@ -259,6 +259,73 @@ export async function ingestRecords(
   config: ContrailConfig,
   options: IngestRecordsOptions = {},
 ): Promise<IngestRecordsResult> {
+  return processRecords(db, events, config, options);
+}
+
+/** Internal to a single scheduled read. Looking ahead for an account whose
+ * first record is in a later batch must not call application filters twice. */
+interface ReadChecks {
+  validation: Map<IngestEvent, RecordValidationFailure | null>;
+  filters: Map<IngestEvent, boolean>;
+}
+
+/** Account SQL already sees same-batch puts. Before bypassing its existence
+ * check for a later batch, test that actor's candidates and any discovery
+ * their subject depends on. Keep provisional discoveries out of the writer. */
+export async function checkArrivals(
+  db: Database,
+  config: ContrailConfig,
+  chunks: { events: IngestEvent[]; accountUpdates: AccountUpdate[] }[],
+  options: Pick<IngestRecordsOptions, "knownActorCache" | "warningSamples" | "exclusionLookup">,
+): Promise<ReadChecks | undefined> {
+  const pending = new Set<string>();
+  const relevant = new Set<string>();
+  for (const chunk of chunks) {
+    if (pending.size) for (const event of chunk.events) {
+      if (!pending.has(event.did) || event.operation === "delete") continue;
+      relevant.add(event.did);
+      const key = resolveCollectionKey(config, event.collection);
+      const field = key && config.collections[key]?.subjectField;
+      const record = field && parseRecord(event.record);
+      const subject = field && record && getNestedValue(record, field);
+      if (typeof subject === "string" && isDid(subject)) relevant.add(subject);
+    }
+    for (const update of chunk.accountUpdates) {
+      if (update.arriving) pending.add(update.did);
+    }
+  }
+  if (!pending.size) return;
+  const checks: ReadChecks = { validation: new Map(), filters: new Map() };
+  const knownActorCache = options.knownActorCache && new Set(options.knownActorCache);
+  const lastPut = new Map<string, number>();
+  for (const [index, chunk] of chunks.entries()) {
+    const candidates = chunk.events.filter((event) => relevant.has(event.did));
+    if (!candidates.length) continue;
+    const result = await processRecords(db, candidates, config, { ...options, knownActorCache }, checks, true);
+    for (const did of result.discoveredDids) knownActorCache?.add(did);
+    for (const event of result.accepted) {
+      if (event.operation !== "delete" && event.collection !== MODERATION_ACTION_NSID) lastPut.set(event.did, index);
+    }
+  }
+  for (const [index, chunk] of chunks.entries()) {
+    for (const update of chunk.accountUpdates) {
+      if (update.arriving && (lastPut.get(update.did) ?? -1) <= index) delete update.arriving;
+    }
+  }
+  return checks;
+}
+
+/** The preview stops at admission. It never writes a record, identity,
+ * lifecycle, diagnostics or checkpoint. Exclusion lookups share the normal
+ * budget and host cache. The writer still checks winners against live state. */
+export async function processRecords(
+  db: Database,
+  events: IngestEvent[],
+  config: ContrailConfig,
+  options: IngestRecordsOptions,
+  checks?: ReadChecks,
+  preview = false,
+): Promise<IngestRecordsResult> {
   let accepted: IngestEvent[] = [];
   const policyExcluded = new Set<IngestEvent>();
   const dropped: IngestDropCounts = {
@@ -385,7 +452,8 @@ export async function ingestRecords(
   // while preserving source order when applying admission decisions below.
   const validationFailures = await Promise.all(
     candidates.map(({ event, record }) =>
-      record ? validateCanonicalRecord(config, event, record) : null,
+      checks?.validation.has(event) ? checks.validation.get(event)! :
+        record ? validateCanonicalRecord(config, event, record) : null,
     ),
   );
 
@@ -394,6 +462,7 @@ export async function ingestRecords(
   for (let index = 0; index < candidates.length; index++) {
     const { event, shortName, record } = candidates[index];
     const failure = validationFailures[index];
+    if (preview) checks!.validation.set(event, failure ?? null);
     if (failure) {
       incrementValidationDrop(dropped, failure);
       continue;
@@ -402,15 +471,19 @@ export async function ingestRecords(
     const collection = config.collections[shortName];
     const filter = collection?.recordFilter;
     if (record && filter) {
-      let keep = false;
-      try {
-        keep = filter(record);
-      } catch (error) {
-        emitIngestWarning(
-          logger,
-          options.warningSamples,
-          `[ingest] recordFilter threw for ${event.uri}: ${error}`,
-        );
+      let keep = checks?.filters.get(event);
+      if (keep === undefined) {
+        try {
+          keep = filter(record);
+        } catch (error) {
+          emitIngestWarning(
+            logger,
+            options.warningSamples,
+            `[ingest] recordFilter threw for ${event.uri}: ${error}`,
+          );
+          keep = false;
+        }
+        if (preview) checks!.filters.set(event, keep);
       }
       if (!keep) {
         dropped.recordFilter++;
@@ -592,6 +665,7 @@ export async function ingestRecords(
       effectiveKnownDids,
       attemptDropped,
     );
+    if (preview) return { accepted: subjectFiltered, dropped: attemptDropped, discoveredDids };
     const projectionEvents = [...subjectFiltered, ...projectionExclusions];
     const diagnosticCounts: IngestDiagnosticCounts = {
       unknown_collection: attemptDropped.unknownCollection,

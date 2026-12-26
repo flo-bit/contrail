@@ -1,0 +1,448 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  getLastCursor, getIngestDiagnostics, initSchema, queryRecords, resolveConfig, runIngestCycle, runPersistent, saveCursor,
+  type ContrailConfig, type Database,
+} from "../src/index";
+import { assertJetstreamServiceCompatibility, getLivePosition } from "../src/core/db";
+import { accountUpdateStatements } from "../src/core/moderation";
+import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { createTestDb } from "./helpers";
+import { runIngestCycle as boundedCycle } from "./scheduled-cycle";
+import { refreshStaleIdentities } from "../src/core/identity";
+import { bindRecordValidationProvider } from "../src/core/validation";
+
+// Only the wire and post-save identity enrichment are fake. Positions,
+// admission, batching, visibility and the response-loss path use the real DB.
+const source = vi.hoisted(() => ({
+  open: null as null | ((cursor: number, url: string) => AsyncIterable<unknown>),
+}));
+vi.mock("../src/core/jetstream-live", async (original) => {
+  const actual = await original<typeof import("../src/core/jetstream-live")>();
+  return {
+    ...actual,
+    JetstreamLiveSubscription: class {
+      cursor: number;
+      url: string;
+      opened?: () => void;
+      constructor(options: { url: string; cursor?: number; onConnectionOpen?: () => void }) {
+        this.opened = options.onConnectionOpen;
+        this.cursor = new actual.JetstreamLiveSubscription(options).cursor;
+        this.url = options.url;
+      }
+      [Symbol.asyncIterator]() { this.opened?.(); return source.open!(this.cursor, this.url)[Symbol.asyncIterator](); }
+    },
+  };
+});
+vi.mock("../src/core/identity", async (original) => ({
+  ...(await original<typeof import("../src/core/identity")>()),
+  refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),
+}));
+afterEach(() => { source.open = null; vi.useRealTimers(); });
+
+const X = "did:plc:newactor";
+const EAST = "https://east.test";
+const WEST = "https://west.test";
+const POST = "example.local.post";
+const REPLY = "example.local.reply";
+const BASE = Date.parse("2025-01-01T00:00:00Z");
+const stamp = (seq: number) => ({ seq, time_us: BASE * 1000 + seq, witnessed_us: BASE * 1000 + seq });
+const put = (seq: number, did = X, collection = POST, reject = false) => ({
+  ...stamp(seq), did, kind: "commit", commit: {
+    operation: "create", collection, rev: String(seq).padStart(13, "0"), rkey: `r${seq}`, cid: `cid${seq}`,
+    record: { $type: collection, reject },
+  },
+});
+const account = (seq: number, active: boolean, origin?: number) => ({
+  ...stamp(seq), did: X, kind: "account", account: {
+    did: X, active, ...(!active ? { status: "takendown" } : {}),
+    ...(origin === undefined ? {} : { time: new Date(BASE + origin).toISOString() }),
+  },
+});
+const sequence = (events: { seq: number }[], stop?: AbortController) => {
+  source.open = async function* (cursor) {
+    for (const event of events) if (event.seq > cursor) yield event;
+    stop?.abort();
+  };
+};
+function configuration(extra: Partial<ContrailConfig> = {}) {
+  return resolveConfig({
+    namespace: "example.local", profiles: [], jetstreams: [EAST, WEST],
+    orderedSource: { source: "jetstream", epoch: "test" },
+    collections: {
+      post: { collection: POST, recordFilter: (r) => !r.reject },
+      reply: { collection: REPLY, discover: false },
+    },
+    logger: { log() {}, warn() {}, error() {} }, ...extra,
+  });
+}
+async function start(extra: Partial<ContrailConfig> = {}, validate?: (input: { rkey: string }) => boolean) {
+  const db = createTestDb();
+  const config = configuration(extra);
+  if (validate) bindRecordValidationProvider(config, validate);
+  await initSchema(db, config);
+  await assertJetstreamServiceCompatibility(db, [EAST, WEST]);
+  const save = (seq: number, from?: number) => db.batch(jetstreamCheckpointStatements(db, config, seq,
+    { witnessedSeq: seq, witnessedUs: stamp(seq).witnessed_us, anchors: [] },
+    from === undefined ? { namespace: null } : { namespace: "west", replaces: { namespace: null, cursor: from, service: WEST } },
+  ));
+  await save(1);
+  const state = () => db.prepare("SELECT active FROM account_state WHERE did = ?").bind(X).first();
+  const hidden = async () => !!await db.prepare("SELECT 1 FROM moderation_hidden WHERE subject = ?").bind(X).first();
+  const visible = async (collection = "reply") => (await queryRecords(db, config, { collection, limit: 100 })).records.filter((row) => row.did === X);
+  return { db, config, save, state, hidden, visible };
+}
+const filler = Array.from({ length: 50 }, (_, n) => put(4 + n, `did:plc:other${n}`));
+
+describe("scheduled first record and account admission", () => {
+  it.each([false, true])("keeps a backfill-only takedown through a cut, held lookup=%s", async (held) => {
+    const { db, config, save, state, hidden, visible } = await start();
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    sequence([...(held ? [put(2, "did:plc:unknown", REPLY)] : []), account(3, false, 90), ...filler, put(54, X, REPLY)]);
+    const interrupted: Database = { ...db, async batch(work) {
+      if (await getLastCursor(db) === 53) throw new Error("batch two");
+      return db.batch(work);
+    } };
+    await expect(runIngestCycle(interrupted, config, { schemaInitialized: true })).rejects.toThrow("batch two");
+    expect(await getLastCursor(db)).toBe(53);
+    const before = [await state(), await hidden()];
+    await runIngestCycle(db, config);
+    expect(await db.prepare("SELECT did FROM records_reply").first()).toEqual({ did: X });
+    expect(await visible()).toEqual([]);
+    expect(before).toEqual([{ active: 0 }, true]);
+    await save(7, 54);
+    sequence([account(8, true, 80)]);
+    await runIngestCycle(db, config);
+    expect(await hidden()).toBe(true);
+    expect(await visible()).toEqual([]);
+  });
+
+  it("uses real validation for a later candidate and runs application checks once", async () => {
+    for (const admit of [false, true]) {
+      const validate = vi.fn(({ rkey }: { rkey: string }) => admit || rkey !== "r54");
+      const filter = vi.fn(() => true);
+      const { db, config, hidden } = await start({
+        validation: { verifyCid: false },
+        collections: { post: { collection: POST, validate: true, recordFilter: filter } },
+      }, validate);
+      sequence([account(3, false, 90), ...filler, put(54)]);
+      await runIngestCycle(db, config);
+      expect(await hidden()).toBe(admit);
+      expect(validate).toHaveBeenCalledTimes(51);
+      expect(filter).toHaveBeenCalledTimes(admit ? 51 : 50);
+    }
+  });
+
+  it.each([false, true])("keeps a backfill-only hold only for an admitted dependent subject, valid=%s", async (valid) => {
+    const { db, config, hidden, visible } = await start({
+      collections: { post: { collection: POST }, reply: { collection: REPLY, discover: false, subjectField: "subject" } },
+    });
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    const reply = put(54, X, REPLY);
+    const subject = valid ? filler[0].did : "did:plc:missing";
+    const dependent = { ...reply, commit: { ...reply.commit, record: { subject } } };
+    sequence([account(3, false, 90), ...filler, dependent]);
+    await runIngestCycle(db, config);
+    expect(await hidden()).toBe(valid);
+    expect(!!await db.prepare("SELECT did FROM records_reply").first()).toBe(valid);
+    expect(await visible()).toEqual([]);
+  });
+
+  it.each(["filter", "pds", "did"] as const)("does not discover an account via a %s rejection before or after a cut", async (why) => {
+    for (const cut of [false, true]) {
+      const { db, config, state, hidden } = await start(why === "pds" ? { excludeRepos: { pds: ["blocked.test"] } }
+        : why === "did" ? { excludeRepos: { dids: [X] } } : {});
+      if (why === "pds") {
+        await db.batch([X, ...filler.map((e) => e.did)].map((did) =>
+          db.prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, ?, ?)").bind(did, did === X ? "https://blocked.test" : "https://allowed.test", Date.now())));
+      }
+      sequence([account(3, false, 90), ...(cut ? filler : []), put(54, X, POST, why === "filter")]);
+      await runIngestCycle(db, config);
+      expect(await getLastCursor(db)).toBe(54);
+      expect(await db.prepare("SELECT 1 FROM records_post WHERE did = ?").bind(X).first()).toBeNull();
+      expect(await db.prepare("SELECT 1 FROM identities WHERE did = ?").bind(X).first()).toBeNull();
+      expect(await state(), `cut=${cut}`).toBeNull();
+      expect(await hidden()).toBe(false);
+    }
+  });
+});
+
+describe("persistent discovery after reconnect", () => {
+  it.each(["lost response", "peer takeover", "rejected"])("reconciles membership after %s", async (kind) => {
+    const { db, config, save, visible } = await start();
+    const stop = new AbortController();
+    let connections = 0;
+    let lost = false;
+    const writer: Database = { ...db, async batch(work) {
+      const result = await db.batch(work);
+      if (kind !== "peer takeover" && !lost && await getLastCursor(db) === 2) {
+        lost = true;
+        throw new Error("lost commit response");
+      }
+      return result;
+    } };
+    const starts: number[] = [];
+    source.open = async function* (cursor) {
+      starts.push(cursor);
+      if (++connections === 1) {
+        if (kind === "peer takeover") {
+          await save(7, 1);
+          const original = source.open;
+          sequence([put(8)]);
+          await runIngestCycle(db, config);
+          source.open = original;
+          yield put(2, "did:plc:stale");
+        } else yield put(2, X, POST, kind === "rejected");
+      } else {
+        yield put(cursor + 1, X, REPLY);
+        stop.abort();
+      }
+    };
+    await runPersistent(writer, config, { signal: stop.signal, batchSize: 1, flushIntervalMs: 60_000 });
+    const checkpoint = kind === "peer takeover" ? 8 : 2;
+    expect(starts).toEqual([1, checkpoint]);
+    expect(lost).toBe(kind !== "peer takeover");
+    expect(await getLastCursor(db)).toBe(checkpoint + 1);
+    expect(await visible("post")).toHaveLength(kind === "rejected" ? 0 : 1);
+    expect(await visible()).toHaveLength(kind === "rejected" ? 0 : 1);
+  });
+});
+
+describe.each(["scheduled", "persistent"])("activation evidence, %s", (mode) => {
+  it("retains a valid release followed by an unstamped activation for every split", async () => {
+    for (const split of [1, 2, 0, 3]) {
+      const { db, config, save, state, hidden } = await start();
+      await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(X).run();
+      await db.batch(accountUpdateStatements(db, [{ did: X, cursor: 1, timeUs: BASE * 1000, originUs: (BASE + 90) * 1000, active: false }], config));
+      await save(7, 1);
+      const events = [account(8, false, 95), account(9, true, 120), account(10, true)];
+      const parts = split === 0 ? [events.slice(1)] : [events.slice(0, split), events.slice(split)];
+      if (split === 3) {
+        // Retry the whole coalesced batch after a rollback. A stopped
+        // persistent writer leaves the failed final flush for restart.
+        const stopped = new AbortController();
+        sequence(events, stopped);
+        let attempted = false;
+        const rollback: Database = { ...db, async batch() { attempted = true; throw new Error("rollback"); } };
+        if (mode === "scheduled") await expect(runIngestCycle(rollback, config, { schemaInitialized: true })).rejects.toThrow("rollback");
+        else await runPersistent(rollback, config, { signal: stopped.signal });
+        expect(attempted).toBe(true);
+        expect(await getLastCursor(db)).toBe(7);
+        expect(await hidden()).toBe(true);
+      }
+      for (const part of parts.filter((p) => p.length)) {
+        const stop = new AbortController();
+        sequence(part, stop);
+        if (mode === "scheduled") await runIngestCycle(db, config);
+        else await runPersistent(db, config, { signal: stop.signal });
+      }
+      expect((await getLivePosition(db, [EAST, WEST])).cursor).toBe(10);
+      expect(await state(), `split=${split}`).toEqual({ active: 1 });
+      expect(await hidden()).toBe(false);
+      expect(await db.prepare("SELECT cursor, origin_us FROM account_state").first()).toEqual({ cursor: 10, origin_us: null });
+    }
+  });
+});
+
+describe.each(["scheduled", "persistent"])("discovery side effects, %s", (mode) => {
+  it("does not promote deletes, scoped publishers or moderators", async () => {
+    const bot = "did:plc:bot";
+    const mod = "did:plc:moderator";
+    const action = put(4, mod, "tools.atmo.moderation.action");
+    const remove = put(2);
+    const { db, config } = await start({
+      collections: { ...configuration().collections, item: { collection: "example.local.item", repos: [bot] } },
+      moderation: { moderators: [mod], reports: false },
+      labels: { sources: [{ did: "did:plc:labeler", subjects: "known", enforce: true }] },
+    });
+    vi.mocked(refreshStaleIdentities).mockClear();
+    const run = async (events: { seq: number }[]) => {
+      const stop = new AbortController();
+      sequence(events, stop);
+      if (mode === "scheduled") await runIngestCycle(db, config);
+      else await runPersistent(db, config, { signal: stop.signal });
+    };
+    const initial = [
+      { ...remove, commit: { ...remove.commit, operation: "delete", record: undefined } },
+      put(3, bot, "example.local.item"),
+      { ...action, commit: { ...action.commit, record: { subject: X, action: "!hide", createdAt: new Date(BASE).toISOString() } } },
+      put(5, "did:plc:author"),
+    ];
+    await run(initial);
+    await run([X, bot, mod, "did:plc:author"].map((did, i) => put(i + 6, did, REPLY)));
+    expect(await getLastCursor(db)).toBe(9);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toEqual({ did: bot });
+    expect(await db.prepare("SELECT src FROM moderation_actions").first()).toEqual({ src: mod });
+    expect(await db.prepare("SELECT uri FROM record_versions WHERE uri = ?").bind(`at://${X}/${POST}/r2`).first()).not.toBeNull();
+    for (const table of ["records_reply", "identities", "label_backfill_queue"]) {
+      const rows = (await db.prepare(`SELECT did FROM ${table}`).all<{ did: string }>()).results;
+      expect(rows?.filter((row) => row.did !== "did:plc:author"), table).toEqual([]);
+      if (table === "records_reply") expect(rows).toHaveLength(1);
+    }
+    expect(new Set(vi.mocked(refreshStaleIdentities).mock.calls.flatMap(([, dids]) => dids))).toEqual(new Set(["did:plc:author"]));
+  });
+});
+
+const unstamped = (seq: number) => ({ ...put(seq), witnessed_us: undefined });
+const idle = () => new Error("Connection closed due to idle timeout");
+describe("proof and storage boundaries", () => {
+  it("commits an unstamped metadata tail and resumes from proof without applying overlap", async () => {
+    const { db, config } = await start({ excludeRepos: { dids: ["did:plc:blocked"] } });
+    await db.prepare("INSERT INTO identities (did, handle, resolved_at) VALUES (?, 'old.test', 1)").bind(X).run();
+    await db.prepare("UPDATE cursor SET failing_since = 1, search = ?").bind('{"peer":true}').run();
+    const events = [put(2), ...Array.from({ length: 49 }, (_, i) => unstamped(i + 3)),
+      { ...unstamped(52), did: "did:plc:blocked" },
+      { ...stamp(53), witnessed_us: undefined, kind: "identity", did: X, identity: { did: X, handle: "new.test" } }];
+    sequence(events);
+    await runIngestCycle(db, config);
+    expect(await getLivePosition(db, [EAST, WEST])).toMatchObject({ cursor: 53, witnessedSeq: 2, failingSince: null, search: null });
+    expect(await db.prepare("SELECT handle FROM identities WHERE did = ?").bind(X).first()).toEqual({ handle: "new.test" });
+    sequence([...events, put(54)]);
+    await runIngestCycle(db, config);
+    expect((await getIngestDiagnostics(db)).find((r) => r.category === "excluded_repository")?.total).toBe(1);
+    expect(await getLivePosition(db, [EAST, WEST])).toMatchObject({ cursor: 54, witnessedSeq: 54, failingSince: null });
+  });
+  it("does not reread its own unstamped tail after a count cut", async () => {
+    const { db, config } = await start();
+    const starts: number[] = [];
+    source.open = async function* (cursor) {
+      starts.push(cursor);
+      for (let seq = cursor + 1; seq <= 61; seq++) yield seq === 2 ? put(seq) : unstamped(seq);
+    };
+    await boundedCycle(db, config, { maxCandidates: 60, maxReads: 2 });
+    expect(starts).toEqual([1]);
+    expect(await getLivePosition(db, [EAST, WEST])).toMatchObject({ cursor: 61, witnessedSeq: 2 });
+    expect((await getIngestDiagnostics(db)).find((r) => r.category === "superseded")?.total ?? 0).toBe(0);
+  });
+  it.each([true, false])("checkpoints a persistent midstream tail, mixed=%s", async (mixed) => {
+    const { db, config } = await start();
+    const stop = new AbortController();
+    let mid;
+    source.open = async function* () {
+      yield mixed ? put(2) : unstamped(2);
+      for (let seq = 3; seq <= 6; seq++) yield unstamped(seq);
+      mid = await getLivePosition(db, [EAST, WEST]);
+      stop.abort();
+    };
+    await runPersistent(db, config, { signal: stop.signal, batchSize: 5 });
+    expect(mid).toMatchObject({ cursor: 6, witnessedSeq: mixed ? 2 : 1 });
+    expect(await getLastCursor(db)).toBe(6);
+  });
+  it.each(["gap", "unverified", "healthy"])("only a proven quiet recovery ends the failure clock: %s", async (kind) => {
+    const { db, config } = await start();
+    if (kind === "gap") {
+      sequence([unstamped(2)]);
+      await runIngestCycle(db, config);
+    }
+    await db.prepare("UPDATE cursor SET failing_since = 1, search = ?").bind('{"peer":true}').run();
+    const urls: string[] = [];
+    source.open = async function* (_, url) {
+      urls.push(url);
+      if (kind !== "unverified") yield put(1);
+      if (kind === "gap") yield unstamped(2);
+      throw idle();
+    };
+    await runIngestCycle(db, config);
+    expect(urls).toEqual([EAST]);
+    expect(await getLivePosition(db, [EAST, WEST])).toMatchObject(kind === "healthy"
+      ? { failingSince: null, search: null } : { failingSince: 1, search: { peer: true } });
+  });
+  it("records slow persistent unstamped traffic even when the connection ends idle", async () => {
+    const { db, config } = await start();
+    const stop = new AbortController();
+    let connections = 0;
+    source.open = async function* () {
+      if (++connections > 1) { stop.abort(); return; }
+      yield unstamped(2);
+      throw idle();
+    };
+    await runPersistent(db, config, { signal: stop.signal });
+    expect(await getLivePosition(db, [EAST, WEST])).toMatchObject({ cursor: 2, witnessedSeq: 1, failingSince: expect.any(Number) });
+  });
+  it.each(["scheduled", "persistent"])("probes after sustained malformed traffic, not a healthy quiet reconnect: %s", async (mode) => {
+    for (const bad of [false, true]) {
+      const { db, config } = await start();
+      sequence([put(2)]);
+      await runIngestCycle(db, config);
+      await db.prepare("UPDATE cursor SET failing_since = 1").run();
+      const stop = new AbortController();
+      const urls: string[] = [];
+      source.open = async function* (_, url) {
+        urls.push(url);
+        if (url === WEST) throw new Error("offline peer");
+        if (urls.length > 1) { stop.abort(); return; }
+        yield put(2);
+        if (bad) yield unstamped(3);
+        throw idle();
+      };
+      if (mode === "scheduled") await runIngestCycle(db, config);
+      else await runPersistent(db, config, { signal: stop.signal });
+      expect(urls.includes(WEST)).toBe(bad);
+      expect(await getLivePosition(db, [EAST, WEST])).toMatchObject({
+        service: EAST, cursor: bad ? 3 : 2, witnessedSeq: 2, failingSince: bad ? 1 : null,
+      });
+    }
+  });
+
+  it("stores the last unstamped proof-only frame after a held dependent lookup", async () => {
+    const { db, config } = await start();
+    const profile = "app.bsky.actor.profile";
+    sequence([put(2, X, REPLY), put(3, X, profile), ...[4, 5].map((n) => ({ ...put(n, X, profile), witnessed_us: undefined }))]);
+    await runIngestCycle(db, config);
+    expect(await getLivePosition(db, [EAST, WEST])).toMatchObject({ cursor: 5, witnessedSeq: 3 });
+    expect(await db.prepare("SELECT did FROM identities").first()).toBeNull();
+  });
+
+  it("keeps the active namespace on a public cursor save", async () => {
+    const { db, config, save } = await start();
+    await save(7, 1);
+    await saveCursor(db, 8, config.orderedSource);
+    expect(await db.prepare("SELECT epoch, cursor FROM source_position").first()).toEqual({ epoch: "test~west", cursor: "8" });
+  });
+});
+
+it("uses the winner's bridge if two pinned invocations start together", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: BASE });
+  const db = createTestDb();
+  const config = configuration({ jetstreams: [EAST] });
+  await initSchema(db, config);
+  const earlier = BASE * 1000 - 70_000_000;
+  const racing: Database = { ...db, prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!sql.includes("INSERT INTO cursor") || !sql.includes("DO NOTHING")) return statement;
+    return { ...statement, bind: (...values) => {
+      const bound = statement.bind(...values);
+      return { ...bound, run: async () => {
+        await db.prepare(sql).bind(earlier, earlier, BASE - 60_000).run();
+        return bound.run();
+      } };
+    } };
+  } };
+  const starts: number[] = [];
+  source.open = async function* (cursor) { starts.push(cursor); yield put(1); };
+  await runIngestCycle(racing, config, { schemaInitialized: true });
+  expect(starts).toEqual([earlier]);
+  expect(await getLastCursor(db)).toBe(1);
+});
+
+it("fixes the first pinned start before a rollback even when the clock advances", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: BASE });
+  const db = createTestDb();
+  const config = configuration({ jetstreams: [EAST] });
+  await initSchema(db, config);
+  const starts: number[] = [];
+  let writing = false;
+  source.open = async function* (cursor) {
+    starts.push(cursor);
+    if (cursor - 10_000_000 <= BASE * 1000) yield put(1);
+    writing = true;
+  };
+  const broken: Database = { ...db, batch: (work) => writing ? Promise.reject(new Error("rollback")) : db.batch(work) };
+  await expect(runIngestCycle(broken, config, { schemaInitialized: true })).rejects.toThrow("rollback");
+  const saved = await getLastCursor(db);
+  vi.setSystemTime(BASE + 60_000);
+  await runIngestCycle(db, config);
+  expect(starts).toEqual([BASE * 1000 - 10_000_000, BASE * 1000 - 10_000_000]);
+  expect(saved).toBe(starts[0]);
+  expect(await getLastCursor(db)).toBe(1);
+  expect(await db.prepare("SELECT did FROM records_post").first()).toEqual({ did: X });
+});

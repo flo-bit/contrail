@@ -350,7 +350,8 @@ describe("scheduled, a stretch of events without witnessedAt while the other ser
     const result = await runScenario(scenario);
     expect(result.violations).toEqual([]);
     expect(result.errors.filter((e) => e.includes("Error:"))).toEqual([]);
-    expect(await getLivePosition(result.db, services)).toMatchObject({ service: EAST, cursor: 5_299 + count, witnessedSeq: 5_299, failingSince: null });
+    // No new failure or takeover, but replay cannot heal the old gap.
+    expect(await getLivePosition(result.db, services)).toMatchObject({ service: EAST, cursor: 5_299 + count, witnessedSeq: 5_299, failingSince: expect.any(Number) });
 
     // A peer becoming available cannot change a quiet source into a failure.
     scenario.world.hosts.west = [{ from: 0, to: "refused" }, { from: 27 * MIN, to: 1 }];
@@ -524,13 +525,13 @@ describe("scheduled, a host that never answers", () => {
     expect(result.services).toEqual([EAST, "https://north"]);
   });
 
-  it("resets a hard failure after a quiet reconnect", async () => {
+  it("neither probes nor declares recovery on a reconnect without the inclusive proof", async () => {
     const result = await runScenario(busy("scheduled", {
       hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "refused" }, { from: 11 * MIN, to: "mute" }], west: steady(1) },
     }, { partial: true }));
     expect(result.violations).toEqual([]);
     expect(result.connections.every((c) => c.host === "east")).toBe(true);
-    expect((await getLivePosition(result.db, services)).failingSince).toBeNull();
+    expect((await getLivePosition(result.db, services)).failingSince).toEqual(expect.any(Number));
   });
 });
 

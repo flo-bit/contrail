@@ -28,10 +28,10 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
     constructor(options: { cursor?: number }) {
       this.start = options.cursor ?? source.initialCursor;
       this.cursor = this.start;
-      source.requestedCursors.push(this.start);
     }
 
     async *[Symbol.asyncIterator]() {
+      source.requestedCursors.push(this.start);
       for (const event of source.events) {
         const seq = (event as { seq?: number }).seq ?? event.time_us;
         // V2 replay is inclusive at the server and de-duplicated by the client.
@@ -255,7 +255,7 @@ describe("bounded scheduled ingest cycles", () => {
     const summary = output.lines.find((line) =>
       line.text.startsWith("[ingest] cycle summary "),
     );
-    expect(summary?.text).toContain('"starting_cursor":null');
+    expect(summary?.text).toContain(`"starting_cursor":${timestampCursor}`);
     expect(summary?.text).toContain(`"safe_ending_cursor":${timestampCursor}`);
 
     source.events = [commit(timestampCursor, "between-empty-cycles", 7_000_000)];

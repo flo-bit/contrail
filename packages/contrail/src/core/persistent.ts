@@ -50,6 +50,7 @@ import {
 } from "./live-ingest";
 import {
   accountUpdateStatements,
+  indexedAuthors,
   knownAccountDids,
   MODERATION_ACTION_NSID,
   type AccountUpdate,
@@ -113,14 +114,8 @@ export async function runPersistent(
 
   await prepareLiveIngestSession(db, config, services, state);
 
-  // Load known DIDs for dependent collection filtering
-  const dependentCollections: Set<string> = new Set(getDependentNsids(config));
-  let knownDids: Set<string> | undefined;
-  if (dependentCollections.size > 0) {
-    knownDids = await loadKnownActorDids(db, config);
-    state.cachedKnownDids = knownDids;
-    log.log(`Loaded ${knownDids.size} known DIDs from database`);
-  }
+  const dependent = getDependentNsids(config).length > 0;
+  let scope: ActorScope | undefined;
 
   const collections = getCollectionNsids(config);
   let reconnectAttempts = 0;
@@ -128,6 +123,14 @@ export async function runPersistent(
 
   while (!signal?.aborted) {
     const position = await getLivePosition(db, services);
+    // Reuse the full set on ordinary reconnects. A peer may have committed
+    // new actors before the position we are about to resume, even on the
+    // same service. Read the position first so a racing discovery is replayed.
+    if (dependent && (!scope || scope.namespace !== position.namespace || scope.cursor !== position.cursor)) {
+      const dids = await loadKnownActorDids(db, config);
+      scope = { dids, namespace: position.namespace, cursor: position.cursor };
+      log.log(`Loaded ${dids.size} known DIDs from database`);
+    }
     const session: LiveSession = takeover ?? resumeSession(position, pooled);
     if (session.verify && options?.createSubscription) {
       throw new JetstreamPositionError(
@@ -146,7 +149,7 @@ export async function runPersistent(
         flushIntervalMs,
         signal,
         collections,
-        knownDids,
+        scope,
         log,
         createSubscription: options?.createSubscription,
       });
@@ -155,9 +158,14 @@ export async function runPersistent(
       if (pooled && !stream.failure && !stream.progressed && !signal?.aborted) {
         stream.failure = new Error(`${session.service} closed the connection without sending anything new`);
       }
+      if (stream.unstamped && !stream.progressed && isIdleTimeout(stream.failure)) {
+        // Bad data, not the idle socket, is evidence of failure. A later
+        // stamp in the same connection would have covered these events.
+        stream.failure = new Error(`${session.service} sent new events without a witnessedAt`);
+      }
       if (isIdleTimeout(stream.failure)) {
         if (!signal?.aborted && !stream.progressed && !session.fence.replaces) {
-          await noteQuiet(db, position, log);
+          await noteQuiet(db, position, log, stream.verified);
         }
         reconnectAttempts = 0;
         await sleepAbortable(1_000, signal);
@@ -209,12 +217,18 @@ export async function runPersistent(
   log.log("Persistent ingestion stopped");
 }
 
+interface ActorScope {
+  dids: Set<string>;
+  namespace: string | null;
+  cursor: number | null;
+}
+
 interface StreamOptions {
   batchSize: number;
   flushIntervalMs: number;
   signal?: AbortSignal;
   collections: string[];
-  knownDids?: Set<string>;
+  scope?: ActorScope;
   log: Logger;
   createSubscription?: PersistentIngestOptions["createSubscription"];
 }
@@ -224,9 +238,16 @@ async function streamAndFlush(
   config: ContrailConfig,
   session: LiveSession,
   opts: StreamOptions,
-): Promise<{ progressed: boolean; failure?: unknown }> {
-  const { batchSize, flushIntervalMs, signal, collections, knownDids, log } = opts;
+): Promise<{ progressed: boolean; verified: boolean; unstamped: boolean; failure?: unknown }> {
+  const { batchSize, flushIntervalMs, signal, collections, scope, log } = opts;
+  const knownDids = scope?.dids;
   const { cursor } = session;
+  const saved = (cursor: number) => {
+    if (scope) {
+      scope.cursor = cursor;
+      scope.namespace = session.fence.namespace;
+    }
+  };
   let fence = session.fence;
   const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
 
@@ -235,11 +256,13 @@ async function streamAndFlush(
   const streamAbort = new AbortController();
   let replaced: unknown;
   let lastProgress = Date.now();
+  let verified = !session.verify || session.verify === "timestamp";
   const subscription = opts.createSubscription
     ? opts.createSubscription(cursor, signal)
     : new JetstreamLiveSubscription({
         url: session.service,
         verify: session.verify,
+        onVerified() { verified = true; },
         verifyCollection: session.verifyCollection,
         includeStart: session.includeStart,
         wantedCollections: proofCollections(collections, session.provable, session.verifyCollection),
@@ -261,6 +284,7 @@ async function streamAndFlush(
       );
     }
     await db.batch(jetstreamCheckpointStatements(db, config, initialCursor, null, fence));
+    saved(initialCursor);
   }
 
   const dependentCollections = new Set(getDependentNsids(config));
@@ -271,6 +295,7 @@ async function streamAndFlush(
   // flight or retrying stay buffered until `knownDids` is updated.
   let pendingKnownDids = knownDids ? new Set<string>() : undefined;
   let inFlightKnownDids: Set<string> | undefined;
+  let uncertain = false;
   const buffer: IngestEvent[] = [];
   // Newest account event per actor; stored state only depends on the newest.
   const accountBuffer = new Map<string, AccountUpdate>();
@@ -299,9 +324,8 @@ async function streamAndFlush(
   // identity traffic forever after restart.
   let pendingCursor: number | null = null;
   let progressed = false;
-  // Events after it that cannot be proven later: since when, and up to which seq.
+  // How long new traffic has gone without a covering witness.
   let unprovenSince: number | null = null;
-  let unprovenThrough: number | null = null;
   // How long it took to read stored events again.
   let rereadSince: number | null = null;
   let rereadMs = 0;
@@ -309,16 +333,13 @@ async function streamAndFlush(
   const tracker = new WitnessedPositionTracker(session);
   const accounted = (event: JetstreamLiveEvent) => {
     tracker.account(event);
-    // Only an event that can be proven later counts as progress. See `flushWork`
-    // for the others.
+    // Every flush stores through this event. Only a stamp proves progress.
+    pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
     if (session.provable && event.witnessed_us === undefined) {
       unprovenSince ??= Date.now();
-      unprovenThrough = event.seq;
       return;
     }
     unprovenSince = null;
-    unprovenThrough = null;
-    pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
     progressed = true;
     lastProgress = Date.now();
   };
@@ -342,20 +363,12 @@ async function streamAndFlush(
     });
   };
 
-  const flushWork = async (last: boolean) => {
-    const proven = pendingCursor;
+  const flushWork = async () => {
+    const checkpoint = pendingCursor;
     pendingCursor = null;
     // Read with the checkpoint: events accounted during the writes below belong
     // to the next one. A failed flush reads the then current position again.
-    let position = tracker.position();
-    let checkpoint = proven;
-    // A connection that ends without better progress saves how far it stored, so
-    // the next one goes on from there. It still starts at the last event that can
-    // be proven, and reads over the stored ones.
-    if (last && proven === null && unprovenThrough !== null && position) {
-      checkpoint = unprovenThrough;
-      position = { ...position, unproven: true };
-    }
+    const position = tracker.position();
     const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
     identityBuffer.clear();
     if (buffer.length > 0 || accountBuffer.size > 0) {
@@ -375,7 +388,10 @@ async function streamAndFlush(
       try {
         const accounts = await relevantAccounts(accountBatch, batch);
         ingestResult = await ingestRecords(db, batch, config, {
-          knownDids,
+          // A lost response can turn a committed discovery into a superseded
+          // replay. Recheck the retry's actors before dependent admission,
+          // without promoting rejected candidates or scanning the whole DB.
+          ...(uncertain ? { knownActorCache: knownDids } : { knownDids }),
           trailingStatements: [
             ...early.statements,
             ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null),
@@ -383,7 +399,8 @@ async function streamAndFlush(
           ],
         });
       } catch (error) {
-        // The cursor transaction failed, so keep this exact batch at the front
+        uncertain = true;
+        // The transaction may have committed. Keep this exact batch at the front
         // for the timer's next attempt rather than losing it in memory.
         buffer.unshift(...batch);
         pendingExcluded += early.count;
@@ -395,11 +412,13 @@ async function streamAndFlush(
         for (const [did, handle] of identityEntries) {
           if (!identityBuffer.has(did)) identityBuffer.set(did, handle);
         }
-        const unsaved = session.provable ? proven : lastCursor;
+        const unsaved = session.provable ? checkpoint : lastCursor;
         if (unsaved !== null) pendingCursor = Math.max(pendingCursor ?? 0, unsaved);
         throw error;
       }
       // A takeover is durable with its first checkpoint.
+      uncertain = false;
+      saved(lastCursor);
       fence = { namespace: fence.namespace };
       const { accepted, discoveredDids } = ingestResult;
 
@@ -414,7 +433,7 @@ async function streamAndFlush(
         await flushIdentities(identityEntries);
       }
 
-      const uniqueDids = [...new Set(accepted.map((e) => e.did))];
+      const uniqueDids = indexedAuthors(config, accepted);
       if (uniqueDids.length > 0) {
         try {
           await refreshStaleIdentities(db, uniqueDids, config);
@@ -441,17 +460,18 @@ async function streamAndFlush(
         const early = takeExcludedDiagnostics();
         try {
           await db.batch([...early.statements, ...jetstreamCheckpointStatements(db, config, checkpoint, position, fence)]);
+          saved(checkpoint);
           fence = { namespace: fence.namespace };
         } catch (error) {
-          if (proven !== null) pendingCursor = Math.max(pendingCursor ?? 0, proven);
+          pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
           pendingExcluded += early.count;
           throw error;
         }
       }
     }
   };
-  const flush = (last = false): Promise<void> => {
-    const work = flushPending.catch(() => {}).then(() => flushWork(last));
+  const flush = (): Promise<void> => {
+    const work = flushPending.catch(() => {}).then(flushWork);
     flushPending = work;
     return work;
   };
@@ -508,6 +528,7 @@ async function streamAndFlush(
       }
 
       if (result.done) break;
+      verified = true;
       const event = result.value;
       if (event.witnessed_us === undefined && unprovenSince !== null && Date.now() - unprovenSince > Math.max(UNPROVEN_MS, rereadMs)) {
         failure = new Error(
@@ -601,9 +622,9 @@ async function streamAndFlush(
       if (replaced) Promise.resolve(closing).catch(() => {});
       else await closing;
     } finally {
-      await flush(true);
+      await flush();
     }
   }
   if (replaced) throw replaced;
-  return { progressed, failure };
+  return { progressed, verified, unstamped: unprovenSince !== null, failure };
 }

@@ -26,7 +26,8 @@ import {
   type WitnessedPosition,
 } from "./db";
 import {
-  ingestRecords,
+  processRecords,
+  checkArrivals,
   type IngestDropCounts,
   type IngestWarningSamples,
 } from "./ingest";
@@ -35,7 +36,6 @@ import { identityPlaceholderStatements } from "./identity-store";
 import { cachedRepositoryDecision, repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
 import { sleepAbortable } from "./scheduling";
-import { isDid } from "@atcute/lexicons/syntax";
 import {
   maybeOptimize,
 } from "./maintenance";
@@ -56,7 +56,7 @@ export {
   maybeOptimize,
 } from "./maintenance";
 
-import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type AccountUpdate } from "./moderation";
+import { accountUpdateStatements, indexedAuthors, knownAccountDids, MODERATION_ACTION_NSID, type AccountUpdate } from "./moderation";
 
 /** Candidates saved in one transaction, together with the position they reach. */
 const BATCH_SIZE = 50;
@@ -293,7 +293,7 @@ export function resolveScheduledIngestBudget(
 
 /** Mutable state that persists across ingest cycles within the same process. */
 export interface IngestState {
-  /** Persistent ingestion loads the complete set once. Scheduled cycles never use it. */
+  /** @deprecated Ignored. Persistent ingestion owns its actor scope; scheduled reads recheck storage. */
   cachedKnownDids?: Set<string>;
   schemaInitialized: boolean;
 }
@@ -462,6 +462,8 @@ export async function readEvents(
   /** The time went into reading events again that are stored already, and there
    * was none left to see whether more follow. */
   rereadCut: boolean;
+  verified: boolean;
+  unstampedOnly: boolean;
   stats: ScheduledIngestCollectionStats;
 }> {
   const budget = resolveScheduledIngestBudget(budgetInput);
@@ -530,8 +532,10 @@ export async function readEvents(
         // The actor's first record follows in this drain, maybe in a later
         // part. A deactivation the event followed is stored the same way.
         else if (commitDids.has(update.did)) {
-          const after = update.after && { ...update.after, arriving: true };
-          retainAccount({ ...update, arriving: true, ...(after ? { after } : {}) }, retained);
+          // Acquisition (including a relay backfill) is not evidence that
+          // the account SQL can already see a record. Resolve this candidate
+          // against admission before allowing a cross-batch insert.
+          retainAccount({ ...update, arriving: true }, retained);
         } else stats.accountUpdatesFiltered++;
       }
     }
@@ -564,10 +568,13 @@ export async function readEvents(
 
   const tracker = new WitnessedPositionTracker(session);
   const requestedCursor = cursor;
+  let verified = !session?.verify || session.verify === "timestamp";
+  let idleTimeout = false;
   const subscriptionAbort = new AbortController();
   const subscription = new JetstreamLiveSubscription({
     url: session?.service ?? jetstreamService(urls),
     verify: session?.verify,
+    onVerified() { verified = true; },
     verifyCollection: session?.verifyCollection,
     includeStart: session?.includeStart,
     wantedCollections: proofCollections(collections, !!session?.provable, session?.verifyCollection),
@@ -700,12 +707,8 @@ export async function readEvents(
     } else if (event.kind === "account") {
       if (accountSourceItem(event)) return;
       const update = accountUpdate(event);
-      if (
-        !knownAccounts ||
-        accountUpdates.has(event.did) ||
-        commitDids.has(event.did) ||
-        knownDids?.has(event.did)
-      ) {
+      if (!knownAccounts || accountUpdates.has(event.did)) {
+        if (accountUpdates.get(event.did)?.arriving) update.arriving = true;
         retainAccount(update);
         return;
       }
@@ -740,16 +743,12 @@ export async function readEvents(
    * later never merges into them, so none is left behind its position. */
   const closeChunk = () => {
     const position = tracker.position();
-    // Without a proof so far the part moves the position as unproven, see
-    // `storedThrough`. A cycle that is cut while saving would otherwise start
-    // over every time.
-    const unproven =
-      session?.start !== undefined && position !== null &&
-      stats.lastAccountedCursor === null && storedThrough !== null;
-    if (unproven) position.unproven = true;
+    // Checkpoint everything committed, even after a stamp in this read.
+    // Only a read with *no* covering progress is a source failure.
+    const tail = session?.provable && position && storedThrough !== null && storedThrough > position.witnessedSeq;
     parts.push({
       events: collected.slice(chunkedEvents),
-      lastCursor: unproven
+      lastCursor: tail
         ? advanceJetstreamCursor(effectiveStartCursor, storedThrough!)
         : accountedCursor(),
       position,
@@ -777,7 +776,8 @@ export async function readEvents(
       );
     }
     if (isResumeOverlap(event)) {
-      lastRereadAt = Date.now();
+      // A late inclusive proof alone is not a stalled reread.
+      if (session?.start && event.seq > session.start.seq) lastRereadAt = Date.now();
     } else {
       storedThrough = Math.max(storedThrough ?? 0, event.seq);
       tracker.account(event);
@@ -809,9 +809,9 @@ export async function readEvents(
   // A dependent event from an unconfirmed actor waits here, with everything
   // after it so source order is kept, until one lookup resolves the window.
   const heldEvents: Ev[] = [];
-  // At most one lightweight proof per held prefix (MAX_HELD_EVENTS). Never
-  // count these towards the held window or keep their profile bodies.
-  const heldProofs = new Map<number, Ev>();
+  // At most the last stamp and the last unstamped seq per held prefix.
+  // Never count these towards the held window or keep profile bodies.
+  const heldProofs = new Map<number, { proof?: Ev; tail?: Ev }>();
   const heldActors = new Set<string>();
   // Events that are dropped whoever wrote them never cost a lookup.
   const needsActorLookup = (event: Ev): boolean =>
@@ -844,7 +844,8 @@ export async function readEvents(
       if (await accountEvent(event)) return true;
       // A cutoff above leaves this and every later proof for the next run.
       const proof = heldProofs.get(index + 1);
-      if (proof) markAccounted(proof);
+      if (proof?.proof) markAccounted(proof.proof);
+      if (proof?.tail) markAccounted(proof.tail);
     }
     heldProofs.clear();
     return false;
@@ -864,7 +865,10 @@ export async function readEvents(
       }
 
       const step = await nextWithDeadline(iterator, remainingMs).catch((error): typeof INGEST_TIMEOUT => {
-        if (stats.connections && isIdleTimeout(error)) return INGEST_TIMEOUT;
+        if (stats.connections && isIdleTimeout(error)) {
+          idleTimeout = true;
+          return INGEST_TIMEOUT;
+        }
         if (session) session.sourceFailed = true;
         throw error;
       });
@@ -877,6 +881,7 @@ export async function readEvents(
         break;
       }
       const event = step.value;
+      verified = true; // The adapter verifies the first envelope before yielding.
       if (!isResumeOverlap(event)) {
         if (isProvable(event)) {
           received = true;
@@ -893,10 +898,10 @@ export async function readEvents(
         // lookup. A later accounted event can cover all these no-ops at once.
         stats.observedSourceItems++;
         stats.commitObservations++;
-        if (event.witnessed_us !== undefined || !heldProofs.has(heldEvents.length)) {
-          heldProofs.set(heldEvents.length, event.commit.operation === "delete"
-            ? event : { ...event, commit: { ...event.commit, record: undefined } });
-        }
+        const light = event.commit.operation === "delete"
+          ? event : { ...event, commit: { ...event.commit, record: undefined } };
+        heldProofs.set(heldEvents.length, event.witnessed_us !== undefined
+          ? { proof: light } : { ...heldProofs.get(heldEvents.length), tail: light });
         continue;
       }
       const lookup = needsActorLookup(event);
@@ -940,7 +945,7 @@ export async function readEvents(
   // A short quiet tail is ambiguous: packets can arrive in bursts. Reserve a
   // fixed margin rather than guessing the next gap from the average pace.
   const rereadCut =
-    storedThrough === null &&
+    !idleTimeout && storedThrough === null &&
     lastRereadAt !== undefined &&
     stats.stopReason === "drain-time" &&
     Date.now() - lastRereadAt < Math.min(1_000, budget.maxDrainMs / 10);
@@ -951,13 +956,16 @@ export async function readEvents(
     accountUpdates: [...accounts.values()],
   }));
   const { lastCursor, position } = chunks.at(-1)!;
-  if (position?.unproven) stats.lastAccountedCursor = lastCursor;
+  const unstampedOnly = !!session?.provable && storedThrough !== null && stats.lastAccountedCursor === null;
+  if (storedThrough !== null) stats.lastAccountedCursor = lastCursor;
   stats.safeEndingCursor = lastCursor;
   return {
     chunks,
     lastCursor,
     position,
     rereadCut,
+    unstampedOnly,
+    verified,
     stats,
   };
 }
@@ -1012,7 +1020,7 @@ async function drainPool(
   const drainOf = async (session: LiveSession) => {
     const drained = await drain(session, left());
     const { stats, position: reached } = drained;
-    if (reached?.unproven) {
+    if (drained.unstampedOnly && reached) {
       getLogger(config).error(
         `[ingest] ${session.service} only sent new events without a witnessedAt. They are stored up to ` +
           `seq ${drained.lastCursor}, and read again from seq ${reached.witnessedSeq} until one has it`,
@@ -1038,12 +1046,12 @@ async function drainPool(
   for (let attempt = 0; ; attempt++) {
     try {
       const result = await drainOf(current);
-      if (result.drained.position?.unproven) {
+      if (result.drained.unstampedOnly) {
         // Sustained malformed data is a source failure, unlike no data. If
         // no safe takeover is available we still store this exact prefix.
         return (await takeOver(new Error("new events without a witnessedAt"))) ?? result;
       }
-      if (result.drained.lastCursor === current.committed) await noteQuiet(db, position, getLogger(config));
+      if (result.drained.lastCursor === current.committed) await noteQuiet(db, position, getLogger(config), result.drained.verified);
       return result;
     } catch (error) {
       // A database that fails says nothing about the service.
@@ -1070,7 +1078,7 @@ async function drainPool(
     if (!session) return null;
     try {
       const result = await drainOf(session);
-      return result.drained.lastCursor === session.committed || result.drained.position?.unproven ? null : result;
+      return result.drained.lastCursor === session.committed || result.drained.unstampedOnly ? null : result;
     } catch (error) {
       if (!session.sourceFailed) throw error;
       if (isPositionLost(error)) {
@@ -1145,9 +1153,13 @@ async function ingestCycle(
   await prepareLiveIngestSession(db, config, services, s);
 
   let position = await getLivePosition(db, services);
-  if (pooled && position.cursor === null) {
-    // Do not move the start forward on each failed attempt.
-    await saveInitialCursor(db, Date.now() * 1_000 - JETSTREAM_V1_BRIDGE_OVERLAP_US);
+  if (position.cursor === null) {
+    // Pin the bridge before dialing, even on one service. A failed first
+    // transaction must not move the lower bound forward on the next cron.
+    // Re-read the winner in case another fresh invocation was here first.
+    const initial = pooled ? Date.now() * 1_000 - JETSTREAM_V1_BRIDGE_OVERLAP_US
+      : new JetstreamLiveSubscription({ url: position.service }).cursor;
+    await saveInitialCursor(db, initial);
     position = await getLivePosition(db, services);
   }
 
@@ -1241,7 +1253,7 @@ async function ingestCycle(
       try {
         drained = await drain(session, Math.max(1, readDeadline - Date.now()));
         if (drained.stats.connections && drained.lastCursor === session.committed) {
-          await noteQuiet(db, position, log);
+          await noteQuiet(db, position, log, drained.verified);
         }
       } catch (error) {
         if (session.sourceFailed && isPositionLost(error)) await saveRejected(db, position);
@@ -1267,18 +1279,21 @@ async function ingestCycle(
     // after them. None commits once another writer has moved to a different
     // service.
     const committed = session.committed;
+    const checks = await checkArrivals(db, config, chunks, {
+      knownActorCache: knownDids, warningSamples, exclusionLookup,
+    });
     saved = committed;
     let outOfTime = false;
     for (const chunk of chunks) {
       const { lastCursor } = chunk;
       // A batch without candidates saves an accounted range (identity-only,
-      // filtered-only), account events, or Atcute's constructor cursor for an
-      // empty first drain, so that the next cron cannot silently start later. No
-      // observed item means there is no new source work to save, even if the
+      // filtered-only) or account events. The initial bound is already durable.
+      // No observed item means there is no new source work to save, even if the
       // subscription buffered ahead.
       if (
         chunk.events.length === 0 &&
-        (lastCursor === null || (lastCursor === saved && chunk.accountUpdates.length === 0))
+        (lastCursor === null || (lastCursor === saved && !chunk.accountUpdates.length &&
+          !chunk.identityUpdates.length && !chunk.excludedRepository))
       ) {
         continue;
       }
@@ -1308,14 +1323,14 @@ async function ingestCycle(
       ];
       if (chunk.events.length > 0) {
         let batchAuthors: string[] = [];
-        const result = await ingestRecords(db, chunk.events, config, {
+        const result = await processRecords(db, chunk.events, config, {
           knownActorCache: knownDids,
           warningSamples,
           exclusionLookup,
           // Save identity placeholders with the records, but never for an
           // undecided repository under a PDS exclusion rule.
           admittedStatements: (admitted) => {
-            batchAuthors = [...new Set(admitted.map((event) => event.did))].filter((did) => isDid(did) && !authors.has(did));
+            batchAuthors = indexedAuthors(config, admitted).filter((did) => !authors.has(did));
             return identityPlaceholderStatements(
               db,
               batchAuthors.filter((did) => cachedRepositoryDecision(config, did) === "admitted"),
@@ -1323,7 +1338,7 @@ async function ingestCycle(
             );
           },
           trailingStatements,
-        });
+        }, checks);
         for (const did of batchAuthors) {
           if (authors.size < MAX_REMEMBERED_AUTHORS) authors.add(did);
         }
@@ -1356,7 +1371,7 @@ async function ingestCycle(
     if (!CUT_FOR_SIZE.has(stats.stopReason)) break;
     // - The position moved, to a place the next read starts at. After events
     //   without a witnessed time it starts at the last proof again.
-    if (saved === committed || drained.position?.unproven) break;
+    if (saved === committed || (session.provable && drained.position && saved !== drained.position.witnessedSeq)) break;
     if (reads >= plan.maxReads) break;
     // - There is time to read, and to save what that brings.
     if (Date.now() >= readDeadline) {

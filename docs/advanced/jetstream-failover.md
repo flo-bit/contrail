@@ -9,13 +9,13 @@ jetstreams: [
 ],
 ```
 
-The first entry is used on a new database. Each host name must stand for one instance, not a load balancer. Works for scheduled and persistent ingestion. `runPersistent` with a custom `createSubscription` accepts one service only.
+The first entry is used on a new database. Even with one service, scheduled ingestion saves the initial timestamp boundary before connecting. A rollback of the first batch does not move that boundary forward on retry. Each host name must stand for one instance, not a load balancer. Works for scheduled and persistent ingestion. `runPersistent` with a custom `createSubscription` accepts one service only.
 
 ## When it moves
 
 Both must be true:
 
-1. The service has been failing for two minutes, counted from the first failed attempt since the last saved progress. Failing means it refuses, does not answer, closes every connection, or no longer has the saved position. A single failed run of a slow cron is not enough. A successful quiet connection resets the failure interval. An open socket without new data, including an idle timeout, does not trigger a search. A frozen host can stall indefinitely. Check warnings about missing progress and investigate the host rather than copying a cursor.
+1. The service has been failing for two minutes, counted from the first failed attempt since the last saved progress. Failing means it refuses, does not answer, closes every connection, or no longer has the saved position. A single failed run of a slow cron is not enough. A quiet connection resets the failure interval once it has verified the required starting event and there is no outstanding gap in the proof. A connection that never supplies that event, or only repeats an unhealed gap, preserves the failure interval and any unfinished search. An open socket without new data, including an idle timeout, does not trigger a search. A frozen host can stall indefinitely. Check warnings about missing progress and investigate the host rather than copying a cursor.
 2. A candidate has a commit in common and evidence of later activity. During an outage, if the last stamped event was a commit, the search looks for that operation on the candidate. It compares subsequent events with the stamp it actually finds there, not a time projected from an earlier commit. The matched operation itself never counts. A later sibling in the same revision can qualify even if the timestamps tie. The full overlap is still required.
 
 Until then the current service is retried at its exact position. If every service is quiet, nothing moves. Database errors never cause a move. Contrail does not move back when the first service recovers; it leaves the new one only for the same reasons.
@@ -36,12 +36,12 @@ Sequence numbers and clocks belong to one instance. A commit's repository revisi
 
 Events in the overlap are read again. Record revisions make that harmless, but delivery is at least once, not exactly once. A decoder error, subscription error or unrecognized data envelope stops that read, including at the first inclusive frame. A persistent writer can flush the valid prefix, never later frames from the failed read. A permanently malformed event can block progress. Numeric gaps alone are normal on a filtered stream.
 
-With several services, every connection must first show the last event that had a `witnessedAt` again. Events after it are stored, and may be read again next time.
+With several services, every connection must first show the last event that had a `witnessedAt` again. Every batch saves both the last event stored and the last event with a witness, including midstream flushes. On reconnect the reader skips already stored events after the proof. A new witness advances the proof and resets the failure clock, even if more unstamped events follow in the same batch.
 
 If a scheduled run, or a connection of a long-lived process, ends with only events without a `witnessedAt`, the saved number still moves past what was stored. The next one starts at the same proof, reads over the stored events and goes on after them. This does not count as progress, so another service can take over after two minutes. The part to read again grows until an event has a `witnessedAt`:
 
 - **Scheduled:** every such run logs an error. Reading stored events again must fit into the fixed read window. If new unstamped data follows the proof, the reader gives the next stamp up to two seconds to cover that prefix before returning it as unproven. Quiet connections without new data get the normal window. A cutoff near the last repeated event is reported as "than can be read again in the time of one run". This treats an interrupted reread as failure, not a long idle period after a completed reread. If a read consumes its entire window, there may be no time left to probe a peer.
-- **Long-lived:** there is no such limit. After a minute of new events without a `witnessedAt` the process logs "goes on without a witnessedAt", looks for another service and connects again. If reading the stored events again took more than a minute, it reads new ones for at least as long before that. So the longer the stretch, the later it notices that another service is back. Catching up in this case can need more than twice real-time delivery. If the service drops every connection before the stored events were read again, nothing new is stored until a connection lasts long enough.
+- **Long-lived:** there is no such limit. If an idle timeout ends a connection with only new unstamped events, those events count as a source failure, not the timeout. After a minute of new events without a `witnessedAt` the process logs "goes on without a witnessedAt", looks for another service and connects again. If reading the stored events again took more than a minute, it reads new ones for at least as long before that. So the longer the stretch, the later it notices that another service is back. Catching up in this case can need more than twice real-time delivery. If the service drops every connection before the stored events were read again, nothing new is stored until a connection lasts long enough.
 
 With `orderedSource`, the served epoch becomes `<epoch>~<token>` after a move, because positions before and after cannot be compared. Keep your configured epoch unchanged.
 
@@ -51,7 +51,7 @@ The replay after a move can bring old account events again, in a different order
 
 When a deactivation lacks a usable origin time, its hold uses the validated witness or local receipt time, keeping a later plausible display time too. An arbitrary future display time cannot extend it. Existing holds are not rewritten.
 
-This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. On a service that was never left, the order of the stream decides, as before.
+This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. An unstamped activation cannot undo an already proven release, even in the same batch. On a service that was never left, the order of the stream decides, as before.
 
 **This rule stays for good after the first move**, not only during the replay. From then on every reactivation needs an origin time later than the last known deactivation. A takedown quarantined after a rollback cannot be lifted automatically, even by a later timestamp.
 

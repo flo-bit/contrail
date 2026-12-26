@@ -14,7 +14,6 @@ import {
   assertServingSourceCompatibility,
   initSchema,
   saveJetstreamCursorStatement,
-  namespacedEpoch,
   saveJetstreamServiceStatement,
   saveOrderedSourcePositionStatement,
   isNamespaceReplacedError,
@@ -47,15 +46,26 @@ export async function prepareLiveIngestSession(
 const inactiveOf = (update: AccountUpdate | undefined) =>
   update && (update.active ? update.after : update);
 
-/** Two updates of one actor as one. The newest by cursor wins, but it must not
- * hide a deactivation it followed, or how late the latest of those was. */
+/** Keep the latest event, the deactivation it followed (with the highest
+ * mark), and the strongest intervening activation. A later origin-less
+ * activation neither releases a hold nor undoes an earlier release. Never
+ * lend the earlier proof a later cursor: a retry may be stale. */
 function mergeAccountUpdates(older: AccountUpdate, newer: AccountUpdate): AccountUpdate {
   const known = inactiveOf(older);
-  if (!known) return newer;
   const own = inactiveOf(newer);
   const markOf = (update: AccountUpdate) => update.originUs ?? update.timeUs;
-  const after = own ? { ...own, originUs: Math.max(markOf(known), markOf(own)) } : known;
-  return newer.active ? { ...newer, after } : after;
+  const after = own && known ? { ...own, originUs: Math.max(markOf(known), markOf(own)) } : own ?? known;
+  if (!newer.active) return after!;
+
+  let release = newer.release;
+  if (older.active && !own) {
+    const proof = older.release ?? older;
+    if (proof.originUs != null && proof.originUs > (release?.originUs ?? newer.originUs ?? -Infinity)) {
+      const { after: _, release: __, ...event } = proof;
+      release = event;
+    }
+  }
+  return { ...newer, ...(after && { after }), ...(release && { release }) };
 }
 
 /** Keep one account lifecycle update per actor, in either order of arrival. */
@@ -223,12 +233,11 @@ export function jetstreamCheckpointStatements(
   position?: WitnessedPosition | null,
   fence?: CursorFence,
 ): Statement[] {
-  const epoch = namespacedEpoch(config.orderedSource?.epoch, fence?.namespace ?? null);
   return [
     saveJetstreamCursorStatement(db, cursor, position, fence),
     ...(fence?.replaces ? [saveJetstreamServiceStatement(db, fence.replaces.service)] : []),
     ...(config.orderedSource
-      ? [saveOrderedSourcePositionStatement(db, { ...config.orderedSource, epoch: epoch! }, cursor)]
+      ? [saveOrderedSourcePositionStatement(db, config.orderedSource, cursor)]
       : []),
   ];
 }

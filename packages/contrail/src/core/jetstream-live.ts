@@ -372,6 +372,8 @@ export interface JetstreamLiveSubscriptionOptions {
   fetchImpl?: typeof fetch;
   liveTransport?: LiveTransport;
   onConnectionOpen?: () => void;
+  /** The inclusive proof may be consumed by the wire cursor, not yielded. */
+  onVerified?: () => void;
   onConnectionClose?: (event: { code?: number; reason?: string }) => void;
   onConnectionError?: (event: { error: unknown }) => void;
   onInfo?: (info: { name: string; message?: string }) => void;
@@ -475,7 +477,10 @@ export class JetstreamLiveSubscription
         if (transportFailure !== undefined) throw transportFailure;
         options.onFrame?.();
         envelope = readWireEnvelope(frame);
-        if (envelope && verify) verifyStart(envelope);
+        if (envelope && verify) {
+          verifyStart(envelope);
+          options.onVerified?.();
+        }
       }, this.#wireCursor),
       // The installed decoder otherwise reports malformed and subscription
       // error frames and *continues*, even for the inclusive proof event.

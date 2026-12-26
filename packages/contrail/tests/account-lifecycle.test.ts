@@ -214,7 +214,8 @@ describe("live lifecycle checkpoints", () => {
     await expect(
       runIngestCycle(failAccountOnce(db), TEST_CONFIG),
     ).rejects.toThrow("lifecycle transaction failed");
-    expect(await getLastCursor(db)).toBeNull();
+    // Only the subscription's initial lower bound survives the rollback.
+    expect(await getLastCursor(db)).toBe(0);
     expect(await db.prepare("SELECT * FROM account_state").first()).toBeNull();
     await runIngestCycle(db, TEST_CONFIG);
     expect(await getLastCursor(db)).toBe(1);

@@ -282,8 +282,9 @@ export function saveOrderedSourcePositionStatement(
   return db
     .prepare(
       `INSERT INTO source_position (id, source, epoch, cursor, updated_at)
-       SELECT 1, ?, ?, ?, ?
-       WHERE (SELECT time_us FROM cursor WHERE id = 1) = ?
+       SELECT 1, ?, CASE WHEN namespace IS NULL OR substr(base, length(base) - length(namespace)) = '~' || namespace
+         THEN base ELSE base || '~' || namespace END, ?, ?
+       FROM cursor CROSS JOIN (SELECT CAST(? AS TEXT) AS base) configured WHERE id = 1 AND time_us = ?
        ON CONFLICT(id) DO UPDATE SET
          source = excluded.source,
          epoch = excluded.epoch,
@@ -292,9 +293,9 @@ export function saveOrderedSourcePositionStatement(
     )
     .bind(
       position.source,
-      position.epoch,
       position.cursor,
       updatedAt,
+      position.epoch,
       timeUs,
     );
 }
@@ -405,9 +406,6 @@ export interface WitnessedPosition {
   witnessedUs: number;
   /** The newest accounted commits, newest first. Empty keeps the saved ones. */
   anchors: CommitAnchor[];
-  /** The cursor is past `witnessedSeq`: later events are stored, but came without
-   * a witnessed time. This does not count as the service working again. */
-  unproven?: boolean;
 }
 
 /** A commit every instance shows under the same repository revision, whatever
@@ -450,11 +448,18 @@ function buildCursorUpsertStatement(
   // either: storing NULL violates the column constraint, which rolls back its
   // whole transaction.
   const own = "COALESCE(cursor.namespace, '') = COALESCE(excluded.namespace, '')";
-  // Times and seqs of the previous service mean nothing on the next one.
-  const keep = (column: string) =>
-    fence
-      ? `CASE WHEN ${own} THEN COALESCE(excluded.${column}, cursor.${column}) ELSE excluded.${column} END`
-      : `COALESCE(excluded.${column}, cursor.${column})`;
+  // A mixed batch advances storage through its tail but resets failure and
+  // search only if its witness advances in the durable namespace. A racing
+  // writer may already have saved a stronger witness inside that tail.
+  const same = fence ? own : "TRUE";
+  const noProof = position && position.witnessedSeq < cursor
+    ? `(${same} AND cursor.witnessed_seq IS NOT NULL AND excluded.witnessed_seq <= cursor.witnessed_seq)`
+    : null;
+  const reset = (column: string, value: string) => noProof
+    ? `CASE WHEN ${noProof} THEN cursor.${column} ELSE ${value} END` : value;
+  const keep = (column: string) => reset(column, fence
+    ? `CASE WHEN ${own} THEN COALESCE(excluded.${column}, cursor.${column}) ELSE excluded.${column} END`
+    : `COALESCE(excluded.${column}, cursor.${column})`);
   const from = fence?.replaces;
   const replaces = from ? PREDECESSOR_SQL : null;
   const allowed = replaces ? `(${own} OR ${replaces})` : own;
@@ -470,10 +475,10 @@ function buildCursorUpsertStatement(
          witnessed_seq = ${keep("witnessed_seq")},
          witnessed_us = ${keep("witnessed_us")},
          anchors = ${keep("anchors")},
-         ${position?.unproven ? "" : "failing_since = NULL, search = NULL,"}
+         failing_since = ${reset("failing_since", "NULL")}, search = ${reset("search", "NULL")},
          rejected_cursor = NULL,
          written_cursor = excluded.time_us,
-         saved_at = ${position?.unproven ? "COALESCE(cursor.saved_at, excluded.saved_at)" : "excluded.saved_at"}${fence ? ",\n         namespace = excluded.namespace" : ""}
+         saved_at = ${reset("saved_at", "excluded.saved_at")}${fence ? ",\n         namespace = excluded.namespace" : ""}
        WHERE NOT ${WRITER_OK} OR ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
     )
     .bind(
