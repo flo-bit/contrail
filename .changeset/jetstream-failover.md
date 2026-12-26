@@ -2,7 +2,9 @@
 "@atmo-dev/contrail": minor
 ---
 
-Live ingestion can move to another Jetstream service. List more than one in `jetstreams`: after two minutes of failure, and only if another service has one of our last commits and newer events, ingestion resumes there from that commit with an overlap. A known account takedown stays in force until a provably later activation. A single service, the default, never moves. See `docs/advanced/jetstream-failover.md` for limits, assumptions and rollback.
+Live ingestion can move to another Jetstream service. List more than one in `jetstreams`: after two minutes of failure, and only if another service has one of our last commits and newer events, ingestion resumes there from that commit with an overlap. A known account takedown stays in force until a provably later activation. A single service, the default, never switches hosts. After a rollback with an expired proof it can re-anchor on that same service under a new epoch, but only with verified overlap. See `docs/advanced/jetstream-failover.md` for limits, assumptions and rollback.
+
+In a pool, searches continue across runs with bounded probes. Sparse configurations can receive profile traffic for proof even with `profiles: []` when a filter slot is available. These additional profiles are not indexed or resolved, but cost bandwidth and time.
 
 Changes for a single service:
 
