@@ -1,6 +1,6 @@
 import { isDid, parseCanonicalResourceUri } from "@atcute/lexicons/syntax";
 import type { ProjectionCheckpoint } from "./db/projections";
-import { MODERATION_ACTION_NSID, parseModerationAction, type AccountUpdate } from "./moderation";
+import { MODERATION_ACTION_NSID, parseModerationAction } from "./moderation";
 import type {
   ContrailConfig,
   Database,
@@ -263,76 +263,11 @@ export async function ingestRecords(
   return processRecords(db, events, config, options);
 }
 
-/** Internal to a single scheduled read. Looking ahead for an account whose
- * first record is in a later batch must not call application filters twice. */
-interface ReadChecks {
-  validation: Map<IngestEvent, RecordValidationFailure | null>;
-  filters: Map<IngestEvent, boolean>;
-  /** Durable hits belong to this read, even if an earlier batch removes
-   * their last row. Proposed discoveries belong only to the preview. */
-  confirmed?: Set<string>;
-}
-
-/** Account SQL already sees same-batch puts. Before bypassing its existence
- * check for a later batch, test that actor's candidates and any discovery
- * their subject depends on. Keep provisional discoveries out of the writer. */
-export async function checkArrivals(
-  db: Database,
-  config: ContrailConfig,
-  chunks: { events: IngestEvent[]; accountUpdates: AccountUpdate[] }[],
-  options: Pick<IngestRecordsOptions, "knownActorCache" | "warningSamples" | "exclusionLookup">,
-): Promise<ReadChecks | undefined> {
-  const pending = new Set<string>();
-  const relevant = new Set<string>();
-  for (const chunk of chunks) {
-    for (const update of chunk.accountUpdates) {
-      if (update.arriving) pending.add(update.did);
-    }
-    // Even a put in the account's own chunk may rely on a subject whose
-    // last post an earlier chunk will remove. Confirm it before any writes.
-    if (chunk === chunks[0] || !pending.size) continue;
-    for (const event of chunk.events) {
-      if (!pending.has(event.did) || event.operation === "delete") continue;
-      relevant.add(event.did);
-      const key = resolveCollectionKey(config, event.collection);
-      const field = key && config.collections[key]?.subjectField;
-      const record = field && parseRecord(event.record);
-      const subject = field && record && getNestedValue(record, field);
-      if (typeof subject === "string" && isDid(subject)) relevant.add(subject);
-    }
-  }
-  if (!pending.size) return;
-  const checks: ReadChecks = { validation: new Map(), filters: new Map(), confirmed: options.knownActorCache };
-  const knownActorCache = options.knownActorCache && new Set(options.knownActorCache);
-  const lastPut = new Map<string, number>();
-  const preview = new Map<string, IngestEvent>();
-  for (const [index, chunk] of chunks.entries()) {
-    const candidates = chunk.events.filter((event) => relevant.has(event.did));
-    if (!candidates.length) continue;
-    const result = await processRecords(db, candidates, config, { ...options, knownActorCache }, checks, preview);
-    for (const did of result.discoveredDids) knownActorCache?.add(did);
-    for (const event of result.accepted) {
-      if (event.operation !== "delete" && event.collection !== MODERATION_ACTION_NSID) lastPut.set(event.did, index);
-    }
-  }
-  for (const [index, chunk] of chunks.entries()) {
-    for (const update of chunk.accountUpdates) {
-      if (update.arriving && (lastPut.get(update.did) ?? -1) <= index) delete update.arriving;
-    }
-  }
-  return checks;
-}
-
-/** The preview stops at admission. It never writes a record, identity,
- * lifecycle, diagnostics or checkpoint. Exclusion lookups share the normal
- * budget and host cache. The writer still checks winners against live state. */
 export async function processRecords(
   db: Database,
   events: IngestEvent[],
   config: ContrailConfig,
   options: IngestRecordsOptions & { checkpoint?: ProjectionCheckpoint },
-  checks?: ReadChecks,
-  preview?: Map<string, IngestEvent>,
 ): Promise<IngestRecordsResult> {
   let accepted: IngestEvent[] = [];
   const policyExcluded = new Set<IngestEvent>();
@@ -420,7 +355,6 @@ export async function processRecords(
 
   // A backfill page contains one collection. With a caller-supplied
   // complete actor set, reject out-of-scope rows before Lexicon/CID work.
-  // Live batches always take the same path, even in a narrowed preview.
   const hasDiscoverableMutation = options.knownDids && candidates.some(({ event, shortName }) => {
     const collection = config.collections[shortName];
     return event.operation !== "delete" && collection && collectionAcquisition(collection).mode === "discover";
@@ -431,8 +365,7 @@ export async function processRecords(
   // the evidence behind a peer's winning version is visible. Only PDS
   // policy needs actor scope earlier to decide which hosts to resolve.
   const earlyLookup = excludesByPds(config);
-  const confirmed = preview && checks?.confirmed;
-  if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache, confirmed);
+  if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache);
   if (knownDids && !cache && !hasDiscoverableMutation) {
     candidates = candidates.filter(({ event, shortName, record }) => {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) return true;
@@ -461,17 +394,13 @@ export async function processRecords(
   // CID hashing is asynchronous. Validate a bounded ingest batch in parallel,
   // while preserving source order when applying admission decisions below.
   const validationFailures = await Promise.all(
-    candidates.map(({ event, record }) =>
-      checks?.validation.has(event) ? checks.validation.get(event)! :
-        record ? validateCanonicalRecord(config, event, record) : null,
-    ),
+    candidates.map(({ event, record }) => record ? validateCanonicalRecord(config, event, record) : null),
   );
 
   const quietExclusions = new Set<IngestEvent>();
   for (let index = 0; index < candidates.length; index++) {
     const { event, shortName, record } = candidates[index];
     const failure = validationFailures[index];
-    if (preview) checks!.validation.set(event, failure ?? null);
     if (failure) {
       incrementValidationDrop(dropped, failure);
       continue;
@@ -480,19 +409,16 @@ export async function processRecords(
     const collection = config.collections[shortName];
     const filter = collection?.recordFilter;
     if (record && filter) {
-      let keep = checks?.filters.get(event);
-      if (keep === undefined) {
-        try {
-          keep = filter(record);
-        } catch (error) {
-          emitIngestWarning(
-            logger,
-            options.warningSamples,
-            `[ingest] recordFilter threw for ${event.uri}: ${error}`,
-          );
-          keep = false;
-        }
-        if (preview) checks!.filters.set(event, keep);
+      let keep: boolean;
+      try {
+        keep = filter(record);
+      } catch (error) {
+        emitIngestWarning(
+          logger,
+          options.warningSamples,
+          `[ingest] recordFilter threw for ${event.uri}: ${error}`,
+        );
+        keep = false;
       }
       if (!keep) {
         dropped.recordFilter++;
@@ -591,17 +517,14 @@ export async function processRecords(
     const predecessors =
       options.projection || freshBulk
         ? new Map()
-        : await lookupRecordVersions(
-          db,
-          (preview ? accepted.filter((event) => !preview.has(event.uri)) : accepted).map((event) => event.uri),
-        );
+        : await lookupRecordVersions(db, accepted.map((event) => event.uri));
     // A quiet policy rejection only retracts an existing version or a
     // competing mutation. Recheck if scope removes that competitor below.
     const withRetractions = (events: IngestEvent[]) => {
       if (!quietExclusions.size) return events;
       const ordinary = new Set(events.filter((event) => !policyExcluded.has(event)).map((event) => event.uri));
       return events.filter((event) => !quietExclusions.has(event) ||
-        ordinary.has(event.uri) || preview?.has(event.uri) || predecessors.has(event.uri));
+        ordinary.has(event.uri) || predecessors.has(event.uri));
     };
     const projectable = withRetractions(accepted);
     const requestedAtUs =
@@ -622,7 +545,7 @@ export async function processRecords(
     attemptDropped.superseded += projectable.length - current.length;
     const select = (events: IngestEvent[]) => options.authoritativeSourceObservation || freshBulk
       ? selectAuthoritativeMutations(events)
-      : selectMutationWinners(events, predecessors, preview);
+      : selectMutationWinners(events, predecessors);
     // Discoverable URIs never depend on subject/actor admission. Their
     // winners establish scope even when a dependent record came first.
     const initial = options.projection && !options.authoritativeSourceObservation
@@ -632,7 +555,7 @@ export async function processRecords(
     // Confirm missing actors before dependent admission on *each* attempt,
     // including a successful superseded replay after a projection conflict.
     if (cache && (!earlyLookup || initial.superseded)) {
-      await cacheKnownActors(db, config, candidates, cache, confirmed);
+      await cacheKnownActors(db, config, candidates, cache);
     }
 
     const effectiveKnownDids = knownDids ? new Set(knownDids) : undefined;
@@ -682,12 +605,6 @@ export async function processRecords(
     const projectionExclusions = ordered.applied.filter((event) => policyExcluded.has(event));
     const subjectFiltered = ordered.applied.filter((event) => !policyExcluded.has(event));
     const projectionEvents = [...subjectFiltered, ...projectionExclusions];
-    if (preview) {
-      // Carry exactly what this chunk would project, including policy
-      // tombstones. The real writer always rereads and guards predecessors.
-      for (const event of projectionEvents) preview.set(event.uri, event);
-      return { accepted: subjectFiltered, dropped: attemptDropped, discoveredDids };
-    }
     const diagnosticCounts: IngestDiagnosticCounts = {
       unknown_collection: attemptDropped.unknownCollection,
       invalid_json: attemptDropped.invalidRecord,
@@ -852,15 +769,16 @@ async function cacheKnownActors(
     record: Record<string, unknown> | null;
   }>,
   cache: Set<string>,
-  confirmed?: Set<string>,
 ): Promise<void> {
   const missing = new Set<string>();
   for (const { event, shortName, record } of candidates) {
-    if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) continue;
+    if (event.collection === MODERATION_ACTION_NSID) continue;
     const collection = config.collections[shortName];
     if (!collection) continue;
     const mode = collectionAcquisition(collection).mode;
-    if (mode !== "known" && mode !== "discover") continue;
+    // Confirm an existing discoverable author before deleting their last
+    // record. Only a storage hit counts, never the delete itself.
+    if (mode !== "discover" && (mode !== "known" || event.operation === "delete")) continue;
     if (!cache.has(event.did)) missing.add(event.did);
     if (mode !== "known" || !collection.subjectField || !record) continue;
     const subject = getNestedValue(record, collection.subjectField);
@@ -869,10 +787,7 @@ async function cacheKnownActors(
     }
   }
   if (missing.size === 0) return;
-  for (const did of await lookupKnownActorDids(db, config, missing)) {
-    cache.add(did);
-    confirmed?.add(did);
-  }
+  for (const did of await lookupKnownActorDids(db, config, missing)) cache.add(did);
 }
 
 async function loadKnownDids(

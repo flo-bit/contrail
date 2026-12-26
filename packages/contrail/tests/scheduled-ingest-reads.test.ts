@@ -354,14 +354,14 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
         database_sub_batches_committed: 400, max_candidates: 2_000,
       });
       expect(warnings()).toEqual([]);
-      // What a batch costs, with nothing beside it: three calls and a bit.
-      expect(only.dbCalls).toBeLessThan(400 * 3.3);
+      // Version lookup and transaction, plus setup and one position per read.
+      expect(only.dbCalls).toBeLessThan(400 * 2.3);
     });
 
     it("time is the only limit: a slow database ends the cycle in order, and the next one goes on", async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: T0 });
       const { config, summaries, inner } = await start();
-      // A second a database call: a batch takes about three.
+      // A second a database call: a batch takes about two.
       const first = await cycle(inner, config, summaries, { pace: { dbMs: 1_000 } });
       measured["20,000 cheap, database call 1 s"] = first;
       expect(first.error).toBeUndefined();
@@ -579,7 +579,7 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       const inner = createTestDb();
       await initSchema(inner, config);
       await knownAuthors(inner);
-      source.events = backlog(12_000);
+      source.events = backlog(20_000);
       let before = 0;
       for (let run = 0; run < 3; run++) {
         const result = await cycle(inner, config, summaries, { pace: { dbLimit: 200 } });
@@ -589,7 +589,7 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
         expect(result.stored).toBeGreaterThan(before + 2_000);
         before = result.stored;
       }
-      measured["12,000 cheap, 200 database calls allowed a cycle"] = { stored_after_3_cycles: before };
+      measured["20,000 cheap, 200 database calls allowed a cycle"] = { stored_after_3_cycles: before };
     });
   });
 

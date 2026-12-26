@@ -544,24 +544,20 @@ describe("an account event before the actor's first record", () => {
   const visible = async (db: Database, config: ReturnType<typeof setup>["config"]) =>
     (await queryRecords(db, config, { collection: "event", limit: 100 })).records.length;
 
-  it("is stored with its part, so the record that follows in a later part is hidden", async () => {
+  it("does not reach ahead to the first record in another transaction of the same read", async () => {
     const db = createTestDb();
     const { config } = setup();
     source.events = stream();
-    // Nobody is known to the lookup: only the later record keeps the event.
     const drained = await readEvents(config, 0, undefined, undefined, async () => new Set());
-    expect(drained.chunks.map((chunk) => chunk.accountUpdates)).toEqual([
-      [expect.objectContaining({ did: NEW, cursor: 41, arriving: true })],
-      [],
-    ]);
-
+    expect(drained.chunks.map((chunk) => chunk.accountUpdates)).toEqual([[], []]);
+    expect(drained.stats.accountUpdatesFiltered).toBe(1);
     await runIngestCycle(db, config);
-    expect(await state(db)).toEqual({ active: 0, cursor: 41 });
+    expect(await state(db)).toBeNull();
     expect(await rkeys(db)).toHaveLength(61);
-    expect(await visible(db, config)).toBe(60);
+    expect(await visible(db, config)).toBe(61);
   });
 
-  it("is still there when the cycle is cut between the two parts", async () => {
+  it("has the same result after a restart between transactions", async () => {
     const inner = createTestDb();
     const { config } = setup();
     source.events = stream();
@@ -569,27 +565,47 @@ describe("an account event before the actor's first record", () => {
     await expect(
       runIngestCycle(faulty(inner, { fail: { at: 2, kind: "before" } }), config),
     ).rejects.toThrow("injected");
-    // The position is past the account event, and its state is saved.
     expect(await getLastCursor(inner)).toBe(51);
-    expect(await state(inner)).toEqual({ active: 0, cursor: 41 });
-
+    expect(await state(inner)).toBeNull();
     await runIngestCycle(inner, config);
     expect(await rkeys(inner)).toHaveLength(61);
-    expect(await visible(inner, config)).toBe(60);
+    expect(await visible(inner, config)).toBe(61);
   });
 
-  it("keeps the deactivation an activation followed in the same part", async () => {
+  it("uses an admitted first record in the same transaction, even if the takedown came first", async () => {
     const db = createTestDb();
     const { config } = setup();
-    // Deactivated and activated again before the first record, which is in the
-    // next part. The actor ends active, and when it was inactive is kept: after
-    // a move to another service only a later activation counts.
+    source.events = [...backlog(49), account(50, NEW, false), commit(51, { did: NEW })];
+    await runIngestCycle(db, config);
+    expect(await state(db)).toEqual({ active: 0, cursor: 50 });
+    expect(await rkeys(db)).toHaveLength(50);
+    expect(await visible(db, config)).toBe(49);
+  });
+
+  it("checkpoints discarded account traffic before a later first put without reconnecting", async () => {
+    const db = createTestDb();
+    const { config, summaries } = setup();
+    source.events = [account(1, NEW, false),
+      ...Array.from({ length: 99 }, (_, i) => account(2 + i, `did:plc:other${i}`, false)),
+      commit(101, { did: NEW })];
+    await runIngestCycle(db, config);
+    expect(summaries().at(-1)).toMatchObject({
+      reads: 1, account_updates_filtered: 100, database_sub_batches_committed: 2,
+    });
+    expect(await getLastCursor(db)).toBe(101);
+    expect(await state(db)).toBeNull();
+    expect(await visible(db, config)).toBe(1);
+  });
+
+  it("applies both transitions in order before an admitted first record in the same batch", async () => {
+    const db = createTestDb();
+    const { config } = setup();
+    // The activation releases the actor without losing the inactivity mark.
     source.events = [
       ...backlog(40),
       account(41, NEW, false),
       account(42, NEW, true),
-      ...backlog(20, 43),
-      commit(63, { did: NEW }),
+      commit(43, { did: NEW }),
     ];
 
     await runIngestCycle(db, config);
@@ -602,10 +618,10 @@ describe("an account event before the actor's first record", () => {
       cursor: Number(row!.cursor),
       inactive_us: Number(row!.inactive_us),
     }).toEqual({ active: 1, cursor: 42, inactive_us: 41 });
-    expect(await visible(db, config)).toBe(61);
+    expect(await visible(db, config)).toBe(41);
   });
 
-  it("is not stored when the record only follows in a later cycle, as before", async () => {
+  it("is not stored when the record only follows in a later cycle", async () => {
     const db = createTestDb();
     const { config } = setup();
     source.events = stream().slice(0, -1);
@@ -785,7 +801,7 @@ describe("several services, events without a witnessedAt", () => {
 
   it.each<[string, Pace]>([
     ["a slow database", { readMs: 500, writeMs: 2_500 }],
-    ["50 database calls a cycle", { limit: 50 }],
+    ["35 database calls a cycle", { limit: 35 }],
   ])("%s: every cycle moves the position, and none of it counts as progress", async (_name, pace) => {
     const { inner, config } = await proven();
     const start = await position(inner);

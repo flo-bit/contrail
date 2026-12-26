@@ -194,9 +194,8 @@ async function read(
 /** What is known about one service. Every step is saved, so a search that needs
  * more time than one run has goes on in the next instead of starting over. */
 interface ServiceSearch {
-  /** Where one of our commits is looked for: window, and time within it. */
+  /** Search window for a shared commit. */
   window?: number;
-  fromUs?: number;
   /** Proof of the last inspected event, even inside the initial rewind. */
   scan?: SeenEvent;
   /** Earlier candidates whose overlap could not be proven. */
@@ -327,10 +326,9 @@ export async function findTakeover(
           log.warn(`[ingest] none of our last commits was found on ${service}`);
           return "no";
         }
-        const from = state.fromUs ?? window[0];
         const before = state.scan?.seq;
         const end = await read(
-          { ...step, cursor: state.scan?.seq ?? from, verify: state.scan ?? "timestamp", kinds: ["commit"] },
+          { ...step, cursor: state.scan?.seq ?? window[0], verify: state.scan ?? "timestamp", kinds: ["commit"] },
           (event) => {
             if (event.kind !== "commit") return false;
             state.scan = { seq: event.seq, witnessedUs: event.witnessed_us };
@@ -351,7 +349,6 @@ export async function findTakeover(
         if (state.anchor) {
           delete state.scan;
           delete state.window;
-          delete state.fromUs;
           delete state.foundUs;
         } else if ((end === "cut" || end === "closed") && state.scan?.seq !== before) {
           continue;
@@ -366,7 +363,6 @@ export async function findTakeover(
         } else {
           state.window = state.foundUs !== undefined ? 0 : (state.window ?? 0) + 1;
           delete state.scan;
-          delete state.fromUs;
           delete state.foundUs;
         }
         continue;

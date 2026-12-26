@@ -302,8 +302,10 @@ export async function projectEvents(
   // even when the optimistic token guard itself succeeds.
   const needExistingState =
     !freshBulk && (!options?.skipReplayDetection || hasCountingRelations || !!options?.checkpoint);
+  // Counts need the previous target. Otherwise only deletes need a row:
+  // retain its CID and distinguish a real removal from a bare tombstone.
   const existingMap = needExistingState
-    ? await lookupExistingRecords(db, events, hasCountingRelations, config)
+    ? await lookupExistingRecords(db, hasCountingRelations ? events : events.filter((e) => e.operation === "delete"), hasCountingRelations, config)
     : new Map<string, ExistingRecordInfo>();
 
   const batch: Statement[] = [];

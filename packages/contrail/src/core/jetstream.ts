@@ -27,7 +27,6 @@ import {
 } from "./db";
 import {
   processRecords,
-  checkArrivals,
   type IngestDropCounts,
   type IngestWarningSamples,
 } from "./ingest";
@@ -503,10 +502,12 @@ export async function readEvents(
   const latest = chunkSize === Infinity ? new Map<string, AccountUpdate>() : undefined;
   let accountUpdates: AccountUpdate[] = [];
   let retainedAccounts = 0;
-  const commitDids = new Set<string>();
   const knownBefore = new Set<string>();
-  // Keep the destination with each event so an indexed lookup can span cuts.
-  const pendingAccounts: { update: AccountUpdate; into: AccountUpdate[] }[] = [];
+  // One lookup can span several batches. A candidate in this or an earlier
+  // batch keeps an event for the SQL existence check, never a later one.
+  const firstCandidate = new Map<string, number>();
+  const pendingAccounts: { update: AccountUpdate; chunk: number }[] = [];
+  let cutBeforeCandidate = false;
   const retainAccount = (update: AccountUpdate, into: AccountUpdate[]) => {
     if (latest) {
       latest.delete(update.did);
@@ -523,10 +524,15 @@ export async function readEvents(
     const dids = new Set(pendingAccounts.map(({ update }) => update.did));
     const missing = [...dids].filter((did) => !knownBefore.has(did));
     if (missing.length) for (const did of await knownAccounts!(missing)) knownBefore.add(did);
-    for (const { update, into } of pendingAccounts) {
-      if (knownBefore.has(update.did)) retainAccount(update, into);
-      else if (commitDids.has(update.did)) retainAccount({ ...update, arriving: true }, into);
-      else stats.accountUpdatesFiltered++;
+    for (const { update, chunk } of pendingAccounts) {
+      if (knownBefore.has(update.did) || (firstCandidate.get(update.did) ?? Infinity) <= chunk) {
+        retainAccount(update, chunks[chunk]?.accountUpdates ?? accountUpdates);
+      } else {
+        stats.accountUpdatesFiltered++;
+        // A bounded lookup that already discarded an unknown account
+        // ends its batch before any further record can qualify it.
+        if (!latest && chunk === chunks.length) cutBeforeCandidate = true;
+      }
     }
     pendingAccounts.length = 0;
   };
@@ -672,8 +678,9 @@ export async function readEvents(
       }
 
       const candidate = commitToIngestEvent(event, config, sourceId, sourceEpoch);
+      if (cutBeforeCandidate && event.seq !== accountedSeq) closeChunk();
       collected.push(candidate);
-      commitDids.add(event.did);
+      if (!firstCandidate.has(event.did)) firstCandidate.set(event.did, chunks.length);
       stats.retainedCandidates++;
       stats.serializedCandidateBytes +=
         SCHEDULED_INGEST_METADATA_BYTES +
@@ -698,15 +705,14 @@ export async function readEvents(
       if (accountSourceItem(event)) return;
       const update = accountUpdate(event);
       if (!knownAccounts) return retainAccount(update, accountUpdates);
-      pendingAccounts.push({ update, into: accountUpdates });
+      pendingAccounts.push({ update, chunk: chunks.length });
       if (pendingAccounts.length >= Math.min(100, budget.maxAccountUpdates - retainedAccounts)) await resolveAccounts();
     }
   };
 
-  // Only such an event can be shown again as proof. If a drain has none, the
-  // position still moves past what it stored, and the next drain reads from the
-  // last proof over it.
-  let storedThrough: number | null = null;
+  // Storage advances through unstamped events too. Only an accounted
+  // witness proves progress, not an item still waiting for a lookup.
+  let sawNewWitness = false;
   let lastRereadAt: number | undefined;
   const isProvable = (event: Ev) =>
     !session?.provable || event.witnessed_us !== undefined;
@@ -714,10 +720,6 @@ export async function readEvents(
   // Never read the transport cursor again here: it may have moved when a frame
   // was buffered but not yielded. The constructor cursor captured above and the
   // maximum fully-accounted yielded seq are the only safe positions.
-  const accountedCursor = () =>
-    stats.lastAccountedCursor === null
-      ? effectiveStartCursor
-      : advanceJetstreamCursor(effectiveStartCursor, stats.lastAccountedCursor);
   const chunks: ScheduledIngestChunk[] = [];
   let chunkedEvents = 0;
   let chunkedExcluded = 0;
@@ -727,14 +729,10 @@ export async function readEvents(
    * later never merges into them, so none is left behind its position. */
   const closeChunk = () => {
     const position = tracker.position();
-    // Checkpoint everything committed, even after a stamp in this read.
-    // Only a read with *no* covering progress is a source failure.
-    const tail = session?.provable && position && storedThrough !== null && storedThrough > position.witnessedSeq;
+    // A pooled start without any proof cannot enter the sequence domain.
     chunks.push({
       events: collected.slice(chunkedEvents),
-      lastCursor: tail
-        ? advanceJetstreamCursor(effectiveStartCursor, storedThrough!)
-        : accountedCursor(),
+      lastCursor: session?.provable && !position ? effectiveStartCursor : stats.lastAccountedCursor ?? effectiveStartCursor,
       position,
       identityUpdates: [...identityUpdates],
       accountUpdates: latest ? [...latest.values()] : accountUpdates,
@@ -744,21 +742,17 @@ export async function readEvents(
     accountUpdates = [];
     chunkedEvents = collected.length;
     chunkedExcluded = stats.excludedRepository;
+    cutBeforeCandidate = false;
   };
 
   // Only for the fully accounted prefix, including deliberate no-ops.
   const markAccounted = (event: Ev) => {
-    if (isProvable(event) && !isResumeOverlap(event)) {
-      stats.lastAccountedCursor = advanceJetstreamCursor(
-        stats.lastAccountedCursor,
-        event.seq,
-      );
-    }
     if (isResumeOverlap(event)) {
       // A late inclusive proof alone is not a stalled reread.
       if (session?.start && event.seq > session.start.seq) lastRereadAt = Date.now();
     } else {
-      storedThrough = Math.max(storedThrough ?? 0, event.seq);
+      stats.lastAccountedCursor = advanceJetstreamCursor(stats.lastAccountedCursor, event.seq);
+      if (event.witnessed_us !== undefined) sawNewWitness = true;
       tracker.account(event);
     }
   };
@@ -767,9 +761,9 @@ export async function readEvents(
   const accountEvent = async (event: Ev): Promise<boolean> => {
     // A seq shared by several observations must not straddle a checkpoint.
     if (collected.length - chunkedEvents >= chunkSize && event.seq !== accountedSeq) closeChunk();
-    accountedSeq = event.seq;
     stats.observedSourceItems++;
     await handleEvent(event);
+    accountedSeq = event.seq;
     markAccounted(event);
     if (
       stats.retainedCandidates >= budget.maxCandidates ||
@@ -836,8 +830,8 @@ export async function readEvents(
       // Check the deadline before requesting another item. A hot iterator must
       // not get one extra next() after any threshold has been reached.
       // After a pause in what arrives, the source has nothing more for now.
-      const remainingMs =
-        Math.min(deadline, received ? lastNewAt + idleFlushMs : unstampedDeadline) - Date.now();
+      const waitUntil = Math.min(deadline, received ? lastNewAt + idleFlushMs : unstampedDeadline);
+      const remainingMs = waitUntil - Date.now();
       if (remainingMs <= 0) {
         stats.stopReason = "drain-time";
         break;
@@ -852,7 +846,8 @@ export async function readEvents(
         throw error;
       });
       if (step === INGEST_TIMEOUT) {
-        stats.stopReason = received && Date.now() < deadline ? "caught-up" : "drain-time";
+        // Use the deadline we waited for, even if the timer fires a tick early.
+        stats.stopReason = received && (idleTimeout || waitUntil < deadline) ? "caught-up" : "drain-time";
         break;
       }
       if (step.done) {
@@ -924,15 +919,14 @@ export async function readEvents(
   // A short quiet tail is ambiguous: packets can arrive in bursts. Reserve a
   // fixed margin rather than guessing the next gap from the average pace.
   const rereadCut =
-    !idleTimeout && storedThrough === null &&
+    !idleTimeout && stats.lastAccountedCursor === null &&
     lastRereadAt !== undefined &&
     stats.stopReason === "drain-time" &&
     Date.now() - lastRereadAt < Math.min(1_000, budget.maxDrainMs / 10);
 
   closeChunk();
   const { lastCursor, position } = chunks.at(-1)!;
-  const unstampedOnly = !!session?.provable && storedThrough !== null && stats.lastAccountedCursor === null;
-  if (storedThrough !== null) stats.lastAccountedCursor = lastCursor;
+  const unstampedOnly = !!session?.provable && stats.lastAccountedCursor !== null && !sawNewWitness;
   stats.safeEndingCursor = lastCursor;
   return {
     chunks,
@@ -1255,16 +1249,9 @@ async function ingestCycle(
     // after them. None commits once another writer has moved to a different
     // service.
     const committed = session.committed;
-    const checks = await checkArrivals(db, config, chunks, {
-      knownActorCache: knownDids, warningSamples, exclusionLookup,
-    });
     saved = committed;
-    // A negative preview isn't final: a peer may establish a missing subject
-    // before we project a later candidate. Keep the original transitions in
-    // order, only through this bounded read. They grant no eligibility.
-    let unresolved: AccountUpdate[] = [];
     let outOfTime = false;
-    for (const [index, chunk] of chunks.entries()) {
+    for (const chunk of chunks) {
       const { lastCursor } = chunk;
       // A batch without candidates saves an accounted range (identity-only,
       // filtered-only) or account events. The initial bound is already durable.
@@ -1287,28 +1274,6 @@ async function ingestCycle(
       const excluded = chunk.excludedRepository
         ? ingestDiagnosticsStatement(db, { excluded_repository: chunk.excludedRepository })
         : null;
-      // Recheck only actors touched again. The same transactional existence
-      // check covers both our own puts and a peer winning on a guard retry.
-      let accounts = chunk.accountUpdates;
-      if (unresolved.length) {
-        const touched = new Set(chunk.events.map((event) => event.did));
-        for (const update of accounts) touched.add(update.did);
-        accounts = [...unresolved.filter((update) => touched.has(update.did)), ...accounts];
-      }
-      // A peer may already have finished this read, even before our first
-      // commit. Anchor at a deactivation being applied now (including carries).
-      // Only a matching durable account checkpoint can use the read-ahead.
-      let histories: Map<string, AccountUpdate[]> | undefined;
-      if (fence.namespace !== null && accounts.some((u) => !u.active)) {
-        histories = new Map();
-        for (const u of accounts) {
-          if (!u.active && !histories.has(u.did)) histories.set(u.did, []);
-          histories.get(u.did)?.push(u);
-        }
-        for (let i = index + 1; i < chunks.length; i++) {
-          for (const u of chunks[i]!.accountUpdates) histories.get(u.did)?.push(u);
-        }
-      }
       // Handle changes are UPDATE-only, so those of unknown actors are no-ops.
       const updatedAt = Date.now();
       const checkpoint = (removed?: ReadonlySet<string>) => [
@@ -1318,8 +1283,8 @@ async function ingestCycle(
         ...(lastCursor !== null
           ? [
               ...(excluded ? [excluded] : []),
-              ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null,
-                drained.knownBefore, removed, histories),
+              ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch, fence.namespace !== null,
+                drained.knownBefore, removed),
               ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
             ]
           : namespaceGuardStatements(db, fence)),
@@ -1345,7 +1310,7 @@ async function ingestCycle(
             removedAuthors = removed;
             return checkpoint(removed);
           },
-        }, checks);
+        });
         for (const did of batchAuthors) {
           if (authors.size < MAX_REMEMBERED_AUTHORS) authors.add(did);
         }
@@ -1364,11 +1329,6 @@ async function ingestCycle(
         }
       } else {
         await db.batch(checkpoint());
-      }
-      if (chunk !== chunks[chunks.length - 1] && (unresolved.length || chunk.accountUpdates.length)) {
-        unresolved = [...unresolved, ...chunk.accountUpdates].filter(
-          (update) => !update.arriving && !drained.knownBefore.has(update.did),
-        );
       }
       batchesCommitted++;
       savedCandidates += chunk.events.length;

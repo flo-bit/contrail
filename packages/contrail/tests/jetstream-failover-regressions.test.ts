@@ -950,9 +950,10 @@ describe("account state across a move", () => {
     expect(await hidden(db)).toBe(true);
     expect(await db.prepare("SELECT inactive_us FROM account_state").first()).toEqual({ inactive_us: BASE + 40 * S });
   });
-  it("keeps a takedown before the first record across a batch cut and a service move", async () => {
+  it("keeps a known actor's takedown across a batch cut and a service move", async () => {
     const db = await prepared();
     const newcomer = "did:plc:newcomer";
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 1)").bind(newcomer).run();
     const byNewcomer = (raw: string) => {
       const message = JSON.parse(raw);
       message.payload.did = newcomer;

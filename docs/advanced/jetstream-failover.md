@@ -47,13 +47,15 @@ With `orderedSource`, the served epoch becomes `<epoch>~<token>` after a move, b
 
 ## Accounts that were taken down
 
+These rules protect **stored** holds. An unknown actor's takedown can be discarded if their first accepted record lands in a later transaction, even within the same read. Overlapping runs do not reconstruct skipped account events. See [account lifecycle](./moderation.md#account-lifecycle).
+
 The replay after a move can bring old account events again, in a different order. An account known to be deactivated or taken down therefore stays hidden until an activation arrives that happened later, by the time it carries from its origin. An activation without such a time, or with the same one, does not show the account again.
 
 When a deactivation lacks a usable origin time, its hold uses the validated witness or local receipt time, keeping a later plausible display time too. An arbitrary future display time cannot extend it. Existing holds are not rewritten.
 
 This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. An unstamped activation cannot undo an already proven release, even in the same batch. On a service that was never left, stream order decides. An activation there can lower the hold time left by a delayed deactivation. The next deactivation then uses that adjusted mark, even within one batch.
 
-**This rule stays for good after the first move**, not only during the replay. From then on every reactivation needs an origin time later than the last known deactivation. A takedown quarantined after a rollback cannot be lifted automatically, even by a later timestamp.
+**This rule stays for good after the first move**, not only during the replay. From then on releasing a hold requires an origin time later than the greatest inactivity mark. A new deactivation starts a new hold even if its own origin time is lower. A takedown quarantined after a rollback cannot be lifted automatically, even by a later timestamp.
 
 ## When it stops instead
 

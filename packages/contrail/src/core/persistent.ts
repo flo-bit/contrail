@@ -360,6 +360,9 @@ async function streamAndFlush(
     const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
     identityBuffer.clear();
     if (buffer.length > 0 || accountBuffer.length > 0) {
+      // Every buffered event is accounted synchronously before a flush can
+      // start. Never derive progress from the adapter or from record cursors.
+      if (checkpoint === null) throw new Error("Persistent ingest batch has no checkpoint");
       const batch = buffer.splice(0);
       const flushingKnownDids = pendingKnownDids;
       if (pendingKnownDids) {
@@ -367,9 +370,6 @@ async function streamAndFlush(
         pendingKnownDids = new Set<string>();
       }
       const accountBatch = accountBuffer.splice(0);
-      const lastCursor = session.provable
-        ? (checkpoint ?? session.committed ?? initialCursor!)
-        : Math.max(checkpoint ?? 0, ...batch.map((event) => Number(event.source?.cursor)));
       let ingestResult: Awaited<ReturnType<typeof processRecords>>;
       const early = takeExcludedDiagnostics();
       try {
@@ -383,7 +383,7 @@ async function streamAndFlush(
           checkpoint: (removed) => [
             ...early.statements,
             ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, knownBefore, removed),
-            ...jetstreamCheckpointStatements(db, config, lastCursor, position, fence),
+            ...jetstreamCheckpointStatements(db, config, checkpoint, position, fence),
           ],
         });
       } catch (error) {
@@ -399,12 +399,11 @@ async function streamAndFlush(
         for (const [did, handle] of identityEntries) {
           if (!identityBuffer.has(did)) identityBuffer.set(did, handle);
         }
-        const unsaved = session.provable ? checkpoint : lastCursor;
-        if (unsaved !== null) pendingCursor = Math.max(pendingCursor ?? 0, unsaved);
+        pendingCursor = Math.max(pendingCursor ?? 0, checkpoint);
         throw error;
       }
       // A takeover is durable with its first checkpoint.
-      saved(lastCursor);
+      saved(checkpoint);
       fence = { namespace: fence.namespace };
       const { accepted, discoveredDids } = ingestResult;
 
@@ -436,7 +435,7 @@ async function streamAndFlush(
       }
 
       log.log(
-        `Flushed ${accepted.length}/${batch.length} records. Cursor: ${lastCursor}`,
+        `Flushed ${accepted.length}/${batch.length} records. Cursor: ${checkpoint}`,
       );
     } else {
       if (identityEntries.length > 0) {
@@ -590,7 +589,7 @@ async function streamAndFlush(
       accounted(event);
 
       // Account and identity events are mostly unrelated network traffic;
-      // flush them on the timer unless enough distinct actors accumulate.
+      // flush on the timer or after enough transitions or distinct handles.
       if (
         buffer.length >= batchSize ||
         accountBuffer.length >= batchSize * 10 ||
