@@ -73,7 +73,10 @@ async function runGraphPipeline(
       config,
       params,
       // A pipeline handler may read any parameter it likes while graphs are off.
-      source !== undefined || "networkOf" in (config.collections[collection]?.queryable ?? {}),
+      source !== undefined ||
+        Object.entries(config.collections[collection]?.queryable ?? {}).some(
+          ([field, queryable]) => queryable.type !== "range" && fieldToParam(field) === "networkOf",
+        ),
       { viewer, waitUntil },
     );
     if (graph === "hidden") return c.json({ records: [] });

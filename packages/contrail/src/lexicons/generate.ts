@@ -550,6 +550,7 @@ function feedLexicon(
   if ((config.profiles?.length ?? 0) > 0) {
     parameters.profiles = { type: "boolean" };
   }
+  const graphsEnabled = Object.keys(getGraphs(config)).length > 0;
   const recordDefinitions: Record<string, any> = {};
   const recordRefs: string[] = [];
   const hydrateDefinitions: Record<string, any> = {};
@@ -568,7 +569,7 @@ function feedLexicon(
     for (const [name, value] of Object.entries(targetParams)) {
       if (["limit", "cursor", "actor", "profiles"].includes(name)) continue;
       // getFeed has its own membership; it does not take graph parameters.
-      if ((GRAPH_QUERY_PARAMS as readonly string[]).includes(name)) continue;
+      if (graphsEnabled && (GRAPH_QUERY_PARAMS as readonly string[]).includes(name)) continue;
       if (name === "sort" && parameters.sort) {
         parameters.sort.knownValues = [
           ...new Set([
@@ -752,6 +753,29 @@ function buildGeneratedLexicons(
       throw new Error(
         `custom query ${method} requires a matching Lexicon under lexicons/custom`,
       );
+    }
+  }
+
+  // A pipeline query's Lexicon is authored by the project, but with graphs on
+  // the route itself reads `networkOf` and `graph`. A declaration that means
+  // something else would be answered with the graph semantics.
+  if (Object.keys(getGraphs(config)).length > 0) {
+    for (const [alias, collection] of Object.entries(config.collections)) {
+      for (const name of Object.keys(collection.pipelineQueries ?? {})) {
+        const method = `${config.namespace}.${alias}.${name}`;
+        const path = findLexicon(sourceDirs, method);
+        const declared = (path ? readLexicon(path) : null)?.defs?.main?.parameters?.properties ?? {};
+        const networkOf = declared.networkOf;
+        const graph = declared.graph;
+        if (
+          (networkOf !== undefined && (networkOf.type !== "string" || networkOf.format !== "did")) ||
+          (graph !== undefined && (graph.type !== "array" || graph.items?.type !== "string"))
+        ) {
+          throw new Error(
+            `${method}: with graphs enabled, "networkOf" must be declared as { type: "string", format: "did" } and "graph" as an array of strings (or left out); rename a parameter that means something else`,
+          );
+        }
+      }
     }
   }
 

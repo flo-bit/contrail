@@ -85,7 +85,7 @@ const states = await contrail.syncGraph(session.did);
 // [{ graph: "follow", status: "synced", syncedAt: 1766700000000, subjects: 312 }]
 ```
 
-Use it to prewarm on sign-in, to force a refresh right after your app writes a follow (`{ maxAgeMs: 0 }`), or when you read through `graphSource`, which never syncs. With service auth as above it is also `POST <namespace>.syncGraph` (body `{ graphs?: string[] }`), always for the token's issuer.
+Use it to prewarm on sign-in, to force a refresh right after your app writes a follow (`{ maxAgeMs: 0 }`), or when you read through `graphSource`, which never syncs. With service auth as above it is also `POST <namespace>.syncGraph` (body `{ graphs?: string[] }`), always for the token's issuer. Check the `status` of each graph in the answer, not only that the call succeeded. The OAuth permission to request is the `scope` in the service manifest; see [Protected methods](../02-client.md#protected-methods-service-auth). Accounts that signed in before you added `syncGraph` must sign in again to grant it.
 
 `syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs? }, db?)` reads the actor's public relationship records from their PDS, every page, and replaces the stored set of each graph in one transaction.
 
@@ -94,12 +94,12 @@ Use it to prewarm on sign-in, to force a refresh right after your app writes a f
 
 | Status | Meaning |
 | --- | --- |
-| `fresh` | Reused, no request |
+| `fresh` | Synced within the last 10 minutes (or `maxAgeMs`) and no refresh has failed since. No request |
 | `synced` | Fetched and applied now |
 | `stale` | Refresh failed, was paused after a recent failure, or is running in another request. The last complete set is still served; `error` says why |
 | `unavailable` | No complete set exists. `networkOf` reads fail with `GraphNotSynced` |
 
-- A sync is all or nothing. A failed page, a timeout (`timeoutMs`, default 30 seconds), a listing over `maxRecords` or a bad response leaves the previous set untouched.
+- A sync of one graph is all or nothing. A failed page, a timeout (`timeoutMs`, default 30 seconds), a listing over `maxRecords` or a malformed response (an empty page that points onward, a record without a body) leaves the previous set and its timestamp untouched.
 - Unfollows disappear on the next sync. Duplicate follows of the same account count once. Targets Contrail has never seen are kept, so their records show up once indexed.
 - Two syncs of the same actor and graph do not overlap; the second reports `sync already running`.
 
@@ -109,7 +109,7 @@ A graph is as fresh as its last sync: a follow made a minute ago appears after t
 
 ## Query
 
-`listRecords` and `pipelineQueries` of every collection take two more parameters:
+`listRecords` and `pipelineQueries` of every collection read two more parameters:
 
 ```ts
 const res = await contrail.get("com.example.event.listRecords", {
@@ -136,13 +136,24 @@ A request that cannot be answered is refused with status 400, never answered unf
 
 For the verified owner of the network, a first sync that fails is `GraphNotSynced` with status 503: retry later.
 
-Anonymous reads, and reads of someone else's network, never fetch a graph and never write. Such a caller can pass any DID as `networkOf`, but only gets an answer for actors that have been synced. Follows are public data, and `networkOf` is a filter, **not authorization**: it does not prove who is asking and must not gate access to anything. Do not put personalized responses in a shared cache.
+Anonymous reads, and reads of someone else's network, never fetch a graph and never write graph rows. (Other parts of a read are unchanged: `actor` may still resolve a handle and backfill that author, and `profiles` may refresh identities.) Such a caller can pass any DID as `networkOf`, but only gets an answer for actors that have been synced. Follows are public data, and `networkOf` is a filter, **not authorization**: it does not prove who is asking and must not gate access to anything. Do not put personalized responses in a shared cache.
 
 `getFeed` does not take these parameters. [Feeds](./feeds.md) keep working as before.
 
+### Pipeline queries
+
+A pipeline query's Lexicon is yours, so Contrail does not rewrite it. With graphs on, the route reads `networkOf` and `graph` whatever the Lexicon says; the names are reserved. To get them in the typed client, declare them:
+
+```json
+"networkOf": { "type": "string", "format": "did" },
+"graph": { "type": "array", "items": { "type": "string", "knownValues": ["bluesky", "watch"] } }
+```
+
+and add `"errors": [{ "name": "InvalidGraphQuery" }, { "name": "GraphNotSynced" }]`. `contrail lexicons generate` fails if a pipeline query declares either name with another shape. Conditions your handler returns are each wrapped in parentheses before the graph filter is added. Raw `queries` handlers are not touched: they see the parameters only if they read them.
+
 ## Custom SQL
 
-`graphSource` gives raw SQL the same membership, checked and parameterized:
+`graphSource` gives raw SQL the same membership, checked and parameterized. It never syncs: sync first (`syncGraph`, or an earlier automatic read).
 
 ```ts
 import { graphSource, visibleRecordSql } from "@atmo-dev/contrail";
@@ -160,15 +171,19 @@ const rows = await db
   .all();
 ```
 
-It throws `GraphQueryError` (`error`: `InvalidGraphQuery` or `GraphNotSynced`) for the same cases as above. A `pipelineQueries` handler can return the source directly, though it rarely needs to: the route already applies `networkOf`.
+`conditions` and `params` are always present. It throws `GraphQueryError` (`error`: `InvalidGraphQuery` or `GraphNotSynced`) for the same cases as above. If the actor is hidden by moderation the condition matches nothing, as on the built-in routes; `visibleRecordSql` alone would not know about the actor.
 
-The table behind it is stable: `graph_edges (actor, graph, subject)`, primary key in that order, one row per distinct target, where `graph` is the alias. Always go through `graphSource` first, or check `graph_sync.synced_at IS NOT NULL` yourself: an actor with no rows may simply not be synced.
+Build the source per request and use it at once. It is checked against the graph's current `collection` and `subject` when built, and the condition itself only names the alias. For the same reason, when you change what an alias means while old and new code run side by side, use a new alias instead.
+
+The table behind it is `graph_edges (actor, graph, subject)`, primary key in that order, one row per distinct target, where `graph` is the alias. Do not query it without `graphSource`: an actor with no rows may simply not be synced, and rows can belong to an earlier definition of the alias.
 
 ## Limits
 
 - **No live updates.** Follows are not streamed. Freshness is the last `syncGraph`.
-- **Size.** Up to `maxRecords` records per actor and graph, read 100 per request. An account over the limit cannot use that graph until you raise it.
+- **Size.** Up to `maxRecords` records per actor and graph, read 100 per request, so 10,000 follows are 100 requests to the PDS plus the database work. That bounds the stored set, not the time or the subrequests a Worker plan allows: a very large account may not finish within the budget, and then fails rather than being cut short. An account over the limit cannot use that graph until you raise it.
+- **Per graph.** Each graph is replaced on its own. A sync of two graphs can succeed for one and fail for the other; a read that selects both then needs both.
 - **Cost.** A fresh `syncGraph` is one read per graph. A refresh writes only the rows that changed. A `networkOf` read adds two small lookups; the main query still visits index rows in time order until it has a page, so an actor who follows few active authors in a large collection costs more rows than an unfiltered list.
+- **Excluded accounts.** An actor that `excludeRepos` keeps out of the index cannot be synced (`InvalidGraphQuery`). Sets stored before the exclusion stay, like records.
 - **Public records only.** Private or Spaces-held relationships are not read.
 - **Cleanup.** Rows for a removed graph alias or a deleted account stay until you delete them from `graph_edges` and `graph_sync`.
 - With graphs off, nothing here exists: no tables, no parameters, no extra queries.

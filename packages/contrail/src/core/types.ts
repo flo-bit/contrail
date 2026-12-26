@@ -989,12 +989,13 @@ export function validateConfig(config: ContrailConfig): void {
     // `networkOf` and `graph` select a graph; a field filter of the same name
     // would make one request mean two things.
     for (const [short, colConfig] of Object.entries(config.collections)) {
-      for (const field of Object.keys(colConfig.queryable ?? {})) {
+      for (const [field, queryable] of Object.entries(colConfig.queryable ?? {})) {
+        // A range field answers to `<name>Min` / `<name>Max`, never the bare name.
+        if (queryable.type === "range") continue;
         const param = field.replace(/\.(\w)/g, (_, c: string) => c.toUpperCase());
-        const taken = GRAPH_QUERY_PARAMS.find((name) => param === name || param === `${name}Min` || param === `${name}Max`);
-        if (taken) {
+        if ((GRAPH_QUERY_PARAMS as readonly string[]).includes(param)) {
           throw new Error(
-            `Queryable field "${field}" in "${short}" collides with the "${taken}" graph parameter; rename the field or disable graphs`,
+            `Queryable field "${field}" in "${short}" collides with the "${param}" graph parameter; rename the field or disable graphs`,
           );
         }
       }

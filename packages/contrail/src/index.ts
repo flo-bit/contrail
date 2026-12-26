@@ -80,6 +80,7 @@ export {
 } from "./core/graphs";
 export type {
   GraphSelection,
+  GraphSource,
   GraphSyncState,
   GraphViewer,
   SyncGraphOptions,

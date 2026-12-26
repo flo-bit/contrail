@@ -11,7 +11,7 @@ import type { Did } from "@atcute/lexicons";
 import { isDid } from "@atcute/lexicons/syntax";
 import { getPDS, validateExternalUrl } from "./client";
 import { getDialect, isPostgresDialect } from "./dialect";
-import { repositoryExcludedByDid } from "./exclusion-rules";
+import { decideRepository } from "./exclusion";
 import { ownRecordKey } from "./ingest";
 import { isAccountHidden } from "./moderation";
 import type { ContrailConfig, Database, RecordSource, ResolvedGraph } from "./types";
@@ -93,25 +93,31 @@ export interface GraphSelection {
   graphs?: readonly string[];
 }
 
-/** The stable way to filter by local graph membership, for `pipelineQueries`
- * and custom SQL. Returns a parameterized condition on `<alias>.did`, after
- * checking that every selected graph has a complete membership for the actor.
- * Throws `GraphQueryError` otherwise: an unsynced actor is an error, never an
- * empty result. Membership is not authorization. */
-export async function graphSource(
-  db: Database,
-  config: ContrailConfig,
-  selection: GraphSelection,
-  alias = "r",
-): Promise<RecordSource> {
-  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new Error(`Invalid SQL alias: ${alias}`);
+/** A `RecordSource` whose condition and parameters are always present. */
+export interface GraphSource {
+  conditions: string[];
+  params: (string | number)[];
+}
+
+/** Check a selection without touching the database. */
+function checkSelection(config: ContrailConfig, selection: GraphSelection): ResolvedGraph[] {
   if (!isDid(selection.networkOf)) throw invalid("networkOf must be a DID");
-  const graphs = selectGraphs(config, selection.graphs);
+  return selectGraphs(config, selection.graphs);
+}
+
+/** Membership condition for an actor whose graphs are complete; throws
+ * `GraphNotSynced` otherwise. Does not look at moderation. */
+async function membershipSource(
+  db: Database,
+  graphs: ResolvedGraph[],
+  actor: string,
+  alias: string,
+): Promise<GraphSource> {
   const marks = graphs.map(() => "?").join(", ");
   const names = graphs.map((graph) => graph.alias);
   const rows = await db
     .prepare(`SELECT graph, source, synced_at FROM graph_sync WHERE actor = ? AND graph IN (${marks})`)
-    .bind(selection.networkOf, ...names)
+    .bind(actor, ...names)
     .all<{ graph: string; source: string | null; synced_at: number | null }>();
   const synced = new Map((rows.results ?? []).map((row) => [row.graph, row]));
   const missing = graphs.filter((graph) => {
@@ -132,8 +138,41 @@ export async function graphSource(
     conditions: [
       `${alias}.did IN (SELECT ge.subject FROM graph_edges ge WHERE ge.actor = ? AND ge.graph IN (${marks}))`,
     ],
-    params: [selection.networkOf, ...names],
+    params: [actor, ...names],
   };
+}
+
+/** The stable way to filter by local graph membership, for `pipelineQueries`
+ * and custom SQL. Returns a parameterized condition on `<alias>.did`, after
+ * checking that every selected graph has a complete membership for the actor.
+ * Throws `GraphQueryError` otherwise: an unsynced actor is an error, never an
+ * empty result. For an actor hidden by moderation the condition matches
+ * nothing, as on the built-in routes. It never syncs. Membership is not
+ * authorization. */
+export async function graphSource(
+  db: Database,
+  config: ContrailConfig,
+  selection: GraphSelection,
+  alias = "r",
+): Promise<GraphSource> {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new Error(`Invalid SQL alias: ${alias}`);
+  const graphs = checkSelection(config, selection);
+  if (await isAccountHidden(db, selection.networkOf)) return { conditions: ["1 = 0"], params: [] };
+  return membershipSource(db, graphs, selection.networkOf, alias);
+}
+
+/** `graphSource` for a built-in read: syncs first when the verified viewer
+ * asks for their own network. `"hidden"`: answer empty, nothing was fetched. */
+export async function viewerGraphSource(
+  db: Database,
+  config: ContrailConfig,
+  selection: GraphSelection,
+  auth: GraphViewer = {},
+): Promise<GraphSource | "hidden"> {
+  const graphs = checkSelection(config, selection);
+  if (await isAccountHidden(db, selection.networkOf)) return "hidden";
+  await ensureOwnGraphs(db, config, selection, auth);
+  return membershipSource(db, graphs, selection.networkOf, "r");
 }
 
 /** Who a read is for, as established by the caller, and how to keep work
@@ -157,7 +196,7 @@ export async function graphSourceFromParams(
    *  field filter of that name, or a custom handler's own parameter. */
   ownsNetworkOf = false,
   auth: GraphViewer = {},
-): Promise<RecordSource | "hidden" | undefined> {
+): Promise<GraphSource | "hidden" | undefined> {
   const actors = params.getAll("networkOf");
   if (Object.keys(getGraphs(config)).length === 0) {
     // Graphs are off: `networkOf` must not quietly return everyone's records.
@@ -170,19 +209,17 @@ export async function graphSourceFromParams(
     return undefined;
   }
   if (actors.length > 1) throw invalid("networkOf takes one DID");
-  const selection = { networkOf: actors[0]!, graphs: requested };
-  if (await ensureOwnGraphs(db, config, selection, auth) === "hidden") return "hidden";
-  const source = await graphSource(db, config, selection);
-  if (await isAccountHidden(db, actors[0]!)) return "hidden";
-  return source;
+  return viewerGraphSource(db, config, { networkOf: actors[0]!, graphs: requested }, auth);
 }
 
-/** Combine a pipeline query's own source with the graph filter. */
+/** Combine a pipeline query's own source with the graph filter. Each of its
+ * conditions is grouped, so an `OR` inside one cannot escape the graph,
+ * visibility or cursor conditions it is joined to with `AND`. */
 export function mergeSources(first: RecordSource | undefined, second: RecordSource): RecordSource {
   if (!first) return second;
   return {
     joins: [first.joins, second.joins].filter(Boolean).join(" ") || undefined,
-    conditions: [...(first.conditions ?? []), ...(second.conditions ?? [])],
+    conditions: [...(first.conditions ?? []).map((condition) => `(${condition})`), ...(second.conditions ?? [])],
     params: [...(first.params ?? []), ...(second.params ?? [])],
   };
 }
@@ -256,6 +293,12 @@ function usable(row: SyncRow | null, graph: ResolvedGraph): row is SyncRow & { s
   return !!row && row.synced_at != null && row.source === graph.source;
 }
 
+/** Whether a stored set can be served without wanting a refresh: young
+ * enough, and no refresh has failed since it was read. */
+function current(row: SyncRow & { synced_at: number }, maxAgeMs: number, now: number): boolean {
+  return !row.last_error && now - row.synced_at < maxAgeMs;
+}
+
 /** What is still served when no fetch happened or one failed. */
 function held(row: SyncRow | null, graph: ResolvedGraph, error?: string): GraphSyncState {
   const ok = usable(row, graph);
@@ -268,7 +311,9 @@ function held(row: SyncRow | null, graph: ResolvedGraph, error?: string): GraphS
   };
 }
 
-/** Stored state of an actor's graphs, without any request. */
+/** Stored state of an actor's graphs, without any request. `fresh` means
+ * synced within the default age (ten minutes) with no failed refresh since;
+ * an older set, or one whose last refresh failed, is `stale`. */
 export async function getGraphStatus(
   db: Database,
   config: ContrailConfig,
@@ -277,11 +322,12 @@ export async function getGraphStatus(
 ): Promise<GraphSyncState[]> {
   const selected = graphs?.length ? selectGraphs(config, graphs) : Object.values(getGraphs(config));
   if (selected.length === 0) throw invalid("graphs are not configured");
+  const now = Date.now();
   const states: GraphSyncState[] = [];
   for (const graph of selected) {
     const row = await readSyncRow(db, actor, graph.alias);
     const state = held(row, graph, row?.last_error ?? undefined);
-    states.push(state.status === "stale" && !row?.last_error ? { ...state, status: "fresh" } : state);
+    states.push(usable(row, graph) && current(row, DEFAULT_MAX_AGE_MS, now) ? { ...state, status: "fresh" } : state);
   }
   return states;
 }
@@ -318,22 +364,35 @@ async function fetchSubjects(
     if (!Array.isArray(data?.records) || data.records.length > PAGE_SIZE) {
       throw new Error("invalid listRecords response");
     }
-    for (const record of data.records as Array<{ uri?: unknown; value?: unknown }>) {
+    for (const record of data.records as Array<{ uri?: unknown; value?: unknown } | null>) {
       // A listing must not speak for another repository or collection.
       if (ownRecordKey(record?.uri, did, graph.collection) === null) {
         throw new Error("listRecords returned a foreign record");
       }
-      const subject = getNestedValue(record.value, graph.subject);
+      // A record without a body is a broken listing, not "no target".
+      const value = record!.value;
+      if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new Error("listRecords returned a record without a value");
+      }
+      // A well-formed record whose target is not a DID is simply not an edge.
+      const subject = getNestedValue(value, graph.subject);
       if (typeof subject === "string" && isDid(subject)) subjects.add(subject);
     }
     records += data.records.length;
     if (records > graph.maxRecords) {
       throw new Error(`more than ${graph.maxRecords} ${graph.collection} records; not applied in part`);
     }
-    if (data.cursor === undefined || data.cursor === null || data.records.length === 0) return subjects;
+    // The listing ends only where the PDS gives no continuation.
+    if (data.cursor === undefined || data.cursor === null) {
+      // The last page may have arrived after the budget ran out.
+      if (Date.now() > deadline) throw new Error("graph sync timed out before the listing was complete");
+      return subjects;
+    }
     if (typeof data.cursor !== "string" || !data.cursor || cursors.has(data.cursor)) {
       throw new Error("invalid listRecords cursor");
     }
+    // An empty page that still points onward is no progress: what follows is unknown.
+    if (data.records.length === 0) throw new Error("listRecords returned an empty page with a cursor");
     cursor = data.cursor;
     cursors.add(cursor);
   }
@@ -420,7 +479,9 @@ async function syncOne(
 ): Promise<GraphSyncState> {
   const now = Date.now();
   const before = await readSyncRow(db, actor, graph.alias);
-  if (usable(before, graph) && now - before.synced_at < maxAgeMs) {
+  // A set whose last refresh failed is retried after the pause below, even
+  // when it is still young: the caller that forced it wanted newer data.
+  if (usable(before, graph) && current(before, maxAgeMs, now)) {
     return { graph: graph.alias, status: "fresh", syncedAt: before.synced_at, subjects: before.subjects };
   }
   if (
@@ -483,9 +544,16 @@ export async function syncGraph(
   if (!isDid(actor)) throw invalid("actor must be a DID");
   const graphs = options.graphs?.length ? selectGraphs(config, options.graphs) : Object.values(getGraphs(config));
   if (graphs.length === 0) throw invalid("graphs are not configured");
-  if (repositoryExcludedByDid(config, actor)) throw invalid("actor is excluded from this index");
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  // The same admission decision as for records (`excludeRepos`), made before
+  // any row is claimed or anything is fetched. It uses the newest known host,
+  // which a cached identity may predate. An undecided host is admitted, as in
+  // ingest; the PDS actually fetched from is still checked by `getPDS`.
+  const admission = await decideRepository(db, config, actor, {
+    deadline: Math.min(deadline, Date.now() + REQUEST_TIMEOUT_MS),
+  });
+  if (admission === "excluded") throw invalid("actor is excluded from this index");
 
   // Resolved once, and only if some graph actually needs a fetch.
   let pds: Promise<string> | undefined;
@@ -557,23 +625,23 @@ function joinSync(
 
 /** Make the selected graphs usable for a read by their own verified viewer.
  * Does nothing unless `auth.viewer` is exactly `networkOf`: an anonymous read,
- * or a read of someone else's network, never starts a sync.
+ * or a read of someone else's network, never starts a sync. Callers answer a
+ * hidden actor before calling this.
  *
  * - No complete membership: fetch it now, within a bounded time. If that
  *   fails, throw `GraphNotSynced` (status 503); never answer empty.
- * - Older than ten minutes: answer from it and refresh in the background.
+ * - Older than ten minutes, or its last refresh failed: answer from it and
+ *   refresh in the background.
  * - Otherwise: nothing, no request. */
 export async function ensureOwnGraphs(
   db: Database,
   config: ContrailConfig,
   selection: GraphSelection,
   auth: GraphViewer,
-): Promise<"hidden" | void> {
+): Promise<void> {
   if (auth.viewer === undefined || auth.viewer !== selection.networkOf) return;
-  if (!isDid(selection.networkOf)) throw invalid("networkOf must be a DID");
-  const graphs = selectGraphs(config, selection.graphs);
+  const graphs = checkSelection(config, selection);
   const actor = selection.networkOf;
-  if (await isAccountHidden(db, actor)) return "hidden";
 
   const now = Date.now();
   const cold: ResolvedGraph[] = [];
@@ -581,7 +649,7 @@ export async function ensureOwnGraphs(
   for (const graph of graphs) {
     const row = await readSyncRow(db, actor, graph.alias);
     if (!usable(row, graph)) cold.push(graph);
-    else if (now - row.synced_at >= DEFAULT_MAX_AGE_MS) stale.push(graph);
+    else if (!current(row, DEFAULT_MAX_AGE_MS, now)) stale.push(graph);
   }
 
   const deadline = now + AUTO_SYNC_TIMEOUT_MS;

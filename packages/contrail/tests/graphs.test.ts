@@ -202,6 +202,17 @@ describe("graph configuration", () => {
     }
   });
 
+  it("allows range fields that only share a prefix with the graph parameters", () => {
+    // `graphMin` / `networkOfMax` are their own parameters, not `graph` / `networkOf`.
+    const config = resolveConfig({
+      ...baseConfig({ graphs: true }),
+      collections: {
+        post: { collection: POST, queryable: { graphMin: {}, networkOfMax: {}, graph: { type: "range" } } },
+      },
+    });
+    expect(() => validateConfig(config)).not.toThrow();
+  });
+
   it("does not let serviceAuth protect syncGraph without graphs", () => {
     expect(() =>
       resolveConfig(
@@ -227,6 +238,26 @@ describe("graphs off", () => {
     expect(refused.body.error).toBe("InvalidGraphQuery");
     await expect(contrail.syncGraph(alice)).rejects.toThrow(GraphQueryError);
     expect(pds.requests).toEqual([]);
+  });
+
+  it("leaves a dotted field that maps to the networkOf parameter alone", async () => {
+    db = createTestDb();
+    const contrail = new Contrail({
+      ...baseConfig(),
+      collections: { post: { collection: POST, queryable: { "network.of": {} } } },
+      db,
+    });
+    await contrail.init();
+    await ingestRecords(
+      db,
+      [post(bob, 1, { network: { of: "x" } }), post(bob, 2, { network: { of: "y" } })],
+      contrail.config,
+    );
+    const response = await contrail
+      .app()
+      .fetch(new Request("http://localhost/xrpc/com.example.post.listRecords?networkOf=x"));
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as any).records).toHaveLength(1);
   });
 
   it("leaves a collection's own networkOf field filter alone", async () => {
@@ -988,5 +1019,200 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     expect((await contrail.syncGraph(alice))[0]!.status).toBe("synced");
     expect((await contrail.query("post", { networkOf: alice, viewer: alice })).records).toHaveLength(1);
     expect(pds.requests).toHaveLength(1);
+  });
+});
+
+describe("review regressions", () => {
+  const snapshot = async (actor = alice) =>
+    db.prepare("SELECT synced_at, subjects FROM graph_sync WHERE actor = ?").bind(actor).first<{ synced_at: number; subjects: number }>();
+  const page = (subjects: unknown[], cursor?: string, extra: object[] = []) =>
+    Response.json({
+      records: [
+        ...subjects.map((subject, i) => ({ uri: `at://${alice}/${FOLLOW}/m${cursor ?? "end"}${i}`, cid: "bafy", value: { subject } })),
+        ...extra,
+      ],
+      ...(cursor ? { cursor } : {}),
+    });
+
+  it.each([
+    ["an empty page that still carries a cursor", (n: number) => (n === 0 ? page([carol], "one") : n === 1 ? page([], "two") : page([bob]))],
+    ["a record with no value", () => page([carol], undefined, [{ uri: `at://${alice}/${FOLLOW}/novalue`, cid: "bafy" }])],
+    ["a record whose value is not an object", () => page([], undefined, [{ uri: `at://${alice}/${FOLLOW}/str`, cid: "bafy", value: "x" }])],
+    ["a null record", () => Response.json({ records: [null] })],
+  ])("finding 1: %s fails the sync, first and on refresh", async (_name, respond) => {
+    const { contrail, list } = await setup();
+    await ingestRecords(db, [post(bob, 1), post(carol, 2)], contrail.config);
+
+    // First sync: stays unavailable, nothing stored.
+    let n = 0;
+    pds.intercept = () => respond(n++);
+    const [first] = await contrail.syncGraph(alice);
+    expect(first).toMatchObject({ status: "unavailable", subjects: null });
+    expect(await edges()).toEqual([]);
+    expect((await list(`networkOf=${alice}`)).body.error).toBe("GraphNotSynced");
+
+    // A good sync, then the same bad listing on refresh: set and timestamp stay.
+    pds.intercept = undefined;
+    pds.set(alice, FOLLOW, [bob]);
+    await contrail.syncGraph(alice, { maxAgeMs: 0 });
+    const before = await snapshot();
+    n = 0;
+    pds.intercept = () => respond(n++);
+    const [refreshed] = await contrail.syncGraph(alice, { maxAgeMs: 0 });
+    expect(refreshed).toMatchObject({ status: "stale", subjects: 1, syncedAt: Number(before!.synced_at) });
+    expect(refreshed!.error).toBeTruthy();
+    expect(await snapshot()).toEqual(before);
+    expect(await edges()).toEqual(["follow:bob"]);
+    expect(authors((await list(`networkOf=${alice}`)).body)).toEqual(["bob"]);
+  });
+
+  it("finding 1: follows every cursor to the end, and still ignores well-formed non-DID targets", async () => {
+    const { contrail } = await setup();
+    let n = 0;
+    pds.intercept = () => [page([carol, "not-a-did"], "one"), page([{ did: dave }], "two"), page([bob])][n++]!;
+    expect((await contrail.syncGraph(alice))[0]).toMatchObject({ status: "synced", subjects: 2 });
+    expect(pds.requests).toHaveLength(3);
+    expect(await edges()).toEqual(["follow:bob", "follow:carol"]);
+  });
+
+  it("smaller: a final page that arrives after the deadline is not applied", async () => {
+    const { contrail } = await setup();
+    pds.set(alice, FOLLOW, [bob]);
+    pds.intercept = async () => { await new Promise((resolve) => setTimeout(resolve, 40)); };
+    const [late] = await contrail.syncGraph(alice, { timeoutMs: 15 });
+    expect(late!.status).toBe("unavailable");
+    expect(await edges()).toEqual([]);
+  });
+
+  it("finding 2: an OR inside a pipeline condition cannot escape the graph, moderation or the cursor", async () => {
+    db = createTestDb();
+    const contrail = new Contrail({
+      ...baseConfig({ graphs: true }),
+      collections: {
+        post: {
+          collection: POST,
+          pipelineQueries: {
+            // Ungrouped on purpose, as a handler might write it.
+            either: async () => ({ conditions: ["r.did = ? OR r.did = ?"], params: [carol, bob] }),
+          },
+        },
+      },
+      db,
+    });
+    await contrail.init();
+    for (const did of [alice, bob, carol]) {
+      await db
+        .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
+        .bind(did, `${did.slice(8)}.test`, `https://pds-${did.slice(8)}.test`, Date.now())
+        .run();
+    }
+    pds.set(alice, FOLLOW, [bob]);
+    const events = [1, 2, 3, 4, 5].flatMap((n) => [post(bob, n), post(carol, n)]);
+    await ingestRecords(db, events, contrail.config);
+    await contrail.syncGraph(alice);
+    const app = contrail.app();
+    const get = async (query: string) =>
+      (await (await app.fetch(new Request(`http://localhost/xrpc/com.example.post.either?${query}`))).json()) as any;
+
+    // Without the graph: both branches of the handler's OR.
+    expect(authors(await get("limit=50"))).toEqual(["bob", "carol"]);
+    // With it: Carol is not followed, whichever branch names her.
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const result = await get(`networkOf=${alice}&limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+      expect(authors(result).every((author) => author === "bob")).toBe(true);
+      seen.push(...result.records.map((r: any) => r.uri));
+      cursor = result.cursor;
+    } while (cursor && seen.length < 20);
+    expect(seen).toHaveLength(5);
+    expect(new Set(seen).size).toBe(5);
+    // And a hidden record of Bob's stays hidden.
+    await db.prepare("INSERT INTO moderation_hidden (subject, kind, cid, exp) VALUES (?, 'action', '', NULL)").bind(post(bob, 3).uri).run();
+    expect((await get(`networkOf=${alice}&limit=50`)).records).toHaveLength(4);
+    // Contrail.query with a caller-supplied source is grouped the same way.
+    const direct = await contrail.query("post", {
+      networkOf: alice,
+      source: { conditions: ["r.did = ? OR r.did = ?"], params: [carol, bob] },
+    });
+    expect([...new Set(direct.records.map((r) => r.did))]).toEqual([bob]);
+  });
+
+  it("finding 3: a newer excluded host wins over an older cached identity, before any claim or fetch", async () => {
+    const { contrail } = await setup({ graphs: true, excludeRepos: { pds: ["https://pds-excluded.test"] } });
+    pds.set(alice, FOLLOW, [bob]);
+    // identities says an allowed PDS (older); repo_hosts says the excluded one (newer).
+    await db.prepare("UPDATE identities SET resolved_at = ?, pds_resolved_at = ? WHERE did = ?").bind(1_000, 1_000, alice).run();
+    await db
+      .prepare("INSERT INTO repo_hosts (did, pds, resolved_at) VALUES (?, 'https://pds-excluded.test', ?)")
+      .bind(alice, Date.now())
+      .run();
+    await expect(contrail.syncGraph(alice, { maxAgeMs: 0 })).rejects.toThrow(/excluded/);
+    await expect(contrail.query("post", { networkOf: alice, viewer: alice })).rejects.toThrow(/excluded/);
+    expect(pds.requests).toEqual([]);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM graph_sync").first<{ n: number }>()).toMatchObject({ n: 0 });
+    expect(await edges()).toEqual([]);
+
+    // An ordinary excluded host (identities only) leaves no row either.
+    await db.prepare("UPDATE identities SET pds = 'https://pds-excluded.test' WHERE did = ?").bind(carol).run();
+    await expect(contrail.syncGraph(carol)).rejects.toThrow(/excluded/);
+    // An admitted actor on the same instance still syncs.
+    pds.set(bob, FOLLOW, [dave]);
+    expect((await contrail.syncGraph(bob))[0]!.status).toBe("synced");
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM graph_sync").first<{ n: number }>()).toMatchObject({ n: 1 });
+  });
+
+  it("finding 3: an anonymous read of an excluded or unknown actor does no lookup", async () => {
+    const { list } = await setup({ graphs: true, excludeRepos: { pds: ["https://pds-excluded.test"] } });
+    expect((await list("networkOf=did:plc:nobodyknows")).body.error).toBe("GraphNotSynced");
+    expect(pds.requests).toEqual([]);
+  });
+
+  it("finding 4: graphSource matches nothing for a hidden actor, and its shape is guaranteed", async () => {
+    const { contrail } = await setup();
+    pds.set(alice, FOLLOW, [bob]);
+    await ingestRecords(db, [post(bob, 1)], contrail.config);
+    await contrail.syncGraph(alice);
+    const run = async () => {
+      const source = await graphSource(db, contrail.config, { networkOf: alice }, "p");
+      // No optional chaining needed: both are always arrays.
+      const conditions: string[] = source.conditions;
+      const params: (string | number)[] = source.params;
+      const rows = await db
+        .prepare(`SELECT p.uri FROM records_post p WHERE ${conditions.join(" AND ")} AND ${visibleRecordSql("p")}`)
+        .bind(...params)
+        .all();
+      return rows.results.length;
+    };
+    expect(await run()).toBe(1);
+    await db.prepare("INSERT INTO moderation_hidden (subject, kind, cid, exp) VALUES (?, 'action', '', NULL)").bind(alice).run();
+    expect(await run()).toBe(0);
+    expect((await contrail.query("post", { networkOf: alice })).records).toEqual([]);
+    // Hidden and never synced: still nothing, and no error that would reveal state.
+    await db.prepare("INSERT INTO moderation_hidden (subject, kind, cid, exp) VALUES (?, 'action', '', NULL)").bind(dave).run();
+    expect((await graphSource(db, contrail.config, { networkOf: dave })).conditions).toEqual(["1 = 0"]);
+  });
+
+  it("smaller: status tells an old or failed-refresh set from a fresh one, consistently", async () => {
+    const { contrail } = await setup();
+    pds.set(alice, FOLLOW, [bob]);
+    await contrail.syncGraph(alice);
+    expect((await contrail.graphStatus(alice))[0]!.status).toBe("fresh");
+
+    // A failed forced refresh: both report stale, and the next ordinary call retries after the pause.
+    pds.intercept = () => new Response("no", { status: 500 });
+    expect((await contrail.syncGraph(alice, { maxAgeMs: 0 }))[0]!.status).toBe("stale");
+    expect((await contrail.graphStatus(alice))[0]).toMatchObject({ status: "stale", error: "listRecords HTTP 500" });
+    const paused = pds.requests.length;
+    expect((await contrail.syncGraph(alice))[0]).toMatchObject({ status: "stale", error: "listRecords HTTP 500" });
+    expect(pds.requests).toHaveLength(paused);
+    pds.intercept = undefined;
+    await db.prepare("UPDATE graph_sync SET attempted_at = attempted_at - 31000").run();
+    expect((await contrail.syncGraph(alice))[0]!.status).toBe("synced");
+    expect((await contrail.graphStatus(alice))[0]!.status).toBe("fresh");
+
+    // A year-old success is not fresh.
+    await db.prepare("UPDATE graph_sync SET synced_at = synced_at - ?").bind(365 * 86_400_000).run();
+    expect((await contrail.graphStatus(alice))[0]).toMatchObject({ status: "stale", subjects: 1 });
   });
 });

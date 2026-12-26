@@ -75,10 +75,44 @@ try {
     event: {
       collection: "community.example.event",
       queryable: { name: {} },
+      pipelineQueries: { named: async () => ({}) },
     },
   },
 };
 `,
+  );
+  // A pipeline query's Lexicon is authored by the project. With graphs on it
+  // declares the two parameters the route reads, as the docs describe.
+  const pipelinePath = join(root, "lexicons", "custom", "com", "example", "event", "named.json");
+  mkdirSync(dirname(pipelinePath), { recursive: true });
+  writeFileSync(
+    pipelinePath,
+    `${JSON.stringify(
+      {
+        lexicon: 1,
+        id: "com.example.event.named",
+        defs: {
+          main: {
+            type: "query",
+            parameters: {
+              type: "params",
+              properties: {
+                limit: { type: "integer", minimum: 1, maximum: 200 },
+                networkOf: { type: "string", format: "did" },
+                graph: { type: "array", items: { type: "string", knownValues: ["bluesky", "watch"] } },
+              },
+            },
+            output: {
+              encoding: "application/json",
+              schema: { type: "object", required: ["records"], properties: { records: { type: "array", items: { type: "unknown" } } } },
+            },
+            errors: [{ name: "InvalidGraphQuery" }, { name: "GraphNotSynced" }],
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
   );
 
   run(process.execPath, [
@@ -168,6 +202,20 @@ const handle: $params = { networkOf: "alice.example.com" };
 // @ts-expect-error graph is a list
 const single: $params = { networkOf: "did:plc:example", graph: 1 };
 void [params, handle, single];
+`);
+  // The same selection on a pipeline method, through the real client call.
+  writeFileSync(join(root, "src", "lexicon-types", "graphs-pipeline-smoke.ts"), `
+import type {} from "./index.js";
+import { Client, simpleFetchHandler } from "@atcute/client";
+const client = new Client({ handler: simpleFetchHandler({ service: "https://api.example.com" }) });
+export async function run() {
+  const res = await client.get("com.example.event.named", {
+    params: { networkOf: "did:plc:example", graph: ["bluesky", "watch"], limit: 5 },
+  });
+  // @ts-expect-error graph is repeatable, not a single string
+  await client.get("com.example.event.named", { params: { networkOf: "did:plc:example", graph: "bluesky" } });
+  return res.ok ? res.data.records.length : res.data.error;
+}
 `);
 
   writeFileSync(

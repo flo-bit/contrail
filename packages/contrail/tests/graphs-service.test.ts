@@ -1,7 +1,7 @@
 /** The service-auth `syncGraph` procedure and the generated Lexicons for
  * graphs. Offline: the PDS is a `fetch` stub and the token is verified with a
  * local resolver. */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Secp256k1PrivateKeyExportable } from "@atcute/crypto";
@@ -126,13 +126,24 @@ describe("syncGraph procedure", () => {
   });
 
   it("requires a token bound to this method and rejects bad selections", async () => {
-    const { call, requests } = await setup(config(["syncGraph", "notifyOfUpdate"]));
+    const { call, requests, app } = await setup(config(["syncGraph", "notifyOfUpdate"]));
     expect((await call({})).status).toBe(401);
     expect((await call({}, await token("com.example.notifyOfUpdate"))).status).toBe(401);
     const unknown = await call({ graphs: ["nope"] }, await token());
     expect(unknown.status).toBe(400);
     expect(unknown.body.error).toBe("InvalidGraphQuery");
     expect((await call({ graphs: "bluesky" }, await token())).status).toBe(400);
+    // A malformed or non-object body is refused, not read as "all graphs".
+    for (const raw of ["{not json", "[]", "null", '"bluesky"']) {
+      const response = await app.fetch(
+        new Request("https://api.example.com/xrpc/com.example.syncGraph", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${await token()}` },
+          body: raw,
+        }),
+      );
+      expect(response.status).toBe(400);
+    }
     expect(requests).toEqual([]);
   });
 
@@ -291,6 +302,58 @@ describe("graph Lexicons", () => {
     );
     expect(description.manifest.serviceAuth?.methods).toEqual([{ id: "com.example.syncGraph", type: "procedure" }]);
     expect(description.manifest.serviceAuth?.scope).toContain("com.example.syncGraph");
+  });
+
+  it("checks a pipeline query's authored Lexicon against the reserved graph parameters", () => {
+    const withPipeline = (parameters: object, graphs: ContrailConfig["graphs"] = { bluesky: "app.bsky.graph.follow" }) => {
+      const root = mkdtempSync(join(tmpdir(), "contrail-graph-lexicons-"));
+      roots.push(root);
+      const path = join(root, "lexicons", "custom", "com", "example", "post", "cats.json");
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, JSON.stringify({
+        lexicon: 1,
+        id: "com.example.post.cats",
+        defs: { main: { type: "query", parameters: { type: "params", properties: parameters },
+          output: { encoding: "application/json", schema: { type: "object", properties: {} } } } },
+      }));
+      const { serviceAuth: _auth, ...base } = config();
+      return buildLexiconBundle({
+        config: {
+          ...base,
+          graphs,
+          collections: { post: { collection: "com.example.post", pipelineQueries: { cats: async () => ({}) } } },
+        },
+        rootDir: root,
+        quiet: true,
+      });
+    };
+    // Declared as documented, or not at all: fine.
+    expect(() => withPipeline({ networkOf: { type: "string", format: "did" }, graph: { type: "array", items: { type: "string" } } })).not.toThrow();
+    expect(() => withPipeline({ limit: { type: "integer" } })).not.toThrow();
+    // Meaning something else: refused at generation.
+    expect(() => withPipeline({ graph: { type: "string" } })).toThrow(/"graph" as an array of strings/);
+    expect(() => withPipeline({ networkOf: { type: "string" } })).toThrow(/networkOf/);
+    // Graphs off: the names are the author's own.
+    expect(() => withPipeline({ graph: { type: "string" }, networkOf: { type: "integer" } }, false)).not.toThrow();
+  });
+
+  it("keeps graph and networkOf field filters in getFeed while graphs are off, and drops the graph ones when on", () => {
+    const { serviceAuth: _auth, graphs: _graphs, ...base } = config();
+    const feedConfig = (field: string, graphs?: true): ContrailConfig => ({
+      ...base,
+      ...(graphs ? { graphs } : {}),
+      constellation: false,
+      collections: { post: { collection: "com.example.post", queryable: { [field]: {} } } },
+      feeds: { network: { targets: ["post"] } },
+    });
+    const feedParams = (cfg: ContrailConfig) =>
+      (bundle(cfg).generated["com.example.getFeed"] as any).defs.main.parameters.properties;
+    expect(feedParams(feedConfig("graph")).graph).toMatchObject({ type: "string", description: "Filter by graph" });
+    expect(feedParams(feedConfig("network.of")).networkOf).toMatchObject({ type: "string" });
+    const on = feedParams(feedConfig("topic", true));
+    expect(on.topic).toBeDefined();
+    expect(on.graph).toBeUndefined();
+    expect(on.networkOf).toBeUndefined();
   });
 
   it("names the default graph, and changes nothing while graphs are off", () => {

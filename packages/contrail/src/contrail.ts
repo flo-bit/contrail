@@ -57,17 +57,15 @@ import {
   runPersistentModeration,
 } from "./core/moderation-sync";
 import {
-  ensureOwnGraphs,
   getGraphStatus,
-  graphSource,
   mergeSources,
+  viewerGraphSource,
   syncGraph,
   type GraphSelection,
   type GraphSyncState,
   type GraphViewer,
   type SyncGraphOptions,
 } from "./core/graphs";
-import { isAccountHidden } from "./core/moderation";
 import type { Hono } from "hono";
 
 export interface ContrailOptions extends ContrailConfig {
@@ -162,12 +160,9 @@ export class Contrail {
       if (graphs?.length) throw new TypeError("graphs requires networkOf");
       return queryRecords(d, this.config, { collection, ...rest });
     }
+    const graph = await viewerGraphSource(d, this.config, { networkOf, graphs }, { viewer, waitUntil });
     // Same answer as the HTTP route for an actor hidden by moderation.
-    if (await ensureOwnGraphs(d, this.config, { networkOf, graphs }, { viewer, waitUntil }) === "hidden") {
-      return { records: [] };
-    }
-    const graph = await graphSource(d, this.config, { networkOf, graphs });
-    if (await isAccountHidden(d, networkOf)) return { records: [] };
+    if (graph === "hidden") return { records: [] };
     return queryRecords(d, this.config, {
       collection,
       ...rest,

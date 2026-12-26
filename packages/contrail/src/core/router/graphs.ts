@@ -27,8 +27,21 @@ export function registerGraphRoutes(
     const actor = authorization.principal?.issuer;
     if (!actor) return c.json({ error: "AuthenticationRequired" }, 401);
 
-    const body = await c.req.json<{ graphs?: unknown }>().catch(() => null);
-    const graphs = body?.graphs;
+    // No body means every graph. A body must be a JSON object: a malformed
+    // one is refused, not read as "everything".
+    const text = await c.req.text();
+    let body: { graphs?: unknown } = {};
+    if (text.trim() !== "") {
+      try {
+        body = JSON.parse(text);
+      } catch {
+        return c.json({ error: "InvalidRequest", message: "body must be a JSON object" }, 400);
+      }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) {
+        return c.json({ error: "InvalidRequest", message: "body must be a JSON object" }, 400);
+      }
+    }
+    const graphs = body.graphs;
     if (
       graphs !== undefined &&
       (!Array.isArray(graphs) || graphs.length > 32 || graphs.some((alias) => typeof alias !== "string"))
