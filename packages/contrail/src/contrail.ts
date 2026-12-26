@@ -61,11 +61,10 @@ import {
 import {
   getGraphStatus,
   mergeSources,
-  viewerGraphSource,
+  localGraphSource,
   syncGraph,
   type GraphSelection,
   type GraphSyncState,
-  type GraphViewer,
   type SyncGraphOptions,
 } from "./core/graphs";
 import type { Hono } from "hono";
@@ -145,24 +144,20 @@ export class Contrail {
   /** Query records from a collection. With `networkOf`, only records by
    *  accounts that DID points at in the selected graphs (see `graphs`).
    *
-   *  Pass `viewer` with the DID your server authenticated for this request
-   *  (a session, never a request parameter). When it equals `networkOf`, the
-   *  viewer's graphs are synced as needed: awaited the first time, refreshed
-   *  in the background (through `waitUntil`, if given) once stale. Without
-   *  `viewer`, or for someone else's network, the query only reads what is
-   *  stored and throws `GraphNotSynced` if that is not complete. */
+   *  Reads only the local snapshot. Call syncGraph separately on sign-in or
+   *  view entry. A missing snapshot raises GraphNotSynced. */
   async query(
     collection: string,
-    options?: Omit<QueryOptions, "collection"> & Partial<GraphSelection> & GraphViewer,
+    options?: Omit<QueryOptions, "collection"> & Partial<GraphSelection>,
     db?: Database
   ) {
-    const { networkOf, graphs, viewer, waitUntil, ...rest } = options ?? {};
+    const { networkOf, graphs, ...rest } = options ?? {};
     const d = this.getDb(db);
     if (networkOf === undefined) {
       if (graphs?.length) throw new TypeError("graphs requires networkOf");
       return queryRecords(d, this.config, { collection, ...rest });
     }
-    const graph = await viewerGraphSource(d, this.config, { networkOf, graphs }, { viewer, waitUntil });
+    const graph = await localGraphSource(d, this.config, { networkOf, graphs });
     // Same answer as the HTTP route for an actor hidden by moderation.
     if (graph === "hidden") return { records: [] };
     return queryRecords(d, this.config, {

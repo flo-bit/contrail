@@ -109,7 +109,7 @@ const token = (lxm = "com.example.syncGraph", iss: Did = issuer) =>
 describe("syncGraph procedure", () => {
   it("syncs only the token issuer's graphs", async () => {
     const { call, requests, db } = await setup();
-    const result = await call({}, await token());
+    const result = await call({ graphs: ["bluesky", "watch", "bluesky"] }, await token());
     expect(result.status).toBe(200);
     expect(result.body.graphs).toEqual([
       { graph: "bluesky", status: "synced", syncedAt: expect.any(Number), subjects: 1 },
@@ -208,18 +208,18 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
   it("requires the expected actor to be the issuer before any work", async () => {
     const { app, db, requests } = await setup();
     // Signed in as `issuer`, about to read `other`'s network.
-    const mismatch = await prepare(app, { actor: other, read: true, graphs: ["bluesky"] }, await token());
+    const mismatch = await prepare(app, { actor: other, graphs: ["bluesky"] }, await token());
     expect(mismatch.status).toBe(403);
     expect(mismatch.body.error).toBe("ActorMismatch");
     // Also for the plain form, and before the selection is even looked at.
     expect((await prepare(app, { actor: other }, await token())).status).toBe(403);
     expect((await prepare(app, { actor: other, graphs: ["nope"] }, await token())).status).toBe(403);
     expect((await prepare(app, { actor: 7 }, await token())).status).toBe(400);
-    expect((await prepare(app, { actor: issuer, read: "yes" }, await token())).status).toBe(400);
+    expect((await prepare(app, { actor: issuer, read: true }, await token())).status).toBe(400);
     expect(requests).toEqual([]);
     expect(await db.prepare("SELECT COUNT(*) AS n FROM graph_sync").first()).toMatchObject({ n: 0 });
     // The other account's own token is what it takes.
-    const theirs = await prepare(app, { actor: other, read: true, graphs: ["bluesky"] }, await token("com.example.syncGraph", other));
+    const theirs = await prepare(app, { actor: other, graphs: ["bluesky"] }, await token("com.example.syncGraph", other));
     expect(theirs.status).toBe(200);
     expect(requests).toEqual([`${other} app.bsky.graph.follow`]);
   });
@@ -227,13 +227,13 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
   it("cold: fetches the selected graphs and waits; fresh: no request; then the anonymous read answers", async () => {
     const { app, db, contrail, requests } = await setup();
     await seed(db, contrail);
-    const first = await prepare(app, { actor: issuer, read: true, graphs: ["bluesky"] }, await token());
+    const first = await prepare(app, { actor: issuer, graphs: ["bluesky"] }, await token());
     expect(first.status).toBe(200);
-    expect(first.body.graphs).toEqual([expect.objectContaining({ graph: "bluesky", status: "fresh", subjects: 1 })]);
+    expect(first.body.graphs).toEqual([expect.objectContaining({ graph: "bluesky", status: "synced", subjects: 1 })]);
     // Only the selected graph.
     expect(requests).toEqual([`${issuer} app.bsky.graph.follow`]);
 
-    const again = await prepare(app, { actor: issuer, read: true, graphs: ["bluesky"] }, await token());
+    const again = await prepare(app, { actor: issuer, graphs: ["bluesky"] }, await token());
     expect(again.body.graphs[0].status).toBe("fresh");
     expect(requests).toHaveLength(1);
 
@@ -245,24 +245,24 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
 
   it("uses the read's default graph when none is named, and refuses an ambiguous one", async () => {
     const { app } = await setup();
-    const ambiguous = await prepare(app, { read: true }, await token());
+    const ambiguous = await prepare(app, {}, await token());
     expect(ambiguous.status).toBe(400);
     expect(ambiguous.body.error).toBe("InvalidGraphQuery");
 
     const single = await setup({ ...config(), graphs: true });
-    const prepared = await prepare(single.app, { read: true }, await token());
+    const prepared = await prepare(single.app, {}, await token());
     expect(prepared.body.graphs.map((g: any) => g.graph)).toEqual(["follow"]);
     expect(single.requests).toEqual([`${issuer} app.bsky.graph.follow`]);
   });
 
   it("stale: answers at once and refreshes through the execution context", async () => {
     const { app, db, requests } = await setup();
-    await prepare(app, { read: true, graphs: ["bluesky"] }, await token());
+    await prepare(app, { graphs: ["bluesky"] }, await token());
     await db.prepare("UPDATE graph_sync SET synced_at = synced_at - ?").bind(11 * 60_000).run();
     const background: Promise<unknown>[] = [];
     const ctx = { waitUntil: (promise: Promise<unknown>) => void background.push(promise), passThroughOnException() {} };
 
-    const served = await prepare(app, { read: true, graphs: ["bluesky"] }, await token(), ctx);
+    const served = await prepare(app, { graphs: ["bluesky"] }, await token(), ctx);
     expect(served.status).toBe(200);
     // Reported as it was when answered: usable, a refresh is under way.
     expect(served.body.graphs[0]).toMatchObject({ graph: "bluesky", subjects: 1 });
@@ -273,7 +273,7 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
     expect(Date.now() - Number(row!.synced_at)).toBeLessThan(60_000);
   });
 
-  it("cold failure answers 503 GraphNotSynced, and the read stays an explicit error", async () => {
+  it("cold failure reports unavailable, and the read stays an explicit error", async () => {
     const { app } = await setup();
     vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
       const url = new URL(String(input));
@@ -283,9 +283,9 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
       }
       return new Response("down", { status: 500 });
     });
-    const failed = await prepare(app, { read: true, graphs: ["bluesky"] }, await token());
-    expect(failed.status).toBe(503);
-    expect(failed.body.error).toBe("GraphNotSynced");
+    const failed = await prepare(app, { graphs: ["bluesky"] }, await token());
+    expect(failed.status).toBe(200);
+    expect(failed.body.graphs).toMatchObject([{ graph: "bluesky", status: "unavailable" }]);
     const result = await read(app, query);
     expect(result.status).toBe(400);
     expect(result.body.records).toBeUndefined();
@@ -294,7 +294,7 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
   it("a hidden account prepares nothing", async () => {
     const { app, db, requests } = await setup();
     await db.prepare("INSERT INTO moderation_hidden (subject, kind, cid, exp) VALUES (?, 'action', '', NULL)").bind(issuer).run();
-    const result = await prepare(app, { read: true, graphs: ["bluesky"] }, await token());
+    const result = await prepare(app, { graphs: ["bluesky"] }, await token());
     expect(result).toMatchObject({ status: 200, body: { graphs: [] } });
     expect(requests).toEqual([]);
   });
@@ -322,6 +322,7 @@ describe("graph Lexicons", () => {
     expect(list.defs.main.errors.map((e: any) => e.name)).toEqual(["InvalidGraphQuery", "GraphNotSynced"]);
     const sync = result.generated["com.example.syncGraph"] as any;
     expect(sync.defs.main.type).toBe("procedure");
+    expect(Object.keys(sync.defs.main.input.schema.properties).sort()).toEqual(["actor", "graphs"]);
     expect(result.methods).toContain("com.example.syncGraph");
 
     // The public manifest lists it as a protected procedure with a scope.

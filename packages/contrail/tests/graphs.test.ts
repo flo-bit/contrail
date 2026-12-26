@@ -345,7 +345,8 @@ describe("networkOf reads", () => {
       [bob, carol, dave, erin, alice].flatMap((did, i) => [post(did, i * 2 + 1), post(did, i * 2 + 2)]),
       contrail.config,
     );
-    expect((await contrail.syncGraph(alice)).map((s) => `${s.graph}:${s.status}:${s.subjects}`)).toEqual([
+    await expect(contrail.syncGraph(alice)).rejects.toThrow(/graph is required/);
+    expect((await contrail.syncGraph(alice, { graphs: ["bluesky", "watch", "custom"] })).map((s) => `${s.graph}:${s.status}:${s.subjects}`)).toEqual([
       "bluesky:synced:2",
       "watch:synced:2",
       "custom:synced:1",
@@ -372,7 +373,7 @@ describe("networkOf reads", () => {
     pds.set(alice, FOLLOW, [bob]);
     pds.set(alice, WATCH, [carol]);
     await ingestRecords(db, [post(bob, 1), post(carol, 2), post(dave, 3)], contrail.config);
-    await contrail.syncGraph(alice);
+    await contrail.syncGraph(alice, { graphs: ["bluesky", "watch"] });
     const client = createServerClient(contrail.handler());
     const response = await client.get("com.example.post.listRecords" as any, {
       params: { networkOf: alice, graph: ["bluesky", "watch"] } as any,
@@ -393,7 +394,7 @@ describe("networkOf reads", () => {
     pds.set(alice, FOLLOW, [bob]);
     pds.set(alice, WATCH, [dave]);
     await ingestRecords(db, [post(bob, 1), post(dave, 2)], contrail.config);
-    await contrail.syncGraph(alice);
+    expect((await contrail.syncGraph(alice)).map((s) => s.graph)).toEqual(["watch"]);
     expect(authors((await list(`networkOf=${alice}`)).body)).toEqual(["dave"]);
   });
 
@@ -543,7 +544,7 @@ describe("networkOf reads", () => {
     pds.set(alice, FOLLOW, [bob]);
     pds.set(alice, WATCH, [carol]);
     await ingestRecords(db, [post(bob, 1), post(carol, 2), post(dave, 3)], contrail.config);
-    await contrail.syncGraph(alice);
+    await contrail.syncGraph(alice, { graphs: ["bluesky", "watch"] });
 
     const source = await graphSource(db, contrail.config, { networkOf: alice, graphs: ["bluesky", "watch"] }, "p");
     expect(source.conditions![0]).not.toContain(alice);
@@ -581,6 +582,27 @@ describe("networkOf reads", () => {
 });
 
 describe("syncGraph", () => {
+  it.each([true, false])("sync before first post (cached owner: %s) never discovers targets or schedules fan-out", async (cached) => {
+    const { contrail } = await setup();
+    const target = "did:plc:unindexed";
+    pds.set(alice, FOLLOW, [target]);
+    if (!cached) await db.prepare("DELETE FROM identities WHERE did = ?").bind(alice).run();
+    let resolutions = 0;
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      if (new URL(String(input)).searchParams.get("identifier") === alice) {
+        resolutions++;
+        return Response.json({ did: alice, handle: "alice.test", pds: "https://pds-alice.test" });
+      }
+      return pds.fetch(input, init);
+    });
+    expect(await contrail.syncGraph(alice)).toMatchObject([{ status: "synced", subjects: 1 }]);
+    expect(resolutions).toBe(cached ? 0 : 1);
+    expect((await ingestRecords(db, [post(alice, 1)], contrail.config)).accepted).toHaveLength(1);
+    expect(await db.prepare("SELECT did FROM identities WHERE did = ?").bind(target).first()).toBeNull();
+    expect(await db.prepare("SELECT key FROM _contrail_meta WHERE key LIKE 'follower-backfill:%'").first()).toBeNull();
+    expect(pds.requests).toHaveLength(1);
+  });
+
   it("reads every page, keeps unknown targets, drops duplicates and non-DIDs", async () => {
     const { contrail, list } = await setup();
     const many = Array.from({ length: 248 }, (_, i) => `did:plc:unknown${i}`);
@@ -748,7 +770,7 @@ describe("syncGraph", () => {
     await ingestRecords(db, [post(bob, 1), post(carol, 2)], contrail.config);
     pds.intercept = (url) =>
       url.searchParams.get("collection") === WATCH ? new Response("no", { status: 502 }) : undefined;
-    expect((await contrail.syncGraph(alice)).map((s) => `${s.graph}:${s.status}`)).toEqual([
+    expect((await contrail.syncGraph(alice, { graphs: ["bluesky", "watch"] })).map((s) => `${s.graph}:${s.status}`)).toEqual([
       "bluesky:synced",
       "watch:unavailable",
     ]);
@@ -827,7 +849,7 @@ describe("syncGraph", () => {
   });
 });
 
-describe("automatic sync for a verified viewer (Contrail.query)", () => {
+describe("explicit sync on view entry", () => {
   const age = (ms: number, actor = alice) =>
     db.prepare("UPDATE graph_sync SET synced_at = synced_at - ? WHERE actor = ?").bind(ms, actor).run();
 
@@ -837,46 +859,41 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     pds.set(alice, WATCH, [carol]);
     await ingestRecords(db, [post(bob, 1), post(carol, 2), post(dave, 3)], contrail.config);
 
-    const first = await contrail.query("post", { networkOf: alice, graphs: ["bluesky"], viewer: alice });
+    await contrail.syncGraph(alice, { graphs: ["bluesky"] });
+    const first = await contrail.query("post", { networkOf: alice, graphs: ["bluesky"] });
     expect(first.records.map((r) => r.did)).toEqual([bob]);
     // Two pages of the selected graph only; the other graph was not fetched.
     expect(pds.requests).toHaveLength(2);
     expect(pds.requests.every((url) => url.includes(encodeURIComponent(FOLLOW)))).toBe(true);
     expect((await contrail.graphStatus(alice, ["watch"]))[0]!.status).toBe("unavailable");
 
-    const again = await contrail.query("post", { networkOf: alice, graphs: ["bluesky"], viewer: alice });
+    await contrail.syncGraph(alice, { graphs: ["bluesky"] });
+    const again = await contrail.query("post", { networkOf: alice, graphs: ["bluesky"] });
     expect(again.records.map((r) => r.did)).toEqual([bob]);
     expect(pds.requests).toHaveLength(2);
 
     // Adding a graph to the selection fetches just that one.
-    const both = await contrail.query("post", { networkOf: alice, graphs: ["bluesky", "watch"], viewer: alice });
+    await contrail.syncGraph(alice, { graphs: ["bluesky", "watch"] });
+    const both = await contrail.query("post", { networkOf: alice, graphs: ["bluesky", "watch"] });
     expect(both.records.map((r) => r.did).sort()).toEqual([bob, carol]);
     expect(pds.requests).toHaveLength(3);
   });
 
-  it("never syncs without a viewer, or for another actor's network", async () => {
+  it("queries stay local, including when stale", async () => {
     const { contrail, list } = await setup();
     pds.set(alice, FOLLOW, [bob]);
     await ingestRecords(db, [post(bob, 1)], contrail.config);
 
     // Trusted code that does not say who is asking stays local.
     await expect(contrail.query("post", { networkOf: alice })).rejects.toMatchObject({ error: "GraphNotSynced" });
-    // Carol is signed in and asks for Alice's network.
-    await expect(contrail.query("post", { networkOf: alice, viewer: carol })).rejects.toMatchObject({
-      error: "GraphNotSynced",
-      status: 400,
-    });
-    // networkOf is input: a handle or junk viewer proves nothing either.
-    await expect(contrail.query("post", { networkOf: alice, viewer: "" })).rejects.toMatchObject({ error: "GraphNotSynced" });
     expect((await list(`networkOf=${alice}`)).body.error).toBe("GraphNotSynced");
     expect(pds.requests).toEqual([]);
     expect(await db.prepare("SELECT COUNT(*) AS n FROM graph_sync").first<{ n: number }>()).toMatchObject({ n: 0 });
 
     // Once Alice herself has opened it, others read the stored set, still without requests.
-    await contrail.query("post", { networkOf: alice, viewer: alice });
+    await contrail.syncGraph(alice);
     expect(pds.requests).toHaveLength(1);
     await age(60 * 60_000);
-    expect((await contrail.query("post", { networkOf: alice, viewer: carol })).records).toHaveLength(1);
     expect((await contrail.query("post", { networkOf: alice })).records).toHaveLength(1);
     expect(pds.requests).toHaveLength(1);
   });
@@ -886,26 +903,24 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     pds.set(alice, FOLLOW, [bob]);
     await ingestRecords(db, [post(bob, 1), post(dave, 2)], contrail.config);
     pds.intercept = () => new Response("down", { status: 502 });
-    await expect(contrail.query("post", { networkOf: alice, viewer: alice })).rejects.toMatchObject({
-      error: "GraphNotSynced",
-      status: 503,
-      message: expect.stringContaining("listRecords HTTP 502"),
-    });
+    expect((await contrail.syncGraph(alice))[0]).toMatchObject({ status: "unavailable", error: "listRecords HTTP 502" });
+    await expect(contrail.query("post", { networkOf: alice })).rejects.toMatchObject({ error: "GraphNotSynced" });
     // Repeated opens during the pause do not hammer the PDS.
     const attempts = pds.requests.length;
-    await expect(contrail.query("post", { networkOf: alice, viewer: alice })).rejects.toMatchObject({ status: 503 });
+    expect((await contrail.syncGraph(alice))[0]?.status).toBe("unavailable");
     expect(pds.requests).toHaveLength(attempts);
 
     pds.intercept = undefined;
     await db.prepare("UPDATE graph_sync SET attempted_at = attempted_at - 31000").run();
-    expect((await contrail.query("post", { networkOf: alice, viewer: alice })).records.map((r) => r.did)).toEqual([bob]);
+    expect((await contrail.syncGraph(alice))[0]?.status).toBe("synced");
+    expect((await contrail.query("post", { networkOf: alice })).records.map((r) => r.did)).toEqual([bob]);
   });
 
   it("stale: answers at once from the stored set and refreshes behind it through waitUntil", async () => {
     const { contrail } = await setup();
     pds.set(alice, FOLLOW, [bob]);
     await ingestRecords(db, [post(bob, 1), post(carol, 2)], contrail.config);
-    await contrail.query("post", { networkOf: alice, viewer: alice });
+    await contrail.syncGraph(alice);
     await age(11 * 60_000);
     pds.set(alice, FOLLOW, [carol]);
 
@@ -916,17 +931,18 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     const waitUntil = (promise: Promise<unknown>) => void background.push(promise);
 
     // The PDS has not answered yet, and the read is already done.
-    const served = await contrail.query("post", { networkOf: alice, viewer: alice, waitUntil });
+    expect((await contrail.syncGraph(alice, { waitUntil }))[0]?.status).toBe("stale");
+    const served = await contrail.query("post", { networkOf: alice });
     expect(served.records.map((r) => r.did)).toEqual([bob]);
     expect(background).toHaveLength(1);
-    // A second stale read joins the running refresh instead of starting one.
-    await contrail.query("post", { networkOf: alice, viewer: alice, waitUntil });
+    // The lease prevents a second stale sync from starting another request.
+    await contrail.syncGraph(alice, { waitUntil });
     await vi.waitFor(() => expect(pds.requests).toHaveLength(2));
 
     release();
     await Promise.all(background);
     expect(pds.requests).toHaveLength(2);
-    expect((await contrail.query("post", { networkOf: alice, viewer: alice })).records.map((r) => r.did)).toEqual([carol]);
+    expect((await contrail.query("post", { networkOf: alice })).records.map((r) => r.did)).toEqual([carol]);
     expect(pds.requests).toHaveLength(2);
   });
 
@@ -934,7 +950,7 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     const { contrail } = await setup();
     pds.set(alice, FOLLOW, [bob]);
     await ingestRecords(db, [post(bob, 1)], contrail.config);
-    await contrail.query("post", { networkOf: alice, viewer: alice });
+    await contrail.syncGraph(alice);
     await age(11 * 60_000);
     const before = (await contrail.graphStatus(alice))[0]!;
 
@@ -942,7 +958,8 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     const background: Promise<unknown>[] = [];
     const waitUntil = (promise: Promise<unknown>) => void background.push(promise);
     for (let i = 0; i < 3; i++) {
-      const served = await contrail.query("post", { networkOf: alice, viewer: alice, waitUntil });
+      expect((await contrail.syncGraph(alice, { waitUntil }))[0]?.status).toBe("stale");
+      const served = await contrail.query("post", { networkOf: alice });
       expect(served.records.map((r) => r.did)).toEqual([bob]);
       await Promise.all(background);
     }
@@ -951,44 +968,13 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     const after = (await contrail.graphStatus(alice))[0]!;
     expect(after).toMatchObject({ syncedAt: before.syncedAt, subjects: 1, error: "fetch failed" });
     expect(await edges()).toEqual(["follow:bob"]);
-    // A waitUntil that throws (no usable context) does not fail the read.
-    const served = await contrail.query("post", {
-      networkOf: alice, viewer: alice, waitUntil: () => { throw new Error("no context"); },
-    });
-    expect(served.records).toHaveLength(1);
   });
 
-  it("concurrent cold reads share one sync", async () => {
+  it("reports a busy cold lease without polling or making a second request", async () => {
     const { contrail } = await setup();
-    pds.set(alice, FOLLOW, [bob, ...Array.from({ length: 150 }, (_, i) => `did:plc:x${i}`)]);
-    await ingestRecords(db, [post(bob, 1)], contrail.config);
-    pds.intercept = async () => { await new Promise((resolve) => setTimeout(resolve, 10)); };
-    const results = await Promise.all(
-      Array.from({ length: 8 }, () => contrail.query("post", { networkOf: alice, viewer: alice })),
-    );
-    expect(results.every((result) => result.records.length === 1 && result.records[0]!.did === bob)).toBe(true);
-    // One two-page listing in total, not eight.
-    expect(pds.requests).toHaveLength(2);
-  });
-
-  it("cold: waits for a sync another process holds instead of failing or duplicating it", async () => {
-    const { contrail } = await setup();
-    await ingestRecords(db, [post(bob, 1)], contrail.config);
-    // Another process claimed the lease and is fetching.
-    await db
-      .prepare("INSERT INTO graph_sync (actor, graph, lease, started_at) VALUES (?, 'follow', 'other-process', ?)")
-      .bind(alice, Date.now())
-      .run();
-    const pending = contrail.query("post", { networkOf: alice, viewer: alice });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    // It finishes.
-    await db.batch([
-      db.prepare("INSERT INTO graph_edges (actor, graph, subject) VALUES (?, 'follow', ?)").bind(alice, bob),
-      db
-        .prepare("UPDATE graph_sync SET source = ?, synced_at = ?, subjects = 1, lease = NULL, started_at = NULL WHERE actor = ?")
-        .bind(`${FOLLOW}#subject`, Date.now(), alice),
-    ]);
-    expect((await pending).records.map((r) => r.did)).toEqual([bob]);
+    await db.prepare("INSERT INTO graph_sync (actor, graph, lease, started_at) VALUES (?, 'follow', 'elsewhere', ?)")
+      .bind(alice, Date.now()).run();
+    expect(await contrail.syncGraph(alice)).toMatchObject([{ status: "unavailable", error: "sync already running" }]);
     expect(pds.requests).toEqual([]);
   });
 
@@ -996,7 +982,8 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     const { contrail } = await setup();
     pds.set(alice, FOLLOW, [bob]);
     await db.prepare("INSERT INTO moderation_hidden (subject, kind, cid, exp) VALUES (?, 'action', '', NULL)").bind(alice).run();
-    expect((await contrail.query("post", { networkOf: alice, viewer: alice })).records).toEqual([]);
+    expect(await contrail.syncGraph(alice)).toEqual([]);
+    expect((await contrail.query("post", { networkOf: alice })).records).toEqual([]);
     expect(pds.requests).toEqual([]);
   });
 
@@ -1005,7 +992,7 @@ describe("automatic sync for a verified viewer (Contrail.query)", () => {
     pds.set(alice, FOLLOW, [bob]);
     await ingestRecords(db, [post(bob, 1)], contrail.config);
     expect((await contrail.syncGraph(alice))[0]!.status).toBe("synced");
-    expect((await contrail.query("post", { networkOf: alice, viewer: alice })).records).toHaveLength(1);
+    expect((await contrail.query("post", { networkOf: alice })).records).toHaveLength(1);
     expect(pds.requests).toHaveLength(1);
   });
 });
@@ -1136,7 +1123,7 @@ describe("review regressions", () => {
       .bind(alice, Date.now())
       .run();
     await expect(contrail.syncGraph(alice, { maxAgeMs: 0 })).rejects.toThrow(/excluded/);
-    await expect(contrail.query("post", { networkOf: alice, viewer: alice })).rejects.toThrow(/excluded/);
+    await expect(contrail.query("post", { networkOf: alice })).rejects.toMatchObject({ error: "GraphNotSynced" });
     expect(pds.requests).toEqual([]);
     expect(await db.prepare("SELECT COUNT(*) AS n FROM graph_sync").first<{ n: number }>()).toMatchObject({ n: 0 });
     expect(await edges()).toEqual([]);

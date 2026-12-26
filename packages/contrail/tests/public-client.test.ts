@@ -296,6 +296,7 @@ describe("public service client", () => {
           body,
         });
         if (url.pathname.endsWith(syncMethod)) {
+          if (!new Headers(init?.headers).has("authorization")) return new Response(null, { status: 401 });
           if (body.actor !== viewer) return Response.json({ error: "ActorMismatch" }, { status: 403 });
           return syncStatus?.(body) ?? Response.json({ graphs: [] });
         }
@@ -322,122 +323,25 @@ describe("public service client", () => {
     const sync = (requests: ReturnType<typeof service>["requests"]) =>
       requests.filter((request) => request.path.startsWith(syncMethod));
 
-    it("prepares the selection with POST syncGraph, then reads without a token", async () => {
+    it("only sends syncGraph when explicitly requested, using the normal method-bound token", async () => {
       const jwt = token();
       const minted: Array<string | null> = [];
       const { requests, fetcher } = service();
       const client = createPublicServiceClient(options(fetcher)).authenticated(signedIn(jwt, minted)) as any;
-
-      const response = await client.get(listMethod, { params: { networkOf: viewer, graph: ["watch", "bluesky"] } });
-      expect(response.ok).toBe(true);
-      expect(requests.map((r) => `${r.method} ${r.path.split("?")[0]}`)).toEqual([
-        `POST ${syncMethod}`,
-        `GET ${listMethod}`,
-      ]);
-      // The token goes to the method it is bound to, and nowhere else.
-      expect(requests[0]).toMatchObject({
-        authorization: `Bearer ${jwt}`,
-        body: { actor: viewer, read: true, graphs: ["bluesky", "watch"] },
-      });
-      expect(requests[1]!.authorization).toBeNull();
-      expect(minted).toEqual([syncMethod]);
-
-      // The same selection again is not asked about for a while; another selection is.
-      await client.get(listMethod, { params: { networkOf: viewer, graph: ["bluesky", "watch"], limit: 5 } });
-      expect(sync(requests)).toHaveLength(1);
-      await client.get(listMethod, { params: { networkOf: viewer } });
-      expect(sync(requests)).toHaveLength(2);
-      expect(sync(requests)[1]!.body).toEqual({ actor: viewer, read: true });
-      expect(requests.filter((r) => r.method === "GET").every((r) => r.authorization === null)).toBe(true);
-    });
-
-    it("concurrent reads of one selection share one preparation", async () => {
-      const { requests, fetcher } = service();
-      const client = createPublicServiceClient(options(fetcher)).authenticated(signedIn(token())) as any;
-      await Promise.all(Array.from({ length: 5 }, () => client.get(listMethod, { params: { networkOf: viewer } })));
-      expect(sync(requests)).toHaveLength(1);
-      expect(requests.filter((r) => r.method === "GET")).toHaveLength(5);
-    });
-
-    it("someone else's network: the service refuses, the read goes out anonymously, and it is not asked again", async () => {
-      const { requests, fetcher } = service();
-      const client = createPublicServiceClient(options(fetcher)).authenticated(signedIn(token())) as any;
-      const first = await client.get(listMethod, { params: { networkOf: stranger } });
-      expect(first.ok).toBe(true);
-      await client.get(listMethod, { params: { networkOf: stranger, graph: ["bluesky"] } });
-      expect(sync(requests)).toHaveLength(1);
-      expect(sync(requests)[0]!.body.actor).toBe(stranger);
-      expect(requests.filter((r) => r.method === "GET").map((r) => r.authorization)).toEqual([null, null]);
-    });
-
-    it("a failed first sync is returned instead of an unanswerable read", async () => {
-      const { requests, fetcher } = service(() =>
-        Response.json({ error: "GraphNotSynced", message: "could not sync follow" }, { status: 503 }),
-      );
-      const client = createPublicServiceClient(options(fetcher)).authenticated(signedIn(token())) as any;
-      const [first, second] = await Promise.all([
-        client.get(listMethod, { params: { networkOf: viewer } }),
-        client.get(listMethod, { params: { networkOf: viewer } }),
-      ]);
-      for (const response of [first, second]) {
-        expect(response.ok).toBe(false);
-        expect(response.status).toBe(503);
-        expect(response.data.error).toBe("GraphNotSynced");
+      for (const actor of [viewer, stranger]) {
+        await client.get(listMethod, { params: { networkOf: actor, graph: ["watch", "bluesky"] } });
       }
-      expect(requests.filter((r) => r.method === "GET")).toHaveLength(0);
-      // Not remembered as prepared: the next read asks again.
-      await client.get(listMethod, { params: { networkOf: viewer } });
-      expect(sync(requests)).toHaveLength(2);
-    });
-
-    it("only on list methods and named pipeline methods of this namespace, never on a prefix match or without networkOf", async () => {
-      const { requests, fetcher } = service();
-      const base = options(fetcher);
-      const client = createPublicServiceClient(base).authenticated(signedIn(token())) as any;
-      await client.get(listMethod, { params: { limit: 5 } });
-      await client.get(listMethod, { params: { networkOf: "alice.example.com" } });
+      expect(minted).toEqual([]);
+      expect(sync(requests)).toEqual([]);
+      const input = { actor: viewer, graphs: ["watch", "bluesky"] };
+      expect((await client.post(syncMethod, { input })).ok).toBe(true);
       await client.get(customMethod, { params: { networkOf: viewer } });
-      await client.get("com.example.event.getRecord", { params: { uri: "at://x/y/z", networkOf: viewer } });
-      await client.get("com.example.getProfile", { params: { actor: viewer, networkOf: viewer } });
-      expect(sync(requests)).toHaveLength(0);
-      expect(requests.every((r) => r.authorization === null)).toBe(true);
-
-      // Another namespace's listRecords is not ours, whatever the prefix looks like.
-      const other = createPublicServiceClient({
-        ...base,
-        serviceMethods: [...base.serviceMethods, "com.examplex.event.listRecords" as const],
-      }).authenticated(signedIn(token())) as any;
-      await other.get("com.examplex.event.listRecords", { params: { networkOf: viewer } });
-      expect(sync(requests)).toHaveLength(0);
-
-      // A pipeline method the application named is prepared.
-      const named = createPublicServiceClient({ ...base, graphMethods: [customMethod] })
-        .authenticated(signedIn(token())) as any;
-      await named.get(customMethod, { params: { networkOf: viewer } });
-      expect(sync(requests)).toHaveLength(1);
-    });
-
-    it("reads stay anonymous when no token can be minted, when signed out, and without the syncGraph permission", async () => {
-      const failing = new Client({
-        handler: async () => Response.json({ error: "InsufficientScope" }, { status: 403 }),
-      });
-      const first = service();
-      const denied = createPublicServiceClient(options(first.fetcher)).authenticated(failing) as any;
-      const response = await denied.get(listMethod, { params: { networkOf: viewer } });
-      expect(response.ok).toBe(true);
-      expect(first.requests.map((r) => `${r.method} ${r.authorization}`)).toEqual(["GET null"]);
-
-      const second = service();
-      const signedOut = createPublicServiceClient(options(second.fetcher)) as any;
-      await signedOut.get(listMethod, { params: { networkOf: viewer } });
-      const pdsHandler = vi.fn(async () => Response.json({ token: token() }));
-      const plain = createPublicServiceClient({ endpoint, fetch: second.fetcher })
-        .authenticated(new Client({ handler: pdsHandler })) as any;
-      await plain.get(listMethod, { params: { networkOf: viewer } });
-      expect(second.requests.map((r) => `${r.method} ${r.authorization}`)).toEqual(["GET null", "GET null"]);
-      expect(pdsHandler).not.toHaveBeenCalled();
-      // No discovery either: two requests in total.
-      expect(second.fetcher).toHaveBeenCalledTimes(2);
+      expect(minted).toEqual([syncMethod]);
+      expect(sync(requests)).toMatchObject([
+        { method: "POST", authorization: null, body: input },
+        { method: "POST", authorization: `Bearer ${jwt}`, body: input },
+      ]);
+      expect(requests.filter((r) => r.method === "GET").map((r) => r.authorization)).toEqual([null, null, null]);
     });
   });
 

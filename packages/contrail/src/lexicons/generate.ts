@@ -770,17 +770,12 @@ function buildGeneratedLexicons(
                 graphs: {
                   type: "array",
                   items: { type: "string", knownValues: graphAliases },
-                  description: "Graphs to sync (default: all, or the default graph with read)",
+                  description: "Graphs to sync (same default as networkOf)",
                 },
                 actor: {
                   type: "string",
                   format: "did",
                   description: "DID the caller expects to be signed in as. Refused with ActorMismatch if it is not the token's issuer",
-                },
-                read: {
-                  type: "boolean",
-                  description:
-                    "Prepare a networkOf read of this selection: fetch what is missing, reuse what is fresh, refresh what is stale behind the answer",
                 },
               },
             },
@@ -788,7 +783,6 @@ function buildGeneratedLexicons(
           errors: [
             { name: "ActorMismatch", description: "actor is not the token's issuer; nothing was done" },
             { name: "InvalidGraphQuery", description: "graphs is not a valid selection" },
-            { name: "GraphNotSynced", description: "A missing graph could not be fetched; retry later" },
           ],
           output: {
             encoding: "application/json",

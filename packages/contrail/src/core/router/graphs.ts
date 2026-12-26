@@ -2,13 +2,8 @@ import type { Nsid } from "@atcute/lexicons/syntax";
 import type { Context, Hono } from "hono";
 import {
   GraphQueryError,
-  ensureOwnGraphs,
-  getGraphStatus,
-  selectGraphs,
   syncGraph,
-  type GraphSyncState,
 } from "../graphs";
-import { isAccountHidden } from "../moderation";
 import type { ServiceAuthGate } from "../service-auth";
 import type { ContrailConfig } from "../types";
 import { getGraphs } from "../types";
@@ -21,13 +16,8 @@ import { resolveRequestDb, type DatabaseResolver } from "./index";
  * client that does not know who it is signed in as cannot start work for
  * someone else's network.
  *
- * Plain: sync the named graphs (default all), waiting for the result.
- * `read: true`: prepare a `networkOf` read of the same selection (default
- * graph when none is named). A missing graph is fetched and awaited, a fresh
- * one costs nothing, a stale one is refreshed behind the answer.
- *
- * Without `serviceAuth.methods: ["syncGraph"]` there is no HTTP way to start
- * a sync: call `Contrail.syncGraph` or `Contrail.query` with a `viewer`. */
+ * Cold syncs are awaited. Workers may refresh stale snapshots under the
+ * request lifetime. Without the grant only trusted server code can sync. */
 export function registerGraphRoutes(
   app: Hono,
   db: DatabaseResolver,
@@ -45,10 +35,9 @@ export function registerGraphRoutes(
     const actor = authorization.principal?.issuer;
     if (!actor) return c.json({ error: "AuthenticationRequired" }, 401);
 
-    // No body means every graph. A body must be a JSON object: a malformed
-    // one is refused, not read as "everything".
+    // No body selects the same default as a read.
     const text = await c.req.text();
-    let body: { graphs?: unknown; actor?: unknown; read?: unknown } = {};
+    let body: { graphs?: unknown; actor?: unknown } = {};
     if (text.trim() !== "") {
       try {
         body = JSON.parse(text);
@@ -63,7 +52,7 @@ export function registerGraphRoutes(
     if (body.actor !== undefined && body.actor !== actor) {
       return c.json({ error: "ActorMismatch", message: "actor is not the service-auth issuer" }, 403);
     }
-    if (body.read !== undefined && typeof body.read !== "boolean") return invalid(c, "read must be a boolean");
+    if ("read" in body) return invalid(c, "syncGraph no longer accepts read");
     const graphs = body.graphs;
     if (
       graphs !== undefined &&
@@ -74,24 +63,14 @@ export function registerGraphRoutes(
     const selected = graphs as string[] | undefined;
     const database = resolveRequestDb(db, c);
     try {
-      let states: GraphSyncState[];
-      if (body.read) {
-        const selection = { networkOf: actor, graphs: selected };
-        const aliases = selectGraphs(config, selected).map((graph) => graph.alias);
-        // A hidden account's reads answer empty; nothing to prepare.
-        if (await isAccountHidden(database, actor)) return c.json({ graphs: [] });
-        let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
-        try {
-          const context = c.executionCtx;
-          waitUntil = (promise) => context.waitUntil(promise);
-        } catch {
-          // No execution context (Node, Bun).
-        }
-        await ensureOwnGraphs(database, config, selection, { viewer: actor, waitUntil });
-        states = await getGraphStatus(database, config, actor, aliases);
-      } else {
-        states = await syncGraph(database, config, actor, { graphs: selected });
+      let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+      try {
+        const context = c.executionCtx;
+        waitUntil = (promise) => context.waitUntil(promise);
+      } catch {
+        // No execution context: await the refresh.
       }
+      const states = await syncGraph(database, config, actor, { graphs: selected, waitUntil });
       return c.json({
         // Unknown values are left out, as the Lexicon has no null.
         graphs: states.map((state) =>

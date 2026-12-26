@@ -33,104 +33,61 @@ graphs: {
 
 The graph collections do not need to be in `collections`, and are not subscribed to on Jetstream.
 
-## Syncing
+## Sync on sign-in or view entry
 
-Contrail only knows an actor's graph after it has been synced from their PDS. Two things do that, both only for an actor whose identity your code has established. An anonymous request never does, and there is no setting to make it.
-
-### Automatic, for the viewer's own network
-
-On the server, tell `query` who is signed in:
+Reads never sync. On a trusted server, after `await contrail.init()`, use the DID from the authenticated session, never an arbitrary request parameter:
 
 ```ts
-const page = await contrail.query("event", {
-  networkOf: session.did,
-  viewer: session.did,           // from your session, never from the request
-  waitUntil: (p) => ctx.waitUntil(p), // optional: Workers, SvelteKit `platform.ctx`
-  limit: 20,
+const did = session.did;
+const states = await contrail.syncGraph(did, {
+  waitUntil: (work) => ctx.waitUntil(work), // Worker; omit to await stale refreshes too
 });
+if (states.some((g) => g.status === "unavailable")) {
+  return new Response("Try again later", { status: 503 });
+}
+const page = await contrail.query("event", { networkOf: did, limit: 20 });
 ```
 
-When `viewer` is exactly `networkOf`, the selected graphs are synced as needed:
+A cold sync waits for a complete listing or reports `unavailable`. A stale set remains usable. With a lifetime hook, a stale sync returns `stale` while the refresh runs. Without one it awaits the result. Subsequent pages only need the query. To force a refresh after writing a follow, use `await contrail.syncGraph(did, { maxAgeMs: 0 })` on the server. It waits even with a hook.
 
-| Stored set | What happens |
-| --- | --- |
-| None yet (first open) | Fetched now, within 20 seconds, then the query runs. If the fetch fails the call throws `GraphNotSynced` with `status` 503 and the cause. It never returns an empty or unfiltered page |
-| Under 10 minutes old | Nothing. No request |
-| Older | Answered at once from the stored set. A refresh runs behind the answer, kept alive by `waitUntil` if you pass it. If it fails, the stored set stays |
-
-Concurrent reads of the same actor share one sync, also across processes, and a failed attempt is not repeated for 30 seconds.
-
-`viewer` is your statement that this request is authenticated as that DID. `networkOf` is only input: without `viewer`, or with a different one (Carol looking at Alice's network), the query uses what is stored and throws `GraphNotSynced` (`status` 400) if that is not complete. So a public handler that passes a `networkOf` from the URL and no `viewer` cannot be made to fetch anything.
-
-Over HTTP, reads are always anonymous: `listRecords` and pipeline queries never look at a token and never fetch a graph. A signed-in client gets the same behaviour by preparing its graphs first, through one protected procedure. Opt in with service auth:
+For HTTP, protect the procedure in config:
 
 ```ts
 serviceAuth: { audience: "did:web:api.example.com#contrail", methods: ["syncGraph"] },
 ```
 
-This adds `POST <namespace>.syncGraph`, which needs a service token bound to exactly that method and always acts for the token's issuer.
-
-**Typed client.** An authenticated client does it for you:
+Regenerate Lexicons and client types. Request the updated `scope` from the service manifest ([service auth](../02-client.md#protected-methods-service-auth)); existing sessions may need a new grant. On an [authenticated client](../02-client.md), make the explicit call before reading:
 
 ```ts
-const contrail = createPublicServiceClient({ endpoint, serviceDid, serviceAudience, scope, protectedMethods })
-  .authenticated(pdsClient); // scope must include <namespace>.syncGraph
-await contrail.get("com.example.event.listRecords", { params: { networkOf: did } });
+const sync = await client.post("com.example.syncGraph", { input: { actor: did } });
+if (!sync.ok || sync.data.graphs.some((g) => g.status === "unavailable")) {
+  throw new Error("Following list unavailable");
+}
+const page = await client.get("com.example.event.listRecords", { params: { networkOf: did } });
 ```
 
-Before a `listRecords` read with `networkOf`, it posts `{ actor: <networkOf>, read: true, graphs }` to `syncGraph`, then sends the read without a token. The service applies the table above: it waits for a missing graph, does nothing for a fresh one, and refreshes a stale one behind its answer. If `networkOf` is not the signed-in account, the service answers `ActorMismatch` (403) before doing anything, the read goes out as usual, and the client does not ask again for that DID. The client does not need to know its own DID.
+`POST <namespace>.syncGraph` needs a token bound to that exact method. It syncs only the issuer; optional `actor` checks that identity (`ActorMismatch`, 403). The route uses the request's `waitUntil` when available. It accepts no freshness overrides. A token on GET is ignored. Without the grant in config there is no sync route.
 
-- One preparation per selection per minute; concurrent reads share it.
-- If a first sync fails, the read returns that 503 `GraphNotSynced` instead of being sent.
-- If no token can be had (permission not granted), the read is sent anyway and uses what is stored.
-- Only `<namespace>.<collection>.listRecords` is recognised. For a pipeline query that takes `networkOf`, list it: `graphMethods: ["com.example.event.nearby"]`. Other methods are never touched, whatever their parameters.
-- Clients that are signed out, never pass `networkOf`, or talk to a service without the `syncGraph` opt-in behave as before.
+For multiple graphs, pass the same selection as `graphs: ["bluesky", "watch"]` to sync and server queries, and `graph: ["bluesky", "watch"]` to GET. Omitting aliases uses the same default everywhere. With no unambiguous default you must name them. A hidden owner yields no sync work (`[]`) and empty query results.
 
-**Raw HTTP.** Do the two steps yourself:
-
-```http
-POST /xrpc/com.example.syncGraph        Authorization: Bearer <token for com.example.syncGraph>
-{ "actor": "did:plc:alice", "read": true, "graphs": ["bluesky"] }
-
-GET /xrpc/com.example.event.listRecords?networkOf=did:plc:alice&graph=bluesky
-```
-
-| Body field | Meaning |
-| --- | --- |
-| `graphs` | Aliases. Default: every graph, or with `read` the default graph, as a read would pick |
-| `actor` | Optional. The DID you expect to be signed in as. If it is not the token's issuer: `ActorMismatch`, 403, nothing done |
-| `read` | `true`: prepare a read (wait if missing, skip if fresh, refresh a stale one behind the answer). Otherwise: sync now and wait, reusing a set under 10 minutes old |
-
-The answer lists each graph's `status`. A missing graph that cannot be fetched is 503 `GraphNotSynced`. A token sent with the `GET` is ignored.
-
-### Explicit
-
-```ts
-const states = await contrail.syncGraph(session.did);
-// [{ graph: "follow", status: "synced", syncedAt: 1766700000000, subjects: 312 }]
-```
-
-Use it to prewarm on sign-in, to force a refresh right after your app writes a follow (`{ maxAgeMs: 0 }`), or when you read through `graphSource`, which never syncs. With service auth as above it is also `POST <namespace>.syncGraph` without `read`. Check the `status` of each graph in the answer, not only that the call succeeded. The OAuth permission to request is the `scope` in the service manifest; see [Protected methods](../02-client.md#protected-methods-service-auth). Accounts that signed in before you added `syncGraph` must sign in again to grant it.
-
-`syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs? }, db?)` reads the actor's public relationship records from their PDS, every page, and replaces the stored set of each graph in one transaction.
-
-- A set younger than `maxAgeMs` (default 10 minutes) is reused with one local read and no request. `maxAgeMs: 0` always fetches.
-- It does not throw when a fetch fails. Each graph reports a `status`:
+`syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs?, waitUntil? }, db?)` reads public records from that actor's PDS. Check each graph's status, not just HTTP success:
 
 | Status | Meaning |
 | --- | --- |
-| `fresh` | Synced within the last 10 minutes (or `maxAgeMs`) and no refresh has failed since. No request |
+| `fresh` | Reused a complete set younger than `maxAgeMs` (default 10 minutes) |
 | `synced` | Fetched and applied now |
-| `stale` | Refresh failed, was paused after a recent failure, or is running in another request. The last complete set is still served; `error` says why |
-| `unavailable` | No complete set exists. `networkOf` reads fail with `GraphNotSynced` |
+| `stale` | Refresh is running, paused or failed. The last complete set remains usable |
+| `unavailable` | No complete set. Retry later; reads fail with `GraphNotSynced` |
 
-- A sync of one graph is all or nothing. A failed page, a timeout (`timeoutMs`, default 30 seconds), a listing over `maxRecords` or a malformed response (an empty page that points onward, a record without a body) leaves the previous set and its timestamp untouched.
-- Unfollows disappear on the next sync. Duplicate follows of the same account count once. Targets Contrail has never seen are kept, so their records show up once indexed.
-- Two syncs of the same actor and graph do not overlap; the second reports `sync already running`.
+Each listing is applied atomically. Failed pages, timeouts (default 30 seconds), overlong or malformed listings leave the previous set and timestamp untouched. Unfollows disappear on success. Duplicate targets count once, including authors whose records haven't been indexed yet. Targets do not become known indexed actors. Resolving the owner may cache the owner's identity.
 
-`contrail.graphStatus(actor)` returns the stored state without any request.
+An active database lease prevents duplicate acquisition. A concurrent caller gets the stored state, not a wait loop. Failed attempts pause for 30 seconds by default. `contrail.graphStatus(actor)` inspects all configured graphs locally.
 
-A graph is as fresh as its last sync: a follow made a minute ago appears after the next one.
+## Migrating precomputed feeds
+
+Remove `feeds`, `constellation` (even `false`) and the `getFeed` grant. There is no `getFeed` route, auto-added follow collection, timeline bootstrap, reverse lookup, fan-out or pruning. Declare `app.bsky.graph.follow` explicitly under `collections` if you need indexed follow records independently of graphs. Existing records, old tables and pending markers are not deleted; the obsolete caches will not be updated. Do not serve them.
+
+Enable graphs, sync each viewer and switch to `networkOf` on each target collection. Start pagination over. This is not a cache rename: the old per-viewer, per-collection capped history is not migrated. Results can now include older indexed posts, omit unfollowed authors after refresh, and change between pages. No unindexed history is fetched. Storage and write costs fall at the expense of listing relationships and filtering at read time.
 
 ## Query
 
@@ -159,11 +116,7 @@ A request that cannot be answered is refused with status 400, never answered unf
 | `InvalidGraphQuery` | `networkOf` is not a single DID, a graph alias is unknown, `graph` is given without `networkOf`, a graph is required but not named, or graphs are not configured |
 | `GraphNotSynced` | A selected graph has no complete set for this actor (never synced, first sync failed, or the graph's `collection`/`subject` changed since) |
 
-For the verified owner of the network, a first sync that fails is `GraphNotSynced` with status 503: retry later.
-
 Anonymous reads, and reads of someone else's network, never fetch a graph and never write graph rows. (Other parts of a read are unchanged: `actor` may still resolve a handle and backfill that author, and `profiles` may refresh identities.) Such a caller can pass any DID as `networkOf`, but only gets an answer for actors that have been synced. Follows are public data, and `networkOf` is a filter, **not authorization**: it does not prove who is asking and must not gate access to anything. Do not put personalized responses in a shared cache.
-
-`getFeed` does not take these parameters. [Feeds](./feeds.md) keep working as before.
 
 ### Pipeline queries
 
@@ -178,7 +131,7 @@ and add `"errors": [{ "name": "InvalidGraphQuery" }, { "name": "GraphNotSynced" 
 
 ## Custom SQL
 
-`graphSource` gives raw SQL the same membership, checked and parameterized. It never syncs: sync first (`syncGraph`, or an earlier automatic read).
+`graphSource` gives raw SQL the same membership, checked and parameterized. It never syncs: call `syncGraph` first.
 
 ```ts
 import { graphSource, visibleRecordSql } from "@atmo-dev/contrail";
@@ -207,7 +160,7 @@ The table behind it is `graph_edges (actor, graph, subject)`, primary key in tha
 - **No live updates.** Follows are not streamed. Freshness is the last `syncGraph`.
 - **Size.** Up to `maxRecords` records per actor and graph, read 100 per request, so 10,000 follows are 100 requests to the PDS plus the database work. That bounds the stored set, not the time or the subrequests a Worker plan allows: a very large account may not finish within the budget, and then fails rather than being cut short. An account over the limit cannot use that graph until you raise it.
 - **Per graph.** Each graph is replaced on its own. A sync of two graphs can succeed for one and fail for the other; a read that selects both then needs both.
-- **Cost.** A fresh `syncGraph` is one read per graph. A refresh writes only the rows that changed. A `networkOf` read adds two small lookups; the main query still visits index rows in time order until it has a page, so an actor who follows few active authors in a large collection costs more rows than an unfiltered list.
+- **Cost.** A fresh `syncGraph` checks visibility and exclusions, then reads each selected graph’s state. A refresh writes only the rows that changed. A `networkOf` read adds two small lookups; the main query still visits index rows in time order until it has a page, so an actor who follows few active authors in a large collection costs more rows than an unfiltered list.
 - **Excluded accounts.** An actor that `excludeRepos` keeps out of the index cannot be synced (`InvalidGraphQuery`). Sets stored before the exclusion stay, like records.
 - **Public records only.** Private or Spaces-held relationships are not read.
 - **Cleanup.** Rows for a removed graph alias or a deleted account stay until you delete them from `graph_edges` and `graph_sync`.

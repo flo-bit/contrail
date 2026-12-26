@@ -71,6 +71,7 @@ try {
   namespace: "com.example",
   profiles: [],
   graphs: { bluesky: "app.bsky.graph.follow", watch: "watch.atmo.graph.follow" },
+  serviceAuth: { audience: "did:web:api.example.com#contrail", methods: ["syncGraph"] },
   collections: {
     event: {
       collection: "community.example.event",
@@ -209,6 +210,10 @@ import type {} from "./index.js";
 import { Client, simpleFetchHandler } from "@atcute/client";
 const client = new Client({ handler: simpleFetchHandler({ service: "https://api.example.com" }) });
 export async function run() {
+  const sync = await client.post("com.example.syncGraph", {
+    input: { actor: "did:plc:example", graphs: ["bluesky", "watch"] },
+  });
+  if (!sync.ok || sync.data.graphs.some((g) => g.status === "unavailable")) return;
   const res = await client.get("com.example.event.named", {
     params: { networkOf: "did:plc:example", graph: ["bluesky", "watch"], limit: 5 },
   });

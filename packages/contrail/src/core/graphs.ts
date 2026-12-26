@@ -156,34 +156,20 @@ export async function graphSource(
   alias = "r",
 ): Promise<GraphSource> {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new Error(`Invalid SQL alias: ${alias}`);
-  const graphs = checkSelection(config, selection);
-  if (await isAccountHidden(db, selection.networkOf)) return { conditions: ["1 = 0"], params: [] };
-  return membershipSource(db, graphs, selection.networkOf, alias);
+  const source = await localGraphSource(db, config, selection, alias);
+  return source === "hidden" ? { conditions: ["1 = 0"], params: [] } : source;
 }
 
-/** `graphSource` for a built-in read: syncs first when the verified viewer
- * asks for their own network. `"hidden"`: answer empty, nothing was fetched. */
-export async function viewerGraphSource(
+/** Built-in routes can return immediately for a hidden actor. */
+export async function localGraphSource(
   db: Database,
   config: ContrailConfig,
   selection: GraphSelection,
-  auth: GraphViewer = {},
+  alias = "r",
 ): Promise<GraphSource | "hidden"> {
   const graphs = checkSelection(config, selection);
   if (await isAccountHidden(db, selection.networkOf)) return "hidden";
-  await ensureOwnGraphs(db, config, selection, auth);
-  return membershipSource(db, graphs, selection.networkOf, "r");
-}
-
-/** Who a read is for, as established by the caller, and how to keep work
- * alive after the response. Never derive `viewer` from `networkOf`. */
-export interface GraphViewer {
-  /** DID the caller has authenticated for this request. Graphs are synced
-   *  automatically only when `networkOf` is exactly this DID. */
-  viewer?: string;
-  /** Keeps a background refresh alive after the answer, e.g. a Worker's
-   *  `ctx.waitUntil`. Without it the refresh runs detached. */
-  waitUntil?: (promise: Promise<unknown>) => void;
+  return membershipSource(db, graphs, selection.networkOf, alias);
 }
 
 /** Read `networkOf` / `graph` from a request. `undefined`: no graph filter
@@ -209,7 +195,7 @@ export async function graphSourceFromParams(
   }
   if (actors.length > 1) throw invalid("networkOf takes one DID");
   // No viewer: an HTTP read is anonymous and only uses what is stored.
-  return viewerGraphSource(db, config, { networkOf: actors[0]!, graphs: requested });
+  return localGraphSource(db, config, { networkOf: actors[0]!, graphs: requested });
 }
 
 /** Combine a pipeline query's own source with the graph filter. Each of its
@@ -242,7 +228,7 @@ const CHUNK_BYTES = 200 * 1024;
 const MAX_CHUNKS = 40;
 
 export interface SyncGraphOptions {
-  /** Graph aliases to sync. Default: every configured graph. */
+  /** Graph aliases to sync. Defaults to the same selection as networkOf. */
   graphs?: readonly string[];
   /** Reuse a complete membership younger than this (default 10 minutes).
    *  `0` always fetches. */
@@ -250,6 +236,9 @@ export interface SyncGraphOptions {
   /** Overall budget for this call (default 30 seconds). A listing that does
    *  not finish in time fails; it is never applied in part. */
   timeoutMs?: number;
+  /** Keep a stale refresh alive after returning the last complete membership.
+   * Without a lifetime hook, and for cold or forced syncs, await acquisition. */
+  waitUntil?: (refresh: Promise<unknown>) => void;
 }
 
 export interface GraphSyncState {
@@ -296,7 +285,7 @@ function usable(row: SyncRow | null, graph: ResolvedGraph): row is SyncRow & { s
 /** Whether a stored set can be served without wanting a refresh: young
  * enough, and no refresh has failed since it was read. */
 function current(row: SyncRow & { synced_at: number }, maxAgeMs: number, now: number): boolean {
-  return !row.last_error && now - row.synced_at < maxAgeMs;
+  return maxAgeMs > 0 && !row.last_error && now - row.synced_at < maxAgeMs;
 }
 
 /** What is still served when no fetch happened or one failed. */
@@ -476,6 +465,7 @@ async function syncOne(
   maxAgeMs: number,
   deadline: number,
   resolvePds: () => Promise<string>,
+  waitUntil: SyncGraphOptions["waitUntil"],
 ): Promise<GraphSyncState> {
   const now = Date.now();
   const before = await readSyncRow(db, actor, graph.alias);
@@ -491,6 +481,7 @@ async function syncOne(
     return held(before, graph, before.last_error);
   }
 
+  if (deadline <= Date.now()) return held(before, graph, "graph sync timed out");
   // Claim the row. A concurrent sync of the same actor and graph keeps its
   // lease; a crashed one is taken over after LEASE_MS.
   const lease = crypto.randomUUID();
@@ -503,27 +494,39 @@ async function syncOne(
     .bind(actor, graph.alias, lease, now, now - LEASE_MS)
     .run();
   const claimed = await readSyncRow(db, actor, graph.alias);
-  if (claimed?.lease !== lease) return held(claimed, graph, RUNNING_ELSEWHERE);
+  if (claimed?.lease !== lease) return held(claimed, graph, "sync already running");
 
-  try {
-    const pds = await resolvePds();
-    const subjects = await fetchSubjects(pds, actor, graph, deadline);
-    await applySubjects(db, actor, graph, lease, subjects, now);
-  } catch (error) {
-    const message = String(error instanceof Error ? error.message : error).slice(0, 300);
-    // Only the bookkeeping changes: the last complete membership stays.
-    await db
-      .prepare(
-        "UPDATE graph_sync SET lease = NULL, started_at = NULL, attempted_at = ?, last_error = ? WHERE actor = ? AND graph = ? AND lease = ?",
-      )
-      .bind(Date.now(), message, actor, graph.alias, lease)
-      .run();
-    return held(await readSyncRow(db, actor, graph.alias), graph, message);
+  const refresh = async (): Promise<GraphSyncState> => {
+    try {
+      const pds = await resolvePds();
+      const subjects = await fetchSubjects(pds, actor, graph, deadline);
+      await applySubjects(db, actor, graph, lease, subjects, now);
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error).slice(0, 300);
+      // Only the bookkeeping changes: the last complete membership stays.
+      await db
+        .prepare(
+          "UPDATE graph_sync SET lease = NULL, started_at = NULL, attempted_at = ?, last_error = ? WHERE actor = ? AND graph = ? AND lease = ?",
+        )
+        .bind(Date.now(), message, actor, graph.alias, lease)
+        .run();
+      return held(await readSyncRow(db, actor, graph.alias), graph, message);
+    }
+    const after = await readSyncRow(db, actor, graph.alias);
+    // A sync that outlived its lease applied nothing; report what is stored.
+    if (!usable(after, graph) || after.synced_at !== now) return held(after, graph, "sync superseded");
+    return { graph: graph.alias, status: "synced", syncedAt: after.synced_at, subjects: after.subjects };
+  };
+  const pending = refresh();
+  if (waitUntil && maxAgeMs > 0 && usable(before, graph)) {
+    try {
+      waitUntil(pending.catch((error) => (config.logger ?? console).warn(`[graphs] refresh failed: ${error}`)));
+      return held(before, graph);
+    } catch {
+      // A refused lifetime hook must not leave the task detached.
+    }
   }
-  const after = await readSyncRow(db, actor, graph.alias);
-  // A sync that outlived its lease applied nothing; report what is stored.
-  if (!usable(after, graph) || after.synced_at !== now) return held(after, graph, "sync superseded");
-  return { graph: graph.alias, status: "synced", syncedAt: after.synced_at, subjects: after.subjects };
+  return pending;
 }
 
 /** Fetch an actor's outgoing relationship records from their PDS and store the
@@ -542,8 +545,8 @@ export async function syncGraph(
   options: SyncGraphOptions = {},
 ): Promise<GraphSyncState[]> {
   if (!isDid(actor)) throw invalid("actor must be a DID");
-  const graphs = options.graphs?.length ? selectGraphs(config, options.graphs) : Object.values(getGraphs(config));
-  if (graphs.length === 0) throw invalid("graphs are not configured");
+  const graphs = selectGraphs(config, options.graphs);
+  if (await isAccountHidden(db, actor)) return [];
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   // The same admission decision as for records (`excludeRepos`), made before
@@ -574,103 +577,7 @@ export async function syncGraph(
 
   const states: GraphSyncState[] = [];
   for (const graph of graphs) {
-    states.push(await syncOne(db, config, actor, graph, maxAgeMs, deadline, resolvePds));
+    states.push(await syncOne(db, config, actor, graph, maxAgeMs, deadline, resolvePds, options.waitUntil));
   }
   return states;
-}
-
-// ---------------------------------------------------------------------------
-// Automatic sync for a verified viewer's own graphs
-// ---------------------------------------------------------------------------
-
-/** Budget for the awaited first sync inside a read. */
-const AUTO_SYNC_TIMEOUT_MS = 20_000;
-const RUNNING_ELSEWHERE = "sync already running";
-const POLL_MS = 250;
-
-/** One sync per database, actor and graph in this process. */
-const inflight = new WeakMap<Database, Map<string, Promise<GraphSyncState>>>();
-
-/** Sync one graph, joining a sync of it that is already running here. With
- * `wait`, also wait out one running in another process (it holds the lease). */
-function joinSync(
-  db: Database,
-  config: ContrailConfig,
-  actor: string,
-  graph: ResolvedGraph,
-  deadline: number,
-  wait: boolean,
-): Promise<GraphSyncState> {
-  let running = inflight.get(db);
-  if (!running) inflight.set(db, (running = new Map()));
-  const key = `${actor}\0${graph.alias}\0${graph.source}`;
-  const existing = running.get(key);
-  if (existing) return existing;
-  const attempt = () =>
-    syncGraph(db, config, actor, {
-      graphs: [graph.alias],
-      timeoutMs: Math.max(1, deadline - Date.now()),
-    }).then((states) => states[0]!);
-  const task = (async () => {
-    let state = await attempt();
-    while (wait && state.error === RUNNING_ELSEWHERE && Date.now() + POLL_MS < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-      state = await attempt();
-    }
-    return state;
-  })().finally(() => running.delete(key));
-  running.set(key, task);
-  return task;
-}
-
-/** Make the selected graphs usable for a read by their own verified viewer.
- * Does nothing unless `auth.viewer` is exactly `networkOf`: an anonymous read,
- * or a read of someone else's network, never starts a sync. Callers answer a
- * hidden actor before calling this.
- *
- * - No complete membership: fetch it now, within a bounded time. If that
- *   fails, throw `GraphNotSynced` (status 503); never answer empty.
- * - Older than ten minutes, or its last refresh failed: answer from it and
- *   refresh in the background.
- * - Otherwise: nothing, no request. */
-export async function ensureOwnGraphs(
-  db: Database,
-  config: ContrailConfig,
-  selection: GraphSelection,
-  auth: GraphViewer,
-): Promise<void> {
-  if (auth.viewer === undefined || auth.viewer !== selection.networkOf) return;
-  const graphs = checkSelection(config, selection);
-  const actor = selection.networkOf;
-
-  const now = Date.now();
-  const cold: ResolvedGraph[] = [];
-  const stale: ResolvedGraph[] = [];
-  for (const graph of graphs) {
-    const row = await readSyncRow(db, actor, graph.alias);
-    if (!usable(row, graph)) cold.push(graph);
-    else if (!current(row, DEFAULT_MAX_AGE_MS, now)) stale.push(graph);
-  }
-
-  const deadline = now + AUTO_SYNC_TIMEOUT_MS;
-  if (stale.length > 0) {
-    const refresh = Promise.all(stale.map((graph) => joinSync(db, config, actor, graph, deadline, false)))
-      .catch((error) => (config.logger ?? console).warn(`[graphs] background refresh failed: ${error}`));
-    try {
-      auth.waitUntil?.(refresh);
-    } catch {
-      // No usable lifetime hook: the refresh still runs detached.
-    }
-  }
-  if (cold.length > 0) {
-    const states = await Promise.all(cold.map((graph) => joinSync(db, config, actor, graph, deadline, true)));
-    const failed = states.filter((state) => state.status === "unavailable");
-    if (failed.length > 0) {
-      throw new GraphQueryError(
-        "GraphNotSynced",
-        `could not sync ${failed.map((state) => `${state.graph} (${state.error ?? "unknown error"})`).join(", ")}; try again`,
-        503,
-      );
-    }
-  }
 }
