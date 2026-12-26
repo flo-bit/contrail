@@ -38,6 +38,8 @@ export type {
   Database,
   FeedConfig,
   FeedTargetConfig,
+  GraphConfig,
+  GraphsConfig,
   IngestEvent,
   IngestValidationConfig,
   Logger,
@@ -67,6 +69,22 @@ export {
 } from "./core/dialect";
 export type { SqlDialect } from "./core/dialect";
 export { buildFtsContent, getSearchableFields } from "./core/search";
+
+// DID-to-DID graphs.
+export {
+  GraphQueryError,
+  getGraphStatus,
+  graphSource,
+  selectGraphs,
+  syncGraph,
+} from "./core/graphs";
+export type {
+  GraphSelection,
+  GraphSource,
+  GraphSyncState,
+  GraphViewer,
+  SyncGraphOptions,
+} from "./core/graphs";
 
 // Identity and PDS HTTP helpers.
 export {

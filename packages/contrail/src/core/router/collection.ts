@@ -32,6 +32,51 @@ import { attachRecordLabels, selectAcceptedLabelers } from "../labels";
 import { parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import { visibleRecordSql, isAccountHidden } from "../moderation";
 import { resolveRequestDb, type DatabaseResolver } from "./index";
+import { GraphQueryError, graphSourceFromParams, mergeSources } from "../graphs";
+
+/** `runPipeline` behind the optional `networkOf` / `graph` filter. These
+ * reads are anonymous: they use the stored graphs and never fetch one. A
+ * signed-in client prepares its own graphs with the `syncGraph` procedure. */
+async function runGraphPipeline(
+  c: Context,
+  db: Database,
+  config: ContrailConfig,
+  collection: string,
+  params: URLSearchParams,
+  source?: () => Promise<RecordSource>,
+) {
+  try {
+    const graph = await graphSourceFromParams(
+      db,
+      config,
+      params,
+      // A pipeline handler may read any parameter it likes while graphs are off.
+      source !== undefined ||
+        Object.entries(config.collections[collection]?.queryable ?? {}).some(
+          ([field, queryable]) => queryable.type !== "range" && fieldToParam(field) === "networkOf",
+        ),
+    );
+    if (graph === "hidden") return c.json({ records: [] });
+    const own = source ? await source() : undefined;
+    const result = await runPipeline(
+      db,
+      config,
+      collection,
+      params,
+      graph ? mergeSources(own, graph) : own,
+      c.req.raw.headers,
+    );
+    return jsonWithLabelers(c, result);
+  } catch (error: any) {
+    if (error instanceof GraphQueryError) {
+      return c.json({ error: error.error, message: error.message }, error.status as 400);
+    }
+    if (error.message === "Could not resolve actor") {
+      return c.json({ error: error.message }, 400);
+    }
+    throw error;
+  }
+}
 
 export async function runPipeline(
   db: Database,
@@ -242,26 +287,15 @@ export function registerCollectionRoutes(
     const methods = getCollectionMethods(colConfig);
 
     if (methods.includes("listRecords")) {
-      app.get(`/xrpc/${ns}.${collection}.listRecords`, async (c) => {
-        const resolvedDb = resolveRequestDb(db, c);
-        const params = new URL(c.req.url).searchParams;
-        try {
-          const result = await runPipeline(
-            resolvedDb,
-            config,
-            collection,
-            params,
-            undefined,
-            c.req.raw.headers,
-          );
-          return jsonWithLabelers(c, result);
-        } catch (error: any) {
-          if (error.message === "Could not resolve actor") {
-            return c.json({ error: error.message }, 400);
-          }
-          throw error;
-        }
-      });
+      app.get(`/xrpc/${ns}.${collection}.listRecords`, (c) =>
+        runGraphPipeline(
+          c,
+          resolveRequestDb(db, c),
+          config,
+          collection,
+          new URL(c.req.url).searchParams,
+        ),
+      );
     }
 
     if (methods.includes("getRecord")) {
@@ -397,26 +431,12 @@ export function registerCollectionRoutes(
     for (const [queryName, handler] of Object.entries(
       colConfig.pipelineQueries ?? {},
     )) {
-      app.get(`/xrpc/${ns}.${collection}.${queryName}`, async (c) => {
+      app.get(`/xrpc/${ns}.${collection}.${queryName}`, (c) => {
         const resolvedDb = resolveRequestDb(db, c);
         const params = new URL(c.req.url).searchParams;
-        try {
-          const source = await handler(resolvedDb, params, config);
-          const result = await runPipeline(
-            resolvedDb,
-            config,
-            collection,
-            params,
-            source,
-            c.req.raw.headers,
-          );
-          return jsonWithLabelers(c, result);
-        } catch (error: any) {
-          if (error.message === "Could not resolve actor") {
-            return c.json({ error: error.message }, 400);
-          }
-          throw error;
-        }
+        return runGraphPipeline(c, resolvedDb, config, collection, params, () =>
+          handler(resolvedDb, params, config),
+        );
       });
     }
   }

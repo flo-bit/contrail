@@ -33,6 +33,8 @@ import {
 import { getMetaValues, setMeta } from "./meta";
 import { populateVirtualFtsStatements } from "./projections";
 import { ensureRepoHostsTable, REPO_HOSTS_KEY } from "../exclusion";
+import { ensureGraphTables, GRAPH_TABLES_KEY } from "../graphs";
+import { getGraphs } from "../types";
 import { ensureRepositoryScopes, seedRepositoryBackfills, REPOSITORY_SCOPES_KEY } from "../repository-scope";
 
 export const CONTRAIL_SCHEMA_VERSION = 17;
@@ -962,6 +964,8 @@ export async function initSchema(
     REPOSITORY_SCOPES_KEY,
     MODERATION_SOURCES_KEY,
     REPO_HOSTS_KEY,
+    // Read only when graphs are on: no extra lookup for everyone else.
+    ...(Object.keys(getGraphs(config)).length > 0 ? [GRAPH_TABLES_KEY] : []),
   ]);
   const storedFingerprint = meta.get(SCHEMA_FINGERPRINT_KEY) ?? null;
   const storedFtsRaw = meta.get(FTS_FINGERPRINTS_KEY);
@@ -977,6 +981,7 @@ export async function initSchema(
     await ensureRepositoryScopes(db, config, meta.get(REPOSITORY_SCOPES_KEY));
     await seedRepositoryBackfills(db, config);
     await ensureRepoHostsTable(db, config, meta.get(REPO_HOSTS_KEY), dialect.bigintType, (statement) => runIdempotentDdl(db, statement));
+    await ensureGraphTables(db, config, meta.get(GRAPH_TABLES_KEY), (statement) => runIdempotentDdl(db, statement));
   };
   const stampDecoupledMarkers = async () => {
     if (storedFtsRaw !== expectedFtsJson) {

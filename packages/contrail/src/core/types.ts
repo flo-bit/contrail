@@ -1,4 +1,4 @@
-import { isDid, type AtprotoAudience } from "@atcute/lexicons/syntax";
+import { isDid, isNsid, type AtprotoAudience } from "@atcute/lexicons/syntax";
 import { parseServiceAudience } from "../service-auth-contract.js";
 import type { SqlDialect } from "./dialect";
 
@@ -98,6 +98,91 @@ export interface FeedConfig {
   /** Default per-target item cap when a target doesn't specify its own
    *  (default: 200). Oldest items per (actor, collection) are pruned. */
   maxItems?: number;
+}
+
+/** One DID-to-DID relationship: records of `collection` in an actor's own
+ *  repository, each naming one other account. */
+export interface GraphConfig {
+  /** Full NSID of the relationship record, e.g. `app.bsky.graph.follow`. */
+  collection: string;
+  /** Record field holding the target DID (dotted path). Default `"subject"`.
+   *  Values that are not DIDs are ignored. */
+  subject?: string;
+  /** Use this graph when a query names none. At most one graph may set it;
+   *  a single configured graph is the default without it. */
+  default?: boolean;
+  /** Most records one actor's listing may hold (default 10,000). A longer
+   *  listing fails the sync instead of being cut short. */
+  maxRecords?: number;
+}
+
+/** `true` is `{ follow: "app.bsky.graph.follow" }`. */
+export type GraphsConfig = true | Record<string, string | GraphConfig>;
+
+export interface ResolvedGraph {
+  alias: string;
+  collection: string;
+  subject: string;
+  maxRecords: number;
+  /** What the stored membership was built from; a change invalidates it. */
+  source: string;
+}
+
+export const DEFAULT_GRAPH_MAX_RECORDS = 10_000;
+/** Query parameters taken by collections once `graphs` is configured. */
+export const GRAPH_QUERY_PARAMS = ["networkOf", "graph"] as const;
+
+const SAFE_GRAPH_ALIAS = /^[a-zA-Z][a-zA-Z0-9]*$/;
+
+function normalizeGraphs(graphs: GraphsConfig | false | undefined): {
+  graphs: Record<string, ResolvedGraph>;
+  defaultGraph?: string;
+} {
+  if (graphs === undefined || graphs === false) return { graphs: {} };
+  const entries = graphs === true ? { follow: DEFAULT_FOLLOW_NSID } : graphs;
+  if (typeof entries !== "object" || entries === null || Array.isArray(entries) || Object.keys(entries).length === 0) {
+    throw new TypeError("graphs must be true or a non-empty map of alias to collection");
+  }
+  const resolved: Record<string, ResolvedGraph> = {};
+  const defaults: string[] = [];
+  for (const [alias, raw] of Object.entries(entries)) {
+    if (!SAFE_GRAPH_ALIAS.test(alias)) {
+      throw new TypeError(`Invalid graph alias "${alias}": must be alphanumeric, starting with a letter`);
+    }
+    const graph = typeof raw === "string" ? { collection: raw } : raw;
+    if (typeof graph !== "object" || graph === null || typeof graph.collection !== "string" || !isNsid(graph.collection)) {
+      throw new TypeError(`graphs.${alias} requires a record collection NSID`);
+    }
+    const subject = graph.subject ?? "subject";
+    if (typeof subject !== "string" || !SAFE_FIELD_NAME.test(subject)) {
+      throw new TypeError(`graphs.${alias}.subject is not a valid field path`);
+    }
+    const maxRecords = graph.maxRecords ?? DEFAULT_GRAPH_MAX_RECORDS;
+    if (!Number.isSafeInteger(maxRecords) || maxRecords <= 0) {
+      throw new TypeError(`graphs.${alias}.maxRecords must be a positive integer`);
+    }
+    if (graph.default !== undefined && typeof graph.default !== "boolean") {
+      throw new TypeError(`graphs.${alias}.default must be a boolean`);
+    }
+    if (graph.default) defaults.push(alias);
+    resolved[alias] = { alias, collection: graph.collection, subject, maxRecords, source: `${graph.collection}#${subject}` };
+  }
+  if (defaults.length > 1) {
+    throw new TypeError(`Only one graph can be the default, got: ${defaults.join(", ")}`);
+  }
+  const aliases = Object.keys(resolved);
+  return { graphs: resolved, defaultGraph: defaults[0] ?? (aliases.length === 1 ? aliases[0] : undefined) };
+}
+
+/** Configured graphs by alias; empty when `graphs` is off. */
+export function getGraphs(config: ContrailConfig): Record<string, ResolvedGraph> {
+  return (config as ResolvedContrailConfig)._resolved?.graphs ?? normalizeGraphs(config.graphs).graphs;
+}
+
+/** The graph a query uses when it names none, if that is unambiguous. */
+export function getDefaultGraph(config: ContrailConfig): string | undefined {
+  const resolved = (config as ResolvedContrailConfig)._resolved;
+  return resolved?.graphs ? resolved.defaultGraph : normalizeGraphs(config.graphs).defaultGraph;
 }
 
 export const DEFAULT_FEED_MAX_ITEMS = 200;
@@ -312,7 +397,7 @@ export interface OrderedSourceConfig {
   epoch: string;
 }
 
-export type AtprotoServiceAuthMethod = "getFeed" | "notifyOfUpdate" | "createReport" | "listReports" | "resolveReport";
+export type AtprotoServiceAuthMethod = "getFeed" | "notifyOfUpdate" | "syncGraph" | "createReport" | "listReports" | "resolveReport";
 
 export interface AtprotoServiceAuthConfig {
   /** Exact fragmented service reference used as the OAuth and JWT audience. */
@@ -380,6 +465,12 @@ export interface ContrailConfig {
    * to clients as a cache invalidation coordinate. */
   orderedSource?: OrderedSourceConfig;
   feeds?: Record<string, FeedConfig>;
+  /** Opt-in DID-to-DID relationships (follows and the like). Adds the
+   *  `networkOf` and `graph` parameters to `listRecords` and pipeline queries:
+   *  records are filtered at read time to authors the given actor points at.
+   *  Membership is fetched per actor by `Contrail.syncGraph` and stored locally;
+   *  nothing is indexed network-wide. Off by default. */
+  graphs?: GraphsConfig | false;
   logger?: Logger;
   /** Expose the notifyOfUpdate HTTP endpoint. Off by default.
    *  Set to `true` for open access, or a string to require `Authorization: Bearer <secret>`.
@@ -498,6 +589,9 @@ export interface ResolvedMaps {
   relations: Record<string, Record<string, ResolvedRelation>>;
   /** Reverse map: full record NSID → short name. */
   nsidToShort: Record<string, string>;
+  /** Configured graphs by alias; empty when `graphs` is off. */
+  graphs?: Record<string, ResolvedGraph>;
+  defaultGraph?: string;
 }
 
 /** Config after resolveConfig() — has computed queryable/relation maps attached. */
@@ -534,8 +628,11 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
     ) {
       throw new TypeError("serviceAuth.methods must contain unique methods");
     }
-    if (config.serviceAuth.methods.some((m) => !["getFeed", "notifyOfUpdate", "createReport", "listReports", "resolveReport"].includes(m))) {
+    if (config.serviceAuth.methods.some((m) => !["getFeed", "notifyOfUpdate", "syncGraph", "createReport", "listReports", "resolveReport"].includes(m))) {
       throw new TypeError("Unknown serviceAuth method");
+    }
+    if (config.serviceAuth.methods.includes("syncGraph") && !config.graphs) {
+      throw new TypeError("serviceAuth cannot protect syncGraph without configured graphs");
     }
     if (config.serviceAuth.methods.some((m) => ["createReport", "listReports", "resolveReport"].includes(m)) &&
         (!config.moderation || config.moderation.reports === false)) {
@@ -715,7 +812,7 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
 
   return {
     ...base,
-    _resolved: _resolveQueryableMaps(base),
+    _resolved: { ..._resolveQueryableMaps(base), ...normalizeGraphs(config.graphs) },
   };
 }
 
@@ -894,6 +991,23 @@ export function validateConfig(config: ContrailConfig): void {
     if (Array.isArray(colConfig.searchable)) {
       for (const field of colConfig.searchable) {
         validateFieldName(field);
+      }
+    }
+  }
+
+  if (config.graphs) {
+    // `networkOf` and `graph` select a graph; a field filter of the same name
+    // would make one request mean two things.
+    for (const [short, colConfig] of Object.entries(config.collections)) {
+      for (const [field, queryable] of Object.entries(colConfig.queryable ?? {})) {
+        // A range field answers to `<name>Min` / `<name>Max`, never the bare name.
+        if (queryable.type === "range") continue;
+        const param = field.replace(/\.(\w)/g, (_, c: string) => c.toUpperCase());
+        if ((GRAPH_QUERY_PARAMS as readonly string[]).includes(param)) {
+          throw new Error(
+            `Queryable field "${field}" in "${short}" collides with the "${param}" graph parameter; rename the field or disable graphs`,
+          );
+        }
       }
     }
   }

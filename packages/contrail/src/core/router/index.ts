@@ -10,6 +10,7 @@ import { getStatusOverview, registerCursorRoute } from "./diagnostics";
 import { registerCollectionRoutes } from "./collection";
 import { registerFeedRoutes } from "./feed";
 import { registerNotifyRoute } from "./notify";
+import { registerGraphRoutes } from "./graphs";
 import { hiddenProfileUris, resolveProfiles } from "./profiles";
 import { createServiceAuthGate } from "../service-auth";
 import { isAccountHidden } from "../moderation";
@@ -234,6 +235,7 @@ export function createRouterApp(
   registerCollectionRoutes(app, getDb, config);
   registerFeedRoutes(app, getDb, config, serviceAuth);
   registerNotifyRoute(app, getDb, config, serviceAuth);
+  registerGraphRoutes(app, getDb, config, serviceAuth);
   registerModerationRoutes(app, getDb, config, serviceAuth, getReportsDb);
 
   return app;

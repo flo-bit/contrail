@@ -58,6 +58,16 @@ import {
   runModerationCycle,
   runPersistentModeration,
 } from "./core/moderation-sync";
+import {
+  getGraphStatus,
+  mergeSources,
+  viewerGraphSource,
+  syncGraph,
+  type GraphSelection,
+  type GraphSyncState,
+  type GraphViewer,
+  type SyncGraphOptions,
+} from "./core/graphs";
 import type { Hono } from "hono";
 
 export interface ContrailOptions extends ContrailConfig {
@@ -132,13 +142,57 @@ export class Contrail {
     return getIngestDiagnostics(this.getDb(db));
   }
 
-  /** Query records from a collection. */
+  /** Query records from a collection. With `networkOf`, only records by
+   *  accounts that DID points at in the selected graphs (see `graphs`).
+   *
+   *  Pass `viewer` with the DID your server authenticated for this request
+   *  (a session, never a request parameter). When it equals `networkOf`, the
+   *  viewer's graphs are synced as needed: awaited the first time, refreshed
+   *  in the background (through `waitUntil`, if given) once stale. Without
+   *  `viewer`, or for someone else's network, the query only reads what is
+   *  stored and throws `GraphNotSynced` if that is not complete. */
   async query(
     collection: string,
-    options?: Omit<QueryOptions, "collection">,
+    options?: Omit<QueryOptions, "collection"> & Partial<GraphSelection> & GraphViewer,
     db?: Database
   ) {
-    return queryRecords(this.getDb(db), this.config, { collection, ...options });
+    const { networkOf, graphs, viewer, waitUntil, ...rest } = options ?? {};
+    const d = this.getDb(db);
+    if (networkOf === undefined) {
+      if (graphs?.length) throw new TypeError("graphs requires networkOf");
+      return queryRecords(d, this.config, { collection, ...rest });
+    }
+    const graph = await viewerGraphSource(d, this.config, { networkOf, graphs }, { viewer, waitUntil });
+    // Same answer as the HTTP route for an actor hidden by moderation.
+    if (graph === "hidden") return { records: [] };
+    return queryRecords(d, this.config, {
+      collection,
+      ...rest,
+      source: mergeSources(rest.source, graph),
+    });
+  }
+
+  /** Fetch an actor's outgoing relationships from their PDS and store them
+   *  for `networkOf` reads. Call it for a signed-in viewer (on sign-in and on
+   *  later visits): a membership younger than `maxAgeMs` is reused without a
+   *  request, and a failed refresh keeps the last complete one. This is the
+   *  only way graph membership is acquired; reads never fetch. Like queries,
+   *  it expects `init()` to have run with the current config. */
+  async syncGraph(
+    actor: string,
+    options?: SyncGraphOptions,
+    db?: Database,
+  ): Promise<GraphSyncState[]> {
+    return syncGraph(this.getDb(db), this.config, actor, options);
+  }
+
+  /** Stored graph state for an actor, without any request. */
+  async graphStatus(
+    actor: string,
+    graphs?: readonly string[],
+    db?: Database,
+  ): Promise<GraphSyncState[]> {
+    return getGraphStatus(this.getDb(db), this.config, actor, graphs);
   }
 
   /** Run one ingestion cycle: catches up records from Jetstream and — when
