@@ -195,7 +195,6 @@ export async function graphSourceFromParams(
   /** With graphs off, whether `networkOf` means something else here: a
    *  field filter of that name, or a custom handler's own parameter. */
   ownsNetworkOf = false,
-  auth: GraphViewer = {},
 ): Promise<GraphSource | "hidden" | undefined> {
   const actors = params.getAll("networkOf");
   if (Object.keys(getGraphs(config)).length === 0) {
@@ -209,7 +208,8 @@ export async function graphSourceFromParams(
     return undefined;
   }
   if (actors.length > 1) throw invalid("networkOf takes one DID");
-  return viewerGraphSource(db, config, { networkOf: actors[0]!, graphs: requested }, auth);
+  // No viewer: an HTTP read is anonymous and only uses what is stored.
+  return viewerGraphSource(db, config, { networkOf: actors[0]!, graphs: requested });
 }
 
 /** Combine a pipeline query's own source with the graph filter. Each of its

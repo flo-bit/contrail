@@ -33,41 +33,19 @@ import { parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import { visibleRecordSql, isAccountHidden } from "../moderation";
 import { resolveRequestDb, type DatabaseResolver } from "./index";
 import { GraphQueryError, graphSourceFromParams, mergeSources } from "../graphs";
-import type { ServiceAuthGate } from "../service-auth";
-import type { Nsid } from "@atcute/lexicons/syntax";
 
-/** `runPipeline` behind the optional `networkOf` / `graph` filter. */
+/** `runPipeline` behind the optional `networkOf` / `graph` filter. These
+ * reads are anonymous: they use the stored graphs and never fetch one. A
+ * signed-in client prepares its own graphs with the `syncGraph` procedure. */
 async function runGraphPipeline(
   c: Context,
   db: Database,
   config: ContrailConfig,
   collection: string,
   params: URLSearchParams,
-  serviceAuth: ServiceAuthGate | null | undefined,
   source?: () => Promise<RecordSource>,
 ) {
   try {
-    // A caller may prove who it is with the same token that authorizes
-    // `syncGraph`. Only then, and only for its own DID, may a read fetch its
-    // graphs. Without a token the read is anonymous and stays local.
-    let viewer: string | undefined;
-    if (
-      config.graphs && params.has("networkOf") &&
-      serviceAuth?.protects("syncGraph") && c.req.raw.headers.has("authorization")
-    ) {
-      const authorization = await serviceAuth.authorize(c.req.raw, `${config.namespace}.syncGraph` as Nsid);
-      if (authorization.response) return authorization.response;
-      viewer = authorization.principal?.issuer;
-      // Personalized, and paid for by a token: never a shared cache entry.
-      c.header("cache-control", "private, no-store");
-    }
-    let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
-    try {
-      const context = c.executionCtx;
-      waitUntil = (promise) => context.waitUntil(promise);
-    } catch {
-      // No execution context (Node, Bun).
-    }
     const graph = await graphSourceFromParams(
       db,
       config,
@@ -77,7 +55,6 @@ async function runGraphPipeline(
         Object.entries(config.collections[collection]?.queryable ?? {}).some(
           ([field, queryable]) => queryable.type !== "range" && fieldToParam(field) === "networkOf",
         ),
-      { viewer, waitUntil },
     );
     if (graph === "hidden") return c.json({ records: [] });
     const own = source ? await source() : undefined;
@@ -301,7 +278,6 @@ export function registerCollectionRoutes(
   app: Hono,
   db: DatabaseResolver,
   config: ContrailConfig,
-  serviceAuth?: ServiceAuthGate | null,
 ): void {
   const ns = config.namespace;
 
@@ -318,7 +294,6 @@ export function registerCollectionRoutes(
           config,
           collection,
           new URL(c.req.url).searchParams,
-          serviceAuth,
         ),
       );
     }
@@ -459,7 +434,7 @@ export function registerCollectionRoutes(
       app.get(`/xrpc/${ns}.${collection}.${queryName}`, (c) => {
         const resolvedDb = resolveRequestDb(db, c);
         const params = new URL(c.req.url).searchParams;
-        return runGraphPipeline(c, resolvedDb, config, collection, params, serviceAuth, () =>
+        return runGraphPipeline(c, resolvedDb, config, collection, params, () =>
           handler(resolvedDb, params, config),
         );
       });

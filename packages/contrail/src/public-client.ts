@@ -34,6 +34,10 @@ interface CachedToken {
 
 class PublicServiceContractError extends Error {}
 
+/** How long a prepared graph selection is not asked about again. The service
+ * treats a graph as fresh for ten minutes; this only saves the round trip. */
+const GRAPH_PREPARED_MS = 60_000;
+
 export interface PublicServiceClientOptions {
   /** Canonical public Contrail HTTPS origin. */
   endpoint: string;
@@ -56,6 +60,10 @@ export interface PublicServiceClientOptions {
   collections?: readonly Nsid[];
   /** Protected notification procedure advertised by the provider. */
   notifyMethod?: Nsid;
+  /** Pipeline query methods that take `networkOf`. The generated
+   *  `listRecords` methods are known; a custom one must be named here for
+   *  its `networkOf` reads to prepare the caller's graphs first. */
+  graphMethods?: readonly Nsid[];
   /** Browser, test, or instrumented fetch implementation. */
   fetch?: typeof globalThis.fetch;
   /** Permit plain HTTP only on a loopback host for local development. */
@@ -352,16 +360,88 @@ export function publicServiceFetchHandler(
     }
   };
 
-  // A `networkOf` read is public, but carrying the caller's `syncGraph` token
-  // lets the service fetch and refresh the caller's own graphs as part of it.
-  const graphSyncMethod = (method: Nsid, pathname: string): Nsid | null => {
-    const sync = configuredAuth?.protectedMethods.find(
-      (candidate) =>
-        candidate.endsWith(".syncGraph") &&
-        method.startsWith(candidate.slice(0, -"syncGraph".length)),
-    );
-    if (!sync || configuredAuth!.protectedMethods.includes(method)) return null;
-    return new URL(pathname, "https://contrail.invalid").searchParams.has("networkOf") ? sync : null;
+  // Graph preparation. A `networkOf` read is public and is sent without a
+  // token. Before it, a signed-in client asks the service, through the
+  // protected `syncGraph` procedure and a token bound to that procedure, to
+  // make its own graphs usable. The service decides whether the read is the
+  // caller's own network; this client does not need to know its own DID.
+  const syncMethod = configuredAuth?.protectedMethods.find((candidate) => candidate.endsWith(".syncGraph"));
+  const graphNamespace = syncMethod?.slice(0, -"syncGraph".length);
+  const graphMethods = new Set<string>(options.graphMethods ?? []);
+  /** Selections prepared recently, and actors the service said are not us. */
+  const prepared = new Map<string, number>();
+  const preparing = new Map<string, Promise<Response | null>>();
+  const notSelf = new Set<string>();
+  const bounded = (collection: { size: number; clear(): void }) => {
+    if (collection.size >= 200) collection.clear();
+  };
+
+  /** The read's graph selection, when this is a read that takes one. */
+  const graphSelection = (method: Nsid, pathname: string, init: RequestInit) => {
+    if (!syncMethod || !graphNamespace) return null;
+    if ((init.method ?? "GET").toUpperCase() !== "GET") return null;
+    // Only the generated list method of this namespace, or a method the
+    // application listed. Never any path that merely shares the prefix.
+    const lists = method.startsWith(graphNamespace) && method.endsWith(".listRecords");
+    if (!lists && !graphMethods.has(method)) return null;
+    const params = new URL(pathname, "https://contrail.invalid").searchParams;
+    const actors = params.getAll("networkOf");
+    if (actors.length !== 1 || !isDid(actors[0]!)) return null;
+    return { actor: actors[0]!, graphs: [...new Set(params.getAll("graph"))].sort() };
+  };
+
+  /** Ask the service to prepare one selection. Resolves to a response only
+   * when the read cannot be answered (a first sync failed); otherwise null. */
+  const prepareGraphs = async (
+    selection: { actor: string; graphs: string[] },
+    signal: AbortSignal | null | undefined,
+  ): Promise<Response | null> => {
+    let auth: PublicServiceAuthContract | null;
+    try {
+      auth = await protectedMethod(syncMethod!);
+      if (!auth) return null;
+    } catch (error) {
+      if (error instanceof PublicServiceContractError) throw error;
+      return null;
+    }
+    const send = async (force: boolean) =>
+      base(`/xrpc/${syncMethod}`, {
+        method: "post",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${await tokenFor(syncMethod!, auth!, force)}`,
+        },
+        body: JSON.stringify({
+          actor: selection.actor,
+          read: true,
+          ...(selection.graphs.length ? { graphs: selection.graphs } : {}),
+        }),
+        signal,
+      });
+    let response: Response;
+    try {
+      response = await send(false);
+      if (response.status === 401) {
+        await response.body?.cancel();
+        tokens.delete(syncMethod!);
+        response = await send(true);
+      }
+    } catch {
+      // No token (permission not granted, PDS unreachable) or no answer: the
+      // read is still public and uses what the service has stored.
+      return null;
+    }
+    if (response.status === 403) {
+      // Someone else's network. Remember, so it costs one request, once.
+      bounded(notSelf);
+      notSelf.add(selection.actor);
+    }
+    // Only a failed first sync blocks the read; keep its body for every waiter.
+    const failure = response.status === 503 ? await response.text() : null;
+    if (failure === null) await response.body?.cancel();
+    return failure === null
+      ? null
+      : new Response(failure, { status: 503, headers: { "content-type": "application/json" } });
   };
 
   return async (pathname, init) => {
@@ -369,24 +449,23 @@ export function publicServiceFetchHandler(
     if (!method) return base(pathname, init);
     if (!options.authenticatedClient) return base(pathname, init);
 
-    const syncMethod = graphSyncMethod(method, pathname);
-    if (syncMethod) {
-      let auth: PublicServiceAuthContract | null = null;
-      let token: string | undefined;
-      try {
-        auth = await protectedMethod(syncMethod);
-        if (auth) token = await tokenFor(syncMethod, auth);
-      } catch (error) {
-        if (error instanceof PublicServiceContractError) throw error;
-        // No token (permission not granted, PDS unreachable): the read is
-        // still public. It then only uses what the service has stored.
+    const selection = graphSelection(method, pathname, init);
+    if (selection && !notSelf.has(selection.actor)) {
+      const key = `${selection.actor}\0${selection.graphs.join("\0")}`;
+      if ((prepared.get(key) ?? 0) <= Date.now()) {
+        let pending = preparing.get(key);
+        if (!pending) {
+          pending = prepareGraphs(selection, init.signal).finally(() => preparing.delete(key));
+          preparing.set(key, pending);
+        }
+        const failure = await pending;
+        // The service could not fetch a graph it has never had: say so
+        // instead of sending a read that cannot be answered.
+        if (failure) return failure.clone();
+        bounded(prepared);
+        prepared.set(key, Date.now() + GRAPH_PREPARED_MS);
       }
-      if (!auth || !token) return base(pathname, init);
-      const response = await base(pathname, withBearer(init, token));
-      if (response.status !== 401) return response;
-      await response.body?.cancel();
-      tokens.delete(syncMethod);
-      return base(pathname, withBearer(init, await tokenFor(syncMethod, auth, true)));
+      return base(pathname, init);
     }
 
     // Once discovery has been loaded, avoid the initial challenge on subsequent

@@ -62,13 +62,15 @@ Concurrent reads of the same actor share one sync, also across processes, and a 
 
 `viewer` is your statement that this request is authenticated as that DID. `networkOf` is only input: without `viewer`, or with a different one (Carol looking at Alice's network), the query uses what is stored and throws `GraphNotSynced` (`status` 400) if that is not complete. So a public handler that passes a `networkOf` from the URL and no `viewer` cannot be made to fetch anything.
 
-Over HTTP the same happens for a caller that proves who it is. Opt in by protecting the sync method with service auth:
+Over HTTP, reads are always anonymous: `listRecords` and pipeline queries never look at a token and never fetch a graph. A signed-in client gets the same behaviour by preparing its graphs first, through one protected procedure. Opt in with service auth:
 
 ```ts
 serviceAuth: { audience: "did:web:api.example.com#contrail", methods: ["syncGraph"] },
 ```
 
-`listRecords` and pipeline queries stay public. A `networkOf` request may carry a service token bound to `<namespace>.syncGraph`; if its issuer is exactly `networkOf`, the read syncs as in the table and is answered with `cache-control: private, no-store`. A token from another account is accepted but syncs nothing. An invalid token, or one bound to another method, is refused with 401. Without a token the read is anonymous. The typed client attaches the token by itself on `networkOf` reads:
+This adds `POST <namespace>.syncGraph`, which needs a service token bound to exactly that method and always acts for the token's issuer.
+
+**Typed client.** An authenticated client does it for you:
 
 ```ts
 const contrail = createPublicServiceClient({ endpoint, serviceDid, serviceAudience, scope, protectedMethods })
@@ -76,7 +78,30 @@ const contrail = createPublicServiceClient({ endpoint, serviceDid, serviceAudien
 await contrail.get("com.example.event.listRecords", { params: { networkOf: did } });
 ```
 
-If the client cannot get a token (the permission was not granted), it sends the read without one. Clients that never pass `networkOf`, and services without the `syncGraph` opt-in, behave as before. The token is bound to `syncGraph` rather than to each read method so that reads need no protection and one permission covers every collection.
+Before a `listRecords` read with `networkOf`, it posts `{ actor: <networkOf>, read: true, graphs }` to `syncGraph`, then sends the read without a token. The service applies the table above: it waits for a missing graph, does nothing for a fresh one, and refreshes a stale one behind its answer. If `networkOf` is not the signed-in account, the service answers `ActorMismatch` (403) before doing anything, the read goes out as usual, and the client does not ask again for that DID. The client does not need to know its own DID.
+
+- One preparation per selection per minute; concurrent reads share it.
+- If a first sync fails, the read returns that 503 `GraphNotSynced` instead of being sent.
+- If no token can be had (permission not granted), the read is sent anyway and uses what is stored.
+- Only `<namespace>.<collection>.listRecords` is recognised. For a pipeline query that takes `networkOf`, list it: `graphMethods: ["com.example.event.nearby"]`. Other methods are never touched, whatever their parameters.
+- Clients that are signed out, never pass `networkOf`, or talk to a service without the `syncGraph` opt-in behave as before.
+
+**Raw HTTP.** Do the two steps yourself:
+
+```http
+POST /xrpc/com.example.syncGraph        Authorization: Bearer <token for com.example.syncGraph>
+{ "actor": "did:plc:alice", "read": true, "graphs": ["bluesky"] }
+
+GET /xrpc/com.example.event.listRecords?networkOf=did:plc:alice&graph=bluesky
+```
+
+| Body field | Meaning |
+| --- | --- |
+| `graphs` | Aliases. Default: every graph, or with `read` the default graph, as a read would pick |
+| `actor` | Optional. The DID you expect to be signed in as. If it is not the token's issuer: `ActorMismatch`, 403, nothing done |
+| `read` | `true`: prepare a read (wait if missing, skip if fresh, refresh a stale one behind the answer). Otherwise: sync now and wait, reusing a set under 10 minutes old |
+
+The answer lists each graph's `status`. A missing graph that cannot be fetched is 503 `GraphNotSynced`. A token sent with the `GET` is ignored.
 
 ### Explicit
 
@@ -85,7 +110,7 @@ const states = await contrail.syncGraph(session.did);
 // [{ graph: "follow", status: "synced", syncedAt: 1766700000000, subjects: 312 }]
 ```
 
-Use it to prewarm on sign-in, to force a refresh right after your app writes a follow (`{ maxAgeMs: 0 }`), or when you read through `graphSource`, which never syncs. With service auth as above it is also `POST <namespace>.syncGraph` (body `{ graphs?: string[] }`), always for the token's issuer. Check the `status` of each graph in the answer, not only that the call succeeded. The OAuth permission to request is the `scope` in the service manifest; see [Protected methods](../02-client.md#protected-methods-service-auth). Accounts that signed in before you added `syncGraph` must sign in again to grant it.
+Use it to prewarm on sign-in, to force a refresh right after your app writes a follow (`{ maxAgeMs: 0 }`), or when you read through `graphSource`, which never syncs. With service auth as above it is also `POST <namespace>.syncGraph` without `read`. Check the `status` of each graph in the answer, not only that the call succeeded. The OAuth permission to request is the `scope` in the service manifest; see [Protected methods](../02-client.md#protected-methods-service-auth). Accounts that signed in before you added `syncGraph` must sign in again to grant it.
 
 `syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs? }, db?)` reads the actor's public relationship records from their PDS, every page, and replaces the stored set of each graph in one transaction.
 
