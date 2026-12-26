@@ -622,6 +622,7 @@ describe("syncGraph", () => {
     ["an HTTP error on the second page", () => Response.json({ error: "InternalServerError" }, { status: 500 })],
     ["a network error on the second page", () => { throw new TypeError("fetch failed"); }],
     ["a malformed second page", () => Response.json({ records: "nope" })],
+    ["a redirect on the second page", () => new Response(null, { status: 302, headers: { location: "https://elsewhere.test/" } })],
     ["a repeated cursor", () => Response.json({ records: [{ uri: `at://${alice}/${FOLLOW}/x`, value: { subject: erin } }], cursor: "100" })],
     ["a foreign record in the listing", () => Response.json({ records: [{ uri: `at://${erin}/${FOLLOW}/x`, value: { subject: erin } }] })],
   ])("keeps the last complete membership after %s", async (_name, secondPage) => {

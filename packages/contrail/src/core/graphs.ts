@@ -187,6 +187,8 @@ const LEASE_MS = 2 * 60_000;
 const FAILURE_PAUSE_MS = 30_000;
 /** Bytes of DIDs per `json_each(?)` bind; D1 caps a bound value at 1 MB. */
 const CHUNK_BYTES = 200 * 1024;
+/** About 8 MB of DIDs: far above 10,000 ordinary ones (under 400 KB). */
+const MAX_CHUNKS = 40;
 
 export interface SyncGraphOptions {
   /** Graph aliases to sync. Default: every configured graph. */
@@ -292,7 +294,9 @@ async function fetchSubjects(
     if (cursor) url.searchParams.set("cursor", cursor);
     const response = await fetch(url, {
       // A redirect could lead anywhere; the PDS URL is the only vetted one.
-      redirect: "error",
+      // "manual" rather than "error": workerd does not accept the latter. The
+      // unfollowed 3xx is then refused below as a failed page.
+      redirect: "manual",
       signal: AbortSignal.timeout(Math.min(remaining, REQUEST_TIMEOUT_MS)),
     });
     if (!response.ok) throw new Error(`listRecords HTTP ${response.status}`);
@@ -356,6 +360,8 @@ async function applySubjects(
     ? "jsonb_array_elements_text(CAST(? AS jsonb)) AS j(value)"
     : "json_each(?) AS j";
   const chunks = chunkJson(subjects);
+  // Every chunk is one bind of the DELETE; D1 allows 100 per statement.
+  if (chunks.length > MAX_CHUNKS) throw new Error("graph too large to store; not applied in part");
   const owner = [actor, graph.alias, lease];
   await db.batch([
     // PostgreSQL: hold the row so a takeover cannot commit between the

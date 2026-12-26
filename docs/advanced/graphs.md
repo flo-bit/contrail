@@ -63,7 +63,7 @@ const states = await contrail.syncGraph(session.did);
 
 ### First open
 
-On a viewer's first visit, await `syncGraph` before the first `networkOf` read (one PDS listing, typically well under a second for a few hundred follows). If it comes back `unavailable`, show an error or a non-personalized list. Do not show an empty timeline: the read would fail with `GraphNotSynced` anyway.
+On a viewer's first visit, await `syncGraph` before the first `networkOf` read (one request to their PDS per 100 relationship records). If it comes back `unavailable`, show an error or a non-personalized list. Do not show an empty timeline: the read would fail with `GraphNotSynced` anyway.
 
 On later visits you can serve first and refresh behind the response:
 
