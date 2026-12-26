@@ -65,6 +65,7 @@ import {
   type GraphSyncState,
   type SyncGraphOptions,
 } from "./core/graphs";
+import { isAccountHidden } from "./core/moderation";
 import type { Hono } from "hono";
 
 export interface ContrailOptions extends ContrailConfig {
@@ -153,6 +154,8 @@ export class Contrail {
       return queryRecords(d, this.config, { collection, ...rest });
     }
     const graph = await graphSource(d, this.config, { networkOf, graphs });
+    // Same answer as the HTTP route for an actor hidden by moderation.
+    if (await isAccountHidden(d, networkOf)) return { records: [] };
     return queryRecords(d, this.config, {
       collection,
       ...rest,
@@ -164,15 +167,14 @@ export class Contrail {
    *  for `networkOf` reads. Call it for a signed-in viewer (on sign-in and on
    *  later visits): a membership younger than `maxAgeMs` is reused without a
    *  request, and a failed refresh keeps the last complete one. This is the
-   *  only way graph membership is acquired; reads never fetch. */
+   *  only way graph membership is acquired; reads never fetch. Like queries,
+   *  it expects `init()` to have run with the current config. */
   async syncGraph(
     actor: string,
     options?: SyncGraphOptions,
     db?: Database,
   ): Promise<GraphSyncState[]> {
-    const d = this.getDb(db);
-    await this.ensureInitialized(d);
-    return syncGraph(d, this.config, actor, options);
+    return syncGraph(this.getDb(db), this.config, actor, options);
   }
 
   /** Stored graph state for an actor, without any request. */

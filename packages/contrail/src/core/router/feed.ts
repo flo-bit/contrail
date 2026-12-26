@@ -244,6 +244,13 @@ export function registerFeedRoutes(
     if (!feedConfig) {
       return c.json({ error: "Unknown feed" }, 404);
     }
+    // A feed has its own membership. Refuse rather than ignore a graph filter.
+    if (config.graphs && (params.has("networkOf") || params.has("graph"))) {
+      return c.json(
+        { error: "InvalidGraphQuery", message: "getFeed does not take networkOf or graph; use listRecords" },
+        400,
+      );
+    }
 
     const method = `${ns}.getFeed` as Nsid;
     const authorization = serviceAuth?.protects("getFeed")

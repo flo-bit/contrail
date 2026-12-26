@@ -358,6 +358,11 @@ async function applySubjects(
   const chunks = chunkJson(subjects);
   const owner = [actor, graph.alias, lease];
   await db.batch([
+    // PostgreSQL: hold the row so a takeover cannot commit between the
+    // statements below. SQLite and D1 already run the batch alone.
+    ...(isPostgresDialect(dialect)
+      ? [db.prepare("UPDATE graph_sync SET lease = lease WHERE actor = ? AND graph = ? AND lease = ?").bind(...owner)]
+      : []),
     db
       .prepare(
         `DELETE FROM graph_edges WHERE actor = ? AND graph = ? AND ${LEASE_HELD}

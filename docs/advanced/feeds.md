@@ -41,3 +41,4 @@ Filters, sorting, pagination, and hydration work like `listRecords` for the targ
 - The first read for an actor triggers a bounded follow backfill, so the very first response may be partial.
 - New records fan out on ingest and prune down to each target's `maxItems`.
 - Fan-out cost scales with an author's indexed follower count — suited for bounded app communities, not a network-wide Bluesky timeline.
+- For a filter over full history without fan-out, see [Graphs](./graphs.md).

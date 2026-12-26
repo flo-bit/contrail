@@ -6,6 +6,7 @@
  * seeded locally, so no identity service is asked. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Contrail } from "../src/contrail";
+import { createServerClient } from "../src/server";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { getGraphs, resolveConfig, validateConfig } from "../src/core/types";
 import { GraphQueryError, graphSource, ingestRecords, visibleRecordSql } from "../src/index";
@@ -335,6 +336,25 @@ describe("networkOf reads", () => {
     expect(new Set(uris).size).toBe(6);
   });
 
+  it("takes a repeated graph parameter from the typed client", async () => {
+    const { contrail } = await setup({ graphs: { bluesky: FOLLOW, watch: WATCH } });
+    pds.set(alice, FOLLOW, [bob]);
+    pds.set(alice, WATCH, [carol]);
+    await ingestRecords(db, [post(bob, 1), post(carol, 2), post(dave, 3)], contrail.config);
+    await contrail.syncGraph(alice);
+    const client = createServerClient(contrail.handler());
+    const response = await client.get("com.example.post.listRecords" as any, {
+      params: { networkOf: alice, graph: ["bluesky", "watch"] } as any,
+    });
+    expect(response.ok).toBe(true);
+    expect(authors(response.data)).toEqual(["bob", "carol"]);
+    const missing = await client.get("com.example.post.listRecords" as any, {
+      params: { networkOf: dave, graph: ["bluesky"] } as any,
+    });
+    expect(missing.ok).toBe(false);
+    expect((missing.data as any).error).toBe("GraphNotSynced");
+  });
+
   it("uses the configured default graph when none is named", async () => {
     const { contrail, list } = await setup({
       graphs: { bluesky: FOLLOW, watch: { collection: WATCH, default: true } },
@@ -472,6 +492,7 @@ describe("networkOf reads", () => {
     const hidden = await list(`networkOf=${alice}`);
     expect(hidden.status).toBe(200);
     expect(hidden.body.records).toEqual([]);
+    expect((await contrail.query("post", { networkOf: alice })).records).toEqual([]);
   });
 
   it("isolates actors: one actor's membership never answers for another", async () => {
@@ -525,6 +546,18 @@ describe("networkOf reads", () => {
     const detail = plan.results.map((row) => row.detail).join("\n");
     expect(detail).not.toMatch(/SCAN ge\b/);
     expect(detail).toMatch(/graph_edges|ge/);
+  });
+});
+
+describe("alongside feeds", () => {
+  it("getFeed refuses graph parameters instead of ignoring them, and is otherwise unchanged", async () => {
+    const { list } = await setup({ graphs: true, feeds: { network: { targets: ["post"] } }, constellation: false });
+    await db.prepare("INSERT INTO feed_backfills (actor, feed, completed) VALUES (?, 'network', 1)").bind(alice).run();
+    expect((await list(`feed=network&actor=${alice}`, "getFeed")).status).toBe(200);
+    const refused = await list(`feed=network&actor=${alice}&networkOf=${alice}`, "getFeed");
+    expect(refused.status).toBe(400);
+    expect(refused.body.error).toBe("InvalidGraphQuery");
+    expect(pds.requests).toEqual([]);
   });
 });
 

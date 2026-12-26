@@ -15,7 +15,10 @@ import type {
   RelationConfig,
 } from "../core/types.js";
 import {
+  GRAPH_QUERY_PARAMS,
   getCollectionMethods,
+  getDefaultGraph,
+  getGraphs,
   normalizeFeedTarget,
   resolveConfig,
 } from "../core/types.js";
@@ -330,6 +333,23 @@ function listParameters(
           : "Filter by DID or handle",
     },
   };
+  const graphs = Object.keys(getGraphs(config));
+  if (graphs.length > 0) {
+    const fallback = getDefaultGraph(config);
+    properties.networkOf = {
+      type: "string",
+      format: "did",
+      description:
+        "Only records by accounts this DID points at in the selected graphs. Fails with GraphNotSynced until that DID's graphs have been synced",
+    };
+    properties.graph = {
+      type: "array",
+      items: { type: "string", knownValues: graphs },
+      description: fallback
+        ? `Graphs to union for networkOf (default: ${fallback})`
+        : "Graphs to union for networkOf (required with networkOf)",
+    };
+  }
   if ((config.profiles?.length ?? 0) > 0) {
     properties.profiles = {
       type: "boolean",
@@ -547,6 +567,8 @@ function feedLexicon(
     );
     for (const [name, value] of Object.entries(targetParams)) {
       if (["limit", "cursor", "actor", "profiles"].includes(name)) continue;
+      // getFeed has its own membership; it does not take graph parameters.
+      if ((GRAPH_QUERY_PARAMS as readonly string[]).includes(name)) continue;
       if (name === "sort" && parameters.sort) {
         parameters.sort.knownValues = [
           ...new Set([
@@ -835,6 +857,55 @@ function buildGeneratedLexicons(
     });
   }
 
+  const graphAliases = Object.keys(getGraphs(config));
+  if (graphAliases.length > 0 && config.serviceAuth?.methods.includes("syncGraph")) {
+    emit(`${config.namespace}.syncGraph`, {
+      lexicon: 1,
+      id: `${config.namespace}.syncGraph`,
+      defs: {
+        main: {
+          type: "procedure",
+          description:
+            "Fetch the caller's own outgoing relationship records from their PDS so networkOf queries can use them",
+          input: {
+            encoding: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                graphs: {
+                  type: "array",
+                  items: { type: "string", knownValues: graphAliases },
+                  description: "Graphs to sync (default: all)",
+                },
+              },
+            },
+          },
+          output: {
+            encoding: "application/json",
+            schema: {
+              type: "object",
+              required: ["graphs"],
+              properties: {
+                graphs: { type: "array", items: { type: "ref", ref: "#graphState" } },
+              },
+            },
+          },
+        },
+        graphState: {
+          type: "object",
+          required: ["graph", "status"],
+          properties: {
+            graph: { type: "string" },
+            status: { type: "string", knownValues: ["fresh", "synced", "stale", "unavailable"] },
+            syncedAt: { type: "integer", description: "When the served membership was read (epoch ms)" },
+            subjects: { type: "integer", minimum: 0 },
+            error: { type: "string" },
+          },
+        },
+      },
+    });
+  }
+
   for (const [alias, collectionConfig] of Object.entries(
     config.collections,
   ).sort(([left], [right]) => left.localeCompare(right))) {
@@ -875,6 +946,14 @@ function buildGeneratedLexicons(
                 surface,
               ),
             },
+            ...(graphAliases.length > 0
+              ? {
+                  errors: [
+                    { name: "InvalidGraphQuery", description: "networkOf or graph is not a valid selection" },
+                    { name: "GraphNotSynced", description: "No complete graph is stored for networkOf yet" },
+                  ],
+                }
+              : {}),
             output: {
               encoding: "application/json",
               schema: {

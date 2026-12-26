@@ -70,6 +70,7 @@ try {
     `export default {
   namespace: "com.example",
   profiles: [],
+  graphs: { bluesky: "app.bsky.graph.follow", watch: "watch.atmo.graph.follow" },
   collections: {
     event: {
       collection: "community.example.event",
@@ -157,6 +158,16 @@ const record: Record = {
 };
 const value: string | undefined = record.selfLabels?.[0]?.val;
 void value;
+`);
+  // Graph parameters reach the generated client types: one DID, repeatable aliases.
+  writeFileSync(join(root, "src", "lexicon-types", "graphs-smoke.ts"), `
+import type { $params } from "./types/com/example/event/listRecords.js";
+const params: $params = { networkOf: "did:plc:example", graph: ["bluesky", "watch"], limit: 20 };
+// @ts-expect-error networkOf is a DID, not a handle
+const handle: $params = { networkOf: "alice.example.com" };
+// @ts-expect-error graph is a list
+const single: $params = { networkOf: "did:plc:example", graph: 1 };
+void [params, handle, single];
 `);
 
   writeFileSync(
