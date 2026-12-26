@@ -232,7 +232,7 @@ export function createRouterApp(
   });
 
   registerCursorRoute(app, getDb, config);
-  registerCollectionRoutes(app, getDb, config);
+  registerCollectionRoutes(app, getDb, config, serviceAuth);
   registerFeedRoutes(app, getDb, config, serviceAuth);
   registerNotifyRoute(app, getDb, config, serviceAuth);
   registerGraphRoutes(app, getDb, config, serviceAuth);

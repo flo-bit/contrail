@@ -33,17 +33,61 @@ graphs: {
 
 The graph collections do not need to be in `collections`, and are not subscribed to on Jetstream.
 
-## Sync on sign-in
+## Syncing
 
-Contrail only knows an actor's graph after you sync it. Do that from server code that knows who is signed in:
+Contrail only knows an actor's graph after it has been synced from their PDS. Two things do that, both only for an actor whose identity your code has established. An anonymous request never does, and there is no setting to make it.
+
+### Automatic, for the viewer's own network
+
+On the server, tell `query` who is signed in:
 
 ```ts
-// after sign-in, and on later visits (cheap when fresh)
+const page = await contrail.query("event", {
+  networkOf: session.did,
+  viewer: session.did,           // from your session, never from the request
+  waitUntil: (p) => ctx.waitUntil(p), // optional: Workers, SvelteKit `platform.ctx`
+  limit: 20,
+});
+```
+
+When `viewer` is exactly `networkOf`, the selected graphs are synced as needed:
+
+| Stored set | What happens |
+| --- | --- |
+| None yet (first open) | Fetched now, within 20 seconds, then the query runs. If the fetch fails the call throws `GraphNotSynced` with `status` 503 and the cause. It never returns an empty or unfiltered page |
+| Under 10 minutes old | Nothing. No request |
+| Older | Answered at once from the stored set. A refresh runs behind the answer, kept alive by `waitUntil` if you pass it. If it fails, the stored set stays |
+
+Concurrent reads of the same actor share one sync, also across processes, and a failed attempt is not repeated for 30 seconds.
+
+`viewer` is your statement that this request is authenticated as that DID. `networkOf` is only input: without `viewer`, or with a different one (Carol looking at Alice's network), the query uses what is stored and throws `GraphNotSynced` (`status` 400) if that is not complete. So a public handler that passes a `networkOf` from the URL and no `viewer` cannot be made to fetch anything.
+
+Over HTTP the same happens for a caller that proves who it is. Opt in by protecting the sync method with service auth:
+
+```ts
+serviceAuth: { audience: "did:web:api.example.com#contrail", methods: ["syncGraph"] },
+```
+
+`listRecords` and pipeline queries stay public. A `networkOf` request may carry a service token bound to `<namespace>.syncGraph`; if its issuer is exactly `networkOf`, the read syncs as in the table and is answered with `cache-control: private, no-store`. A token from another account is accepted but syncs nothing. An invalid token, or one bound to another method, is refused with 401. Without a token the read is anonymous. The typed client attaches the token by itself on `networkOf` reads:
+
+```ts
+const contrail = createPublicServiceClient({ endpoint, serviceDid, serviceAudience, scope, protectedMethods })
+  .authenticated(pdsClient); // scope must include <namespace>.syncGraph
+await contrail.get("com.example.event.listRecords", { params: { networkOf: did } });
+```
+
+If the client cannot get a token (the permission was not granted), it sends the read without one. Clients that never pass `networkOf`, and services without the `syncGraph` opt-in, behave as before. The token is bound to `syncGraph` rather than to each read method so that reads need no protection and one permission covers every collection.
+
+### Explicit
+
+```ts
 const states = await contrail.syncGraph(session.did);
 // [{ graph: "follow", status: "synced", syncedAt: 1766700000000, subjects: 312 }]
 ```
 
-`syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs? }, db?)` reads the actor's public relationship records from their PDS, every page, and replaces the stored set in one transaction.
+Use it to prewarm on sign-in, to force a refresh right after your app writes a follow (`{ maxAgeMs: 0 }`), or when you read through `graphSource`, which never syncs. With service auth as above it is also `POST <namespace>.syncGraph` (body `{ graphs?: string[] }`), always for the token's issuer.
+
+`syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs? }, db?)` reads the actor's public relationship records from their PDS, every page, and replaces the stored set of each graph in one transaction.
 
 - A set younger than `maxAgeMs` (default 10 minutes) is reused with one local read and no request. `maxAgeMs: 0` always fetches.
 - It does not throw when a fetch fails. Each graph reports a `status`:
@@ -57,36 +101,11 @@ const states = await contrail.syncGraph(session.did);
 
 - A sync is all or nothing. A failed page, a timeout (`timeoutMs`, default 30 seconds), a listing over `maxRecords` or a bad response leaves the previous set untouched.
 - Unfollows disappear on the next sync. Duplicate follows of the same account count once. Targets Contrail has never seen are kept, so their records show up once indexed.
-- Two syncs of the same actor and graph do not overlap; the second reports `sync already running`. A failed attempt is not repeated for 30 seconds.
+- Two syncs of the same actor and graph do not overlap; the second reports `sync already running`.
 
 `contrail.graphStatus(actor)` returns the stored state without any request.
 
-### First open
-
-On a viewer's first visit, await `syncGraph` before the first `networkOf` read (one request to their PDS per 100 relationship records). If it comes back `unavailable`, show an error or a non-personalized list. Do not show an empty timeline: the read would fail with `GraphNotSynced` anyway.
-
-On later visits you can serve first and refresh behind the response:
-
-```ts
-// Cloudflare Workers / SvelteKit on Workers
-ctx.waitUntil(contrail.syncGraph(session.did, {}, env.DB));
-```
-
-A graph is as fresh as its last sync. A follow made a minute ago appears after the next sync, so call `syncGraph(did, { maxAgeMs: 0 })` right after your app writes a follow.
-
-### From a browser client
-
-If the client talks to a deployed AppView directly, protect a sync procedure with service auth:
-
-```ts
-serviceAuth: { audience: "did:web:api.example.com#contrail", methods: ["syncGraph"] },
-```
-
-This adds `POST <namespace>.syncGraph` (body `{ graphs?: string[] }`). It always syncs the token's issuer; the request cannot name another account. Without this setting there is no HTTP way to start a sync.
-
-```ts
-await contrail.authenticated(pdsClient).post("com.example.syncGraph", { input: {} });
-```
+A graph is as fresh as its last sync: a follow made a minute ago appears after the next one.
 
 ## Query
 
@@ -115,7 +134,9 @@ A request that cannot be answered is refused with status 400, never answered unf
 | `InvalidGraphQuery` | `networkOf` is not a single DID, a graph alias is unknown, `graph` is given without `networkOf`, a graph is required but not named, or graphs are not configured |
 | `GraphNotSynced` | A selected graph has no complete set for this actor (never synced, first sync failed, or the graph's `collection`/`subject` changed since) |
 
-Reads never contact a PDS and never write. An anonymous caller can pass any DID as `networkOf`, but only gets an answer for actors your server has synced. Follows are public data, and `networkOf` is a filter, **not authorization**: it does not prove who is asking and must not gate access to anything. Do not put personalized responses in a shared cache.
+For the verified owner of the network, a first sync that fails is `GraphNotSynced` with status 503: retry later.
+
+Anonymous reads, and reads of someone else's network, never fetch a graph and never write. Such a caller can pass any DID as `networkOf`, but only gets an answer for actors that have been synced. Follows are public data, and `networkOf` is a filter, **not authorization**: it does not prove who is asking and must not gate access to anything. Do not put personalized responses in a shared cache.
 
 `getFeed` does not take these parameters. [Feeds](./feeds.md) keep working as before.
 

@@ -57,12 +57,14 @@ import {
   runPersistentModeration,
 } from "./core/moderation-sync";
 import {
+  ensureOwnGraphs,
   getGraphStatus,
   graphSource,
   mergeSources,
   syncGraph,
   type GraphSelection,
   type GraphSyncState,
+  type GraphViewer,
   type SyncGraphOptions,
 } from "./core/graphs";
 import { isAccountHidden } from "./core/moderation";
@@ -141,20 +143,30 @@ export class Contrail {
   }
 
   /** Query records from a collection. With `networkOf`, only records by
-   *  accounts that DID points at in the selected graphs (see `graphs`). */
+   *  accounts that DID points at in the selected graphs (see `graphs`).
+   *
+   *  Pass `viewer` with the DID your server authenticated for this request
+   *  (a session, never a request parameter). When it equals `networkOf`, the
+   *  viewer's graphs are synced as needed: awaited the first time, refreshed
+   *  in the background (through `waitUntil`, if given) once stale. Without
+   *  `viewer`, or for someone else's network, the query only reads what is
+   *  stored and throws `GraphNotSynced` if that is not complete. */
   async query(
     collection: string,
-    options?: Omit<QueryOptions, "collection"> & Partial<GraphSelection>,
+    options?: Omit<QueryOptions, "collection"> & Partial<GraphSelection> & GraphViewer,
     db?: Database
   ) {
-    const { networkOf, graphs, ...rest } = options ?? {};
+    const { networkOf, graphs, viewer, waitUntil, ...rest } = options ?? {};
     const d = this.getDb(db);
     if (networkOf === undefined) {
       if (graphs?.length) throw new TypeError("graphs requires networkOf");
       return queryRecords(d, this.config, { collection, ...rest });
     }
-    const graph = await graphSource(d, this.config, { networkOf, graphs });
     // Same answer as the HTTP route for an actor hidden by moderation.
+    if (await ensureOwnGraphs(d, this.config, { networkOf, graphs }, { viewer, waitUntil }) === "hidden") {
+      return { records: [] };
+    }
+    const graph = await graphSource(d, this.config, { networkOf, graphs });
     if (await isAccountHidden(d, networkOf)) return { records: [] };
     return queryRecords(d, this.config, {
       collection,

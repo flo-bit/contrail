@@ -136,6 +136,17 @@ export async function graphSource(
   };
 }
 
+/** Who a read is for, as established by the caller, and how to keep work
+ * alive after the response. Never derive `viewer` from `networkOf`. */
+export interface GraphViewer {
+  /** DID the caller has authenticated for this request. Graphs are synced
+   *  automatically only when `networkOf` is exactly this DID. */
+  viewer?: string;
+  /** Keeps a background refresh alive after the answer, e.g. a Worker's
+   *  `ctx.waitUntil`. Without it the refresh runs detached. */
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
 /** Read `networkOf` / `graph` from a request. `undefined`: no graph filter
  * asked for. `"hidden"`: the actor is hidden by moderation, answer empty. */
 export async function graphSourceFromParams(
@@ -145,6 +156,7 @@ export async function graphSourceFromParams(
   /** With graphs off, whether `networkOf` means something else here: a
    *  field filter of that name, or a custom handler's own parameter. */
   ownsNetworkOf = false,
+  auth: GraphViewer = {},
 ): Promise<RecordSource | "hidden" | undefined> {
   const actors = params.getAll("networkOf");
   if (Object.keys(getGraphs(config)).length === 0) {
@@ -158,7 +170,9 @@ export async function graphSourceFromParams(
     return undefined;
   }
   if (actors.length > 1) throw invalid("networkOf takes one DID");
-  const source = await graphSource(db, config, { networkOf: actors[0]!, graphs: requested });
+  const selection = { networkOf: actors[0]!, graphs: requested };
+  if (await ensureOwnGraphs(db, config, selection, auth) === "hidden") return "hidden";
+  const source = await graphSource(db, config, selection);
   if (await isAccountHidden(db, actors[0]!)) return "hidden";
   return source;
 }
@@ -428,7 +442,7 @@ async function syncOne(
     .bind(actor, graph.alias, lease, now, now - LEASE_MS)
     .run();
   const claimed = await readSyncRow(db, actor, graph.alias);
-  if (claimed?.lease !== lease) return held(claimed, graph, "sync already running");
+  if (claimed?.lease !== lease) return held(claimed, graph, RUNNING_ELSEWHERE);
 
   try {
     const pds = await resolvePds();
@@ -495,4 +509,100 @@ export async function syncGraph(
     states.push(await syncOne(db, config, actor, graph, maxAgeMs, deadline, resolvePds));
   }
   return states;
+}
+
+// ---------------------------------------------------------------------------
+// Automatic sync for a verified viewer's own graphs
+// ---------------------------------------------------------------------------
+
+/** Budget for the awaited first sync inside a read. */
+const AUTO_SYNC_TIMEOUT_MS = 20_000;
+const RUNNING_ELSEWHERE = "sync already running";
+const POLL_MS = 250;
+
+/** One sync per database, actor and graph in this process. */
+const inflight = new WeakMap<Database, Map<string, Promise<GraphSyncState>>>();
+
+/** Sync one graph, joining a sync of it that is already running here. With
+ * `wait`, also wait out one running in another process (it holds the lease). */
+function joinSync(
+  db: Database,
+  config: ContrailConfig,
+  actor: string,
+  graph: ResolvedGraph,
+  deadline: number,
+  wait: boolean,
+): Promise<GraphSyncState> {
+  let running = inflight.get(db);
+  if (!running) inflight.set(db, (running = new Map()));
+  const key = `${actor}\0${graph.alias}\0${graph.source}`;
+  const existing = running.get(key);
+  if (existing) return existing;
+  const attempt = () =>
+    syncGraph(db, config, actor, {
+      graphs: [graph.alias],
+      timeoutMs: Math.max(1, deadline - Date.now()),
+    }).then((states) => states[0]!);
+  const task = (async () => {
+    let state = await attempt();
+    while (wait && state.error === RUNNING_ELSEWHERE && Date.now() + POLL_MS < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+      state = await attempt();
+    }
+    return state;
+  })().finally(() => running.delete(key));
+  running.set(key, task);
+  return task;
+}
+
+/** Make the selected graphs usable for a read by their own verified viewer.
+ * Does nothing unless `auth.viewer` is exactly `networkOf`: an anonymous read,
+ * or a read of someone else's network, never starts a sync.
+ *
+ * - No complete membership: fetch it now, within a bounded time. If that
+ *   fails, throw `GraphNotSynced` (status 503); never answer empty.
+ * - Older than ten minutes: answer from it and refresh in the background.
+ * - Otherwise: nothing, no request. */
+export async function ensureOwnGraphs(
+  db: Database,
+  config: ContrailConfig,
+  selection: GraphSelection,
+  auth: GraphViewer,
+): Promise<"hidden" | void> {
+  if (auth.viewer === undefined || auth.viewer !== selection.networkOf) return;
+  if (!isDid(selection.networkOf)) throw invalid("networkOf must be a DID");
+  const graphs = selectGraphs(config, selection.graphs);
+  const actor = selection.networkOf;
+  if (await isAccountHidden(db, actor)) return "hidden";
+
+  const now = Date.now();
+  const cold: ResolvedGraph[] = [];
+  const stale: ResolvedGraph[] = [];
+  for (const graph of graphs) {
+    const row = await readSyncRow(db, actor, graph.alias);
+    if (!usable(row, graph)) cold.push(graph);
+    else if (now - row.synced_at >= DEFAULT_MAX_AGE_MS) stale.push(graph);
+  }
+
+  const deadline = now + AUTO_SYNC_TIMEOUT_MS;
+  if (stale.length > 0) {
+    const refresh = Promise.all(stale.map((graph) => joinSync(db, config, actor, graph, deadline, false)))
+      .catch((error) => (config.logger ?? console).warn(`[graphs] background refresh failed: ${error}`));
+    try {
+      auth.waitUntil?.(refresh);
+    } catch {
+      // No usable lifetime hook: the refresh still runs detached.
+    }
+  }
+  if (cold.length > 0) {
+    const states = await Promise.all(cold.map((graph) => joinSync(db, config, actor, graph, deadline, true)));
+    const failed = states.filter((state) => state.status === "unavailable");
+    if (failed.length > 0) {
+      throw new GraphQueryError(
+        "GraphNotSynced",
+        `could not sync ${failed.map((state) => `${state.graph} (${state.error ?? "unknown error"})`).join(", ")}; try again`,
+        503,
+      );
+    }
+  }
 }

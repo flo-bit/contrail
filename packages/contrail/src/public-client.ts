@@ -352,10 +352,42 @@ export function publicServiceFetchHandler(
     }
   };
 
+  // A `networkOf` read is public, but carrying the caller's `syncGraph` token
+  // lets the service fetch and refresh the caller's own graphs as part of it.
+  const graphSyncMethod = (method: Nsid, pathname: string): Nsid | null => {
+    const sync = configuredAuth?.protectedMethods.find(
+      (candidate) =>
+        candidate.endsWith(".syncGraph") &&
+        method.startsWith(candidate.slice(0, -"syncGraph".length)),
+    );
+    if (!sync || configuredAuth!.protectedMethods.includes(method)) return null;
+    return new URL(pathname, "https://contrail.invalid").searchParams.has("networkOf") ? sync : null;
+  };
+
   return async (pathname, init) => {
     const method = xrpcMethod(pathname);
     if (!method) return base(pathname, init);
     if (!options.authenticatedClient) return base(pathname, init);
+
+    const syncMethod = graphSyncMethod(method, pathname);
+    if (syncMethod) {
+      let auth: PublicServiceAuthContract | null = null;
+      let token: string | undefined;
+      try {
+        auth = await protectedMethod(syncMethod);
+        if (auth) token = await tokenFor(syncMethod, auth);
+      } catch (error) {
+        if (error instanceof PublicServiceContractError) throw error;
+        // No token (permission not granted, PDS unreachable): the read is
+        // still public. It then only uses what the service has stored.
+      }
+      if (!auth || !token) return base(pathname, init);
+      const response = await base(pathname, withBearer(init, token));
+      if (response.status !== 401) return response;
+      await response.body?.cancel();
+      tokens.delete(syncMethod);
+      return base(pathname, withBearer(init, await tokenFor(syncMethod, auth, true)));
+    }
 
     // Once discovery has been loaded, avoid the initial challenge on subsequent
     // protected calls.

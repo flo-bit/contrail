@@ -263,6 +263,88 @@ describe("public service client", () => {
     ).toEqual([null, `Bearer ${jwt}`, `Bearer ${jwt}`]);
   });
 
+  describe("networkOf reads", () => {
+    const syncMethod = "com.example.syncGraph" as const;
+    const listMethod = "com.example.event.listRecords" as const;
+    const graphScope =
+      "rpc?aud=did:web:api.example.com%23contrail&lxm=com.example.syncGraph" as const;
+    const graphManifest = () => {
+      const value = manifest();
+      value.serviceAuth = {
+        type: "atproto-service-auth",
+        serviceDid,
+        audience: serviceAudience,
+        scope: graphScope,
+        methods: [{ id: syncMethod, type: "procedure" }],
+      };
+      return value;
+    };
+    const service = () => {
+      const requests: Array<{ url: string; authorization: string | null }> = [];
+      const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/.well-known/contrail")) return Response.json(graphManifest());
+        requests.push({ url, authorization: new Headers(init?.headers).get("authorization") });
+        return Response.json({ records: [] });
+      });
+      return { requests, fetcher };
+    };
+    const options = (fetcher: typeof fetch) => ({
+      endpoint,
+      serviceDid: serviceDid as typeof serviceDid,
+      serviceAudience: serviceAudience as typeof serviceAudience,
+      scope: graphScope,
+      protectedMethods: [syncMethod],
+      serviceMethods: [syncMethod, listMethod],
+      fetch: fetcher,
+    });
+
+    it("carry the caller's syncGraph token, only on networkOf reads", async () => {
+      const jwt = token();
+      const minted: Array<string | null> = [];
+      const pds = new Client({
+        handler: async (pathname: string) => {
+          minted.push(new URL(pathname, "https://pds.example.com").searchParams.get("lxm"));
+          return Response.json({ token: jwt });
+        },
+      });
+      const { requests, fetcher } = service();
+      const client = createPublicServiceClient(options(fetcher as typeof fetch)).authenticated(pds) as any;
+
+      await client.get(listMethod, { params: { limit: 5 } });
+      await client.get(listMethod, { params: { networkOf: "did:plc:test", graph: ["bluesky", "watch"] } });
+      await client.get(listMethod, { params: { networkOf: "did:plc:test" } });
+
+      expect(requests.map((request) => request.authorization)).toEqual([null, `Bearer ${jwt}`, `Bearer ${jwt}`]);
+      expect(requests[1]!.url).toContain("graph=bluesky&graph=watch");
+      // One token, bound to syncGraph, reused.
+      expect(minted).toEqual([syncMethod]);
+    });
+
+    it("stay anonymous when no token can be minted, and for clients without the syncGraph permission", async () => {
+      const failing = new Client({
+        handler: async () => Response.json({ error: "InsufficientScope" }, { status: 403 }),
+      });
+      const first = service();
+      const denied = createPublicServiceClient(options(first.fetcher as typeof fetch)).authenticated(failing) as any;
+      const response = await denied.get(listMethod, { params: { networkOf: "did:plc:test" } });
+      expect(response.ok).toBe(true);
+      expect(first.requests.map((request) => request.authorization)).toEqual([null]);
+
+      // A signed-out client, and one configured without service auth, are unchanged.
+      const second = service();
+      const signedOut = createPublicServiceClient(options(second.fetcher as typeof fetch)) as any;
+      await signedOut.get(listMethod, { params: { networkOf: "did:plc:test" } });
+      const pdsHandler = vi.fn(async () => Response.json({ token: token() }));
+      const plain = createPublicServiceClient({ endpoint, fetch: second.fetcher as typeof fetch })
+        .authenticated(new Client({ handler: pdsHandler })) as any;
+      await plain.get(listMethod, { params: { networkOf: "did:plc:test" } });
+      expect(second.requests.map((request) => request.authorization)).toEqual([null, null]);
+      expect(pdsHandler).not.toHaveBeenCalled();
+      expect(second.fetcher).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("notifies an open local service without minting service auth", async () => {
     const pdsHandler = vi.fn(async (pathname: string) => {
       const url = new URL(pathname, "https://pds.example.com");

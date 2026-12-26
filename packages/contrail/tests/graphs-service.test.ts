@@ -11,7 +11,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Contrail } from "../src/contrail";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { buildLexiconBundle } from "../src/lexicons/generate";
-import { describePublicService, type ContrailConfig } from "../src/index";
+import { describePublicService, ingestRecords, type ContrailConfig } from "../src/index";
 import { createTestDb } from "./helpers";
 
 const issuer = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa" as Did;
@@ -146,6 +146,116 @@ describe("syncGraph procedure", () => {
     expect(read.status).toBe(400);
     expect(((await read.json()) as any).error).toBe("GraphNotSynced");
     expect(requests).toEqual([]);
+  });
+});
+
+describe("authenticated own-graph reads over HTTP", () => {
+  const read = async (app: any, query: string, jwt?: string, ctx?: any, method = "post.listRecords") => {
+    const response: Response = await app.fetch(
+      new Request(`https://api.example.com/xrpc/com.example.${method}?${query}`, {
+        headers: jwt ? { authorization: `Bearer ${jwt}` } : {},
+      }),
+      undefined,
+      ctx,
+    );
+    return { status: response.status, headers: response.headers, body: (await response.json().catch(() => null)) as any };
+  };
+  const seed = async (db: any, contrail: any) =>
+    ingestRecords(db, [
+      {
+        uri: `at://${other}/com.example.post/a`, did: other, collection: "com.example.post", rkey: "a",
+        operation: "create" as const, cid: "bafy-a", record: JSON.stringify({ topic: "cats" }),
+        time_us: 1_000_000, indexed_at: 1_000_000,
+      },
+    ], contrail.config);
+
+  it("self with a syncGraph token: cold read syncs and answers; anonymous and other-actor reads stay local", async () => {
+    const { app, db, contrail, requests } = await setup();
+    await seed(db, contrail);
+    const query = `networkOf=${issuer}&graph=bluesky`;
+
+    // Anonymous: no sync, an explicit error.
+    const anonymous = await read(app, query);
+    expect(anonymous.status).toBe(400);
+    expect(anonymous.body.error).toBe("GraphNotSynced");
+    // Signed in as someone else: verified, but not the owner of that network.
+    const stranger = await read(app, query, await token("com.example.syncGraph", other));
+    expect(stranger.status).toBe(400);
+    expect(stranger.body.error).toBe("GraphNotSynced");
+    expect(requests).toEqual([]);
+
+    // The owner: synced within the request, only the selected graph.
+    const own = await read(app, query, await token());
+    expect(own.status).toBe(200);
+    expect(own.body.records.map((r: any) => r.did)).toEqual([other]);
+    expect(own.headers.get("cache-control")).toBe("private, no-store");
+    expect(requests).toEqual([`${issuer} app.bsky.graph.follow`]);
+
+    // Fresh: no request. And now anyone can read the stored set, uncached headers untouched.
+    expect((await read(app, query, await token())).status).toBe(200);
+    const later = await read(app, query);
+    expect(later.status).toBe(200);
+    expect(later.headers.get("cache-control")).toBeNull();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("rejects a presented token that is invalid or bound to another method, without syncing", async () => {
+    const { app, requests } = await setup(config(["syncGraph", "notifyOfUpdate"]));
+    const query = `networkOf=${issuer}&graph=bluesky`;
+    expect((await read(app, query, "not-a-jwt")).status).toBe(401);
+    expect((await read(app, query, await token("com.example.notifyOfUpdate"))).status).toBe(401);
+    expect((await read(app, query, await token("com.example.post.listRecords"))).status).toBe(401);
+    expect(requests).toEqual([]);
+    // Reads without networkOf never look at the header.
+    expect((await read(app, "limit=1", "not-a-jwt")).status).toBe(200);
+  });
+
+  it("without the syncGraph opt-in a token changes nothing", async () => {
+    const { app, requests } = await setup(config(["notifyOfUpdate"]));
+    const result = await read(app, `networkOf=${issuer}&graph=bluesky`, await token());
+    expect(result.status).toBe(400);
+    expect(result.body.error).toBe("GraphNotSynced");
+    expect(result.headers.get("cache-control")).toBeNull();
+    expect(requests).toEqual([]);
+  });
+
+  it("stale: answers from the stored set and refreshes through the execution context", async () => {
+    const { app, db, contrail, requests } = await setup();
+    await seed(db, contrail);
+    const query = `networkOf=${issuer}&graph=bluesky`;
+    await read(app, query, await token());
+    await db.prepare("UPDATE graph_sync SET synced_at = synced_at - ?").bind(11 * 60_000).run();
+    const background: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (promise: Promise<unknown>) => void background.push(promise), passThroughOnException() {} };
+
+    // An anonymous read of the stale set does not refresh it.
+    expect((await read(app, query, undefined, ctx)).status).toBe(200);
+    expect(background).toHaveLength(0);
+
+    const served = await read(app, query, await token(), ctx);
+    expect(served.status).toBe(200);
+    expect(served.body.records).toHaveLength(1);
+    expect(background).toHaveLength(1);
+    await Promise.all(background);
+    expect(requests).toHaveLength(2);
+    const row = await db.prepare("SELECT synced_at FROM graph_sync WHERE graph = 'bluesky'").first<{ synced_at: number }>();
+    expect(Date.now() - Number(row!.synced_at)).toBeLessThan(60_000);
+  });
+
+  it("cold failure answers 503 GraphNotSynced, not an empty list", async () => {
+    const { app } = await setup();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (!url.hostname.endsWith(".test")) {
+        violations.push(url.href);
+        throw new Error("unexpected");
+      }
+      return new Response("down", { status: 500 });
+    });
+    const result = await read(app, `networkOf=${issuer}&graph=bluesky`, await token());
+    expect(result.status).toBe(503);
+    expect(result.body.error).toBe("GraphNotSynced");
+    expect(result.body.records).toBeUndefined();
   });
 });
 
