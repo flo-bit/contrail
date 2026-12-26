@@ -4,7 +4,7 @@ import {
   advanceJetstreamCursor,
   isJetstreamTimestampCursor,
 } from "./jetstream-live";
-import type { ContrailConfig, IngestEvent, Database, Logger, Statement } from "./types";
+import type { ContrailConfig, IngestEvent, Database, Logger } from "./types";
 import {
   DEFAULT_JETSTREAMS,
   getCollectionNsids,
@@ -30,11 +30,18 @@ import {
   type IngestDropCounts,
   type IngestWarningSamples,
 } from "./ingest";
-import { applyIdentityEventStatement, freshIdentityDids, refreshStaleIdentities, type IdentityLookups } from "./identity";
-import { repositoryExcludedByDid } from "./exclusion";
+import { applyIdentityEventStatement, refreshStaleIdentities, type IdentityLookups } from "./identity";
+import { identityPlaceholderStatements } from "./identity-store";
+import { cachedRepositoryDecision, repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
 import { sleepAbortable } from "./scheduling";
-import { backfillFollowersFromConstellation } from "./constellation";
+import { isDid } from "@atcute/lexicons/syntax";
+import {
+  drainPendingFollowerBackfills,
+  followerBackfillEnabled,
+  pendingFollowerBackfillStatements,
+  type FollowerBackfillDrain,
+} from "./constellation";
 import {
   maybeOptimize,
   runGatedFeedPrune,
@@ -64,45 +71,21 @@ import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type
 /** Candidates saved in one transaction, together with the position they reach. */
 const BATCH_SIZE = 50;
 
-/** Time a cycle has after its drain window to save what it read. After it no
- * further part is started; what is left is read again in the next cycle. With
- * the default drain window a cycle ends within 55 seconds, before the next one
- * of a cron that runs every minute. A live socket is read for the whole drain
- * window, so this is all the time there is for the authors of a part. */
-const SAVE_GRACE_MS = 30_000;
-
-/** Requests one cycle may make out of its isolate by default: database calls,
- * identity lookups, Constellation requests and connections to the source,
- * counted as they are made. A cycle has no way to ask the platform what is
- * left, so this is what a cycle could already spend before it read on: 250
- * records by 250 new authors with feeds came to about 290 database calls and
- * 500 requests. Without feeds the most was about 525, so such a deployment
- * can now make more. A target, not a hard limit: a batch of statements counts
- * as one call, the first part of a cycle is saved whatever it costs, and an
- * actor with several pages of followers costs more than is kept for it. */
-export const DEFAULT_SCHEDULED_INGEST_REQUESTS = 800;
-/** What a connection to the source is counted as: the HTTP check of a seq
- * cursor, and the socket. */
-const REQUESTS_PER_CONNECTION = 2;
-/** Requests kept for a part apart from its authors: its reads and its
- * transaction. A part by known authors makes about four. */
-const REQUESTS_PER_PART = 8;
-/** Requests kept for every author of a part that was not looked at yet, as
- * each may be new: the lookup, which may also ask the directory, and saving
- * its result. */
-const REQUESTS_PER_NEW_AUTHOR = 3;
-/** With feeds, in addition: one page of followers from Constellation, and what
- * it takes to store the follows of those who are known here, up to all 100 of
- * the page. An actor with more than one page costs more than this. */
-const REQUESTS_PER_NEW_ACTOR_FOLLOWERS = 10;
-/** Requests kept for pruning the feeds that grew in a read. */
-const REQUESTS_AFTER_READ_WITH_FEEDS = 12;
-/** Size of the pieces a read is cut into for a cycle. A part is made of as
- * many whole pieces as fit, so that it can be smaller than `BATCH_SIZE` when
- * the requests run low. */
-const PIECE_SIZE = 1;
-/** Authors a cycle remembers as looked at. */
-const MAX_LOOKED_UP = 20_000;
+/** Time one scheduled cycle has, from its start. The only limit of a cycle:
+ * it reads during the first half, saves until four fifths, and the rest is for
+ * the work that follows saving. A cron that runs every minute is not overlapped. */
+export const DEFAULT_SCHEDULED_INGEST_DEADLINE_MS = 50_000;
+/** Share of the deadline in which a cycle may read from the source. */
+const READ_SHARE = 0.5;
+/** Share of the deadline after which no further batch is started. */
+const SAVE_SHARE = 0.8;
+/** A further read of a cycle ends when it received something and then nothing
+ * for this long: the backlog is read, and the cycle does not hold the socket
+ * for the rest of its time to read. The first read waits as it always did. */
+const IDLE_FLUSH_MS = 2_000;
+/** Authors a cycle remembers: those it has saved an identity row for, whose
+ * handle it looks up after saving. Beyond it, lookups are left to reads. */
+const MAX_REMEMBERED_AUTHORS = 20_000;
 
 /** Fixed estimate for the URI, source position, revision, CID, and other
  * metadata retained beside each serialized record body. Deletes consume only
@@ -111,15 +94,13 @@ const MAX_LOOKED_UP = 20_000;
  * this allowance. */
 export const SCHEDULED_INGEST_METADATA_BYTES = 512;
 
-/** What one read of a scheduled cycle holds at most, and the time a cycle may
- * read. These bound memory: a read is saved and released before the next one
- * starts. They are not limits of the cycle, which has none by default and goes
- * on reading while there is a backlog, time and requests, see
- * {@link ScheduledIngestOptions}. Persistent ingestion has its own streaming
- * lifecycle and does not use them. They do not depend on CPU telemetry, which
- * Workers do not provide. */
+/** What one read of a scheduled cycle holds at most. Fixed: this bounds the
+ * memory of a cycle, which saves and releases a read before the next one. A
+ * cycle has no number of records.
+ * `maxDrainMs` is the time of a single `ingestEvents()` read. Persistent
+ * ingestion has its own streaming lifecycle and does not use these. */
 export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
-  maxDrainMs: 25_000,
+  maxDrainMs: DEFAULT_SCHEDULED_INGEST_DEADLINE_MS * READ_SHARE,
   maxCandidates: 2_000,
   maxIdentityUpdates: 250,
   maxAccountUpdates: 500,
@@ -127,10 +108,8 @@ export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
   maxSerializedBytes: 4 * 1024 * 1024,
 }) satisfies ScheduledIngestBudget;
 
-/** Most `excludeRepos.pds` identity lookups in one scheduled cycle. Each can
- * cost two subrequests (Slingshot, then PLC), so this stays well under the
- * Workers per-invocation subrequest limit. Authors over it are admitted
- * undecided and looked up on a later cycle. */
+/** Most `excludeRepos.pds` identity lookups in one scheduled cycle. Authors
+ * over it are admitted undecided and looked up on a later cycle. */
 const MAX_EXCLUSION_LOOKUPS_PER_CYCLE = 100;
 
 /** Unconfirmed actors resolved by one lookup during a scheduled drain: one
@@ -150,52 +129,73 @@ export interface ScheduledIngestBudget {
   maxSerializedBytes: number;
 }
 
-/** Limits of one scheduled cycle, which is one invocation.
- *
- * A cycle reads, saves what it read in parts, and reads again from the saved
- * position while the read before was cut for its size, so more is waiting.
- * Time and requests are one budget for all of it and are not renewed per
- * read. Options apply across all reads. Some are thresholds, not hard
- * limits (see below). Without a record limit, a cycle
- * has no fixed number of records. A single read still holds at most what
- * {@link DEFAULT_SCHEDULED_INGEST_BUDGET} says, whatever is set here.
- *
- * `ingestEvents()` is one read: there these are the bounds of that read. */
+/** Options of earlier releases for a scheduled cycle. None has an effect any
+ * more: a cycle reads up to 2,000 records or 4 MiB at a time, saves them in
+ * batches of 50, each with the position it reaches, and reads on from there
+ * while more is waiting, within one fixed deadline. Passing any of them logs
+ * a warning that names it. Remove them; the type is kept so that existing
+ * call sites compile. */
 export interface ScheduledIngestOptions {
-  /** Wall time, from the start of the cycle, in which it may read from the
-   * source. Default: 25 seconds. Saving what was read, with the identity
-   * lookups and Constellation backfill of its authors, may take 30 seconds
-   * more before the rest is left to the next cycle. */
+  /** @deprecated No effect. */
   maxDrainMs?: number;
-  /** Most commit candidates a cycle retains. Default: no limit. */
-  maxCandidates?: number;
-  /** Most distinct handle updates a cycle retains. Default: no limit for the
-   * cycle; those of a read beyond its 250 are left out. */
-  maxIdentityUpdates?: number;
-  /** Stop reading at this many retained account updates. Repeated events for
-   * one actor can count separately. Resolving pending accounts in a batch can
-   * exceed the threshold. Default: no limit for the cycle. */
-  maxAccountUpdates?: number;
-  /** Most known-account lookups (one query each, up to 500 accounts) a cycle
-   * makes while reading collections that only keep records from known
-   * accounts. Reaching it ends the reading; the rest replays next cycle.
-   * Default: no limit; each one counts as a request. */
-  maxActorLookups?: number;
-  /** UTF-8 record bytes plus metadata allowances at which a read ends. The
-   * record that reaches it is kept, so each read can go over by one record.
-   * Default: no limit. */
-  maxSerializedBytes?: number;
-  /** Requests the cycle may make out of its isolate: database calls, identity
-   * lookups, Constellation requests and connections to the source. Once they
-   * are used up no further part is saved and nothing more is read; the rest is
-   * read again in the next cycle. Leave headroom below the platform limit.
-   * A batch counts as one call regardless of its statement count. The first
-   * part, extra Constellation pages and feed pruning can exceed the target.
-   * A lookup for `excludeRepos.pds` counts as two.
-   * Default: 800. */
-  maxRequests?: number;
-  /** @deprecated Compatibility alias for maxDrainMs. */
+  /** @deprecated No effect. */
   timeoutMs?: number;
+  /** @deprecated No effect: a cycle has no number of records. */
+  maxCandidates?: number;
+  /** @deprecated No effect. */
+  maxIdentityUpdates?: number;
+  /** @deprecated No effect. */
+  maxAccountUpdates?: number;
+  /** @deprecated No effect. */
+  maxActorLookups?: number;
+  /** @deprecated No effect. */
+  maxSerializedBytes?: number;
+}
+
+/** What to tell a caller that passed options to a scheduled cycle, or null. */
+export function ignoredScheduledIngestOptions(options: unknown): string | null {
+  if (options === undefined || options === null) return null;
+  const names = typeof options === "object" ? Object.keys(options) : ["a time as a number"];
+  if (names.length === 0) return null;
+  return (
+    `scheduled ingestion takes no options any more; ignored: ${names.join(", ")}. ` +
+    "A cycle reads on through a backlog within a fixed deadline of " +
+    `${DEFAULT_SCHEDULED_INGEST_DEADLINE_MS / 1_000} s and has no record limit. Remove the options`
+  );
+}
+
+/** @internal Timing and bounds of a cycle for this package's own callers (the
+ * dev command) and its tests. Not for applications. */
+export interface ScheduledIngestInternals {
+  /** Time of the cycle. */
+  deadlineMs?: number;
+  /** Bounds of one read, so that a test can cut a read with a few events. */
+  read?: Partial<Omit<ScheduledIngestBudget, "maxDrainMs">>;
+  /** End the cycle after this many reads, so that a test can look between them. */
+  maxReads?: number;
+}
+
+function resolveScheduledIngest(internals: ScheduledIngestInternals) {
+  const deadlineMs = positiveInteger(
+    internals.deadlineMs ?? DEFAULT_SCHEDULED_INGEST_DEADLINE_MS,
+    "deadlineMs",
+  );
+  const read = resolveScheduledIngestBudget({
+    ...internals.read,
+    maxDrainMs: Math.max(1, Math.floor(deadlineMs * READ_SHARE)),
+  });
+  return {
+    deadlineMs,
+    readMs: read.maxDrainMs,
+    saveMs: Math.max(1, Math.floor(deadlineMs * SAVE_SHARE)),
+    read,
+    maxReads: internals.maxReads ?? Infinity,
+  };
+}
+
+/** Time a scheduled cycle reads for, of its deadline. */
+export function scheduledIngestReadMs(deadlineMs = DEFAULT_SCHEDULED_INGEST_DEADLINE_MS): number {
+  return resolveScheduledIngest({ deadlineMs }).readMs;
 }
 
 export interface RuntimeCpuUsageProcess {
@@ -231,7 +231,9 @@ export type ScheduledIngestStopReason =
   | "count"
   | "bytes"
   | "actor-lookups"
-  | "drain-time";
+  | "drain-time"
+  /** Something new arrived, and then nothing for a while. */
+  | "caught-up";
 
 export interface ScheduledIngestCollectionStats {
   observedSourceItems: number;
@@ -277,25 +279,6 @@ export interface ScheduledIngestChunk {
   excludedRepository: number;
 }
 
-/** Pieces of a read that follow each other, as the one part they are saved in. */
-function mergeParts(pieces: ScheduledIngestChunk[]): ScheduledIngestChunk {
-  if (pieces.length === 1) return pieces[0]!;
-  const accounts = new Map<string, AccountUpdate>();
-  for (const piece of pieces) {
-    for (const update of piece.accountUpdates) upsertAccountUpdate(accounts, update);
-  }
-  const last = pieces.at(-1)!;
-  return {
-    events: pieces.flatMap((piece) => piece.events),
-    lastCursor: last.lastCursor,
-    position: last.position,
-    // The latest handle of an actor.
-    identityUpdates: [...new Map(pieces.flatMap((piece) => piece.identityUpdates))],
-    accountUpdates: [...accounts.values()],
-    excludedRepository: pieces.reduce((sum, piece) => sum + piece.excludedRepository, 0),
-  };
-}
-
 function positiveInteger(value: number, label: string): number {
   if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
     throw new TypeError(`${label} must be a positive finite integer`);
@@ -303,9 +286,9 @@ function positiveInteger(value: number, label: string): number {
   return value;
 }
 
-/** Resolve and validate the bounds of one read. */
+/** Resolve and validate the bounds of one `ingestEvents()` read. */
 export function resolveScheduledIngestBudget(
-  value?: ScheduledIngestOptions | ScheduledIngestBudget | number,
+  value?: Partial<ScheduledIngestBudget> | { timeoutMs?: number } | number,
 ): ScheduledIngestBudget {
   if (typeof value === "number") {
     return {
@@ -313,7 +296,7 @@ export function resolveScheduledIngestBudget(
       maxDrainMs: positiveInteger(value, "maxDrainMs"),
     };
   }
-  const options = (value ?? {}) as ScheduledIngestOptions;
+  const options = (value ?? {}) as Partial<ScheduledIngestBudget> & { timeoutMs?: number };
   if (options.timeoutMs !== undefined) {
     positiveInteger(options.timeoutMs, "timeoutMs");
   }
@@ -357,6 +340,8 @@ export interface IngestState {
    * ingestion only keeps the actors it has confirmed so far. */
   cachedKnownDids?: Set<string>;
   schemaInitialized: boolean;
+  /** @internal The warnings about options were logged once. */
+  optionsWarned?: boolean;
 }
 
 export function createIngestState(): IngestState {
@@ -470,7 +455,7 @@ function jetstreamCommitObservation(
 export async function ingestEvents(
   config: ContrailConfig,
   cursor: number | null,
-  budgetInput: ScheduledIngestOptions | ScheduledIngestBudget | number =
+  budgetInput: Partial<ScheduledIngestBudget> | { timeoutMs?: number } | number =
     DEFAULT_SCHEDULED_INGEST_BUDGET,
   knownDids?: Set<string>,
   /** Resolves which account-event actors this instance holds data for. When
@@ -486,8 +471,9 @@ export async function ingestEvents(
   session?: LiveSession,
   /** @internal End the drain this early when nothing was received by then. */
   maxSilenceMs?: number,
-  /** @internal Candidates a part is closed at. */
-  partSize = BATCH_SIZE,
+  /** @internal Once something new was received, end the drain when nothing
+   * more arrives for this long. */
+  idleFlushMs = Infinity,
 ): Promise<{
   events: IngestEvent[];
   /** The same events and account updates, in the parts they are saved in. */
@@ -506,6 +492,7 @@ export async function ingestEvents(
   const deadline = Date.now() + budget.maxDrainMs;
   const silenceDeadline = Date.now() + (maxSilenceMs ?? budget.maxDrainMs);
   let received = false;
+  let lastNewAt = 0;
   const collected: IngestEvent[] = [];
 
   const collections = getCollectionNsids(config);
@@ -807,7 +794,7 @@ export async function ingestEvents(
   const accountEvent = async (event: Ev): Promise<boolean> => {
     // A full part ends before the next seq: events that share one are saved
     // together, or the position between them would skip the second.
-    if (collected.length - chunkedEvents >= partSize && event.seq !== accountedSeq) {
+    if (collected.length - chunkedEvents >= BATCH_SIZE && event.seq !== accountedSeq) {
       closeChunk();
     }
     accountedSeq = event.seq;
@@ -887,7 +874,9 @@ export async function ingestEvents(
     for (;;) {
       // Check the deadline before requesting another item. A hot iterator must
       // not get one extra next() after any threshold has been reached.
-      const remainingMs = (received ? deadline : silenceDeadline) - Date.now();
+      // After a pause in what arrives, the source has nothing more for now.
+      const remainingMs =
+        (received ? Math.min(deadline, lastNewAt + idleFlushMs) : silenceDeadline) - Date.now();
       if (remainingMs <= 0) {
         stats.stopReason = "drain-time";
         break;
@@ -898,7 +887,7 @@ export async function ingestEvents(
         throw error;
       });
       if (step === INGEST_TIMEOUT) {
-        stats.stopReason = "drain-time";
+        stats.stopReason = received && Date.now() < deadline ? "caught-up" : "drain-time";
         break;
       }
       if (step.done) {
@@ -906,7 +895,10 @@ export async function ingestEvents(
         break;
       }
       const event = step.value;
-      if (isProvable(event) && !isResumeOverlap(event)) received = true;
+      if (isProvable(event) && !isResumeOverlap(event)) {
+        received = true;
+        lastNewAt = Date.now();
+      }
       const lookup = needsActorLookup(event);
       if (
         lookup &&
@@ -1022,8 +1014,6 @@ async function drainPool(
     maxDrainMs: number,
     maxSilenceMs?: number,
   ) => ReturnType<typeof ingestEvents>,
-  /** Called before every connection of the search for another service. */
-  onConnect: () => void,
 ) {
   const deadline = Date.now() + maxDrainMs;
   const left = () => Math.max(1, deadline - Date.now());
@@ -1045,8 +1035,7 @@ async function drainPool(
       stats.stopReason === "idle"
         ? "closed the connection without sending anything new"
         : drained.rereadCut
-          ? "sent more events without a witnessedAt than can be read again in the time of one run; " +
-            "a larger maxDrainMs may get past them"
+          ? "sent more events without a witnessedAt than can be read again in the time of one run"
           : stats.connections === 0 && stats.observedSourceItems === 0
             ? "did not answer in time"
             : null;
@@ -1082,7 +1071,6 @@ async function drainPool(
       log: getLogger(config),
       // A third is kept for reading. What was found is saved either way.
       limitMs: deadline - Date.now() - maxDrainMs / 3,
-      onConnect,
     });
     if (!session) return null;
     try {
@@ -1098,15 +1086,34 @@ async function drainPool(
   }
 }
 
-// Run a full ingest cycle: init schema, load cursor, ingest, apply, save cursor
+/** Run one scheduled ingest cycle: read, save in batches with their position,
+ * and read on while more is waiting, within a fixed deadline. `options` are
+ * those of earlier releases and have no effect; passing any logs a warning. */
 export async function runIngestCycle(
   db: Database,
   config: ContrailConfig,
-  budgetInput: ScheduledIngestOptions | ScheduledIngestBudget | number = {},
+  options?: ScheduledIngestOptions | number,
+  state?: IngestState,
+): Promise<void> {
+  const s = state ?? createIngestState();
+  const ignored = ignoredScheduledIngestOptions(options);
+  // Once for a process that keeps its state, not with every cycle.
+  if (ignored && !s.optionsWarned) {
+    getLogger(config).warn(`[ingest] ${ignored}`);
+    s.optionsWarned = true;
+  }
+  await runScheduledIngest(db, config, {}, s);
+}
+
+/** @internal `runIngestCycle` with the timing of this package's own callers. */
+export async function runScheduledIngest(
+  db: Database,
+  config: ContrailConfig,
+  internals: ScheduledIngestInternals = {},
   state?: IngestState,
 ): Promise<void> {
   try {
-    await ingestCycle(db, config, budgetInput, state);
+    await ingestCycle(db, config, internals, state);
   } catch (error) {
     if (!isNamespaceReplacedError(error)) throw error;
     // Nothing is lost: the other cycle saved the position everyone resumes from.
@@ -1116,69 +1123,29 @@ export async function runIngestCycle(
   }
 }
 
-/** Count every call to the database as one request of the cycle. */
-function countingDatabase(db: Database, requests: { used: number }): Database {
-  const originals = new WeakMap<Statement, Statement>();
-  const counted = (statement: Statement): Statement => {
-    const wrapper: Statement = {
-      bind: (...values) => counted(statement.bind(...values)),
-      run: () => (requests.used++, statement.run()),
-      all: () => (requests.used++, statement.all()),
-      first: () => (requests.used++, statement.first()),
-    };
-    originals.set(wrapper, statement);
-    return wrapper;
-  };
-  // An adapter takes the statements it prepared itself.
-  const own = (statements: Statement[]) => statements.map((s) => originals.get(s) ?? s);
-  return {
-    dialect: db.dialect,
-    prepare: (sql) => counted(db.prepare(sql)),
-    batch: (statements) => (requests.used++, db.batch(own(statements))),
-    ...(db.readBatch
-      ? { readBatch: (statements: Statement[]) => (requests.used++, db.readBatch!(own(statements))) }
-      : {}),
-  };
-}
-
 /** The limits of a read that end it, so that more is known to be waiting. */
 const CUT_FOR_SIZE: ReadonlySet<ScheduledIngestStopReason> = new Set(["count", "bytes", "actor-lookups"]);
 
-type CycleStopReason = ScheduledIngestStopReason | "save-time" | "requests";
+type CycleStopReason = ScheduledIngestStopReason | "save-time";
 
 async function ingestCycle(
-  database: Database,
+  db: Database,
   config: ContrailConfig,
-  budgetInput: ScheduledIngestOptions | ScheduledIngestBudget | number = {},
+  internals: ScheduledIngestInternals = {},
   state?: IngestState,
 ): Promise<void> {
   const log = getLogger(config);
-  // Validates what was passed. A read never holds more than the defaults.
-  const { maxDrainMs } = resolveScheduledIngestBudget(budgetInput);
-  const explicit: ScheduledIngestOptions = typeof budgetInput === "number" ? {} : budgetInput;
-  // What is left of the limits the caller set. They hold for the whole cycle.
-  const left = {
-    maxCandidates: explicit.maxCandidates ?? Infinity,
-    maxIdentityUpdates: explicit.maxIdentityUpdates ?? Infinity,
-    maxAccountUpdates: explicit.maxAccountUpdates ?? Infinity,
-    maxActorLookups: explicit.maxActorLookups ?? Infinity,
-    maxSerializedBytes: explicit.maxSerializedBytes ?? Infinity,
-  };
-  // One budget of requests for everything the cycle does: every database call
-  // through `db`, every lookup and every connection is counted as it is made.
-  const requests = {
-    used: 0,
-    max: positiveInteger(explicit.maxRequests ?? DEFAULT_SCHEDULED_INGEST_REQUESTS, "maxRequests"),
-  };
-  const db = countingDatabase(database, requests);
+  const plan = resolveScheduledIngest(internals);
+  const s = state ?? createIngestState();
   const scheduledUrls = config.jetstreams ?? DEFAULT_JETSTREAMS;
   const services = jetstreamServices(scheduledUrls);
   const pooled = services.length > 1;
+  // One deadline for the cycle. It reads until `readDeadline`, starts no batch
+  // after `saveDeadline`, and what follows saving ends at `deadline`.
   const wallStartedAt = Date.now();
-  // One budget of time as well: reading within the drain window, and saving
-  // until the deadline, however many reads there are.
-  const readDeadline = wallStartedAt + maxDrainMs;
-  const saveDeadline = readDeadline + SAVE_GRACE_MS;
+  const readDeadline = wallStartedAt + plan.readMs;
+  const saveDeadline = wallStartedAt + plan.saveMs;
+  const deadline = wallStartedAt + plan.deadlineMs;
   const finishCpuUsage = runtimeCpuUsage(
     (
       globalThis as typeof globalThis & {
@@ -1186,8 +1153,6 @@ async function ingestCycle(
       }
     ).process,
   );
-  const s = state ?? createIngestState();
-
   await prepareLiveIngestSession(db, config, services, s);
 
   let position = await getLivePosition(db, services);
@@ -1217,6 +1182,9 @@ async function ingestCycle(
     : undefined;
 
   const dropped = emptyDropCounts();
+  // `excludeRepos.pds` decides admission, so its lookups are part of saving a
+  // batch, bounded as they were: an author not decided is admitted, as one
+  // whose lookup fails, and looked up on a later cycle.
   const exclusionLookup = {
     budget: { remaining: MAX_EXCLUSION_LOOKUPS_PER_CYCLE },
     deadline: saveDeadline,
@@ -1233,56 +1201,12 @@ async function ingestCycle(
       warningSamples.omitted++;
     }
   };
-  // What the authors of a part need beyond their records: a missing or stale
-  // identity is looked up, and with feeds a newly known actor gets its followers
-  // from Constellation. Best effort, as before. It runs for each part right
-  // after that part commits, so that it counts against the same deadline and
-  // the same requests, and a failure costs the follow-up of one part.
-  const lookups: IdentityLookups = { deadline: saveDeadline, requests, made: 0, skipped: 0, failed: 0 };
-  // Authors that need no lookup any more in this cycle: their identity was
-  // looked at, or is known to be fresh.
-  const lookedUp = new Set<string>();
-  const askedFresh = new Set<string>();
-  const excludesPds = Boolean(config.excludeRepos?.pds?.length);
-  // What is kept for an author that was not looked at yet.
-  const requestsPerNewAuthor =
-    REQUESTS_PER_NEW_AUTHOR +
-    (config.feeds ? REQUESTS_PER_NEW_ACTOR_FOLLOWERS : 0) +
-    // Counted for the lookup of an author's PDS, see below.
-    (excludesPds ? 2 : 0);
-  let identityRefreshFailures = 0;
-  let constellationFailures = 0;
-  let constellationInserted = 0;
-  const followUp = async (partAccepted: IngestEvent[], newlyKnownDids: string[]) => {
-    const authors = [...new Set(partAccepted.map((e) => e.did))].filter((did) => !lookedUp.has(did));
-    // Only saves looking again. Emptied rather than left to grow with the cycle.
-    if (lookedUp.size >= MAX_LOOKED_UP) lookedUp.clear();
-    for (const did of authors) lookedUp.add(did);
-    if (authors.length > 0) {
-      try {
-        await refreshStaleIdentities(db, authors, config, lookups);
-      } catch (error) {
-        identityRefreshFailures++;
-        sample(`identity refresh failed: ${String(error)}`);
-      }
-    }
-    // Suppress helper per-subject logs and report bounded aggregate results in
-    // the cycle summary. Not cut at the deadline or for requests: a skipped
-    // backfill is never repeated, and a part has at most as many new actors as
-    // records.
-    const subjects = config.feeds ? newlyKnownDids : [];
-    const quietConfig = { ...config, logger: { log() {}, warn() {}, error() {} } };
-    for (const subj of subjects) {
-      try {
-        constellationInserted += await backfillFollowersFromConstellation(
-          db, quietConfig, subj, () => void requests.used++,
-        );
-      } catch (error) {
-        constellationFailures++;
-        sample(`constellation failed for ${subj}: ${String(error)}`);
-      }
-    }
-  };
+  // Authors this cycle stored something by. A batch saves an identity row for
+  // each that has none, with its records: the row is what makes an actor known
+  // to follows, labels and account events. Handles and PDS are looked up after
+  // the cycle has saved, see below.
+  const authors = new Set<string>();
+  const backfillsFollowers = followerBackfillEnabled(config);
 
   // Summed over the reads of the cycle.
   const total = {
@@ -1293,26 +1217,9 @@ async function ingestCycle(
   };
   let retainedAccountUpdates = 0;
   let acceptedMutations = 0;
-  let databaseSubBatchesCommitted = 0;
+  let batchesCommitted = 0;
   let savedCandidates = 0;
   let savedIdentityUpdates = 0;
-  let lastPartMs = 0;
-  let lastPartRequests = 0;
-  // Authors of the last part that were not looked at before it.
-  let lastPartAuthors = 0;
-  // Requests kept for the work after a read, which with feeds prunes the feeds
-  // that grew: what it took at most so far, and not less than this.
-  let afterReadRequests = config.feeds ? REQUESTS_AFTER_READ_WITH_FEEDS : 0;
-  // What a further part with this many such authors may cost. Each may be
-  // new, and none is taken to cost less than those of the last part did. A
-  // part with as many as the last is not taken to cost less than that either.
-  const partMayCost = (authors: number) =>
-    Math.max(
-      REQUESTS_PER_PART +
-        authors *
-          Math.max(requestsPerNewAuthor, lastPartAuthors ? lastPartRequests / lastPartAuthors : 0),
-      authors >= lastPartAuthors ? lastPartRequests : 0,
-    );
   let reads = 0;
   let startingCursor: number | null = null;
   let lastAccountedCursor: number | null = null;
@@ -1320,27 +1227,21 @@ async function ingestCycle(
   let service = position.service;
   let stopReason: CycleStopReason = "idle";
 
-  // A read, then its parts. Another read follows from the saved position only
-  // while that is known to be worth a connection, see the end of the loop.
+  // A read, then its batches. Another read follows from the saved position
+  // only while more is known to wait, see the end of the loop.
   for (;;) {
-    const perRead: ScheduledIngestBudget = { ...DEFAULT_SCHEDULED_INGEST_BUDGET };
-    for (const key of Object.keys(left) as Array<keyof typeof left>) {
-      perRead[key] = Math.min(perRead[key], left[key]);
-    }
-    const drain = (session: LiveSession, drainMs: number, maxSilenceMs?: number) => {
-      requests.used += REQUESTS_PER_CONNECTION;
-      return ingestEvents(
+    const drain = (session: LiveSession, drainMs: number, maxSilenceMs?: number) =>
+      ingestEvents(
         config,
         session.cursor,
-        { ...perRead, maxDrainMs: drainMs },
+        { ...plan.read, maxDrainMs: drainMs },
         knownDids,
         (dids) => knownAccountDids(db, config, dids),
         knownActors,
         session,
         maxSilenceMs,
-        PIECE_SIZE,
+        reads > 0 ? IDLE_FLUSH_MS : undefined,
       );
-    };
     let session = resumeSession(position, pooled);
     let drained: Awaited<ReturnType<typeof ingestEvents>>;
     if (reads > 0) {
@@ -1354,13 +1255,10 @@ async function ingestCycle(
         break;
       }
     } else if (pooled) {
-      ({ session, drained } = await drainPool(
-        db, config, services, position, session, maxDrainMs, drain,
-        () => void (requests.used += REQUESTS_PER_CONNECTION),
-      ));
+      ({ session, drained } = await drainPool(db, config, services, position, session, plan.readMs, drain));
     } else {
       try {
-        drained = await drain(session, maxDrainMs);
+        drained = await drain(session, plan.readMs);
       } catch (error) {
         if (isPositionLost(error)) await saveRejected(db, position);
         throw error;
@@ -1379,62 +1277,18 @@ async function ingestCycle(
     lastAccountedCursor = stats.lastAccountedCursor ?? lastAccountedCursor;
     stopReason = stats.stopReason;
 
-    // Each part commits its records, the account events up to its last accounted
-    // event and that position in one transaction. A cycle that dies, fails or is
-    // stopped keeps every part before, and the next one reads on after them.
-    // None commits once another writer has moved to a different service.
+    // Each batch commits its records, the account events up to its last
+    // accounted event and that position in one transaction. A cycle that dies,
+    // fails or is stopped keeps every batch before, and the next one reads on
+    // after them. None commits once another writer has moved to a different
+    // service.
     const committed = session.committed;
     saved = committed;
     const accepted: IngestEvent[] = [];
-    let stopped: "save-time" | "requests" | null = null;
-    for (let piece = 0; piece < chunks.length; ) {
-      // A part is up to 50 records. A further part of a cycle is as many of
-      // them as the requests cover, so that it gets smaller, not skipped or
-      // over, when they run low.
-      const pieces: ScheduledIngestChunk[] = [];
-      const unseen = new Set<string>();
-      if (savedCandidates > 0) {
-        // When the requests do not cover a full part of authors that may all
-        // be new, one request tells which of them are known and fresh, so
-        // that records by known authors are not held back for the reserve.
-        const ahead = new Set<string>();
-        for (let next = piece, events = 0; next < chunks.length && events < BATCH_SIZE; next++) {
-          for (const event of chunks[next]!.events) if (!lookedUp.has(event.did)) ahead.add(event.did);
-          events += chunks[next]!.events.length;
-        }
-        const left = requests.max - requests.used - afterReadRequests;
-        if (ahead.size > 0 && partMayCost(ahead.size) > left && 1 + partMayCost(0) <= left) {
-          // Each author is asked about once.
-          const asked = [...ahead].filter((did) => !askedFresh.has(did)).slice(0, BATCH_SIZE);
-          if (askedFresh.size >= MAX_LOOKED_UP) askedFresh.clear();
-          for (const did of asked) askedFresh.add(did);
-          if (asked.length > 0) {
-            for (const did of await freshIdentityDids(db, asked, excludesPds)) lookedUp.add(did);
-          }
-        }
-      }
-      for (let events = 0; piece < chunks.length; piece++) {
-        const next = chunks[piece]!;
-        // Events that share a seq are one piece, and are saved together.
-        if (events >= BATCH_SIZE) break;
-        const fresh = next.events.map((e) => e.did).filter((did) => !lookedUp.has(did) && !unseen.has(did));
-        if (
-          savedCandidates > 0 &&
-          requests.used + partMayCost(unseen.size + new Set(fresh).size) + afterReadRequests > requests.max
-        ) {
-          break;
-        }
-        for (const did of fresh) unseen.add(did);
-        events += next.events.length;
-        pieces.push(next);
-      }
-      if (pieces.length === 0) {
-        stopped = "requests";
-        break;
-      }
-      const chunk = mergeParts(pieces);
+    let outOfTime = false;
+    for (const chunk of chunks) {
       const { lastCursor } = chunk;
-      // A part without candidates saves an accounted range (identity-only,
+      // A batch without candidates saves an accounted range (identity-only,
       // filtered-only), account events, or Atcute's constructor cursor for an
       // empty first drain, so that the next cron cannot silently start later. No
       // observed item means there is no new source work to save, even if the
@@ -1445,14 +1299,10 @@ async function ingestCycle(
       ) {
         continue;
       }
-      // The first part of a cycle is always saved in full, so a slow database
-      // and a small budget still move on. A further one only if a part that
-      // takes as long as the last would end in time. Its requests were
-      // checked above.
-      const partStartedAt = Date.now();
-      const requestsBefore = requests.used;
-      if (savedCandidates > 0 && partStartedAt + lastPartMs >= saveDeadline) {
-        stopped = "save-time";
+      // The first batch of a cycle is always saved, so that a slow database
+      // still moves on. The rest is read again in the next cycle.
+      if (batchesCommitted > 0 && Date.now() >= saveDeadline) {
+        outOfTime = true;
         break;
       }
       // Commits dropped before buffering are counted with the cursor they advance.
@@ -1473,31 +1323,43 @@ async function ingestCycle(
             ]
           : namespaceGuardStatements(db, fence)),
       ];
-      let partAccepted: IngestEvent[] = [];
-      const newlyKnownDids: string[] = [];
       if (chunk.events.length > 0) {
-        const exclusionLookupsBefore = exclusionLookup.budget.remaining;
+        let batchAuthors: string[] = [];
         const result = await ingestRecords(db, chunk.events, config, {
           knownActorCache: knownDids,
           warningSamples,
           exclusionLookup,
+          // In the transaction of the records: the identity rows of their
+          // authors, and with feeds a marker for every actor they make known,
+          // whose followers are asked for after the cycle has saved.
+          admittedStatements: (admitted, discoveredDids) => {
+            batchAuthors = [...new Set(admitted.map((event) => event.did))].filter((did) => isDid(did) && !authors.has(did));
+            return [
+              // Not for an author whose PDS is not known under a PDS rule: it
+              // may be excluded, and such a repository has no identity here.
+              // Its lookup after saving creates the row, or does not.
+              ...identityPlaceholderStatements(
+                db,
+                batchAuthors.filter((did) => cachedRepositoryDecision(config, did) === "admitted"),
+                config,
+              ),
+              ...(backfillsFollowers ? pendingFollowerBackfillStatements(db, discoveredDids) : []),
+            ];
+          },
           trailingStatements,
         });
-        // Each can cost two requests, to the resolver and to the directory.
-        requests.used += 2 * (exclusionLookupsBefore - exclusionLookup.budget.remaining);
-        partAccepted = result.accepted;
+        for (const did of batchAuthors) {
+          if (authors.size < MAX_REMEMBERED_AUTHORS) authors.add(did);
+        }
         accepted.push(...result.accepted);
         addDropCounts(dropped, result.dropped);
         if (knownDids) {
-          for (const did of result.discoveredDids) {
-            knownDids.add(did);
-            newlyKnownDids.push(did);
-          }
+          for (const did of result.discoveredDids) knownDids.add(did);
         }
       } else {
         await db.batch(trailingStatements);
       }
-      databaseSubBatchesCommitted++;
+      batchesCommitted++;
       savedCandidates += chunk.events.length;
       savedIdentityUpdates += chunk.identityUpdates.length;
       if (lastCursor !== null) {
@@ -1505,10 +1367,6 @@ async function ingestCycle(
         // A takeover is durable with its first checkpoint.
         fence = { namespace: fence.namespace };
       }
-      await followUp(partAccepted, newlyKnownDids);
-      lastPartMs = Date.now() - partStartedAt;
-      lastPartRequests = requests.used - requestsBefore;
-      lastPartAuthors = unseen.size;
     }
 
     // Prune feed_items to per-collection caps. Every statement is index-backed and
@@ -1517,7 +1375,7 @@ async function ingestCycle(
     //
     // A feed only goes over cap right after a row is inserted, and on this path
     // rows are inserted by this batch's fan-out and follow backfill (Constellation
-    // prunes its own backfill above). So we prune the feeds this batch grew, and
+    // prunes its own backfill). So we prune the feeds this batch grew, and
     // nothing on ticks that ingested nothing feed-relevant — the overwhelming
     // majority.
     //
@@ -1530,17 +1388,13 @@ async function ingestCycle(
     // recovery interval plus the pass's lap time.
     //
     // After every read, so that what a read stored is released before the next.
-    if (config.feeds) {
-      const requestsBefore = requests.used;
-      await runGatedFeedPrune(db, config, accepted);
-      afterReadRequests = Math.max(afterReadRequests, requests.used - requestsBefore);
-    }
+    if (config.feeds) await runGatedFeedPrune(db, config, accepted);
     acceptedMutations += accepted.length;
 
     // Read again, from the saved position? Only when all of this holds:
-    // - Everything read was saved. Otherwise time or requests ran out.
-    if (stopped) {
-      stopReason = stopped;
+    // - Everything read was saved.
+    if (outOfTime) {
+      stopReason = "save-time";
       break;
     }
     // - The read was cut for its size, so more is waiting. One that ended at the
@@ -1549,32 +1403,42 @@ async function ingestCycle(
     // - The position moved, to a place the next read starts at. After events
     //   without a witnessed time it starts at the last proof again.
     if (saved === committed || drained.position?.unproven) break;
-    // - No limit the caller set is used up.
-    left.maxCandidates -= stats.retainedCandidates;
-    left.maxIdentityUpdates -= stats.retainedIdentityUpdates;
-    left.maxAccountUpdates -= drained.accountUpdates.length;
-    left.maxActorLookups -= stats.actorLookups;
-    left.maxSerializedBytes -= stats.serializedCandidateBytes;
-    if (Object.values(left).some((value) => value <= 0)) break;
-    // - There is time to read and to save a part, and there are requests for
-    //   the connection and a part.
+    if (reads >= plan.maxReads) break;
+    // - There is time to read, and to save what that brings.
     if (Date.now() >= readDeadline) {
       stopReason = "drain-time";
       break;
     }
-    if (Date.now() + lastPartMs >= saveDeadline) {
-      stopReason = "save-time";
-      break;
-    }
-    // What it brings is not known yet. A part like the last, and at least a
-    // record by a new author. With the connection, and reading the position back.
-    const nextMayCost = Math.max(lastPartRequests, partMayCost(1));
-    if (requests.used + REQUESTS_PER_CONNECTION + 1 + nextMayCost + afterReadRequests > requests.max) {
-      stopReason = "requests";
-      break;
-    }
     position = await getLivePosition(db, services);
   }
+
+  // What follows saving, in the time that is left. Neither holds up a record
+  // or a position, and a cycle that ends before or during it loses nothing:
+  // - Handles and PDS of the authors whose identity is missing or stale. One
+  //   that is not looked up keeps its row, and the next record of the author
+  //   or the first profile read looks it up.
+  // - Followers from Constellation for actors that became known, in this cycle
+  //   or an earlier one. Their markers are in the database until it is done.
+  const lookups: IdentityLookups = { deadline, made: 0, skipped: 0, failed: 0 };
+  let identityRefreshFailures = 0;
+  let followers: FollowerBackfillDrain = { completed: 0, deferred: 0, failures: 0, inserted: 0, errors: [] };
+  await Promise.all([
+    authors.size > 0 && Date.now() < deadline
+      ? refreshStaleIdentities(db, [...authors], config, lookups).catch((error) => {
+          identityRefreshFailures++;
+          sample(`identity refresh failed: ${String(error)}`);
+        })
+      : undefined,
+    backfillsFollowers
+      ? drainPendingFollowerBackfills(db, config, deadline).then(
+          (result) => {
+            followers = result;
+            for (const message of result.errors) sample(message);
+          },
+          (error) => sample(`follower backfill failed: ${String(error)}`),
+        )
+      : undefined,
+  ]);
 
   // Opt-in planner-stat maintenance (gated + persisted cadence; no-op unless
   // config.maintenance.optimize is set).
@@ -1597,30 +1461,31 @@ async function ingestCycle(
     candidates_superseded: dropped.superseded,
     source_inconsistencies: total.sourceInconsistencies,
     serialized_candidate_bytes: total.serializedCandidateBytes,
-    // The limits the caller set for the cycle; null where there is none.
-    max_candidates: explicit.maxCandidates ?? null,
-    max_identity_updates: explicit.maxIdentityUpdates ?? null,
-    max_account_updates: explicit.maxAccountUpdates ?? null,
+    // The bounds of one read.
+    max_candidates: plan.read.maxCandidates,
+    max_identity_updates: plan.read.maxIdentityUpdates,
+    max_account_updates: plan.read.maxAccountUpdates,
     actor_lookups: total.actorLookups,
-    max_actor_lookups: explicit.maxActorLookups ?? null,
-    max_serialized_bytes: explicit.maxSerializedBytes ?? null,
-    max_drain_ms: maxDrainMs,
+    max_actor_lookups: plan.read.maxActorLookups,
+    max_serialized_bytes: plan.read.maxSerializedBytes,
+    max_drain_ms: plan.readMs,
+    deadline_ms: plan.deadlineMs,
     reads,
-    requests: requests.used,
-    max_requests: requests.max,
     starting_cursor: startingCursor,
     last_accounted_cursor: lastAccountedCursor,
     safe_ending_cursor: saved,
     stop_reason: stopReason,
     candidates_deferred: total.retainedCandidates - savedCandidates,
-    database_sub_batches_committed: databaseSubBatchesCommitted,
+    database_sub_batches_committed: batchesCommitted,
     projected_mutations_accepted: acceptedMutations,
     identity_updates_attempted: savedIdentityUpdates,
     identity_lookups: lookups.made,
     identity_lookups_skipped: lookups.skipped,
     identity_refresh_failures: identityRefreshFailures + lookups.failed,
-    constellation_inserted: constellationInserted,
-    constellation_failures: constellationFailures,
+    follower_backfills_completed: followers.completed,
+    follower_backfills_deferred: followers.deferred,
+    constellation_inserted: followers.inserted,
+    constellation_failures: followers.failures,
     connections: total.connections,
     connection_closes: total.connectionCloses,
     connection_errors: total.connectionErrors,

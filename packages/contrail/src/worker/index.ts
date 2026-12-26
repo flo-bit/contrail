@@ -40,8 +40,9 @@ export interface CreateWorkerOptions<Env extends WorkerEnv = WorkerEnv> {
   lexicons?: object[];
   /** Enable stable discovery and Lexicon routes for anonymous remote clients. */
   publicService?: PublicServiceOptions;
-  /** Time, request and optional record limits for each scheduled Jetstream
-   * cycle. */
+  /** @deprecated No effect: a scheduled cycle takes no options any more. It
+   * reads on through a backlog within a fixed deadline. Passing any option
+   * logs a warning; remove it. */
   scheduledIngest?: ScheduledIngestOptions;
   /** Bounded pending-account retry slice after each scheduled ingest. Enabled
    *  by default; pass `false` to disable or options to tune its budget. */

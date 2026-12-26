@@ -58,10 +58,10 @@ import {
   getLastCursor,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   type Database,
   type Statement,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { TEST_CONFIG, TEST_POSTGRES, createTestDb } from "./helpers";
 
@@ -248,7 +248,9 @@ async function catchUp(
     Number((await inner.prepare("SELECT COUNT(*) AS n FROM records_rsvp").first<{ n: number }>())!.n);
   while ((await getLastCursor(inner)) !== end) {
     if (++cost.cycles > 200) throw new Error("still behind after 200 cycles");
-    await runIngestCycle(db, config, budget && { maxDrainMs: 20_000, ...budget });
+    // This file counts calls on the real clock, so time must not end a cycle
+    // on a busy machine: ten minutes to read.
+    await runIngestCycle(db, config, { maxDrainMs: 600_000, ...budget });
     if (cost.cycles === 1) cost.firstCycle = (await stored()) + EVENTS;
   }
   cost.rowsWritten = (await changes(inner)) - before;
@@ -380,33 +382,30 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
     );
   });
 
-  it("guards, with lookups: one author goes as far as the requests, new authors cost two each", () => {
+  it("guards, with lookups: the default takes one cycle whoever wrote the records, a cap one read a cycle", () => {
     for (const count of ["700", "4,000"]) {
       const records = total(Number(count.replace(",", "")));
-      const one = (budget: string) => of(`${count}, one author, with lookups, ${budget}`);
-      const fresh = (budget: string) => of(`${count}, new authors, with lookups, ${budget}`);
-      expect(one("default").cycles).toBe(1);
-      expect(one("cap 2,000").cycles).toBe(Math.ceil(records / 2_000));
-      expect(one("cap 250").cycles).toBe(Math.ceil(records / 250));
-      // A new author costs a lookup and a write, so the 800 requests of a cycle
-      // cover about 365 of them here, the last part as small as it takes. An
-      // explicit 250 is below that and holds. Before, an explicit 2,000 looked
-      // up 2,000 after it had saved.
-      expect(fresh("cap 250").cycles).toBe(Math.ceil(records / 250));
-      for (const budget of ["default", "cap 2,000"]) {
-        expect(fresh(budget).cycles).toBe(count === "700" ? 2 : 11);
-        expect(fresh(budget).firstCycle).toBeGreaterThanOrEqual(355);
-        expect(fresh(budget).firstCycle).toBeLessThanOrEqual(375);
+      for (const authors of ["one author", "new authors"]) {
+        const of_ = (budget: string) => of(`${count}, ${authors}, with lookups, ${budget}`);
+        // New authors do not hold records up: their identity row is saved with
+        // the record, and the lookups follow once the cycle has saved. Here the
+        // resolver answers at once, so `catchUp` also saw each looked up once.
+        expect(of_("default").cycles).toBe(1);
+        expect(of_("default").firstCycle).toBe(records);
+        expect(of_("cap 2,000").cycles).toBe(Math.ceil(records / 2_000));
+        expect(of_("cap 250").cycles).toBe(Math.ceil(records / 250));
       }
-      for (const budget of ["default", "cap 250", "cap 2,000"]) {
-        // No cycle goes over its requests: database calls and fetches together.
-        expect((fresh(budget).roundTrips + fresh(budget).fetches) / fresh(budget).cycles).toBeLessThanOrEqual(800);
-      }
+      // A new author costs a lookup and a write beside its record, and no
+      // database call to decide whether it is known.
+      const fresh = of(`${count}, new authors, with lookups, default`);
+      const one = of(`${count}, one author, with lookups, default`);
+      expect(fresh.fetches).toBe(records);
+      expect(fresh.roundTrips - one.roundTrips).toBeLessThanOrEqual(records * 1.05);
     }
     // The burst: 81 cycles at 250 a cycle before, 11 at 2,000.
     const burst = of("20,000, one author, with lookups, default");
-    expect(burst.cycles).toBe(2);
-    expect(burst.firstCycle).toBeGreaterThan(10_000);
+    expect(burst.cycles).toBe(1);
+    expect(burst.firstCycle).toBe(20_012);
     expect(of("20,000, one author, with lookups, cap 2,000").cycles).toBe(11);
     expect(of("20,000, one author, with lookups, cap 250").cycles).toBe(81);
   });

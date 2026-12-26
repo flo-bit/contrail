@@ -320,7 +320,8 @@ async function runSqliteDev(
     if (ingesting) return;
     ingesting = true;
     try {
-      await contrail.ingest({ timeoutMs: ingestTimeoutMs });
+      // The option is the time to read; a cycle's deadline is twice that.
+      await contrail.ingestWithin({ deadlineMs: 2 * ingestTimeoutMs });
       await contrail.retryBackfill(
         { timeoutMs: Math.min(5_000, ingestTimeoutMs) },
         db,

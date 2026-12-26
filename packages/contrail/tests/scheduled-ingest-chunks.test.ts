@@ -50,10 +50,10 @@ import {
   ingestEvents,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   type Database,
   type Statement,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { queryRecords } from "../src/index";
 import { DEFAULT_SCHEDULED_INGEST_BUDGET } from "../src/core/jetstream";
 import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
@@ -178,7 +178,7 @@ describe("default budget under a backlog", () => {
       stop_reason: "idle",
       reads: 2,
       retained_candidates: 2_300,
-      max_candidates: null,
+      max_candidates: 2_000,
       database_sub_batches_committed: 46,
       projected_mutations_accepted: 2_300,
       candidates_deferred: 0,
@@ -745,11 +745,12 @@ describe("several services, events without a witnessedAt", () => {
     config: Parameters<typeof runIngestCycle>[1],
     end: number,
     pace: Pace,
+    options: Parameters<typeof runIngestCycle>[2] = { maxDrainMs: 5_000 },
   ) {
     const after: Array<Position & { failed: boolean }> = [];
     for (let run = 0; run < 30; run++) {
       vi.setSystemTime(Math.max(Date.now(), T0 + (run + 1) * 60_000));
-      const failed = await runIngestCycle(paced(inner, pace), config, { maxDrainMs: 5_000 }, {
+      const failed = await runIngestCycle(paced(inner, pace), config, options, {
         ...createIngestState(),
         schemaInitialized: true,
       }).then(() => false, () => true);
@@ -826,8 +827,8 @@ describe("several services, events without a witnessedAt", () => {
     const { inner, config } = await proven();
     source.events = stretch(101, 432, (seq) => seq === 221 || seq === 352);
 
-    // A part takes sixteen seconds, so two fit before the deadline.
-    const after = await cycles(inner, config, 432, { writeMs: 16_000 });
+    // A part takes 21 seconds, and none is started after 40 of the 50.
+    const after = await cycles(inner, config, 432, { writeMs: 21_000 }, {});
     expect(after.map((row) => [row.time_us, row.witnessed_seq])).toEqual([
       [200, 100], [221, 221], [321, 221], [352, 352], [432, 352],
     ]);
@@ -842,14 +843,14 @@ describe("a slow database", () => {
     await initSchema(inner, config);
     source.events = backlog(420);
     vi.useFakeTimers({ toFake: ["Date"] });
-    // Every transaction with records takes sixteen seconds. The drain may take
-    // five and saving thirty more, so a third part would end after that.
+    // Every transaction with records takes 21 seconds, and none is started
+    // after 40 of the 50 a cycle has: two parts.
     const slow = faulty(inner, {
-      onCommit: () => void vi.setSystemTime(Date.now() + 16_000),
+      onCommit: () => void vi.setSystemTime(Date.now() + 21_000),
     });
     const state = { ...createIngestState(), schemaInitialized: true };
 
-    await runIngestCycle(slow, config, { maxDrainMs: 5_000 }, state);
+    await runIngestCycle(slow, config, {}, state);
     expect(summaries()[0]).toMatchObject({
       stop_reason: "save-time",
       retained_candidates: 420,
@@ -864,7 +865,7 @@ describe("a slow database", () => {
     const slower = faulty(inner, {
       onCommit: () => void vi.setSystemTime(Date.now() + 60_000),
     });
-    await runIngestCycle(slower, config, { maxDrainMs: 5_000 }, state);
+    await runIngestCycle(slower, config, {}, state);
     expect(await getLastCursor(inner)).toBe(150);
 
     vi.useRealTimers();

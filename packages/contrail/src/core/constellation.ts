@@ -1,6 +1,6 @@
 import { isDid } from "@atcute/lexicons/syntax";
 import { parse as parseTid } from "@atcute/tid";
-import type { ContrailConfig, Database, Logger } from "./types";
+import type { ContrailConfig, Database, Logger, Statement } from "./types";
 import {
   DEFAULT_CONSTELLATION_URL,
   DEFAULT_FOLLOW_NSID,
@@ -9,6 +9,7 @@ import {
 } from "./types";
 import { createIngestEvent, ingestRecords } from "./ingest";
 import { pruneGrownFeeds } from "./db";
+import { getDialect, isPostgresDialect } from "./dialect";
 
 const PAGE_LIMIT = 100;
 const DID_FILTER_CHUNK = 50;
@@ -92,7 +93,8 @@ async function fetchBacklinksPage(
   url: string,
   userAgent: string,
   subject: string,
-  cursor?: string
+  cursor?: string,
+  timeoutMs = 10_000,
 ): Promise<BacklinksPage | null> {
   const u = new URL("/xrpc/blue.microcosm.links.getBacklinks", url);
   u.searchParams.set("subject", subject);
@@ -102,7 +104,7 @@ async function fetchBacklinksPage(
   try {
     const res = await fetch(u.toString(), {
       headers: { "user-agent": userAgent, accept: "application/json" },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;
     return (await res.json()) as BacklinksPage;
@@ -122,30 +124,64 @@ async function fetchBacklinksPage(
 export async function backfillFollowersFromConstellation(
   db: Database,
   config: ContrailConfig,
-  subjectDid: string,
-  /** Called before every request to Constellation, for a caller that counts them. */
-  onRequest?: () => void,
+  subjectDid: string
 ): Promise<number> {
+  const { inserted, pages } = await backfillFollowerPages(db, config, subjectDid);
+  if (inserted > 0) {
+    getLogger(config).log(
+      `[constellation] subject=${subjectDid} pages=${pages} inserted=${inserted}`
+    );
+  }
+  return inserted;
+}
+
+interface FollowerPages {
+  inserted: number;
+  pages: number;
+  /** Every page was read. */
+  complete: boolean;
+  /** Where to go on when not: the cursor of the next page. */
+  cursor?: string;
+  /** Not complete because a page could not be read, not for the deadline. */
+  failed: boolean;
+}
+
+/** The pages of one subject, from `from.cursor` on and until `from.deadline`.
+ *  Pages are stored under keys of their own, so one read twice changes nothing. */
+async function backfillFollowerPages(
+  db: Database,
+  config: ContrailConfig,
+  subjectDid: string,
+  from: { cursor?: string; deadline?: number } = {},
+): Promise<FollowerPages> {
+  const done = { inserted: 0, pages: 0, complete: true, failed: false };
   const settings = getConstellationSettings(config);
-  if (!settings) return 0;
-  if (!isDid(subjectDid)) return 0;
+  if (!settings) return done;
+  if (!isDid(subjectDid)) return done;
   const followShort = getFollowShort(config);
-  if (!followShort) return 0;
+  if (!followShort) return done;
   const log = getLogger(config);
 
-  let cursor: string | undefined;
+  let cursor = from.cursor;
   let inserted = 0;
   let pages = 0;
 
   while (true) {
-    onRequest?.();
+    const left = (from.deadline ?? Infinity) - Date.now();
+    if (left <= 0) return { inserted, pages, complete: false, cursor, failed: false };
     const page = await fetchBacklinksPage(
       settings.url,
       settings.userAgent,
       subjectDid,
-      cursor
+      cursor,
+      Math.min(10_000, left),
     );
-    if (!page) break;
+    if (!page) {
+      // What was read is kept. A request the deadline cut off is no failure
+      // of the service.
+      const cut = from.deadline !== undefined && Date.now() >= from.deadline;
+      return { inserted, pages, complete: false, cursor, failed: !cut };
+    }
     pages++;
 
     const rows: BacklinkRow[] = (page.links ?? [])
@@ -217,10 +253,136 @@ export async function backfillFollowersFromConstellation(
     if (!cursor) break;
   }
 
-  if (inserted > 0) {
-    log.log(
-      `[constellation] subject=${subjectDid} pages=${pages} inserted=${inserted}`
-    );
+  return { inserted, pages, complete: true, failed: false };
+}
+
+// Follower backfill of scheduled ingestion. The batch that makes an actor
+// known saves a marker for it in the same transaction, and the backfill runs
+// after the cycle has saved its records. So a slow or failing Constellation
+// never holds up ingestion, and a cycle that ends between the two loses
+// nothing: the marker waits for the next one.
+
+const PENDING_PREFIX = "follower-backfill:";
+/** Markers read at one time. */
+const PENDING_SLICE = 100;
+/** Subjects asked for at one time. */
+const PENDING_CONCURRENCY = 4;
+/** A subject whose page failed is asked again after this long, twice as long
+ * after every further failure, up to `PENDING_RETRY_MAX_MS`. It keeps its
+ * marker and its page until it is done, however long the service is down. */
+const PENDING_RETRY_MS = 60_000;
+const PENDING_RETRY_MAX_MS = 30 * 60_000;
+/** Failures in a row after which a cycle asks no more: the service is down. */
+const PENDING_STOP_AFTER_FAILURES = 3;
+
+/** Whether newly known actors get their followers from Constellation. */
+export function followerBackfillEnabled(config: ContrailConfig): boolean {
+  return Boolean(config.feeds) && getConstellationSettings(config) !== null && getFollowShort(config) !== null;
+}
+
+/** Mark `dids` for a follower backfill. For the batch that makes them known. */
+export function pendingFollowerBackfillStatements(db: Database, dids: string[]): Statement[] {
+  return dids.filter(isDid).map((did) =>
+    db
+      .prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
+      .bind(PENDING_PREFIX + did, "{}"),
+  );
+}
+
+export interface FollowerBackfillDrain {
+  /** Subjects whose followers were read to the end. */
+  completed: number;
+  /** Subjects left for a later cycle: no time, a page failed, or one failed
+   * earlier and it is not time to ask again. */
+  deferred: number;
+  failures: number;
+  inserted: number;
+  /** A sample of what failed. */
+  errors: string[];
+}
+
+/** Run pending follower backfills until `deadline`. One that is cut off or
+ *  fails keeps its marker with the page it reached, and goes on from there. */
+export async function drainPendingFollowerBackfills(
+  db: Database,
+  config: ContrailConfig,
+  deadline: number,
+): Promise<FollowerBackfillDrain> {
+  const result: FollowerBackfillDrain = { completed: 0, deferred: 0, failures: 0, inserted: 0, errors: [] };
+  if (!followerBackfillEnabled(config) || Date.now() >= deadline) return result;
+  // The table also holds other keys. A range on the primary key finds these;
+  // PostgreSQL compares in byte order only when told to.
+  const key = isPostgresDialect(getDialect(db)) ? 'key COLLATE "C"' : "key";
+  const quiet = { ...config, logger: { log() {}, warn() {}, error() {} } };
+  let failuresInARow = 0;
+  const stopped = () => Date.now() >= deadline || failuresInARow >= PENDING_STOP_AFTER_FAILURES;
+  const one = async (row: { key: string; value: string }) => {
+    const subject = row.key.slice(PENDING_PREFIX.length);
+    let state: { cursor?: string; attempts?: number; retryAt?: number } = {};
+    try {
+      state = JSON.parse(row.value) ?? {};
+    } catch {
+      // Start over.
+    }
+    // Not yet: it waits, and the subjects after it get their turn.
+    if ((state.retryAt ?? 0) > Date.now()) {
+      result.deferred++;
+      return;
+    }
+    let pages: FollowerPages;
+    try {
+      pages = await backfillFollowerPages(db, quiet, subject, { cursor: state.cursor, deadline });
+    } catch (error) {
+      pages = { inserted: 0, pages: 0, complete: false, cursor: state.cursor, failed: true };
+      if (result.errors.length < 3) result.errors.push(`constellation failed for ${subject}: ${String(error)}`);
+    }
+    result.inserted += pages.inserted;
+    if (pages.complete) {
+      failuresInARow = 0;
+      result.completed++;
+      await db.prepare("DELETE FROM _contrail_meta WHERE key = ?").bind(row.key).run();
+      return;
+    }
+    result.deferred++;
+    // A page that was read is progress, and starts the count over.
+    const attempts = pages.failed ? (pages.pages > 0 ? 0 : state.attempts ?? 0) + 1 : 0;
+    if (pages.failed) {
+      result.failures++;
+      failuresInARow++;
+    }
+    if (pages.failed || pages.cursor !== state.cursor) {
+      const next = {
+        ...(pages.cursor ? { cursor: pages.cursor } : {}),
+        ...(pages.failed
+          ? {
+              attempts,
+              retryAt: Date.now() + Math.min(PENDING_RETRY_MAX_MS, PENDING_RETRY_MS * 2 ** (attempts - 1)),
+            }
+          : {}),
+      };
+      await db
+        .prepare("UPDATE _contrail_meta SET value = ? WHERE key = ?")
+        .bind(JSON.stringify(next), row.key)
+        .run();
+    }
+  };
+  // A slice at a time, each after the one before, while there is time.
+  for (let after = PENDING_PREFIX; !stopped(); ) {
+    const rows = await db
+      .prepare(`SELECT key, value FROM _contrail_meta WHERE ${key} > ? AND ${key} < ? ORDER BY ${key} LIMIT ?`)
+      .bind(after, PENDING_PREFIX.slice(0, -1) + ";", PENDING_SLICE)
+      .all<{ key: string; value: string }>();
+    const queue = rows.results ?? [];
+    const read = queue.length;
+    if (read === 0) break;
+    after = queue.at(-1)!.key;
+    const worker = async () => {
+      while (queue.length > 0 && !stopped()) await one(queue.shift()!);
+    };
+    await Promise.all(Array.from({ length: Math.min(PENDING_CONCURRENCY, read) }, worker));
+    // Not started: they wait as they are.
+    result.deferred += queue.length;
+    if (read < PENDING_SLICE) break;
   }
-  return inserted;
+  return result;
 }

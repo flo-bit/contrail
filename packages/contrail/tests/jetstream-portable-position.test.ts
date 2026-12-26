@@ -41,10 +41,10 @@ import {
   getLastCursor,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   runPersistent,
   type Database,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { createTestDb } from "./helpers";
 
 const NSID = "network.bsky.jetstream.subscribeEvents";

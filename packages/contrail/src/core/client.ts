@@ -118,12 +118,9 @@ export async function resolvePDS(
   identifier: string,
   config?: ContrailConfig,
   signal?: AbortSignal,
-  /** Counts the requests made, for a caller with a budget of them. */
-  requests?: { used: number },
 ): Promise<ResolvedIdentity | undefined> {
   const slingshotUrl = config?.networkOverrides?.slingshotUrl ?? SLINGSHOT_URL;
   const allowed = config?.networkOverrides?.additionalAllowedHosts;
-  if (requests) requests.used++;
   const result = await resolveViaSlingshot(identifier, slingshotUrl, signal);
   if (result?.pds) {
     if (!validateExternalUrl(result.pds, allowed)) return { ...result, pds: null };
@@ -132,7 +129,6 @@ export async function resolvePDS(
 
   // Fall back to DID doc resolution (only works for DIDs, not handles)
   if (identifier.startsWith("did:")) {
-    if (requests) requests.used++;
     try {
       const pds = await getPDSViaDidDoc(identifier as Did, config, signal);
       if (pds && validateExternalUrl(pds, allowed)) {
@@ -211,12 +207,11 @@ export async function resolveIdentityOnce(
   identifier: string,
   config?: ContrailConfig,
   signal?: AbortSignal,
-  requests?: { used: number },
 ): Promise<{ identity: ResolvedIdentity | undefined; at: number }> {
   const primed = takePrimedIdentity(identifier);
   if (primed) return primed;
   const at = Date.now();
-  return { identity: await resolvePDS(identifier, config, signal, requests), at };
+  return { identity: await resolvePDS(identifier, config, signal), at };
 }
 
 function takePrimedIdentity(did: string) {

@@ -60,10 +60,10 @@ import {
   getLastCursor,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   type Database,
   type Logger,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { runGatedFeedPrune } from "../src/core/maintenance";
 import {
   loadKnownActorDids,

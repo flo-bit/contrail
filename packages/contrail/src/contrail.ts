@@ -22,8 +22,10 @@ import {
 } from "./core/db/records";
 import {
   createIngestState,
-  resolveScheduledIngestBudget,
-  runIngestCycle,
+  ignoredScheduledIngestOptions,
+  runScheduledIngest,
+  scheduledIngestReadMs,
+  type ScheduledIngestInternals,
   type IngestState,
   type ScheduledIngestOptions,
 } from "./core/jetstream";
@@ -141,19 +143,28 @@ export class Contrail {
 
   /** Run one ingestion cycle: catches up records from Jetstream and — when
    * `config.labels` is set — labels from each configured labeler in parallel.
-   * The record cycle reads, saves what it read in parts of 50 records, each
-   * with the position it reaches, and reads on while there is a backlog, time
-   * and requests. See `ScheduledIngestOptions` for its limits. */
+   * The record cycle reads, saves what it read in batches of 50 records, each
+   * with the position it reaches, and reads on while there is a backlog,
+   * within a fixed deadline of 50 seconds. `options` are those of earlier
+   * releases and have no effect; passing any logs a warning. */
   async ingest(options?: ScheduledIngestOptions, db?: Database): Promise<void> {
+    const ignored = ignoredScheduledIngestOptions(options);
+    if (ignored && !this._ingestState.optionsWarned) {
+      (this.config.logger ?? console).warn(`[ingest] ${ignored}`);
+      this._ingestState.optionsWarned = true;
+    }
+    await this.ingestWithin({}, db);
+  }
+
+  /** @internal `ingest` with the timing of this package's own callers. */
+  async ingestWithin(internals: ScheduledIngestInternals, db?: Database): Promise<void> {
     const d = this.getDb(db);
     await this.ensureInitialized(d);
     // The cycle would otherwise initialize the schema a second time.
     this._ingestState.schemaInitialized = true;
-    // Validates the options. The record cycle gets them as they were passed:
-    // only a limit that was set holds for the whole cycle.
-    const budget = resolveScheduledIngestBudget(options);
+    const budget = { maxDrainMs: scheduledIngestReadMs(internals.deadlineMs) };
     const tasks: Promise<void>[] = [
-      runIngestCycle(d, this.config, options ?? {}, this._ingestState),
+      runScheduledIngest(d, this.config, internals, this._ingestState),
     ];
     if (this.config.labels) {
       tasks.push(runLabelIngestCycle(d, this.config, budget.maxDrainMs));

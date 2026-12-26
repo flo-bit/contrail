@@ -79,55 +79,67 @@ When changing config later: re-run `contrail lexicons generate --public`, redepl
 
 ### What one scheduled run does
 
-A run has no fixed number of records. It reads, saves, and reads again while there is a backlog, time and requests.
+A run has no fixed number of records and takes no options. It reads, saves, and reads again while there is a backlog, within one deadline of 50 seconds.
 
-**A read.** A run opens a connection to Jetstream at the saved position and reads until the connection ends, the time to read is over, or the read is full: 2,000 records, 4 MiB of record JSON, 500 account events or 20 known-account lookups. A connection that is up to date stays open, so such a read lasts until the time to read is over. The connection is closed before anything is written, so nothing is held in memory while the database works.
+**A read.** A run opens a connection to Jetstream at the saved position and reads until the connection ends, the time to read is over, or the read is full: 2,000 records, 4 MiB of record JSON, 500 account events or 20 known-account lookups. These are fixed, and bound the memory of a run: the connection is closed before anything is written, and a read is saved and released before the next one.
 
-**Saving.** What was read is saved in parts of up to 50 records. Each part is one transaction that also saves the handle changes and account events up to there and the position it reaches. Right after it the authors of that part are followed up on: an author without an identity from the last 24 hours is looked up, four at a time, and with feeds a newly known actor gets its followers from Constellation. A run that fails or is stopped keeps every part before, and the next run reads on from there.
+**Saving.** What was read is saved in batches of up to 50 records. Each batch is one transaction that holds:
 
-**Reading again.** If the read was full, more is waiting. The run then opens a new connection at the position it just saved and reads again. It does not when the read ended for another reason (the connection closed, or the time to read was over, which is how a read at the live edge ends), when not everything was saved, when the position did not move, or when the read brought only events without a `witnessedAt` with several services configured. If the source fails such a further read, the run ends with what it saved, and the next run meets the failure.
+- the records,
+- the handle changes and account events up to there,
+- an identity row for each author that has none, without handle and PDS yet,
+- with feeds and Constellation, a marker for each actor the batch makes known,
+- the position it reaches.
 
-**One budget for all of it.** Neither is renewed for a further read.
+A run that fails, is stopped by the platform or runs out of time keeps every batch it saved, and the next run reads on after them.
 
-- Time: a run reads during the first 25 seconds (`maxDrainMs`), in as many reads as fit, and saves until 30 seconds after that. The default target is 55 seconds. A transaction or Constellation backfill already in progress can finish later.
-- Requests: every database call, identity lookup, Constellation request and connection to Jetstream is counted as it is made, 800 by default (`maxRequests`). A run cannot ask the platform how many it has left, so tell it: set `maxRequests` below what your plan leaves for ingestion to allow for overruns. With feeds the default is what a run could already use before it read on; without feeds that was about 525, so such a run can now make more.
-- Memory: one read is held at a time, and released before the next.
+**Reading again.** If the read was full, more is waiting. The run then opens a new connection at the position it just saved and reads again. It does not when the read ended for another reason (the connection closed, or the time to read was over, which is how a read at the live edge ends), when not everything was saved, when the position did not move, or when the read brought only events without a `witnessedAt` with several services. A further read ends two seconds after its last new event, so a run that has read a backlog saves it and does not hold the socket. If the source fails a further read, the run ends with what it saved.
 
-A further part is saved only if one that takes as long as the last would end in time, and if the requests left cover what it may cost. That is 8 for the part, and for each of its authors that was not looked at in this run what a new one may cost: 3, with feeds 13, with `excludeRepos.pds` 2 more, and never less than an author of the last part did cost. With feeds 12 more are kept for pruning the feeds after a read. When that does not fit, the part is made smaller, down to one record, and one database call first asks which of its authors have a fresh identity, since those cost nothing. So a run uses its requests up to the last author that fits, and skips no lookup for them. A further read starts only if the connection, a part like the last and one new author fit. What is not saved is read again in the next run.
+**One deadline.** 50 seconds from the start, so a run a minute does not overlap the next:
 
-`maxRequests` is a target, not a hard limit:
+| Until | The run |
+|---|---|
+| 25 s | reads, in as many reads as fit |
+| 40 s | starts batches. The first batch of a run is always saved, however slow the database |
+| 50 s | looks up identities and asks Constellation, see below |
 
-- It counts calls, not statements. A batch of statements is one database call, whatever it holds: the 12,750 records below are 795 requests and about 4,800 SQL statements, with feeds more. If your platform limits statements, check that separately.
-- The first part of a run is always saved in full, whatever it costs, so a small budget still moves on by 50 records a run. Its lookups stop at the budget, and the summary counts those left out (`identity_lookups_skipped`). Its Constellation requests do not stop: 50 new actors with feeds and known followers make about 450 requests.
-- With feeds, the 13 requests an author cover one page of followers from Constellation, also when all 100 of them are known here and their follows are stored. An actor with more pages costs more, and the pages are not bounded: a part of 50 actors with 20 pages each makes about 3,100 requests. After such an actor the run takes the next ones to cost as much.
-- Feed pruning reserves 12 requests per read. After a read with many distinct known authors, pruning took about 50 requests in local tests, bringing one run to 835 against a target of 800.
-- A lookup for `excludeRepos.pds` is counted as two requests, whatever it took, so such a run can end below its requests.
+There is no budget of requests and no count of authors. A run that reaches a limit of the platform fails there, keeps the batches it saved, and the next run goes on after them. In a local test with a database that refuses calls after the 200th, three runs each fail visibly and each store more than 2,000 further records.
 
-**Limits you set.** `maxCandidates`, `maxSerializedBytes`, `maxAccountUpdates`, `maxActorLookups` and `maxIdentityUpdates` have no default for the run. One that you set holds for the whole run, across its reads: a run may save less. `maxSerializedBytes` is a threshold: the record that crosses it is still kept, once in each read, so a run can go over by one record a read. `maxAccountUpdates` is also a threshold. Repeated events for one actor can count separately, and resolving a batch of pending accounts can take the count past the threshold. `maxCandidates` remains a hard ceiling when set. Pass them as `scheduledIngest` to `createWorker`, or as the first argument of `contrail.ingest()`.
+**After saving.** In the time that is left, and never before a record or a position is saved:
+
+- *Handles and PDS.* Authors whose identity is missing or older than 24 hours are looked up, four at a time, each cut off after 5 seconds. When a `did:plc` lookup is cut off, the run starts no further one, so a resolver that hangs costs a run 5 seconds. An author that is not looked up keeps its row without a handle; its next record brings the lookup, and so does the first profile read that includes it.
+- *Followers from Constellation.* The markers are read back and each actor's followers are fetched, four actors at a time. A marker is deleted when the last page is stored. An actor that is cut off by the deadline goes on at the page it reached in the next run. One whose request fails is asked again after a minute, then two, four and so on up to half an hour, and keeps its marker until it succeeds; after three failures in a row a run asks no more. Pages are stored under keys of their own, so a page that is read twice changes nothing.
+
+So a new author is known from the transaction of its first record: its follows, labels and account events are accepted from then on, as they were after its lookup before. What can come later is its handle, and with feeds the follows that existed before it was known. With `excludeRepos.pds`, the lookup that decides admission still happens before the record is saved, at most 100 a run; an author whose PDS could not be found is admitted as before and gets its identity row from the later lookup, never before.
 
 **What that comes to.** Measured on a local database, with a simulated clock where a time is given:
 
-| In one run | Records | Requests |
-|---|---|---|
-| 7 authors that are known, one collection | 12,750 | 795 |
-| The same with two collections and a relation count | about 11,000 | 800 |
-| 5,000 authors that are known | 11,150 | 795 |
-| The same with feeds | 6,700 | about 765 |
-| Every record by a new author | 370 | about 790 |
-| The same when the resolver has no answer and the directory is asked | 250 | about 795 |
-| The same with feeds, followers not known here | 230 (no followers) or 140 (a full page) | about 780 |
-| The same with feeds, 1 to 10 followers of each known here | 80 | about 780 |
-| The same with feeds, 100 followers of each known here | 60 | about 795 |
+| Backlog | One run |
+|---|---|
+| 20,000 records by known authors | all, in 11 reads and about 1,220 database calls |
+| The same, 5 ms an event from the source | 5,000: reading takes the 25 s |
+| The same, 1 s a database call | 550, then the next run goes on there |
+| 20,000 records by 20,000 new authors, lookup 100 ms, database call 5 ms | all stored, about 1,600 looked up in the run, the rest by later records and reads |
+| 2,000 records by 2,000 new authors, same pace | all stored, about 1,880 looked up |
+| The same with feeds | all stored; lookups and follower backfill share the rest of the run, the backfill finishes in the next runs |
 
-A new author costs a lookup and a write. With feeds it also costs a Constellation request for each page of followers and two database calls, and when followers on the page are known here, storing their follows and pruning their feeds: about 9 requests an author in all, 12 when all 100 of a page are known. Records by many different known authors cost more than by a few, because requests are kept for each author until it is known to need no lookup.
+At the live edge, one run a minute, every record by a new author, 100 ms a request and 5 ms a database call, a run keeps up with 450 new authors a minute and looks each up in the same run (42 s). With feeds it keeps up with 200 a minute without followers, and with 150 a minute when each has a full page of followers of which 100 are known here (37 s). When the resolver hangs or Constellation is down or slow, records keep up all the same, and the lookups or backfills wait. These rates are from a simulated clock, not from a deployment.
 
-So with one run a minute and 100 ms a request, a run keeps up with about 300 new authors a minute without feeds. With feeds it keeps up with 200 a minute when they have no followers, 100 when they have a page of followers not known here, 75 when up to 10 of them are known, and 50 when all 100 are. More than that waits for the next run, within the requests. With `maxRequests: 2000`, 450 a minute without feeds are kept up with.
+CPU time is not measured: Workers do not report it. At the 0.4 to 1.5 ms a record that were measured for ingestion, 20,000 records are 8 to 30 seconds of CPU, which can exceed a platform limit before the deadline. Such a run fails as above and keeps what it saved.
 
-CPU time is not part of the budget: Workers do not report it. At the 0.4 to 1.5 ms a record that were measured for ingestion, the 12,750 records above are 5 to 19 seconds. Keep that in mind when you raise `maxRequests`.
+**Options of earlier releases.** `scheduledIngest` of `createWorker`, and the options of `contrail.ingest()` and `runIngestCycle()` (`maxDrainMs`, `timeoutMs`, `maxCandidates`, `maxSerializedBytes`, `maxAccountUpdates`, `maxActorLookups`, `maxIdentityUpdates`) have no effect any more. They still compile. A run that gets any of them logs one warning that names them:
 
-A run that reaches a limit of the platform before its own fails, and keeps the parts it saved. The label and moderation cycles that `contrail.ingest()` runs beside the records, and the backfill retries after them, are not counted.
+```
+[ingest] scheduled ingestion takes no options any more; ignored: maxDrainMs, maxCandidates. A cycle reads on through a backlog within a fixed deadline of 50 s and has no record limit. Remove the options
+```
 
-One lookup is cut off after 5 seconds, and none starts after the deadline or without requests left. When a `did:plc` lookup is cut off, the run starts no further lookup, so a resolver that hangs costs a run 5 seconds and not its records. Nothing is saved for an author that was not looked up, so the next record or profile read looks again. Constellation requests of a part that has started are not cut off, because a skipped backfill is not repeated: at most 50 actors, 10 seconds a request.
+Remove them. What changes for a deployment that had set them:
+
+- `maxCandidates: 250` or `2000`: a run is no longer limited to that many records. It stores a backlog as far as its time goes.
+- `maxDrainMs` below 25,000: a run now reads for up to 25 seconds and ends within 50. If the run shares an invocation with other work, check that this fits.
+- `maxSerializedBytes` or another bound above the fixed ones: a read does not get larger. A run makes more reads instead.
+
+The cycle summary has new fields `deadline_ms`, `reads`, `candidates_deferred`, `identity_lookups`, `identity_lookups_skipped`, `follower_backfills_completed` and `follower_backfills_deferred`. `max_candidates` and the other `max_` fields show the fixed bounds of a read. `stop_reason` can also be `"save-time"` or `"caught-up"`.
 
 ## Embedding in SvelteKit (Cloudflare Workers)
 

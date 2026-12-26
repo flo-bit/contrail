@@ -31,11 +31,11 @@ import {
   processNotifyUris,
   resolveConfig,
   retryPendingBackfills,
-  runIngestCycle,
   runPersistent,
   type ContrailConfig,
   type Database,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { loadAlluviumExport } from "../src/adapters/alluvium";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { __resetExclusionStateForTests } from "../src/core/exclusion";

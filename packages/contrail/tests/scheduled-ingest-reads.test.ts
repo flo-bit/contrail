@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A scheduled cycle has no fixed number of records. It reads at most 2,000
-// candidates or 4 MiB at a time, saves them in parts, and reads again from the
-// saved position while the read before was cut for its size. Time and requests
-// are one budget for the whole cycle. These tests run whole cycles against a
-// source that counts its connections, and look at what the database holds.
+// candidates or 4 MiB at a time, saves them in batches of 50, and reads again
+// from the saved position while the read before was cut for its size. Time is
+// its only limit. These tests run whole cycles against a source that counts
+// its connections, and look at what the database holds.
 //
 // Time is simulated where a test says so: only the clock moves. Database state
 // and the numbers of calls are real, on a local database.
@@ -62,14 +62,15 @@ import {
   getLastCursor,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   type Database,
   type Statement,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
 import { assertJetstreamServiceCompatibility } from "../src/core/db";
-import { DEFAULT_SCHEDULED_INGEST_REQUESTS, type ScheduledIngestOptions } from "../src/core/jetstream";
+import { runIngestCycle as publicCycle } from "../src/index";
+import type { TestCycle } from "./scheduled-cycle";
 import { TEST_POSTGRES, createTestDb } from "./helpers";
 
 const EVENT = "com.example.event";
@@ -111,11 +112,12 @@ function setup(
     },
     logger: { log: push, warn: push, error: push },
   });
+  const warnings = () => lines.filter((line) => line.startsWith("[ingest] ") && line.includes("ignored"));
   const summaries = () =>
     lines
       .filter((line) => line.startsWith("[ingest] cycle summary "))
       .map((line) => JSON.parse(line.slice("[ingest] cycle summary ".length)));
-  return { config, lines, summaries };
+  return { config, lines, summaries, warnings };
 }
 
 const AUTHORS = 7;
@@ -268,7 +270,6 @@ interface Cycle {
   stored: number;
   reads: number;
   connections: number;
-  requests: number;
   dbCalls: number;
   fetches: number;
   seconds: number;
@@ -281,7 +282,7 @@ async function cycle(
   inner: Database,
   config: Parameters<typeof runIngestCycle>[1],
   summaries: () => Array<Record<string, any>>,
-  options: { budget?: ScheduledIngestOptions; pace?: Pace; fetches?: { fetches: number } } = {},
+  options: { budget?: TestCycle; pace?: Pace; fetches?: { fetches: number } } = {},
 ): Promise<Cycle & { skipped: number }> {
   const tally = { db: 0 };
   const connectionsBefore = source.connections.length;
@@ -296,7 +297,6 @@ async function cycle(
     stored: await stored(inner),
     reads: summary?.reads,
     connections: source.connections.length - connectionsBefore,
-    requests: summary?.requests,
     dbCalls: tally.db,
     fetches: (options.fetches?.fetches ?? 0) - fetchesBefore,
     seconds: Math.round((Date.now() - startedAt) / 100) / 10,
@@ -307,6 +307,9 @@ async function cycle(
 }
 
 const measured: Record<string, unknown> = {};
+
+// Whole cycles over 20,000 records on the real clock: seconds on a busy machine.
+vi.setConfig({ testTimeout: 60_000 });
 
 describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
   beforeEach(() => {
@@ -327,129 +330,163 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
 
   describe("a cheap backlog: 20,000 records by authors that are known", () => {
     const start = async () => {
-      const { config, summaries } = setup();
+      const { config, summaries, warnings } = setup();
       const inner = createTestDb();
       await initSchema(inner, config);
       await knownAuthors(inner);
       source.events = backlog(20_000);
-      return { config, summaries, inner };
+      return { config, summaries, warnings, inner };
     };
 
-    it("is read well beyond 2,000 in one cycle, until the requests are used up", async () => {
-      const { config, summaries, inner } = await start();
-      const first = await cycle(inner, config, summaries);
-      measured["20,000 cheap, default"] = first;
-      expect(first.error).toBeUndefined();
-      // Seven reads, each from where the one before was saved.
-      expect(first.stored).toBeGreaterThan(12_000);
-      expect(first.reads).toBe(7);
-      expect(first.connections).toBe(first.reads);
-      expect(source.connections.slice(0, 4)).toEqual([0, 2_000, 4_000, 6_000]);
-      expect(first).toMatchObject({ cursor: first.stored, stop: "requests" });
-      // The budget is one for all reads. What is counted is what was made: the
-      // database calls, and two for each connection.
-      expect(first.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
-      expect(first.requests).toBe(first.dbCalls + 2 * first.connections);
+    it("is read whole in one cycle, each read from where the one before was saved", async () => {
+      const { config, summaries, warnings, inner } = await start();
+      const only = await cycle(inner, config, summaries);
+      measured["20,000 cheap, default"] = only;
+      expect(only.error).toBeUndefined();
+      // Ten reads of 2,000, and one that finds the source at its end.
+      expect(only).toMatchObject({ cursor: 20_000, stored: 20_000, reads: 11, connections: 11, stop: "idle", fetches: 0 });
+      expect(source.connections).toEqual(Array.from({ length: 11 }, (_, read) => read * 2_000));
+      expect(summaries()[0]).toMatchObject({
+        candidates_superseded: 0, candidates_deferred: 0, deadline_ms: 50_000, max_drain_ms: 25_000,
+        database_sub_batches_committed: 400, max_candidates: 2_000,
+      });
+      expect(warnings()).toEqual([]);
+      // What a batch costs, with nothing beside it: three calls and a bit.
+      expect(only.dbCalls).toBeLessThan(400 * 3.3);
+    });
 
-      const second = await cycle(inner, config, summaries);
+    it("time is the only limit: a slow database ends the cycle in order, and the next one goes on", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+      const { config, summaries, inner } = await start();
+      // A second a database call: a batch takes about three.
+      const first = await cycle(inner, config, summaries, { pace: { dbMs: 1_000 } });
+      measured["20,000 cheap, database call 1 s"] = first;
+      expect(first.error).toBeUndefined();
+      // No batch is started after 40 s of the 50, and what was read and not
+      // saved is read again.
+      expect(first).toMatchObject({ reads: 1, stop: "save-time", cursor: first.stored });
+      expect(first.stored).toBeGreaterThanOrEqual(500);
+      expect(first.stored).toBeLessThan(1_000);
+      expect(first.seconds).toBeGreaterThanOrEqual(40);
+      expect(first.seconds).toBeLessThan(46);
+      expect(summaries()[0].candidates_deferred).toBe(2_000 - first.stored);
+
+      source.connections = [];
+      vi.setSystemTime(T0 + 60_000);
+      const second = await cycle(inner, config, summaries, { pace: { dbMs: 5 } });
+      expect(source.connections[0]).toBe(first.cursor);
       expect(second).toMatchObject({ cursor: 20_000, stored: 20_000, stop: "idle" });
       expect(summaries().every((summary) => summary.candidates_superseded === 0)).toBe(true);
     });
 
-    it("is read whole in one cycle when the requests allow it", async () => {
-      const { config, summaries, inner } = await start();
-      const only = await cycle(inner, config, summaries, { budget: { maxRequests: 2_000 } });
-      measured["20,000 cheap, 2,000 requests"] = only;
-      // Ten reads of 2,000, and one that finds the source at its end.
-      expect(only).toMatchObject({ cursor: 20_000, stored: 20_000, reads: 11, connections: 11, stop: "idle" });
-      expect(source.connections).toEqual(Array.from({ length: 11 }, (_, read) => read * 2_000));
-    });
-
-    it("is read less of with fewer requests, a slower database, or new authors", async () => {
+    it("the time to read is counted from the start of the cycle, not per read", async () => {
       vi.useFakeTimers({ toFake: ["Date"], now: T0 });
-      const run = async (name: string, options: Parameters<typeof cycle>[3], authors?: "new") => {
-        const { config, summaries, inner } = await start();
-        if (authors) {
-          source.events = Array.from({ length: 20_000 }, (_, index) => commit(index + 1, { did: author(100 + index) }));
-        }
-        source.connections = [];
-        vi.setSystemTime(T0);
-        const result = await cycle(inner, config, summaries, { ...options, fetches: resolver(100) });
-        measured[`20,000 ${name}`] = result;
-        expect(result.error).toBeUndefined();
-        expect(result.cursor).toBe(result.stored);
-        return result;
-      };
-      const roomy = await run("cheap, 5,000 requests, database call 5 ms", { budget: { maxRequests: 5_000 }, pace: { dbMs: 5 } });
-      const fewer = await run("cheap, 100 requests", { budget: { maxRequests: 100 }, pace: { dbMs: 5 } });
-      const slower = await run("cheap, 5,000 requests, database call 250 ms", { budget: { maxRequests: 5_000 }, pace: { dbMs: 250 } });
-      const strangers = await run("new authors, default, lookup 100 ms", { pace: { dbMs: 5 } }, "new");
-
-      expect(roomy).toMatchObject({ stored: 20_000, stop: "idle" });
-      // Requests end it: one read, and of that what 100 requests store.
-      expect(fewer).toMatchObject({ reads: 1, stop: "requests" });
-      expect(fewer.requests).toBeLessThanOrEqual(100);
-      expect(fewer.stored).toBeLessThan(2_000);
-      // Time ends it: the first read is saved after the 25 s in which a cycle
-      // may read, so no other follows.
-      expect(slower).toMatchObject({ reads: 1, stored: 2_000, stop: "drain-time" });
-      expect(slower.seconds).toBeGreaterThan(25);
-      expect(slower.seconds).toBeLessThan(55);
-      // Every new author costs a lookup and a write, so requests end it early.
-      expect(strangers).toMatchObject({ reads: 1, stop: "requests" });
-      expect(strangers.stored).toBeLessThan(400);
-      expect(strangers.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
-      expect(strangers.requests).toBe(strangers.dbCalls + strangers.fetches + 2 * strangers.connections);
+      const { config, summaries, inner } = await start();
+      // 5 ms an event: a read of 2,000 takes 10 s of the 25 s.
+      source.eventMs = 5;
+      const only = await cycle(inner, config, summaries);
+      measured["20,000 cheap, 5 ms an event"] = only;
+      // Two reads of 10 s, and a third that gets the 5 s that are left.
+      expect(only).toMatchObject({ reads: 3, stored: 5_000, cursor: 5_000, stop: "drain-time" });
+      expect(only.seconds).toBeGreaterThanOrEqual(25);
+      expect(only.seconds).toBeLessThan(26);
     });
   });
 
-  describe("limits the caller set hold for the whole cycle", () => {
-    const start = async () => {
+  describe("new authors do not hold records up", () => {
+    it("20,000 records by 20,000 new authors, lookup 100 ms: all stored, lookups as far as the time goes", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: T0 });
       const { config, summaries } = setup();
       const inner = createTestDb();
       await initSchema(inner, config);
+      source.events = Array.from({ length: 20_000 }, (_, index) => commit(index + 1, { did: author(100 + index) }));
+      const fetches = resolver(100);
+      const first = await cycle(inner, config, summaries, { pace: { dbMs: 5 }, fetches });
+      measured["20,000 new authors, lookup 100 ms, database call 5 ms"] = { ...first, lookups: summaries()[0].identity_lookups };
+      expect(first.error).toBeUndefined();
+      expect(first).toMatchObject({ cursor: 20_000, stored: 20_000, stop: "idle" });
+      // Every author has its identity row from the transaction of its record.
+      expect(await count(inner, "SELECT COUNT(*) AS n FROM identities")).toBe(20_000);
+      // Handles are looked up in the time that is left, four at a time.
+      const [summary] = summaries();
+      expect(summary.identity_lookups + summary.identity_lookups_skipped).toBe(20_000);
+      expect(summary.identity_lookups).toBeGreaterThan(500);
+      expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL")).toBe(summary.identity_lookups);
+      expect(first.seconds).toBeLessThanOrEqual(50.2);
+    });
+  });
+
+  describe("options of earlier releases", () => {
+    const start = async () => {
+      const { config, summaries, warnings } = setup();
+      const inner = createTestDb();
+      await initSchema(inner, config);
       await knownAuthors(inner);
-      return { config, summaries, inner };
+      source.events = backlog(5_000);
+      return { config, summaries, warnings, inner };
     };
 
+    // As applications call it. There is one scheduled path: what they passed
+    // changes nothing, and is named in a warning.
     it.each([
-      [250, [0]],
-      [2_000, [0]],
-      // Two reads: 2,000, then the 500 that are left of the limit.
-      [2_500, [0, 2_000]],
-    ])("maxCandidates %i is what a cycle stores, across its reads", async (maxCandidates, connections) => {
-      const { config, summaries, inner } = await start();
-      source.events = backlog(12_000);
-      // As the apps set it.
-      const first = await cycle(inner, config, summaries, { budget: { maxDrainMs: 20_000, maxCandidates } });
-      expect(first).toMatchObject({ cursor: maxCandidates, stored: maxCandidates, stop: "count" });
-      expect(source.connections).toEqual(connections);
-      expect(summaries()[0]).toMatchObject({ max_candidates: maxCandidates, retained_candidates: maxCandidates });
+      ["as atmo-rsvp sets them", { maxDrainMs: 20_000, maxCandidates: 2_000 }, "maxDrainMs, maxCandidates"],
+      ["a cap of 250", { maxCandidates: 250 }, "maxCandidates"],
+      ["a byte limit above what a read holds", { maxSerializedBytes: 64 * 1024 * 1024 }, "maxSerializedBytes"],
+      ["one that never existed", { maxRequests: 100 }, "maxRequests"],
+      ["a time as a number", 15_000, "a time as a number"],
+    ] as const)("%s: the cycle is the same, and says what it ignored", async (_name, options, named) => {
+      const { config, summaries, warnings, inner } = await start();
+      const state = fresh();
+      await publicCycle(inner, config, options as never, state);
+      expect(await getLastCursor(inner)).toBe(5_000);
+      expect(await stored(inner)).toBe(5_000);
+      expect(source.connections).toEqual([0, 2_000, 4_000]);
+      // The bounds of a read and the deadline are the fixed ones.
+      expect(summaries()[0]).toMatchObject({
+        reads: 3, deadline_ms: 50_000, max_drain_ms: 25_000, max_candidates: 2_000,
+        max_serialized_bytes: 4 * 1024 * 1024, max_account_updates: 500, max_actor_lookups: 20,
+        max_identity_updates: 250,
+      });
+      expect(warnings()).toEqual([
+        `[ingest] scheduled ingestion takes no options any more; ignored: ${named}. ` +
+          "A cycle reads on through a backlog within a fixed deadline of 50 s and has no record limit. Remove the options",
+      ]);
 
-      const second = await cycle(inner, config, summaries, { budget: { maxDrainMs: 20_000, maxCandidates } });
-      expect(second).toMatchObject({ cursor: 2 * maxCandidates, stored: 2 * maxCandidates });
+      // A process that keeps its state is told once.
+      await publicCycle(inner, config, options as never, state);
+      expect(warnings()).toHaveLength(1);
     });
 
-    it("maxSerializedBytes is the sum over the reads, not what each may hold", async () => {
-      const { config, summaries, inner } = await start();
-      // 200 KB a record: a read holds 20 of them in its 4 MiB.
-      source.events = Array.from({ length: 100 }, (_, index) => commit(index + 1, { pad: 200_000 }));
-      const sixMiB = 6 * 1024 * 1024;
-      const only = await cycle(inner, config, summaries, { budget: { maxSerializedBytes: sixMiB } });
-      const [summary] = summaries();
-      expect(only).toMatchObject({ reads: 2, stop: "bytes" });
-      // The record that reaches a limit is kept, as before: one a read at most.
-      expect(summary!.serialized_candidate_bytes).toBeGreaterThanOrEqual(sixMiB);
-      expect(summary!.serialized_candidate_bytes).toBeLessThan(sixMiB + 2 * 201_000);
-      expect(only.stored).toBe(summary!.retained_candidates);
-      expect(summary).toMatchObject({ max_serialized_bytes: sixMiB, max_candidates: null });
+    it("no options, or empty ones: no warning", async () => {
+      for (const options of [undefined, {}]) {
+        const { config, summaries, warnings, inner } = await start();
+        source.connections = [];
+        await publicCycle(inner, config, options, fresh());
+        expect(await getLastCursor(inner)).toBe(5_000);
+        expect(summaries()[0]).toMatchObject({ reads: 3 });
+        expect(warnings()).toEqual([]);
+      }
     });
 
-    it("only maxDrainMs set leaves the number of records open", async () => {
-      const { config, summaries, inner } = await start();
-      source.events = backlog(5_000);
-      const only = await cycle(inner, config, summaries, { budget: { maxDrainMs: 15_000 } });
-      expect(only).toMatchObject({ cursor: 5_000, stored: 5_000, reads: 3 });
+    it("through Contrail.ingest and the Worker's scheduledIngest as well", async () => {
+      const { Contrail } = await import("../src/contrail");
+      const { createWorker } = await import("../src/worker/index");
+      for (const how of ["ingest", "worker"] as const) {
+        const { config, summaries, warnings, inner } = await start();
+        source.connections = [];
+        const options = { maxDrainMs: 20_000, maxCandidates: 250 };
+        if (how === "ingest") {
+          await new Contrail({ ...config, db: inner }).ingest(options);
+        } else {
+          let pending: Promise<unknown> = Promise.resolve();
+          const worker = createWorker(config, { scheduledIngest: options, backfillRetries: false });
+          await worker.scheduled({} as never, { DB: inner }, { waitUntil: (work: Promise<unknown>) => void (pending = work) } as never);
+          await pending;
+        }
+        expect(await getLastCursor(inner)).toBe(5_000);
+        expect(summaries()[0]).toMatchObject({ reads: 3, max_candidates: 2_000 });
+        expect(warnings()).toEqual([expect.stringContaining("ignored: maxDrainMs, maxCandidates.")]);
+      }
     });
   });
 
@@ -461,7 +498,7 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       await knownAuthors(inner);
       // 60 KB a record, so a read is cut for its bytes after about 70 of them
       // (a delete carries none), at places that have nothing to do with the
-      // parts of 50.
+      // batches of 50.
       const events: typeof source.events = [];
       const live = new Map<string, number>();
       let seq = 0;
@@ -497,7 +534,7 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       source.events = events;
       resolver();
 
-      const only = await cycle(inner, config, summaries, { budget: { maxRequests: 5_000 } });
+      const only = await cycle(inner, config, summaries);
       measured["mixed stream cut for bytes"] = only;
       expect(only.error).toBeUndefined();
       expect(only).toMatchObject({ cursor: seq, stop: "idle" });
@@ -534,14 +571,14 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       ).toEqual({ handle: "handle279.test" });
     });
 
-    it("a transaction that fails in a later read costs that part, and the next cycle goes on there", async () => {
+    it("a transaction that fails in a later read costs that batch, and the next cycle goes on there", async () => {
       const { config, summaries } = setup();
       const inner = createTestDb();
       await initSchema(inner, config);
       await knownAuthors(inner);
       source.events = backlog(5_000);
 
-      // The 45th transaction is the fifth part of the second read.
+      // The 45th transaction is the fifth batch of the second read.
       const first = await cycle(inner, config, summaries, { pace: { failRecordBatch: 45 } });
       expect(first.error).toContain("injected");
       expect(first).toMatchObject({ cursor: 2_200, stored: 2_200, connections: 2 });
@@ -551,6 +588,24 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       expect(source.connections).toEqual([2_200, 4_200]);
       expect(second).toMatchObject({ cursor: 5_000, stored: 5_000, stop: "idle" });
       expect(summaries().at(-1)).toMatchObject({ retained_candidates: 2_800, candidates_superseded: 0 });
+    });
+
+    it("a database that refuses calls beyond a limit fails the cycle visibly, with its batches saved", async () => {
+      const { config, summaries } = setup();
+      const inner = createTestDb();
+      await initSchema(inner, config);
+      await knownAuthors(inner);
+      source.events = backlog(12_000);
+      let before = 0;
+      for (let run = 0; run < 3; run++) {
+        const result = await cycle(inner, config, summaries, { pace: { dbLimit: 200 } });
+        expect(result.error).toContain(LIMIT_ERROR);
+        // Nothing is lost and nothing is ahead: the position is what is stored.
+        expect(result.cursor).toBe(result.stored);
+        expect(result.stored).toBeGreaterThan(before + 2_000);
+        before = result.stored;
+      }
+      measured["12,000 cheap, 200 database calls allowed a cycle"] = { stored_after_3_cycles: before };
     });
   });
 
@@ -581,17 +636,39 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       expect(source.connections).toEqual([0, 2_000]);
     });
 
-    it("at the live edge the second read waits out the time to read, and that is all", async () => {
+    it("at the live edge a further read ends two seconds after the last event, not with the time to read", async () => {
       const { config, summaries, inner } = await start();
       source.events = backlog(2_500);
       // 500 more after the first read, then the socket stays open and silent.
       source.liveAfter = 2_000;
       const startedAt = Date.now();
+      const only = await cycle(inner, config, summaries);
+      expect(only).toMatchObject({ stored: 2_500, reads: 2, connections: 2, stop: "caught-up" });
+      // Real time.
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(2_000);
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+    }, 15_000);
+
+    it("and not later than the time to read", async () => {
+      const { config, summaries, inner } = await start();
+      source.events = backlog(2_500);
+      source.liveAfter = 2_000;
+      const startedAt = Date.now();
       const only = await cycle(inner, config, summaries, { budget: { maxDrainMs: 600 } });
       expect(only).toMatchObject({ stored: 2_500, reads: 2, connections: 2, stop: "drain-time" });
-      // Real time: the cycle read for its 600 ms, not for 600 ms a read.
+      // The cycle read for its 600 ms in all, not for 600 ms a read.
       expect(Date.now() - startedAt).toBeLessThan(1_100);
     });
+
+    it("a first read at the live edge reads for its whole time, as before", async () => {
+      const { config, summaries, inner } = await start();
+      source.events = backlog(100);
+      source.liveAfter = 100;
+      const startedAt = Date.now();
+      const only = await cycle(inner, config, summaries, { budget: { maxDrainMs: 3_000 } });
+      expect(only).toMatchObject({ stored: 100, reads: 1, stop: "drain-time" });
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(2_900);
+    }, 15_000);
 
     it("none when the source fails the further read: the cycle ends with what it saved", async () => {
       const { config, summaries, inner } = await start();
@@ -646,197 +723,6 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       const whole = await cycle(proven.inner, proven.config, proven.summaries);
       expect(whole).toMatchObject({ cursor: 4_100, stored: 4_000, reads: 3, stop: "idle" });
       expect(source.connections).toEqual([100, 2_100, 4_100]);
-    });
-  });
-
-  describe("one budget for the whole cycle", () => {
-    it("the time to read is counted from the start of the cycle, not per read", async () => {
-      vi.useFakeTimers({ toFake: ["Date"], now: T0 });
-      const { config, summaries } = setup();
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      await knownAuthors(inner);
-      source.events = backlog(12_000);
-      // 5 ms an event: a read of 2,000 takes 10 s of the 25 s.
-      source.eventMs = 5;
-      const only = await cycle(inner, config, summaries, { budget: { maxRequests: 5_000 } });
-      measured["12,000 cheap, 5 ms an event"] = only;
-      // Two reads of 10 s, and a third that gets the 5 s that are left.
-      expect(only).toMatchObject({ reads: 3, stored: 5_000, stop: "drain-time" });
-      expect(only.seconds).toBeGreaterThanOrEqual(25);
-      expect(only.seconds).toBeLessThan(26);
-    });
-
-    it("the requests of every read, part and lookup are counted together", async () => {
-      const { config, summaries } = setup();
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      await knownAuthors(inner);
-      // 3,000 by known authors, then authors nobody has looked up.
-      source.events = [
-        ...backlog(3_000),
-        ...Array.from({ length: 2_000 }, (_, index) => commit(3_001 + index, { did: author(100 + index) })),
-      ];
-      const fetches = resolver();
-      const only = await cycle(inner, config, summaries, { fetches });
-      measured["3,000 cheap then new authors"] = only;
-      // The cheap records left requests for some of the lookups, not for all.
-      expect(only).toMatchObject({ reads: 2, stop: "requests" });
-      expect(only.stored).toBeGreaterThan(3_000);
-      expect(only.stored).toBeLessThan(3_350);
-      expect(only.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
-      expect(only.requests).toBe(only.dbCalls + only.fetches + 2 * only.connections);
-      // Whoever was saved was looked up.
-      expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle LIKE 'h%'")).toBe(
-        only.stored - 3_000,
-      );
-    });
-
-    // Found in review: a part started if one like the last fitted. After
-    // thousands of records by known authors that was three requests, and the
-    // next part held 50 new authors: their lookups were skipped, and with
-    // feeds the cycle went 19% over its requests. A first fix kept five
-    // requests for a new actor with feeds, measured with follows that were
-    // dropped for their key: with a follower that is known here it is nine.
-    const CHEAP = [0, 6_000, 8_250, 10_500, 12_000, 12_650];
-    describe.each([
-      { name: "without feeds", cheap: CHEAP },
-      { name: "without feeds, the directory is asked", directory: true, cheap: CHEAP },
-      { name: "without feeds, excludeRepos.pds", excludePds: true, cheap: CHEAP },
-      { name: "feeds, no follower known", feeds: true, known: 0, cheap: CHEAP },
-      { name: "feeds, 1 follower known", feeds: true, known: 1, cheap: CHEAP },
-      { name: "feeds, 10 followers known", feeds: true, known: 10, cheap: CHEAP },
-      { name: "feeds, 100 followers known", feeds: true, known: 100, cheap: CHEAP },
-      { name: "feeds, 10 followers known, the directory is asked", feeds: true, known: 10, directory: true, cheap: CHEAP },
-      { name: "feeds, 10 followers known, excludeRepos.pds", feeds: true, known: 10, excludePds: true, cheap: CHEAP },
-    ])("records by known authors, then only new ones, $name", ({ name, feeds, known = 0, directory, excludePds, cheap: cheapCounts }) => {
-      it.each(cheapCounts)("%i known first: no lookup is skipped, and the requests hold", async (cheap) => {
-        const asked = { asked: 0 };
-        const { config, summaries } = setup({ feeds, excludePds, ...(directory ? { directory: asked } : {}) });
-        const inner = createTestDb();
-        await initSchema(inner, config);
-        await knownAuthors(inner, known);
-        source.events = [
-          ...backlog(cheap),
-          ...Array.from({ length: 2_000 }, (_, index) => commit(cheap + 1 + index, { did: author(100 + index) })),
-        ];
-        const fetches = resolver(0, { unresolved: directory });
-        const identities = () => count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle IS NULL OR handle NOT LIKE 'known%'");
-        const follows = () => count(inner, "SELECT COUNT(*) AS n FROM records_follow");
-        const first = await cycle(inner, config, summaries, { fetches });
-        const real = first.dbCalls + first.fetches + asked.asked + 2 * first.connections;
-        ((measured[`known then new, ${name}`] ??= []) as unknown[]).push({
-          cheap, ...first, real, constellation: fetches.constellation, follows: feeds ? await follows() : 0,
-        });
-        expect(first.error).toBeUndefined();
-        // With feeds a cycle may end among the records by known authors.
-        const saved = Math.max(0, first.stored - cheap);
-        expect(first).toMatchObject({ cursor: first.stored, skipped: 0, stop: "requests" });
-        // Within the requests. What was counted is what was made; the lookups
-        // for `excludeRepos.pds` are counted as two each, whatever they took.
-        expect(first.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
-        if (excludePds) expect(real).toBeLessThanOrEqual(first.requests);
-        else expect(first.requests).toBe(real);
-        // Every new author that was saved was looked up, and with feeds got
-        // its followers: a follow is stored for each that is known here.
-        expect(await identities()).toBe(saved);
-        expect(fetches.constellation).toBe(feeds ? saved : 0);
-        if (feeds) expect(await follows()).toBe(saved * known);
-        // The budget is not left unused: the last part is as small as it
-        // takes, down to one record, whose author may cost this much.
-        expect(first.requests).toBeGreaterThan(DEFAULT_SCHEDULED_INGEST_REQUESTS - 8 - (feeds ? 12 + 16 : 6));
-        if (cheap <= 10_500) expect(saved).toBeGreaterThan(0);
-
-        // The next cycle goes on at the saved position, with its first part.
-        source.connections = [];
-        const second = await cycle(inner, config, summaries, { fetches });
-        expect(second.error).toBeUndefined();
-        expect(source.connections[0]).toBe(first.cursor);
-        expect(second.stored).toBeGreaterThanOrEqual(first.stored + 50);
-        expect(second.skipped).toBe(0);
-        expect(second.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
-        expect(summaries().at(-1)).toMatchObject({ candidates_superseded: 0 });
-        expect(await identities()).toBe(second.stored - cheap);
-        if (feeds) expect(await follows()).toBe((second.stored - cheap) * known);
-      });
-    });
-
-    // The price of the reserve: an author that was not looked at in this cycle
-    // may be new, so requests are kept for each, also when all turn out to be
-    // known. Parts get smaller towards the end instead of being left out.
-    it.each([
-      ["without feeds", false, 7_000],
-      ["with feeds", true, 3_500],
-    ] as const)("20,000 records by 5,000 known authors, %s: fewer than by a few authors, none skipped", async (name, feeds, atLeast) => {
-      const { config, summaries } = setup({ feeds });
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      for (let n = 0; n < 5_000; n++) {
-        await inner
-          .prepare("INSERT INTO identities (did, handle, pds, resolved_at, attempted_at) VALUES (?, ?, ?, ?, ?)")
-          .bind(author(100 + n), `known${n}.test`, "https://pds.test", Date.now(), Date.now())
-          .run();
-      }
-      source.events = Array.from({ length: 20_000 }, (_, index) => commit(index + 1, { did: author(100 + (index % 5_000)) }));
-      const fetches = resolver();
-      const result = await cycle(inner, config, summaries, { fetches });
-      measured[`20,000 by 5,000 known authors, ${name}`] = result;
-      expect(result.error).toBeUndefined();
-      expect(result).toMatchObject({ cursor: result.stored, skipped: 0, fetches: 0, stop: "requests" });
-      expect(result.requests).toBeLessThanOrEqual(DEFAULT_SCHEDULED_INGEST_REQUESTS);
-      expect(result.stored).toBeGreaterThan(atLeast);
-    });
-
-    it.each([
-      [1, 50, 0],
-      [60, 50, 24],
-      [100, 50, 44],
-    ])("a budget of %i requests and only new authors: one part a cycle, and the summary says what was left out", async (maxRequests, perCycle, lookups) => {
-      const { config, summaries } = setup();
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      source.events = Array.from({ length: 2_000 }, (_, index) => commit(index + 1, { did: author(100 + index) }));
-      const fetches = resolver();
-      // The first part of a cycle is saved whatever it costs. Its lookups stop
-      // at the requests.
-      for (let run = 1; run <= 3; run++) {
-        const result = await cycle(inner, config, summaries, { budget: { maxRequests }, fetches });
-        expect(result.error).toBeUndefined();
-        expect(result).toMatchObject({ cursor: perCycle * run, stored: perCycle * run, stop: "requests" });
-        expect(summaries().at(-1)!.identity_lookups).toBeGreaterThanOrEqual(lookups);
-        expect(summaries().at(-1)!.identity_lookups + result.skipped).toBe(50);
-      }
-    });
-
-    it("a small budget still reads on through records by known authors", async () => {
-      const { config, summaries } = setup();
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      await knownAuthors(inner);
-      source.events = backlog(5_000);
-      const result = await cycle(inner, config, summaries, { budget: { maxRequests: 100 } });
-      measured["5,000 cheap, 100 requests"] = result;
-      expect(result).toMatchObject({ stop: "requests", skipped: 0 });
-      expect(result.requests).toBeLessThanOrEqual(100);
-      expect(result.stored).toBeGreaterThan(1_000);
-    });
-
-    it("a database that refuses calls beyond a limit fails the cycle visibly, with its parts saved", async () => {
-      const { config, summaries } = setup();
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      await knownAuthors(inner);
-      source.events = backlog(12_000);
-      // The platform allows fewer calls than the cycle was told it may make.
-      const first = await cycle(inner, config, summaries, { pace: { dbLimit: 200 } });
-      expect(first.error).toContain(LIMIT_ERROR);
-      expect(first.stored).toBeGreaterThan(2_000);
-      expect(first.cursor).toBe(first.stored);
-      // Told the limit, it stays under it and ends in order.
-      const second = await cycle(inner, config, summaries, { budget: { maxRequests: 200 }, pace: { dbLimit: 200 } });
-      expect(second.error).toBeUndefined();
-      expect(second).toMatchObject({ stop: "requests" });
-      expect(second.stored).toBeGreaterThan(first.stored + 2_000);
     });
   });
 });

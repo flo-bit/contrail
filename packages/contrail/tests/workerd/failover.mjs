@@ -1,6 +1,7 @@
 // Keep this import first, see the file.
 import { noDidDocuments } from "./offline.mjs";
 import { createWorker } from "../../dist/worker/index.js";
+import { Contrail } from "../../dist/index.js";
 import { jetstreamCheckpointStatements } from "../../src/core/live-ingest.ts";
 
 const config = (env) => ({
@@ -18,9 +19,9 @@ const config = (env) => ({
   collections: { post: { collection: "com.example.post" } },
 });
 let worker;
+let contrail;
 const getWorker = (env) =>
   (worker ??= createWorker(config(env), {
-    scheduledIngest: { maxDrainMs: 6_000 },
     backfillRetries: false,
     // Start where the mock services do instead of at the current time.
     onInit: (e, db) =>
@@ -58,5 +59,14 @@ export default {
     }
     return Response.json(await state(env.DB));
   },
-  scheduled: (event, env, ctx) => getWorker(env).scheduled(event, env, ctx),
+  // A cycle that reads for 6 s instead of 25 s, so that a run of this test
+  // does not take minutes. Applications cannot set that: this is the internal
+  // seam, on a second instance over the same database. The Worker above is
+  // initialized by the first `fetch`.
+  scheduled: (_event, env, ctx) =>
+    ctx.waitUntil(
+      (contrail ??= new Contrail(config(env)))
+        .ingestWithin({ deadlineMs: 12_000 }, env.DB)
+        .catch((error) => console.error(`[ingest] scheduled cycle failed: ${error}`)),
+    ),
 };

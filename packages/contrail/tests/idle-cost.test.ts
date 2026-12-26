@@ -40,11 +40,11 @@ import {
   initSchema,
   resolveConfig,
   retryPendingBackfills,
-  runIngestCycle,
   runPersistent,
   type Database,
   type Statement,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { finishBackfillRun, tryStartBackfillRun } from "../src/core/status";
 import { __resetPdsCachesForTests } from "../src/core/client";
 import { TEST_POSTGRES, createTestDb } from "./helpers";

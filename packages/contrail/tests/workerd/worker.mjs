@@ -36,12 +36,6 @@ function getWorker(env) {
       logger: console,
     },
     {
-      scheduledIngest: {
-        maxDrainMs: 8_000,
-        maxCandidates: 1,
-        maxIdentityUpdates: 1,
-        maxSerializedBytes: 1024 * 1024,
-      },
       backfillRetries: false,
     },
   );
