@@ -1,5 +1,35 @@
 # @atmo-dev/contrail
 
+## 0.43.0
+
+### Minor Changes
+
+- 9fa08b0: **Breaking:** remove precomputed feeds, `getFeed`, fan-out, pruning, reverse follower backfill and automatic follow collection setup. Remove `feeds`, `constellation` and the `getFeed` grant. Existing tables are not dropped. Declare any indexed follow collection explicitly.
+
+  For records by followed authors, enable `graphs`, sync the signed-in DID with `contrail.syncGraph` or protected `POST syncGraph`, then use `networkOf` and optional repeatable `graph` aliases on lists and pipeline queries. Reads only use local snapshots. `graphSource` supports custom SQL. Regenerate Lexicons and client types, grant the new scope and start pagination over. Results reflect indexed history, not the old capped timelines. See `docs/advanced/graphs.md`.
+
+- 6b1a51e: **Breaking:** remove `scheduledIngest` from `createWorker` and the options argument from `contrail.ingest(db?)` and `runIngestCycle(db, config, state?)`. Old arguments are rejected. Reschedule or isolate invocations that depended on a short `maxDrainMs` or a record cap. `ingestEvents` remains a single flat read with its own limits.
+
+  Scheduled ingestion now reads up to 2,000 candidates or 4 MiB at a time and resumes from each saved read while a backlog and time remain. Each batch saves its own checkpoint, handle and account updates atomically. A failed run keeps committed progress. Known actors are rechecked per read. Eligible authors become known with their records, but handle enrichment can wait for a later record or read. PDS exclusion checks still precede admission.
+
+  Account events apply to known actors and actors admitted in the same transaction. An unknown actor's first record in a later batch can be visible despite an earlier takedown, even within one read. Committed holds survive restarts. See `docs/advanced/moderation.md` before upgrading.
+
+  The fixed timing targets for record ingestion are 25 seconds for reads, 40 for starting further batches and 50 for identity work. The first batch can start late. In-flight, maintenance and other scheduled work can run longer. No platform request or CPU limit is guaranteed. See `docs/04-deploy-cloudflare.md` for migration, summary fields and local measurements.
+
+- d8a3b3d: Live ingestion can move to another Jetstream service. List more than one in `jetstreams`: after two minutes of failure, and only if another service has one of our last commits and newer events, ingestion resumes there from that commit with an overlap. A known account takedown stays in force until a provably later activation. A single service, the default, never switches hosts. Only sustained source failures or rejected positions qualify, not quiet connections. A connected frozen service can stall indefinitely. See `docs/advanced/jetstream-failover.md` for limits, assumptions and rollback.
+
+  In a pool, searches continue across runs with bounded probes. Sparse configurations can receive profile traffic for proof even with `profiles: []` when a filter slot is available. These additional profiles are not indexed or resolved, but cost bandwidth and time.
+
+  Changes for a single service:
+
+  - A saved sequence number that the service has never assigned now stops ingestion with an error instead of silently continuing from the newest events. The host then points at another instance. That number is not used again without proof.
+  - The cursor HTTP check and WebSocket upgrade each time out after ten seconds. An unanswered handshake can now fail a scheduled run.
+  - The same commit observed twice no longer counts as newer because of a later timestamp.
+  - Decoder and subscription errors stop a read instead of allowing checkpoints past a damaged frame. Unknown data envelopes also fail closed.
+  - Stop all old writers before upgrading. An older writer moving a marked cursor now blocks startup and ingestion. Restore a pre-downgrade backup or rebuild; existing quarantined accounts remain hidden.
+
+  Run normal schema initialization to add nine nullable columns to `cursor` and three columns to `account_state`; positions are kept. Upgrade every writer before adding a second service.
+
 ## 0.42.4
 
 ### Patch Changes
