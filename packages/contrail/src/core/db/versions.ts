@@ -191,6 +191,8 @@ export interface MutationSelection {
 export function selectMutationWinners(
   events: IngestEvent[],
   durable: ReadonlyMap<string, RecordVersionInfo>,
+  /** Earlier projections in a read-only, ordered admission preview. */
+  preview?: ReadonlyMap<string, IngestEvent>,
 ): MutationSelection {
   const winners = new Map<
     string,
@@ -202,7 +204,8 @@ export function selectMutationWinners(
     const event = events[index];
     const version = versionForEvent(event);
     const batchWinner = winners.get(event.uri);
-    const current = batchWinner?.version ?? durable.get(event.uri);
+    const prior = preview?.get(event.uri);
+    const current = batchWinner?.version ?? (prior ? versionForEvent(prior) : durable.get(event.uri));
     if (current && compareRecordVersions(version, current) <= 0) {
       superseded++;
       continue;

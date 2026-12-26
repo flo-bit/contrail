@@ -43,48 +43,6 @@ export async function prepareLiveIngestSession(
   await assertJetstreamServiceCompatibility(db, services);
 }
 
-const inactiveOf = (update: AccountUpdate | undefined) =>
-  update && (update.active ? update.after : update);
-
-/** Keep the latest event, the deactivation it followed (with the highest
- * mark), and the strongest intervening activation. A later origin-less
- * activation neither releases a hold nor undoes an earlier release. Never
- * lend the earlier proof a later cursor: a retry may be stale. */
-function mergeAccountUpdates(older: AccountUpdate, newer: AccountUpdate): AccountUpdate {
-  const known = inactiveOf(older);
-  const own = inactiveOf(newer);
-  const markOf = (update: AccountUpdate) => update.originUs ?? update.timeUs;
-  const after = own && known ? { ...own, originUs: Math.max(markOf(known), markOf(own)) } : own ?? known;
-  if (!newer.active) return after!;
-
-  let release = newer.release;
-  if (older.active && !own) {
-    const proof = older.release ?? older;
-    if (proof.originUs != null && proof.originUs > (release?.originUs ?? newer.originUs ?? -Infinity)) {
-      const { after: _, release: __, ...event } = proof;
-      release = event;
-    }
-  }
-  return { ...newer, ...(after && { after }), ...(release && { release }) };
-}
-
-/** Keep one account lifecycle update per actor, in either order of arrival. */
-export function upsertAccountUpdate(
-  map: Map<string, AccountUpdate>,
-  update: AccountUpdate,
-): void {
-  const prior = map.get(update.did);
-  map.delete(update.did);
-  map.set(
-    update.did,
-    !prior || prior.cursor === update.cursor
-      ? (prior ?? update)
-      : prior.cursor < update.cursor
-        ? mergeAccountUpdates(prior, update)
-        : mergeAccountUpdates(update, prior),
-  );
-}
-
 /** Normalize one live Jetstream v2 commit event into Contrail's canonical
  * `IngestEvent` shape. Shared by scheduled (`jetstream.ts`) and long-lived
  * (`persistent.ts`) ingestion loops. */

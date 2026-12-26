@@ -51,7 +51,7 @@ The replay after a move can bring old account events again, in a different order
 
 When a deactivation lacks a usable origin time, its hold uses the validated witness or local receipt time, keeping a later plausible display time too. An arbitrary future display time cannot extend it. Existing holds are not rewritten.
 
-This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. An unstamped activation cannot undo an already proven release, even in the same batch. On a service that was never left, the order of the stream decides, as before.
+This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. An unstamped activation cannot undo an already proven release, even in the same batch. On a service that was never left, stream order decides. An activation there can lower the hold time left by a delayed deactivation. The next deactivation then uses that adjusted mark, even within one batch.
 
 **This rule stays for good after the first move**, not only during the replay. From then on every reactivation needs an origin time later than the last known deactivation. A takedown quarantined after a rollback cannot be lifted automatically, even by a later timestamp.
 

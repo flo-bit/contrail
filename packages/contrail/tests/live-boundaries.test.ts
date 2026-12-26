@@ -93,6 +93,178 @@ async function start(extra: Partial<ContrailConfig> = {}, validate?: (input: { r
 }
 const filler = Array.from({ length: 50 }, (_, n) => put(4 + n, `did:plc:other${n}`));
 
+type Mode = "scheduled" | "persistent";
+async function consume(mode: Mode, db: Database, config: ContrailConfig, events: { seq: number }[]) {
+  const stop = new AbortController();
+  sequence(events, stop);
+  if (mode === "scheduled") await runIngestCycle(db, config);
+  else await runPersistent(db, config, { signal: stop.signal });
+}
+const remove = (seq: number, did: string, collection: string, rkey: string) => {
+  const event = put(seq, did, collection);
+  return { ...event, commit: { ...event.commit, rkey, operation: "delete", record: undefined } };
+};
+
+describe.each(["scheduled", "persistent"] as const)("ordered account evidence, %s", (mode) => {
+  it.each([true, false])("preserves pre-delete eligibility but never discovers a scoped publisher, existing=%s", async (existing) => {
+    const ITEM = "example.local.item";
+    const { db, config, state, hidden, visible } = await start({
+      collections: { ...configuration().collections, item: { collection: ITEM, repos: [X] } },
+    });
+    if (existing) await consume(mode, db, config, [put(2, X, ITEM)]);
+    expect(await db.prepare("SELECT did FROM identities WHERE did = ?").bind(X).first()).toBeNull();
+    const first = [account(3, false, 90), remove(4, X, ITEM, "r2"), ...filler.slice(1)];
+    const replacement = put(54, X, ITEM);
+    if (mode === "scheduled" && existing) {
+      sequence([...first, replacement]);
+      const cut: Database = { ...db, async batch(work) {
+        if (await getLastCursor(db) === 53) throw new Error("cut before replacement");
+        return db.batch(work);
+      } };
+      await expect(runIngestCycle(cut, config, { schemaInitialized: true })).rejects.toThrow("cut before replacement");
+    } else await consume(mode, db, config, first);
+    expect(await getLastCursor(db)).toBe(53);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toBeNull();
+    const before = [await state(), await hidden()];
+    await consume(mode, db, config, [replacement, put(55, X, REPLY)]);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toEqual({ did: X });
+    expect(await db.prepare("SELECT did FROM records_reply").first()).toBeNull();
+    expect(await db.prepare("SELECT did FROM identities WHERE did = ?").bind(X).first()).toBeNull();
+    expect(before).toEqual(existing ? [{ active: 0 }, true] : [null, false]);
+    expect(await visible("item")).toHaveLength(existing ? 0 : 1);
+  });
+
+  it("keeps eligibility established by an earlier batch of the same stream", async () => {
+    const ITEM = "example.local.item";
+    const { db, config, hidden } = await start({
+      collections: { ...configuration().collections, item: { collection: ITEM, repos: [X] } },
+    });
+    await consume(mode, db, config, [put(2, X, ITEM), ...filler.slice(1), account(54, false, 90), remove(55, X, ITEM, "r2")]);
+    expect(await getLastCursor(db)).toBe(55);
+    expect(await db.prepare("SELECT did FROM records_item").first()).toBeNull();
+    expect(await hidden()).toBe(true);
+  });
+
+  it("bounds a repeated actor by transition count and dirties the hide once per batch", async () => {
+    const { db, config, hidden } = await start();
+    await consume(mode, db, config, [put(2)]);
+    let writes = 0, dirty = 0, lookups = 0;
+    const traced: Database = { ...db, prepare(sql) {
+      if (sql.includes("INSERT INTO account_state")) writes++;
+      if (sql.includes("INSERT INTO moderation_dirty")) dirty++;
+      if (/SELECT DISTINCT did FROM (account_state|identities|records_\w+) WHERE did IN/.test(sql)) lookups++;
+      return db.prepare(sql);
+    } };
+    const events = Array.from({ length: 501 }, (_, i) => account(3 + i, i % 2 === 1, i));
+    await consume(mode, traced, config, events);
+    expect(await getLastCursor(db)).toBe(503);
+    expect(await hidden()).toBe(true);
+    // Only the scheduled run gave the initial post an identity placeholder.
+    expect({ writes, dirty, lookups }).toEqual({ writes: 501, dirty: 2, lookups: mode === "scheduled" ? 3 : 4 });
+  });
+
+  it("preserves first-service lowering and the subsequent release for every split", async () => {
+    const results = [];
+    for (const cuts of [3, 1, 2, 0]) {
+      const { db, config, hidden, visible, save } = await start();
+      await consume(mode, db, config, [put(2)]);
+      const events = [account(3, false), account(4, true, 120), account(5, false, 140)].map((e, i) => ({
+        ...e, time_us: (BASE + 200 + i) * 1000, witnessed_us: (BASE + 200 + i) * 1000,
+      }));
+      let group = [];
+      for (const [i, event] of events.entries()) {
+        group.push(event);
+        if (i === 2 || cuts & (1 << i)) {
+          await consume(mode, db, config, group);
+          group = [];
+        }
+      }
+      expect(await hidden()).toBe(true);
+      const mark = await db.prepare("SELECT inactive_us FROM account_state WHERE did = ?").bind(X).first<{ inactive_us: number }>();
+      await save(7, 5);
+      await consume(mode, db, config, [account(8, true, 160)]);
+      results.push([Number(mark?.inactive_us), await hidden(), (await visible("post")).length]);
+    }
+    expect(results).toEqual(Array(4).fill([(BASE + 140) * 1000, false, 1]));
+  });
+});
+
+describe("same-service peer discovery", () => {
+  it("batches missing actor probes and reuses confirmed membership", async () => {
+    const { db, config } = await start();
+    let probes = 0;
+    const traced: Database = { ...db, prepare(sql) {
+      if (sql.includes("SELECT v.value AS did FROM")) probes++;
+      return db.prepare(sql);
+    } };
+    const events = [...filler, ...filler.map((event) => put(event.seq + 50, event.did, REPLY))];
+    await consume("persistent", traced, config, events);
+    expect((await db.prepare("SELECT did FROM records_reply").all()).results).toHaveLength(50);
+    expect(probes).toBe(1);
+  });
+
+  it.each(["separate", "combined", "reconnect", "conflict", "filtered"])("confirms only durable discoveries: %s", async (kind) => {
+    const { db, config, visible } = await start();
+    const stop = new AbortController();
+    const post = put(2, X, POST, kind === "filtered");
+    let raced = false;
+    const peer = async () => {
+      raced = true;
+      const original = source.open;
+      await consume("scheduled", db, config, [post]);
+      source.open = original;
+    };
+    const writer: Database = { ...db, async batch(work) {
+      // Commit between initial winner selection and the guarded projection.
+      if (!raced && kind === "conflict") await peer();
+      return db.batch(work);
+    } };
+    const starts: number[] = [];
+    source.open = async function* (cursor) {
+      starts.push(cursor);
+      if (cursor === 1) {
+        if (kind !== "conflict") await peer();
+        yield post;
+        if (kind === "reconnect") throw idle();
+      }
+      yield put(3, X, REPLY);
+      stop.abort();
+    };
+    await runPersistent(writer, config, { signal: stop.signal, batchSize: ["combined", "conflict", "filtered"].includes(kind) ? 2 : 1 });
+    expect(raced).toBe(true);
+    expect(starts).toEqual(kind === "reconnect" ? [1, 2] : [1]);
+    expect(await getLastCursor(db)).toBe(3);
+    expect(await visible("post")).toHaveLength(kind === "filtered" ? 0 : 1);
+    expect(await visible()).toHaveLength(kind === "filtered" ? 0 : 1);
+  });
+});
+
+describe("ordered arrival preview", () => {
+  it.each(["delete", "policy", "subject"])("carries prior %s versions across a cut", async (kind) => {
+    for (const newer of [false, true]) for (const cut of [false, true]) {
+      const subject = kind === "subject";
+      const { db, config, state, hidden } = await start(subject ? {
+        collections: { post: { collection: POST }, reply: { collection: REPLY, discover: false, subjectField: "subject" } },
+      } : {});
+      if (subject) await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+      const author = subject ? "did:plc:subject" : X;
+      const first = kind === "policy" ? put(4, author, POST, true) : remove(4, author, POST, "r4");
+      const late = put(54, author);
+      late.commit.rkey = "r4";
+      late.commit.rev = put(newer ? 5 : 2).commit.rev;
+      const reply = put(55, X, REPLY);
+      const dependent = { ...reply, commit: { ...reply.commit, record: { subject: author } } };
+      sequence([account(3, false, 90), first, ...(cut ? filler.slice(1) : []), late, ...(subject ? [dependent] : [])]);
+      await runIngestCycle(db, config);
+      expect(await getLastCursor(db)).toBe(subject ? 55 : 54);
+      expect(!!await db.prepare("SELECT did FROM records_post WHERE did = ?").bind(author).first()).toBe(newer);
+      if (subject) expect(!!await db.prepare("SELECT did FROM records_reply").first()).toBe(newer);
+      expect(await state(), `newer=${newer}, cut=${cut}`).toEqual(newer ? { active: 0 } : null);
+      expect(await hidden()).toBe(newer);
+    }
+  });
+});
+
 describe("scheduled first record and account admission", () => {
   it.each([false, true])("keeps a backfill-only takedown through a cut, held lookup=%s", async (held) => {
     const { db, config, save, state, hidden, visible } = await start();

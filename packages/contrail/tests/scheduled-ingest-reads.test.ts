@@ -658,11 +658,13 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       const { config, summaries, inner } = await start();
       source.events = backlog(100);
       source.liveAfter = 100;
-      // Every database call before the first connection takes 400 ms, real time.
+      // Slow the first five setup calls. Delaying *every* call (including
+      // pinning a fresh start) can exhaust all four seconds before the first
+      // pull, turning this into a race to receive 100 records in 1 ms.
       const raw = new WeakMap<object, Statement>();
       let setupCalls = 0;
       const wait = () =>
-        source.connections.length === 0
+        source.connections.length === 0 && setupCalls < 5
           ? (setupCalls++, new Promise((resolve) => setTimeout(resolve, 400)))
           : undefined;
       const wrap = (statement: Statement): Statement => {

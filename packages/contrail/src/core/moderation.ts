@@ -50,10 +50,6 @@ export interface AccountUpdate {
   timeUs: number;
   /** Time the event carries from its origin, see `accountOriginUs`. */
   originUs?: number | null;
-  /** A deactivation this activation followed in the same batch. */
-  after?: AccountUpdate;
-  /** Earlier evidence of release after the last deactivation, at its own cursor. */
-  release?: AccountUpdate;
   cursor: number;
   /** The actor is not known yet, but a record of it follows in the same drain,
    * possibly in a later transaction. Stored without the check for a known
@@ -529,9 +525,9 @@ export function labelBackfillEnqueueStatements(
   );
 }
 
-/** The subset of `dids` whose account events `accountUpdateStatements` would
- * store. Lets ingestion drop network-wide account traffic before it consumes
- * buffer/budget or SQL. The statements keep the same check authoritatively. */
+/** Lifecycle evidence before projection. Unlike acquisition membership this
+ * includes scoped records but not backfill jobs. A batch that deletes the
+ * last such row must still apply the actor's account events. */
 export async function knownAccountDids(
   db: Database,
   config: ContrailConfig,
@@ -585,6 +581,7 @@ export function accountUpdateStatements(
   config: ContrailConfig,
   epoch: string | null = config.orderedSource?.epoch ?? null,
   afterMove = epoch !== (config.orderedSource?.epoch ?? null),
+  knownBefore?: ReadonlySet<string>,
 ): Statement[] {
   if (!updates.length) return [];
   const knownChecks = [
@@ -605,16 +602,16 @@ export function accountUpdateStatements(
   // Even within the new epoch, replay can bring older activations.
   const moved = afterMove ? 1 : 0;
   const held = `(account_state.active = 0 AND (account_state.held = 1 OR ${crossing}))`;
-  const transitions = updates.flatMap((u) => {
-    const events = [u.after, u.release, u].filter((event): event is AccountUpdate => !!event);
-    return events.map((event) => ({ ...event, arriving: u.arriving }));
-  });
-  stmts.push(...transitions.map((u) =>
+  // Apply the original transitions in order. The transaction may already
+  // have deleted an actor's last row. Evidence observed before projection
+  // still counts for lifecycle, never for dependent collection discovery.
+  const eligible = (u: AccountUpdate) => u.arriving || knownBefore?.has(u.did);
+  stmts.push(...updates.map((u) =>
     db
       .prepare(
         `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us, held, inactive_us)
     SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), ${u.active ? 0 : moved}, CAST(? AS BIGINT)
-    WHERE ${u.arriving ? "1 = 1" : `EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}`}
+    WHERE ${eligible(u) ? "1 = 1" : `EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}`}
     ON CONFLICT(did) DO UPDATE SET active = excluded.active, status = excluded.status,
       source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us,
       origin_us = excluded.origin_us,
@@ -639,7 +636,7 @@ export function accountUpdateStatements(
         u.timeUs,
         u.originUs ?? null,
         u.active ? null : (u.originUs ?? u.timeUs),
-        ...(u.arriving ? [] : [u.did, ...knownChecks.map(() => u.did)]),
+        ...(eligible(u) ? [] : [u.did, ...knownChecks.map(() => u.did)]),
       ),
   ));
   const token = moderationDirtyToken();

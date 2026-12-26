@@ -45,7 +45,6 @@ import {
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
-  upsertAccountUpdate,
   WitnessedPositionTracker,
 } from "./live-ingest";
 import {
@@ -295,30 +294,12 @@ async function streamAndFlush(
   // flight or retrying stay buffered until `knownDids` is updated.
   let pendingKnownDids = knownDids ? new Set<string>() : undefined;
   let inFlightKnownDids: Set<string> | undefined;
-  let uncertain = false;
   const buffer: IngestEvent[] = [];
-  // Newest account event per actor; stored state only depends on the newest.
-  const accountBuffer = new Map<string, AccountUpdate>();
+  // Flush by event count, not distinct actors. Each transition can change
+  // the evidence needed to evaluate a later activation.
+  const accountBuffer: AccountUpdate[] = [];
   // Latest handle per actor; flushed in DB batches instead of serially on the stream loop.
   const identityBuffer = new Map<string, string>();
-  const bufferAccount = (update: AccountUpdate) => {
-    upsertAccountUpdate(accountBuffer, update);
-  };
-  /** Drop network-wide account traffic for actors this instance holds no data
-   * for before it costs SQL. Batch authors stay: their records commit first. */
-  const relevantAccounts = async (
-    updates: AccountUpdate[],
-    batch: IngestEvent[],
-  ): Promise<AccountUpdate[]> => {
-    const local = new Set(batch.map((event) => event.did));
-    const unresolved = updates
-      .map((u) => u.did)
-      .filter((did) => !local.has(did) && !knownDids?.has(did));
-    const known = await knownAccountDids(db, config, unresolved);
-    return updates.filter(
-      (u) => local.has(u.did) || knownDids?.has(u.did) || known.has(u.did),
-    );
-  };
   // Highest fully handled v2 seq not yet committed. This includes identity
   // events, so a commit-quiet stream still advances and does not replay global
   // identity traffic forever after restart.
@@ -371,35 +352,34 @@ async function streamAndFlush(
     const position = tracker.position();
     const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
     identityBuffer.clear();
-    if (buffer.length > 0 || accountBuffer.size > 0) {
+    if (buffer.length > 0 || accountBuffer.length > 0) {
       const batch = buffer.splice(0);
       const flushingKnownDids = pendingKnownDids;
       if (pendingKnownDids) {
         inFlightKnownDids = flushingKnownDids;
         pendingKnownDids = new Set<string>();
       }
-      const accountBatch = [...accountBuffer.values()];
-      accountBuffer.clear();
+      const accountBatch = accountBuffer.splice(0);
       const lastCursor = session.provable
         ? (checkpoint ?? session.committed ?? initialCursor!)
         : Math.max(checkpoint ?? 0, ...batch.map((event) => Number(event.source?.cursor)));
       let ingestResult: Awaited<ReturnType<typeof ingestRecords>>;
       const early = takeExcludedDiagnostics();
       try {
-        const accounts = await relevantAccounts(accountBatch, batch);
+        const knownBefore = await knownAccountDids(db, config, accountBatch.map((u) => u.did));
+        const local = new Set(batch.map((event) => event.did));
+        // A local candidate keeps the event for the post-projection SQL
+        // check. It cannot grant eligibility on its own.
+        const accounts = accountBatch.filter((u) => knownBefore.has(u.did) || local.has(u.did));
         ingestResult = await ingestRecords(db, batch, config, {
-          // A lost response can turn a committed discovery into a superseded
-          // replay. Recheck the retry's actors before dependent admission,
-          // without promoting rejected candidates or scanning the whole DB.
-          ...(uncertain ? { knownActorCache: knownDids } : { knownDids }),
+          knownActorCache: knownDids,
           trailingStatements: [
             ...early.statements,
-            ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null),
+            ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, knownBefore),
             ...jetstreamCheckpointStatements(db, config, lastCursor, position, fence),
           ],
         });
       } catch (error) {
-        uncertain = true;
         // The transaction may have committed. Keep this exact batch at the front
         // for the timer's next attempt rather than losing it in memory.
         buffer.unshift(...batch);
@@ -408,7 +388,7 @@ async function streamAndFlush(
           for (const did of flushingKnownDids) pendingKnownDids.add(did);
         }
         inFlightKnownDids = undefined;
-        for (const update of accountBatch) bufferAccount(update);
+        accountBuffer.unshift(...accountBatch);
         for (const [did, handle] of identityEntries) {
           if (!identityBuffer.has(did)) identityBuffer.set(did, handle);
         }
@@ -417,7 +397,6 @@ async function streamAndFlush(
         throw error;
       }
       // A takeover is durable with its first checkpoint.
-      uncertain = false;
       saved(lastCursor);
       fence = { namespace: fence.namespace };
       const { accepted, discoveredDids } = ingestResult;
@@ -593,7 +572,7 @@ async function streamAndFlush(
           ),
         );
       } else if (event.kind === "account") {
-        bufferAccount(accountUpdate(event));
+        accountBuffer.push(accountUpdate(event));
       } else if (
         event.kind === "identity" &&
         event.identity.handle !== undefined
@@ -607,7 +586,7 @@ async function streamAndFlush(
       // flush them on the timer unless enough distinct actors accumulate.
       if (
         buffer.length >= batchSize ||
-        accountBuffer.size >= batchSize * 10 ||
+        accountBuffer.length >= batchSize * 10 ||
         identityBuffer.size >= batchSize * 10
       ) {
         await flush();

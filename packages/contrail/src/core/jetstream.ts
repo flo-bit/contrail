@@ -47,7 +47,6 @@ import {
   commitToIngestEvent,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
-  upsertAccountUpdate,
   WitnessedPositionTracker,
 } from "./live-ingest";
 
@@ -456,6 +455,7 @@ export async function readEvents(
   } = {},
 ): Promise<{
   chunks: ScheduledIngestChunk[];
+  knownBefore: Set<string>;
   lastCursor: number | null;
   /** Witnessed position of the last accounted event, when the service sent one. */
   position: WitnessedPosition | null;
@@ -498,47 +498,37 @@ export async function readEvents(
   let identityUpdates = new Map<string, string>();
   // `maxIdentityUpdates` counts the actors of the whole drain.
   const identityActors = new Set<string>();
-  // Latest event per actor: the stored state only depends on the newest one.
-  // Each part of the drain keeps its own, see `closeChunk`.
-  let accountUpdates = new Map<string, AccountUpdate>();
+  // Only the flat public reader reports the latest update per actor. Actual
+  // writers apply every transition in order, even within a single batch.
+  const latest = chunkSize === Infinity ? new Map<string, AccountUpdate>() : undefined;
+  let accountUpdates: AccountUpdate[] = [];
   let retainedAccounts = 0;
-  // Actors with retained commits this drain; their records commit before the
-  // account statements, so their lifecycle events are kept unresolved.
   const commitDids = new Set<string>();
-  // Account events awaiting a batched known-actor lookup: those of the part
-  // being read, and those of closed parts with the part they are retained in.
-  let unresolvedAccounts = new Map<string, AccountUpdate>();
-  const unresolvedEarlier: Array<{ unresolved: typeof accountUpdates; retained: typeof accountUpdates }> = [];
-  let unresolvedEarlierCount = 0;
-  const retainAccount = (update: AccountUpdate, into = accountUpdates) => {
-    retainedAccounts -= into.size;
-    upsertAccountUpdate(into, update);
-    retainedAccounts += into.size;
+  const knownBefore = new Set<string>();
+  // Keep the destination with each event so an indexed lookup can span cuts.
+  const pendingAccounts: { update: AccountUpdate; into: AccountUpdate[] }[] = [];
+  const retainAccount = (update: AccountUpdate, into: AccountUpdate[]) => {
+    if (latest) {
+      latest.delete(update.did);
+      latest.set(update.did, update);
+      retainedAccounts = latest.size;
+    } else {
+      into.push(update);
+      retainedAccounts++;
+    }
     stats.serializedCandidateBytes += SCHEDULED_INGEST_METADATA_BYTES;
   };
   const resolveAccounts = async () => {
-    const waiting = [
-      ...unresolvedEarlier.splice(0),
-      { unresolved: unresolvedAccounts, retained: accountUpdates },
-    ];
-    unresolvedAccounts = new Map();
-    unresolvedEarlierCount = 0;
-    const dids = new Set(waiting.flatMap((part) => [...part.unresolved.keys()]));
-    if (!dids.size) return;
-    const known = await knownAccounts!([...dids]);
-    for (const { unresolved, retained } of waiting) {
-      for (const update of unresolved.values()) {
-        if (known.has(update.did)) retainAccount(update, retained);
-        // The actor's first record follows in this drain, maybe in a later
-        // part. A deactivation the event followed is stored the same way.
-        else if (commitDids.has(update.did)) {
-          // Acquisition (including a relay backfill) is not evidence that
-          // the account SQL can already see a record. Resolve this candidate
-          // against admission before allowing a cross-batch insert.
-          retainAccount({ ...update, arriving: true }, retained);
-        } else stats.accountUpdatesFiltered++;
-      }
+    if (!pendingAccounts.length) return;
+    const dids = new Set(pendingAccounts.map(({ update }) => update.did));
+    const missing = [...dids].filter((did) => !knownBefore.has(did));
+    if (missing.length) for (const did of await knownAccounts!(missing)) knownBefore.add(did);
+    for (const { update, into } of pendingAccounts) {
+      if (knownBefore.has(update.did)) retainAccount(update, into);
+      else if (commitDids.has(update.did)) retainAccount({ ...update, arriving: true }, into);
+      else stats.accountUpdatesFiltered++;
     }
+    pendingAccounts.length = 0;
   };
   const stats: ScheduledIngestCollectionStats = {
     observedSourceItems: 0,
@@ -707,13 +697,9 @@ export async function readEvents(
     } else if (event.kind === "account") {
       if (accountSourceItem(event)) return;
       const update = accountUpdate(event);
-      if (!knownAccounts || accountUpdates.has(event.did)) {
-        if (accountUpdates.get(event.did)?.arriving) update.arriving = true;
-        retainAccount(update);
-        return;
-      }
-      upsertAccountUpdate(unresolvedAccounts, update);
-      if (unresolvedEarlierCount + unresolvedAccounts.size >= 100) await resolveAccounts();
+      if (!knownAccounts) return retainAccount(update, accountUpdates);
+      pendingAccounts.push({ update, into: accountUpdates });
+      if (pendingAccounts.length >= Math.min(100, budget.maxAccountUpdates - retainedAccounts)) await resolveAccounts();
     }
   };
 
@@ -732,9 +718,7 @@ export async function readEvents(
     stats.lastAccountedCursor === null
       ? effectiveStartCursor
       : advanceJetstreamCursor(effectiveStartCursor, stats.lastAccountedCursor);
-  const parts: Array<
-    Omit<ScheduledIngestChunk, "accountUpdates"> & { accounts: typeof accountUpdates }
-  > = [];
+  const chunks: ScheduledIngestChunk[] = [];
   let chunkedEvents = 0;
   let chunkedExcluded = 0;
   let accountedSeq: number | null = null;
@@ -746,23 +730,18 @@ export async function readEvents(
     // Checkpoint everything committed, even after a stamp in this read.
     // Only a read with *no* covering progress is a source failure.
     const tail = session?.provable && position && storedThrough !== null && storedThrough > position.witnessedSeq;
-    parts.push({
+    chunks.push({
       events: collected.slice(chunkedEvents),
       lastCursor: tail
         ? advanceJetstreamCursor(effectiveStartCursor, storedThrough!)
         : accountedCursor(),
       position,
       identityUpdates: [...identityUpdates],
-      accounts: accountUpdates,
+      accountUpdates: latest ? [...latest.values()] : accountUpdates,
       excludedRepository: stats.excludedRepository - chunkedExcluded,
     });
     identityUpdates = new Map();
-    if (unresolvedAccounts.size) {
-      unresolvedEarlier.push({ unresolved: unresolvedAccounts, retained: accountUpdates });
-      unresolvedEarlierCount += unresolvedAccounts.size;
-      unresolvedAccounts = new Map();
-    }
-    accountUpdates = new Map();
+    accountUpdates = [];
     chunkedEvents = collected.length;
     chunkedExcluded = stats.excludedRepository;
   };
@@ -951,16 +930,13 @@ export async function readEvents(
     Date.now() - lastRereadAt < Math.min(1_000, budget.maxDrainMs / 10);
 
   closeChunk();
-  const chunks = parts.map(({ accounts, ...part }) => ({
-    ...part,
-    accountUpdates: [...accounts.values()],
-  }));
   const { lastCursor, position } = chunks.at(-1)!;
   const unstampedOnly = !!session?.provable && storedThrough !== null && stats.lastAccountedCursor === null;
   if (storedThrough !== null) stats.lastAccountedCursor = lastCursor;
   stats.safeEndingCursor = lastCursor;
   return {
     chunks,
+    knownBefore,
     lastCursor,
     position,
     rereadCut,
@@ -1316,7 +1292,7 @@ async function ingestCycle(
         ...(lastCursor !== null
           ? [
               ...(excluded ? [excluded] : []),
-              ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch, fence.namespace !== null),
+              ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch, fence.namespace !== null, drained.knownBefore),
               ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
             ]
           : namespaceGuardStatements(db, fence)),
@@ -1341,6 +1317,12 @@ async function ingestCycle(
         }, checks);
         for (const did of batchAuthors) {
           if (authors.size < MAX_REMEMBERED_AUTHORS) authors.add(did);
+        }
+        // Later parts of this read have already done their account lookup.
+        // Include data committed since then, even a scoped publisher's only
+        // row that the next batch may delete. This is not actor discovery.
+        if (chunks.length > 1) for (const event of result.accepted) {
+          if (event.operation !== "delete" && event.collection !== MODERATION_ACTION_NSID) drained.knownBefore.add(event.did);
         }
         acceptedMutations += result.accepted.length;
         addDropCounts(dropped, result.dropped);

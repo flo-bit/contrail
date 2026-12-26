@@ -298,10 +298,11 @@ export async function checkArrivals(
   const checks: ReadChecks = { validation: new Map(), filters: new Map() };
   const knownActorCache = options.knownActorCache && new Set(options.knownActorCache);
   const lastPut = new Map<string, number>();
+  const preview = new Map<string, IngestEvent>();
   for (const [index, chunk] of chunks.entries()) {
     const candidates = chunk.events.filter((event) => relevant.has(event.did));
     if (!candidates.length) continue;
-    const result = await processRecords(db, candidates, config, { ...options, knownActorCache }, checks, true);
+    const result = await processRecords(db, candidates, config, { ...options, knownActorCache }, checks, preview);
     for (const did of result.discoveredDids) knownActorCache?.add(did);
     for (const event of result.accepted) {
       if (event.operation !== "delete" && event.collection !== MODERATION_ACTION_NSID) lastPut.set(event.did, index);
@@ -324,7 +325,7 @@ export async function processRecords(
   config: ContrailConfig,
   options: IngestRecordsOptions,
   checks?: ReadChecks,
-  preview = false,
+  preview?: Map<string, IngestEvent>,
 ): Promise<IngestRecordsResult> {
   let accepted: IngestEvent[] = [];
   const policyExcluded = new Set<IngestEvent>();
@@ -418,11 +419,12 @@ export async function processRecords(
     const collection = config.collections[shortName];
     return event.operation !== "delete" && collection && collectionAcquisition(collection).mode === "discover";
   });
-  let knownDids = options.knownDids;
-  if (!knownDids && options.knownActorCache) {
-    await cacheKnownActors(db, config, candidates, options.knownActorCache);
-    knownDids = options.knownActorCache;
-  }
+  const cache = options.knownDids ? undefined : options.knownActorCache;
+  const knownDids = options.knownDids ?? cache;
+  // Mixed live batches can defer confirmation until the version read, so
+  // the evidence behind a peer's winning version is already visible.
+  const earlyLookup = !hasDiscoverableMutation || excludesByPds(config);
+  if (cache && earlyLookup) await cacheKnownActors(db, config, candidates, cache);
   if (knownDids && !hasDiscoverableMutation) {
     candidates = candidates.filter(({ event, shortName, record }) => {
       if (event.operation === "delete" || event.collection === MODERATION_ACTION_NSID) return true;
@@ -586,13 +588,13 @@ export async function processRecords(
         ? new Map()
         : await lookupRecordVersions(
           db,
-          accepted.map((event) => event.uri),
+          (preview ? accepted.filter((event) => !preview.has(event.uri)) : accepted).map((event) => event.uri),
         );
     // Keep the exclusion if there is a version to retract, including a put
     // earlier in the same batch. Recheck on each projection retry.
     const projectable = quietExclusions.size
       ? accepted.filter((event) => !quietExclusions.has(event) ||
-          ordinaryUris.has(event.uri) || predecessors.has(event.uri))
+          ordinaryUris.has(event.uri) || preview?.has(event.uri) || predecessors.has(event.uri))
       : accepted;
     const requestedAtUs =
       options.authoritativeSourceObservation && !freshBulk && !options.projection
@@ -615,8 +617,14 @@ export async function processRecords(
         ? selectAuthoritativeMutations(current)
         : options.projection
           ? await options.projection.selectCurrent(db, projectable)
-          : selectMutationWinners(projectable, predecessors);
+          : selectMutationWinners(projectable, predecessors, preview);
     attemptDropped.superseded += ordered.superseded;
+
+    // Confirm missing actors before dependent admission on *each* attempt,
+    // including a successful superseded replay after a projection conflict.
+    if (cache && hasDiscoverableMutation && (!earlyLookup || ordered.superseded)) {
+      await cacheKnownActors(db, config, candidates, cache);
+    }
 
     const projectionExclusions = ordered.applied.filter((event) =>
       policyExcluded.has(event),
@@ -665,8 +673,13 @@ export async function processRecords(
       effectiveKnownDids,
       attemptDropped,
     );
-    if (preview) return { accepted: subjectFiltered, dropped: attemptDropped, discoveredDids };
     const projectionEvents = [...subjectFiltered, ...projectionExclusions];
+    if (preview) {
+      // Carry exactly what this chunk would project, including policy
+      // tombstones. The real writer always rereads and guards predecessors.
+      for (const event of projectionEvents) preview.set(event.uri, event);
+      return { accepted: subjectFiltered, dropped: attemptDropped, discoveredDids };
+    }
     const diagnosticCounts: IngestDiagnosticCounts = {
       unknown_collection: attemptDropped.unknownCollection,
       invalid_json: attemptDropped.invalidRecord,
