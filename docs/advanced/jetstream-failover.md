@@ -34,7 +34,7 @@ With 99 configured filters the last slot goes to a removed collection needed for
 
 Sequence numbers and clocks belong to one instance. A commit's repository revision is the same everywhere. A move looks for one of the last commits on the other service and reads without a break from 70 seconds before it up to it. It then starts at the first event of that read. The connection whose events are saved must show that event again, with the same number and `witnessedAt`, before anything is stored. The first checkpoint there changes the service, sequence and epoch in one transaction. Writers still on the old service are rolled back.
 
-Events in the overlap are read again. Record revisions make that harmless, but delivery is at least once, not exactly once.
+Events in the overlap are read again. Record revisions make that harmless, but delivery is at least once, not exactly once. A decoder error, subscription error or unrecognized data envelope stops that read, including at the first inclusive frame. A persistent writer can flush the valid prefix, never later frames from the failed read. A permanently malformed event can block progress. Numeric gaps alone are normal on a filtered stream.
 
 With several services, every connection must first show the last event that had a `witnessedAt` again. Events after it are stored, and may be read again next time.
 
@@ -53,7 +53,7 @@ When a deactivation lacks a usable origin time, its hold uses the validated witn
 
 This errs on the hidden side. If a real reactivation carries no usable time, the account stays hidden until the next one that does. On a service that was never left, the order of the stream decides, as before.
 
-**This rule stays for good after the first move**, not only during the replay. From then on every reactivation needs an origin time later than the last known deactivation.
+**This rule stays for good after the first move**, not only during the replay. From then on every reactivation needs an origin time later than the last known deactivation. A takedown quarantined after a rollback cannot be lifted automatically, even by a later timestamp.
 
 ## When it stops instead
 
@@ -106,7 +106,7 @@ If it never moved, just go back. Otherwise configure that service as the only on
 
 ### Re-upgrading after rollback
 
-Stop all old writers. Restore the original base epoch in the new config. If an old writer advanced after a move and you cannot establish that it used the pinned service and its matching epoch, rebuild. Do not copy a sequence between services, erase a rejection or set `written_cursor = time_us` to bypass verification.
+Stop all old writers. Restore the original base epoch in the new config. Do not mix the versions or let the old version resume after re-upgrade. If an old writer advanced after a move and you cannot establish that it used the pinned service and its matching epoch, rebuild. Do not copy a sequence between services, erase a rejection or set `written_cursor = time_us` to bypass verification.
 
 Without `orderedSource`, only if you have independently confirmed a deliberate rollback to that exact pinned service, mark that number for **verified recovery**, with all writers stopped:
 
@@ -116,5 +116,7 @@ WHERE id = 1 AND namespace IS NOT NULL AND time_us > 0;
 ```
 
 This marker also replaces an earlier manual `written_cursor = time_us` confirmation on such a database. It is not a stream cursor. The next checkpoint replaces it. With a matching ordered epoch no manual marker is needed.
+
+An old writer can update an account without replacing its previous origin time. On detecting rollback, before replay, the writer scans `account_state` and quarantines inactive accounts whose sequence is above the last verified number. This errs on the hidden side: a different epoch's high number can also qualify. The writer logs an error and stops automatic reactivation for these accounts, including in the same epoch. The quarantine survives ordinary progress, further deactivations and later service changes. Inspect it with `SELECT did FROM account_state WHERE held = 2`. Rebuild from trustworthy history to restore automatic handling. Never clear the hold using display time or stale metadata. If another re-upgrade already overwrote the rollback marker, the old changes cannot reliably be identified; rebuild rather than assuming this check can repair them retroactively.
 
 Even with one pinned service the new writer first verifies the last real proof, not the number left by the old writer. If that proof expired, after the failure interval it can re-anchor on the pinned service itself. Recovery may scan and sort `record_versions` once to find up to 32 recent stored operations in the rollback source and epoch, caching candidate commits in the search state. This can cost a full table read on D1. Display time only guides discovery. The service must prove a full overlap through a matching revision and echo its starting sequence and stamp. This starts a **new namespace and epoch**, even on the same host. If no usable commits were stored or retained, or proof fails, ingestion stays stopped. Restore the original history or rebuild.

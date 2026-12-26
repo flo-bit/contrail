@@ -11,5 +11,7 @@ Changes for a single service:
 - A saved sequence number that the service has never assigned now stops ingestion with an error instead of silently continuing from the newest events. The host then points at another instance. That number is not used again without proof.
 - The HTTP check before a connection ends after ten seconds. A scheduled run then fails if the host accepted the request and never answered; before, it ended normally. Alerts on failed runs therefore fire from the first run of such an outage. With several services this holds for any `maxDrainMs`, with one only above ten seconds (default 25).
 - The same commit observed twice no longer counts as newer because of a later timestamp.
+- Decoder and subscription errors stop a read instead of allowing checkpoints past a damaged frame. Unknown data envelopes also fail closed.
+- Re-upgrading after a legacy rollback quarantines potentially stale takedowns above the last verified sequence. Automatic reactivation stops for these accounts. See the rollback guide before changing versions.
 
 Run normal schema initialization to add nine nullable columns to `cursor` and three columns to `account_state`; positions are kept. Upgrade every writer before adding a second service.

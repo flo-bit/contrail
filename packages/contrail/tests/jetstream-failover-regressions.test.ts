@@ -15,7 +15,7 @@ import { findTakeover } from "../src/core/failover";
 import { jetstreamCheckpointStatements, proofCollections, PROOF_COLLECTION } from "../src/core/live-ingest";
 import { ingestEvents } from "../src/core/jetstream";
 import { refreshStaleIdentities } from "../src/core/identity";
-import { accountUpdateStatements } from "../src/core/moderation";
+import { accountUpdateStatements, recomputeModerationStatements } from "../src/core/moderation";
 import { JetstreamLiveSubscription } from "../src/core/jetstream-live";
 
 const wire = vi.hoisted(() => ({ custom: null as null | ((url: URL) => AsyncIterable<string>) }));
@@ -592,8 +592,14 @@ describe("bounded recovery", () => {
     expect(lookup.mock.calls).toEqual([[[A, "did:plc:b"]]]);
     expect(drain.events.map((event) => event.did)).toEqual([A, "did:plc:b"]);
     expect(drain.lastCursor).toBe(702);
+    expect(drain.stats.observedSourceItems).toBe(602);
+    expect(drain.position?.anchors.some((a) => a.collection === PROOF_COLLECTION)).toBe(true);
+    const cut = await ingestEvents(cfg, 100, { maxActorLookups: 1, maxCandidates: 1, maxDrainMs: 5_000 },
+      new Set(), undefined, lookup, { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
+    expect(cut.lastCursor).toBe(101);
+    expect(cut.position?.anchors.some((a) => a.collection === PROOF_COLLECTION)).toBe(false);
   });
-  it("resumes inside a busy rewind, even with 10,001 tied timestamps", async () => {
+  it.each([9_995, 9_996, 9_997, 10_001])("resumes inside a busy rewind with %i tied timestamps", async (count) => {
     const db = await prepared();
     const anchor = { did: A, collection: COMMIT.collection!, rkey: "k100", rev: createTid(BASE + 100, 1), witnessedUs: BASE + 100 * S };
     await db.prepare("UPDATE cursor SET anchors = ?, witnessed_us = ?, failing_since = 0").bind(JSON.stringify([anchor]), anchor.witnessedUs).run();
@@ -601,10 +607,10 @@ describe("bounded recovery", () => {
     wire.custom = async function* (url) {
       dials++;
       const from = Number(url.searchParams.get("cursor"));
-      for (let seq = 1; seq <= 10_003; seq++) {
-        const at = BASE + (seq <= 10_001 ? 35 : seq === 10_002 ? 100 : 110) * S;
+      for (let seq = 1; seq <= count + 2; seq++) {
+        const at = BASE + (seq <= count ? 35 : seq === count + 1 ? 100 : 110) * S;
         if ((from < 1e15 ? seq : at) < from) continue;
-        yield JSON.stringify({ $type: "message", payload: { ...JSON.parse(commit(seq === 10_002 ? 100 : 1)).payload, seq, witnessedAt: iso(at) } });
+        yield JSON.stringify({ $type: "message", payload: { ...JSON.parse(commit(seq === count + 1 ? 100 : 1)).payload, seq, witnessedAt: iso(at) } });
       }
     };
     let session;
@@ -645,6 +651,16 @@ describe("bounded recovery", () => {
     const result = await runScenario(scenario);
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it.each([true, false])("checks a tied sibling independently of an earlier anchor, same revision=%s", async (same) => {
+    const scenario = sparse("scheduled", [15, 30, 30], { partial: !same });
+    scenario.world.ops[2]!.rkey = "sibling";
+    if (!same) scenario.world.ops[2]!.originSkew = S;
+    scenario.world.instances[0]!.omit = [2];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual(same ? [EAST, WEST] : [EAST]);
   });
 
   it.each(MODES)("uses a partial archive only when the complete overlap is present, %s", async (mode) => {
@@ -691,6 +707,58 @@ describe("bounded recovery", () => {
   });
 });
 
+describe("decoder continuity", () => {
+  const malformed = (seq: number) => {
+    const f = JSON.parse(commit(seq));
+    delete f.payload.record;
+    return JSON.stringify(f);
+  };
+  it.each(MODES)("rejects both a bad inclusive proof and a later subscription error, %s", async (mode) => {
+    for (const bad of [malformed(100), malformed(101), frame(101, "unknown", {}), JSON.stringify({ $type: "error", error: "Unavailable" })]) {
+      const db = await prepared();
+      const stop = new AbortController();
+      let passedBad = false;
+      wire.custom = async function* () {
+        try {
+          if (bad !== malformed(100)) yield commit(100);
+          yield bad;
+          passedBad = true;
+          yield commit(102);
+        } finally { stop.abort(); }
+      };
+      if (mode === "scheduled") await expect(runIngestCycle(db, config, { maxDrainMs: 500 })).rejects.toThrow();
+      else await runPersistent(db, config, { batchSize: 1, signal: stop.signal });
+      expect(passedBad).toBe(false);
+      expect(await getLastCursor(db)).toBe(100);
+      expect(await db.prepare("SELECT 1 FROM records_event").first()).toBeNull();
+    }
+  });
+
+  it("cannot shorten an overlap by skipping its malformed first record", async () => {
+    const db = await prepared();
+    const anchor = { did: A, collection: COMMIT.collection!, rkey: "k100", rev: createTid(BASE + 100, 1), witnessedUs: BASE + 100 * S };
+    await db.prepare("UPDATE cursor SET anchors = ?, witnessed_us = ?, failing_since = 0").bind(JSON.stringify([anchor]), anchor.witnessedUs).run();
+    let dials = 0;
+    wire.custom = async function* (url) {
+      const from = Number(url.searchParams.get("cursor"));
+      const bad = ++dials === 3;
+      for (const seq of [70, 100, 110]) {
+        const at = BASE + seq * S;
+        if ((from < 1e15 ? seq : at) < from) continue;
+        const f = JSON.parse(bad && seq === 70 ? malformed(seq) : commit(seq));
+        f.payload.witnessedAt = iso(at);
+        yield JSON.stringify(f);
+      }
+    };
+    const search = async () => findTakeover(db, config, services, await getLivePosition(db, services), {
+      failure: new Error("offline"), limitMs: 30_000, log: config.logger!,
+    });
+    expect(await search()).toBeNull();
+    expect(await getLastCursor(db)).toBe(100);
+    expect(await search()).toMatchObject({ service: WEST, cursor: 70, includeStart: true });
+  });
+});
+
 describe("writers that lost the namespace", () => {
   it("checks startup against one snapshot even if a writer moves immediately after it", async () => {
     const db = await prepared();
@@ -715,7 +783,7 @@ describe("writers that lost the namespace", () => {
   it("roll back every chunk of records and the handles", async () => {
     const db = await prepared();
     wire.custom = async function* () {
-      yield frame(100, "commit", {});
+      yield commit(100);
       yield frame(101, "identity", { identity: { did: A, handle: "stale" } });
       for (let seq = 102; seq <= 160; seq++) yield commit(seq);
       await save(db, 7, BASE, toWest(100));
@@ -927,6 +995,64 @@ describe("a release without namespaces that still writes after a move", () => {
     await expect(runIngestCycle(db, failoverConfig(hosts), { maxDrainMs: 500 })).rejects.toThrow("older release");
     expect(await getLastCursor(db)).toBe(530);
   });
+  it("keeps an unaffected pre-rollback hold eligible for a real later activation", async () => {
+    const db = await prepared();
+    await db.batch(accountUpdateStatements(db, [
+      { did: A, active: false, cursor: 99, timeUs: BASE, originUs: BASE },
+    ], config));
+    await oldWriter(db, 101, "sim");
+    wire.custom = async function* () {
+      yield commit(100);
+      yield frame(101, "identity", { identity: { did: A } });
+      yield frame(102, "account", { account: { did: A, active: true, time: iso(BASE + S) } });
+    };
+    await runIngestCycle(db, config, { maxDrainMs: 500 });
+    expect(await db.prepare("SELECT active, held FROM account_state").first()).toEqual({ active: 1, held: 0 });
+  });
+
+  it.each(MODES)("quarantines stale non-null account metadata before any visible write, %s", async (mode) => {
+    const db = await prepared();
+    await save(db, 100, BASE, toWest(100));
+    const epoch = "sim~west";
+    await db.batch(accountUpdateStatements(db, [
+      { did: A, active: false, cursor: 98, timeUs: BASE, originUs: BASE + 10 * S },
+      { did: A, active: true, cursor: 99, timeUs: BASE, originUs: BASE + 60 * S },
+    ], config, epoch));
+    // The old release left the last activation's origin, an earlier inactive
+    // mark and held=0. Its display clock gives no usable lower bound either.
+    await db.prepare("UPDATE account_state SET active=0, status='takendown', cursor=101, time_us=? WHERE did=?").bind(BASE, A).run();
+    await oldWriter(db, 101, epoch);
+    await db.batch(recomputeModerationStatements(db, config, [A]));
+    const read = () => db.prepare(`SELECT active, held, (SELECT COUNT(*) FROM moderation_hidden WHERE kind='account') AS hides FROM account_state`).first();
+    expect(await read()).toMatchObject({ active: 0, held: 0, hides: 1 });
+    const observations: unknown[] = [];
+    const observed: Database = { dialect: db.dialect, prepare: (sql) => db.prepare(sql), batch: async (statements) => {
+      const result = await db.batch(statements);
+      observations.push(await read());
+      return result;
+    } };
+    const run = async (seq: number, next: string) => {
+      const stop = new AbortController();
+      wire.custom = async function* () {
+        yield frame(seq, "identity", { identity: { did: A } });
+        if (seq === 100) yield frame(101, "account", { account: { did: A, active: false, time: iso(BASE + 90 * S) } });
+        yield next;
+        stop.abort();
+      };
+      if (mode === "scheduled") await runIngestCycle(observed, config, { maxDrainMs: 500 });
+      else await runPersistent(observed, config, { signal: stop.signal, batchSize: 1 });
+    };
+    await run(100, frame(102, "identity", { identity: { did: A } }));
+    expect((await getLivePosition(db, services)).rollback).toBeUndefined();
+    await run(102, frame(103, "account", { account: { did: A, active: true, time: iso(BASE + 60 * S) } }));
+    await save(db, 3, BASE, { namespace: "east2", replaces: { namespace: "west", cursor: 103, service: EAST } });
+    await run(3, frame(4, "account", { account: { did: A, active: true, time: iso(BASE + 60 * S) } }));
+    expect(await getLastCursor(db)).toBe(4);
+    expect(await read()).toMatchObject({ active: 0, held: 2, hides: 1 });
+    expect(observations.length).toBeGreaterThanOrEqual(4);
+    for (const row of observations) expect(row).toMatchObject({ active: 0, hides: 1 });
+  });
+
   it.each([[true, true], [false, true], [true, false], [false, false]])("checks a rollback commit when the frozen proof expired, matches=%s ordered=%s", async (matches, ordered) => {
     const db = await prepared();
     await save(db, 7, BASE, toWest(100));
