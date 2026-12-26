@@ -90,14 +90,22 @@ export interface LivePosition {
   savedAt: number | null;
   /** When the service was first seen failing since the last checkpoint. */
   failingSince: number | null;
-  /** A legacy writer advanced past the saved proof. Even one service must
-   * verify before reading. The epoch scopes the search for rollback commits. */
-  rollback?: { source: string; epoch: string | null };
   /** The service once said that it does not have `cursor`. */
   rejected: boolean;
   /** Progress of the search for another service from this position. */
   search: unknown;
   namespace: string | null;
+}
+
+/** A null marker on a pre-upgrade cursor is normal. Once a new binary has
+ * written a checkpoint, another format must not move it under the old proof. */
+function assertWriter(row: { time_us: number | null; written_cursor: number | null; namespace: string | null } | null) {
+  if (row && (row.written_cursor !== null || row.namespace !== null) && row.written_cursor !== row.time_us) {
+    throw new Error(
+      `An older release changed the live cursor to ${row.time_us}. Stop all writers and serving; ` +
+      "restore a backup from before the downgrade or rebuild from trusted data. See docs/advanced/jetstream-failover.md",
+    );
+  }
 }
 
 export async function getLivePosition(
@@ -110,8 +118,6 @@ export async function getLivePosition(
       // on that row.
       `SELECT c.time_us, c.witnessed_seq, c.witnessed_us, c.anchors, c.saved_at,
          c.failing_since, c.rejected_cursor, c.search, c.namespace, c.written_cursor,
-         (SELECT epoch FROM source_position WHERE id = 1) AS epoch,
-         (SELECT source FROM source_position WHERE id = 1) AS source,
          (SELECT value FROM _contrail_meta WHERE key = ?) AS service
        FROM (SELECT 1 AS id) one LEFT JOIN cursor c ON c.id = one.id`,
     )
@@ -127,29 +133,12 @@ export async function getLivePosition(
       search: string | null;
       namespace: string | null;
       written_cursor: number | null;
-      source: string | null;
-      epoch: string | null;
       service: string | null;
     }>();
-  // Releases without namespaces move the cursor without `written_cursor`. After
-  // a move to another service that seq may be the old service's.
-  if (
-    row?.namespace &&
-    row.time_us !== row.written_cursor &&
-    !row.epoch?.endsWith(`~${row.namespace}`) &&
-    !(row.epoch === null && row.time_us !== null && row.written_cursor === -row.time_us)
-  ) {
-    throw new Error(
-      `an older release saved cursor ${row.time_us} after ingestion had moved to ${row.service}; ` +
-        "it may belong to another service. Stop the older release and see docs/advanced/jetstream-failover.md",
-    );
-  }
+  assertWriter(row);
   const service = row?.service ?? services[0]!;
   if (!services.includes(service)) throw serviceMismatch(services, service);
-  const rollback = row?.time_us != null && row.written_cursor !== null &&
-    row.time_us !== row.written_cursor && !isJetstreamTimestampCursor(row.time_us);
   return {
-    ...(rollback ? { rollback: { source: row.source ?? "jetstream", epoch: row.epoch } } : {}),
     service,
     cursor: row?.time_us ?? null,
     witnessedSeq: row?.witnessed_seq ?? null,
@@ -213,12 +202,18 @@ export async function assertServingSourceCompatibility(
   db: Database,
   orderedSource?: OrderedSourceConfig,
 ): Promise<void> {
-  if (!orderedSource) return;
-  // Never compare the epoch before a move with the namespace after it.
-  const snapshot = () => db.prepare(`SELECT s.source, s.epoch, s.cursor, c.namespace, c.time_us
-    FROM source_position s LEFT JOIN cursor c ON c.id = s.id WHERE s.id = 1`)
-    .first<{ source: string; epoch: string; cursor: string; namespace: string | null; time_us: number | null }>();
+  // Check before serving as well as before ingestion, even without orderedSource.
+  const snapshot = async () => {
+    const row = await db.prepare(`SELECT s.source, s.epoch, s.cursor, c.namespace, c.time_us, c.written_cursor
+      FROM (SELECT 1 AS id) one LEFT JOIN cursor c ON c.id = one.id
+      LEFT JOIN source_position s ON s.id = one.id`)
+      .first<{ source: string | null; epoch: string | null; cursor: string | null; namespace: string | null;
+        time_us: number | null; written_cursor: number | null }>();
+    assertWriter(row);
+    return row?.source == null ? null : row;
+  };
   let existing = await snapshot();
+  if (!orderedSource) return;
   if (!existing) {
     await db
       .prepare(
@@ -434,6 +429,7 @@ export interface CursorFence {
   replaces?: { namespace: string | null; cursor: number; service: string };
 }
 
+const WRITER_OK = "((cursor.written_cursor IS NULL AND cursor.namespace IS NULL) OR COALESCE(cursor.written_cursor = cursor.time_us, FALSE))";
 const PREDECESSOR_SQL = "(COALESCE(cursor.namespace, '') = ? AND cursor.time_us = ?)";
 
 function buildCursorUpsertStatement(
@@ -470,7 +466,7 @@ function buildCursorUpsertStatement(
       `INSERT INTO cursor (id, time_us, witnessed_seq, witnessed_us, anchors, saved_at, namespace, written_cursor)
        VALUES (1, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
-         time_us = ${fence ? `CASE WHEN ${allowed} THEN excluded.time_us END` : "excluded.time_us"},
+         time_us = CASE WHEN ${WRITER_OK}${fence ? ` AND (${allowed})` : ""} THEN excluded.time_us END,
          witnessed_seq = ${keep("witnessed_seq")},
          witnessed_us = ${keep("witnessed_us")},
          anchors = ${keep("anchors")},
@@ -478,7 +474,7 @@ function buildCursorUpsertStatement(
          rejected_cursor = NULL,
          written_cursor = excluded.time_us,
          saved_at = ${position?.unproven ? "COALESCE(cursor.saved_at, excluded.saved_at)" : "excluded.saved_at"}${fence ? ",\n         namespace = excluded.namespace" : ""}
-       WHERE ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
+       WHERE NOT ${WRITER_OK} OR ${fence ? `NOT (${own}) OR ` : ""}${advances}`,
     )
     .bind(
       cursor,
@@ -498,7 +494,7 @@ function buildCursorUpsertStatement(
 export function namespaceGuardStatements(db: Database, fence: CursorFence): Statement[] {
   const from = fence.replaces;
   const lost =
-    `NOT (COALESCE(cursor.namespace, '') = ?${from ? ` OR ${PREDECESSOR_SQL}` : ""})`;
+    `NOT ${WRITER_OK} OR NOT (COALESCE(cursor.namespace, '') = ?${from ? ` OR ${PREDECESSOR_SQL}` : ""})`;
   return [
     // SQLite and D1 serialize write batches. PostgreSQL needs the row held
     // until commit; checkpoints also reach it after the projection lock.
@@ -506,7 +502,7 @@ export function namespaceGuardStatements(db: Database, fence: CursorFence): Stat
       ? [db.prepare("SELECT 1 FROM cursor WHERE id = 1 FOR SHARE")]
       : []),
     db
-      .prepare(`UPDATE cursor SET time_us = NULL WHERE id = 1 AND ${lost}`)
+      .prepare(`UPDATE cursor SET time_us = NULL WHERE id = 1 AND (${lost})`)
       .bind(
         fence.namespace ?? "",
         ...(from ? [from.namespace ?? "", from.cursor] : []),
@@ -522,7 +518,7 @@ export async function saveFailingSince(
   failingSince: number | null,
 ): Promise<void> {
   await db
-    .prepare(`UPDATE cursor SET failing_since = ? ${AT_POSITION}`)
+    .prepare(`UPDATE cursor SET failing_since = ?${failingSince === null ? ", search = NULL" : ""} ${AT_POSITION}`)
     .bind(failingSince, position.cursor, position.namespace ?? "")
     .run();
 }

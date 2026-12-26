@@ -74,11 +74,8 @@ export function resumeSession(position: LivePosition, pooled: boolean): LiveSess
   if (cursor === null || isJetstreamTimestampCursor(cursor)) {
     return pooled ? { ...session, verify: "timestamp" } : session;
   }
-  if (!pooled && !position.rejected && !position.rollback) return session;
+  if (!pooled && !position.rejected) return session;
   if (witnessedSeq === null || witnessedUs === null || witnessedSeq > cursor) {
-    if (position.rollback) throw new JetstreamPositionError(
-      `Cannot verify rollback cursor ${cursor} on ${service}; see docs/advanced/jetstream-failover.md`,
-    );
     if (pooled) {
       throw new Error(
         `no witnessed time was saved from ${service} yet, so its position cannot be ` +
@@ -96,7 +93,6 @@ export function resumeSession(position: LivePosition, pooled: boolean): LiveSess
   return {
     ...session,
     cursor: witnessedSeq,
-    provable: pooled || !!position.rollback,
     start,
     verify: start,
     // Saved when the last event was a commit.
@@ -104,8 +100,13 @@ export function resumeSession(position: LivePosition, pooled: boolean): LiveSess
   };
 }
 
-export function progressOverdue(position: LivePosition): boolean {
-  return Date.now() - (position.savedAt ?? 0) >= FAILOVER_AFTER_MS;
+/** Connected without new data is not an outage. A prior failure no longer
+ * counts; an operator may nevertheless want to check a frozen stream. */
+export async function noteQuiet(db: Database, position: LivePosition, log: Logger) {
+  if (position.failingSince !== null || position.search) await saveFailingSince(db, position, null);
+  if (position.savedAt !== null && Date.now() - position.savedAt >= FAILOVER_AFTER_MS) {
+    log.warn(`[ingest] no verified progress on ${position.service} since ${new Date(position.savedAt).toISOString()}; quiet or stalled, staying on this service`);
+  }
 }
 
 /** The service answered, but does not hold our position. */
@@ -204,8 +205,6 @@ interface ServiceSearch {
   anchor?: CommitAnchor & { offsetUs: number };
   /** Exact inclusive position of the discovery match on this instance. */
   anchorSeq?: number;
-  /** Activity evidence is relative to the source condition. */
-  silent?: boolean;
   /** Actual position of our latest commit on this candidate. Discovery may
    * have stopped at an earlier shared revision with a different delay. */
   latest?: SeenEvent;
@@ -219,37 +218,9 @@ interface ServiceSearch {
   proven?: boolean;
 }
 interface Search {
-  /** Candidates only, never used as stream proofs. */
-  rollback?: { cursor: number; anchors: CommitAnchor[] };
   /** Whose turn it is, so that a slow service cannot starve the others. */
   next: number;
   services: Record<string, ServiceSearch>;
-}
-
-/** v0.42 stored commit revisions but not witnessedAt. Locate commits it
- * accounted for, including when identity traffic followed the last one. Its
- * display time is only a search hint. Even a matching seq would not identify
- * this instance: recovery must prove the overlap and replace the namespace. */
-async function rollbackAnchors(db: Database, position: LivePosition): Promise<CommitAnchor[]> {
-  const { source, epoch } = position.rollback!;
-  const cursor = String(position.cursor);
-  const { results } = await db.prepare(`SELECT did, collection, rkey, source_revision AS rev,
-      source_time_us, source_cursor FROM record_versions
-    WHERE source_id = ? AND COALESCE(source_epoch, '') = ? AND source_revision IS NOT NULL
-      AND indexed_at > ?
-      AND (length(source_cursor) < ? OR (length(source_cursor) = ? AND source_cursor <= ?))
-    ORDER BY length(source_cursor) DESC, source_cursor DESC LIMIT 32`)
-    .bind(source, epoch ?? "", (position.savedAt ?? 0) * 1_000, cursor.length, cursor.length, cursor)
-    .all<Omit<CommitAnchor, "witnessedUs"> & { source_time_us: number; source_cursor: string }>();
-  const anchors: CommitAnchor[] = [];
-  for (const { source_time_us, source_cursor, ...commit } of results) {
-    if (!/^\d+$/.test(source_cursor) || Number(source_cursor) <= (position.witnessedSeq ?? 0)) continue;
-    if (anchors.some((a) => a.did === commit.did && a.rev === commit.rev)) continue;
-    if (!isJetstreamTimestampCursor(source_time_us) || !Number.isSafeInteger(source_time_us)) continue;
-    anchors.push({ ...commit, witnessedUs: source_time_us });
-    if (anchors.length === 10) break;
-  }
-  return anchors;
 }
 
 const MINUTE_US = 60_000_000;
@@ -282,14 +253,14 @@ function searchWindows(newest: CommitAnchor): Array<[number, number]> {
   return windows;
 }
 
-/** Look for a service that can take over from one that failed or is silent.
+/** Look for a service that can take over from one that failed.
  *
  * Nothing is moved here. The returned session starts at an event of the other
  * service from which one unbroken read reached one of our own commits. It has to
  * show that event again before anything is saved, and changes the namespace with
  * its first checkpoint, so an attempt that delivers nothing leaves everything as
  * it was. The current service comes last, and only when it answered without our
- * position or stayed silent: its host name may have been pointed at another
+ * position: its host name may have been pointed at another
  * instance. After a mere outage its own seq is still exact. */
 export async function findTakeover(
   db: Database,
@@ -297,7 +268,7 @@ export async function findTakeover(
   services: string[],
   position: LivePosition,
   options: {
-    /** Why the current service made no progress; "silent" when connected. */
+    /** A hard source failure, never an idle timeout or a database error. */
     failure: unknown;
     log: Logger;
     signal?: AbortSignal;
@@ -308,47 +279,23 @@ export async function findTakeover(
   const { cursor, failingSince } = position;
   const { failure, log, signal, limitMs } = options;
   if (cursor === null) return null;
-  const silent = failure === "silent" || isIdleTimeout(failure);
-  const longEnough = failingSince !== null && Date.now() - failingSince >= FAILOVER_AFTER_MS;
-  if (silent) {
-    if (!progressOverdue(position)) {
-      // It works again and is just quiet. The next failure starts a new count.
-      if (failingSince !== null) await saveFailingSince(db, position, null);
-      return null;
-    }
-  } else {
-    // One failed attempt is not an outage, however long ago the last run was.
-    if (failingSince === null) await saveFailingSince(db, position, Date.now());
-    if (!longEnough) return null;
-  }
-  const collections = proofCollections(getCollectionNsids(config), true);
-  const saved = JSON.stringify(position.search);
-  let search = (position.search as Search | null) ?? { next: 0, services: {} };
-  if (position.rollback && search.rollback?.cursor !== cursor) {
-    search = { next: 0, services: {}, rollback: { cursor, anchors: await rollbackAnchors(db, position) } };
-    await saveSearch(db, position, search);
-  }
-  const rollback = position.rollback ? search.rollback?.anchors : undefined;
-  const anchors = (rollback?.length ? rollback : position.anchors).filter((anchor) => collections.includes(anchor.collection));
-  const lastUs = rollback?.[0]?.witnessedUs ?? position.witnessedUs;
-  if (isJetstreamTimestampCursor(cursor) || lastUs === null || anchors.length === 0) {
-    // A time alone is no position on another service: its clock may differ, and
-    // events would be skipped without a trace.
-    if (!silent) {
-      log.error(
-        `[ingest] ${position.service} is failing, and no commit was saved from it yet that another ` +
-          "service could be matched against. Ingestion continues when it is back. To start on " +
-          "another service instead, see docs/advanced/jetstream-failover.md",
-      );
-    }
+  if (isIdleTimeout(failure)) {
+    await noteQuiet(db, position, log);
     return null;
   }
-
-  // During an outage any later event is missing. A connected service may just
-  // be slow, so only events count that it had time to deliver.
-  const sinceUs = silent ? lastUs + FAILOVER_OVERLAP_US : lastUs;
-  const untilUs = silent ? Date.now() * 1_000 - FAILOVER_OVERLAP_US : Infinity;
-  if (sinceUs >= untilUs) return null;
+  // Even a slow cron needs more than one failed attempt.
+  if (failingSince === null) await saveFailingSince(db, position, Date.now());
+  if (failingSince === null || Date.now() - failingSince < FAILOVER_AFTER_MS) return null;
+  const collections = proofCollections(getCollectionNsids(config), true);
+  const saved = JSON.stringify(position.search);
+  const search = (position.search as Search | null) ?? { next: 0, services: {} };
+  const anchors = position.anchors.filter((anchor) => collections.includes(anchor.collection));
+  const lastUs = position.witnessedUs;
+  if (isJetstreamTimestampCursor(cursor) || lastUs === null || anchors.length === 0) {
+    log.error(`[ingest] ${position.service} is failing and has no saved commit to match. ` +
+      "Wait for the original service or rebuild; see docs/advanced/jetstream-failover.md");
+    return null;
+  }
 
   const wanted = new Map(anchors.map((anchor) => [anchorKey(anchor), anchor]));
   const windows = searchWindows(anchors[0]!);
@@ -427,26 +374,18 @@ export async function findTakeover(
       }
 
       const { offsetUs } = state.anchor;
-      if (state.silent !== silent) {
-        // Never reuse outage evidence to move away from a now quiet service.
-        state.silent = silent;
-        delete state.scan;
-        delete state.latest;
-        delete state.fallback;
-        delete state.newer;
-      }
       if (!state.newer) {
         const before = state.scan?.seq;
         const latest = anchors[0]!;
         const matchLatest = latest.witnessedUs === lastUs;
         // For an outage, continue from the verified discovery operation if it
         // was earlier. Projecting its delay onto the latest one can exclude an
-        // entire tie. Silence still requires the separate one-minute margin.
-        const earlierMatch = !silent && matchLatest && anchorKey(state.anchor) !== anchorKey(latest);
+        // entire tie.
+        const earlierMatch = matchLatest && anchorKey(state.anchor) !== anchorKey(latest);
         const start = state.scan ?? (earlierMatch && state.anchorSeq !== undefined
           ? { seq: state.anchorSeq, witnessedUs: state.anchor.witnessedUs }
           : undefined);
-        const from = sinceUs + (silent ? Math.max(0, offsetUs) : offsetUs);
+        const from = lastUs + offsetUs;
         const end = await read(
           {
             ...step,
@@ -467,21 +406,16 @@ export async function findTakeover(
               return false;
             }
             const seenUs = event.witnessed_us - offsetUs;
-            // Against a silent service require later activity with and without
-            // offset correction: the difference may just be historical lag.
-            const otherUs = silent ? event.witnessed_us : seenUs;
-            const plausible = Math.min(seenUs, otherUs) > sinceUs && Math.max(seenUs, otherUs) <= untilUs;
+            const plausible = seenUs > lastUs;
             if (!matchLatest) return plausible;
 
             const sibling = event.kind === "commit" && event.did === latest.did && event.commit.rev === latest.rev;
             if (state.latest) {
               const elapsed = event.witnessed_us - state.latest.witnessedUs;
-              if (silent) return plausible && lastUs + elapsed > sinceUs && lastUs + elapsed <= untilUs;
               return event.seq > state.latest.seq && (elapsed > 0 || (elapsed === 0 && sibling));
             }
             // Without the exact operation, this could be an earlier sibling.
             if (sibling) return false;
-            if (silent) return plausible;
             // A compacted latest commit may never arrive. Defer the older
             // anchor's estimate until the end of history or until the search
             // has covered our full cross-service reordering allowance.
@@ -492,7 +426,7 @@ export async function findTakeover(
         const exhausted = end === "closed" || (end === "cut" && full && budget.events > 0 && state.scan?.seq === before);
         if (end !== "done" && !(exhausted && state.fallback)) {
           if (end === "cut" && (budget.events <= 0 || !full)) return "later";
-          if (end === "cut" && state.scan?.seq !== before && state.scan!.witnessedUs < untilUs) continue;
+          if (end === "cut" && state.scan?.seq !== before) continue;
           // Look the commit up again next time: the name may stand for another
           // instance by then.
           const foundUs = state.anchor.witnessedUs;
@@ -504,9 +438,7 @@ export async function findTakeover(
         delete state.latest;
         delete state.fallback;
         state.newer = true;
-        if (longEnough) continue;
       }
-      if (!longEnough) return "no";
       if (state.proven) return "proven";
 
       // One unbroken read from before the commit up to it. Interrupted by time,
@@ -549,12 +481,9 @@ export async function findTakeover(
   };
 
   const others = services.filter((service) => service !== position.service);
-  const candidates = position.rollback && isPositionLost(failure)
-    ? [position.service, ...others]
-    : silent || isPositionLost(failure) ? [...others, position.service] : others;
+  const candidates = isPositionLost(failure) ? [...others, position.service] : others;
   if (!candidates.length) return null;
   let found: string | null = null;
-  let unfinished = false;
   const first = search.next % candidates.length;
   for (let turn = 0; turn < candidates.length; turn++) {
     const index = (first + turn) % candidates.length;
@@ -562,21 +491,15 @@ export async function findTakeover(
     const verdict = await advance(service, (search.services[service] ??= {}));
     if (verdict === "no") continue;
     // An unfinished one goes on first in the next run. Not twice in a row for the
-    // current service: silent as it is, it would use up the time of every run. If
+    // current service: it could use up the time of every run. If
     // the attempt with a proven service fails, the next one has its turn.
     const yields = verdict === "proven" || (turn === 0 &&
       (service === position.service || probes < 0 || budget.events <= 0));
     search.next = yields ? index + 1 : index;
     if (verdict === "proven") found = service;
-    else unfinished = true;
     break;
   }
   if (JSON.stringify(search) !== saved) await saveSearch(db, position, search);
-  // Silence everywhere is a quiet network, not a failing service.
-  const evidence = Object.values(search.services).some((state) => state.silent && state.newer);
-  if (silent && evidence !== (failingSince !== null) && (evidence || !unfinished)) {
-    await saveFailingSince(db, position, evidence ? Date.now() : null);
-  }
   if (!found) return null;
 
   const { anchor, first: start } = search.services[found]!;

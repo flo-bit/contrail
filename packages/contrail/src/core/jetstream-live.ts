@@ -407,6 +407,10 @@ export class JetstreamLiveSubscription
     const floor = options.includeStart ? this.#wireCursor - 1 : this.#wireCursor;
     const cursor = { load: async () => floor, async save() {} };
     let transportFailure: unknown;
+    // Bound a WebSocket upgrade separately from the cursor preflight. Once
+    // connected, an open socket with no new events is not a failed dial.
+    const handshake = new AbortController();
+    let opening: ReturnType<typeof setTimeout> | undefined;
     const transport =
       options.liveTransport ??
       websocketTransport({
@@ -414,7 +418,10 @@ export class JetstreamLiveSubscription
         // ingestion loop reconnect from its durable cursor instead of allowing
         // ws-client to retry an unclassifiable stale cursor forever.
         shouldReconnect: false,
-        onConnect: () => options.onConnectionOpen?.(),
+        onConnect: () => {
+          clearTimeout(opening);
+          options.onConnectionOpen?.();
+        },
         onClose: (detail) =>
           options.onConnectionClose?.({
             code: detail.code,
@@ -462,8 +469,9 @@ export class JetstreamLiveSubscription
       // Account lifecycle is enforced by both scheduled and persistent ingest.
       // Sync events still have no projection semantics here.
       kinds: options.kinds ?? ["commit", "identity", "account"],
-      signal: options.signal,
+      signal: options.signal ? AbortSignal.any([options.signal, handshake.signal]) : handshake.signal,
       liveTransport: tapTransport(transport, (frame) => {
+        clearTimeout(opening);
         if (transportFailure !== undefined) throw transportFailure;
         options.onFrame?.();
         envelope = readWireEnvelope(frame);
@@ -506,6 +514,9 @@ export class JetstreamLiveSubscription
         });
       }
       preflightComplete = true;
+      if (!options.liveTransport) {
+        opening = setTimeout(() => handshake.abort(new Error("Jetstream WebSocket handshake timed out")), ANSWER_TIMEOUT_MS);
+      }
       for await (const event of client.live(liveOptions)) {
         if (transportFailure !== undefined) throw transportFailure;
         this.cursor = advanceJetstreamCursor(this.cursor, event.seq);
@@ -517,7 +528,10 @@ export class JetstreamLiveSubscription
         );
       }
       if (transportFailure !== undefined) throw transportFailure;
+      handshake.signal.throwIfAborted();
     } catch (error) {
+      clearTimeout(opening);
+      handshake.signal.throwIfAborted();
       if (
         error instanceof JetstreamLiveHistoryExpiredError ||
         error instanceof JetstreamPositionError
@@ -546,6 +560,8 @@ export class JetstreamLiveSubscription
         }
       }
       throw error;
+    } finally {
+      clearTimeout(opening);
     }
   }
 }

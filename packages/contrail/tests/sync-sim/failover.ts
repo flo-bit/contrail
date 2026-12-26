@@ -401,6 +401,7 @@ export interface Durable {
 export interface Outcome {
   violations: string[];
   errors: string[];
+  warnings: string[];
   /** Every distinct durable checkpoint in commit order. */
   checkpoints: Durable[];
   /** Durable service after each change. */
@@ -582,7 +583,7 @@ async function checkFinal(db: Database, world: World, config: ReturnType<typeof 
 
 export async function runScenario(scenario: Scenario, inner: Database = createTestDb()): Promise<Outcome> {
   const { world } = scenario;
-  const logged = { ...quiet, error: (...parts: unknown[]) => { outcome.errors.push(parts.join(" ")); } };
+  const logged = { ...quiet, warn: (...parts: unknown[]) => { outcome.warnings.push(parts.join(" ")); }, error: (...parts: unknown[]) => { outcome.errors.push(parts.join(" ")); } };
   const config = { ...failoverConfig(scenario.pool), logger: logged };
   if (scenario.dependentRsvp) config.collections.rsvp!.discover = false;
   const random = rng(scenario.seed ?? 1);
@@ -599,7 +600,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     random,
   };
   const outcome: Outcome = {
-    violations: [], errors: [], checkpoints: [], services: [], serviceTimes: [], connections: run.connections, db: inner, stopped: null,
+    violations: [], errors: [], warnings: [], checkpoints: [], services: [], serviceTimes: [], connections: run.connections, db: inner, stopped: null,
   };
 
   let armed = false;
@@ -773,7 +774,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
         }
       })());
     } else {
-      const logger = { ...quiet, error: (...parts: unknown[]) => failed(parts.join(" ")) };
+      const logger = { ...logged, error: (...parts: unknown[]) => failed(parts.join(" ")) };
       const ends = [...(scenario.overlaps ?? []).filter((time) => time < scenario.until), scenario.until].sort((a, b) => a - b);
       for (const end of ends) {
         if (now() >= end) continue;

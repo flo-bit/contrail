@@ -105,7 +105,7 @@ const account = (seq: number, did: string, active: boolean) => ({
   seq,
   time_us: seq,
   did,
-  account: { did, active, ...(active ? {} : { status: "deactivated" }) },
+  account: { did, active, time: `1970-01-01T00:00:00.${String(seq).padStart(6, "0")}Z`, ...(active ? {} : { status: "deactivated" }) },
 });
 
 const backlog = (count: number, from = 1) =>
@@ -783,6 +783,7 @@ describe("several services, events without a witnessedAt", () => {
     expect(after.length).toBeGreaterThan(2);
     expect(after.at(-1)!.time_us).toBe(2_100);
     let previous = 100;
+    expect(after[0]!.failing_since).toBeGreaterThan(T0);
     for (const row of after) {
       expect(row.time_us).toBeGreaterThan(previous);
       previous = row.time_us!;
@@ -790,7 +791,7 @@ describe("several services, events without a witnessedAt", () => {
       expect(row).toMatchObject({
         witnessed_seq: 100,
         saved_at: start.saved_at,
-        failing_since: start.failing_since,
+        failing_since: after[0]!.failing_since,
       });
     }
     if (pace.limit) expect(after.slice(0, -1).every((row) => row.failed)).toBe(true);
@@ -826,14 +827,14 @@ describe("several services, events without a witnessedAt", () => {
     expect(await rkeys(inner)).toEqual(expected(101, 432));
   });
 
-  it("stretches with and without, cut after two parts every time", async () => {
+  it("stretches with and without, cut after two writes including a new failure marker", async () => {
     const { inner, config } = await proven();
     source.events = stretch(101, 432, (seq) => seq === 221 || seq === 352);
 
     // A part takes 21 seconds, and none is started after 40 of the 50.
     const after = await cycles(inner, config, 432, { writeMs: 21_000 }, {});
     expect(after.map((row) => [row.time_us, row.witnessed_seq])).toEqual([
-      [200, 100], [221, 221], [321, 221], [352, 352], [432, 352],
+      [200, 100], [221, 221], [321, 221], [352, 352], [402, 352], [432, 352],
     ]);
     expect(await rkeys(inner)).toEqual(expected(101, 432));
   });

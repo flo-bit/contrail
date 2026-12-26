@@ -7,7 +7,6 @@ import type {
   ContrailConfig,
   Database,
   IngestEvent,
-  Logger,
   Statement,
 } from "./types";
 import {
@@ -22,12 +21,11 @@ import {
   namespaceGuardStatements,
   type CommitAnchor,
   type CursorFence,
-  type LivePosition,
   type WitnessedPosition,
 } from "./db";
 import { createIngestEvent, recordTimeUs } from "./ingest";
 import { applyIdentityEventStatement } from "./identity";
-import { moderationLockStatements, type AccountUpdate } from "./moderation";
+import { type AccountUpdate } from "./moderation";
 
 type JetstreamCommitEvent = Extract<JetstreamLiveEvent, { kind: "commit" }>;
 
@@ -42,31 +40,8 @@ export async function prepareLiveIngestSession(
     await initSchema(db, config);
     state.schemaInitialized = true;
   }
-  await assertServingSourceCompatibility(db, config.orderedSource);
+  if (config.orderedSource) await assertServingSourceCompatibility(db, config.orderedSource);
   await assertJetstreamServiceCompatibility(db, services);
-}
-
-/** v0.42 overwrites account state without updating origin/hold metadata. A
- * rollback can therefore leave a believable but unrelated origin. Quarantine
- * affected takedowns before any replay, even a same-epoch replay. This write
- * only tightens holds; it must survive a failed dial or a later checkpoint
- * that removes the rollback marker. Never infer an origin from display time. */
-export async function quarantineRollbackTakedowns(db: Database, position: LivePosition, log: Logger) {
-  if (!position.rollback) return;
-  // Do not filter by epoch. The legacy row can have a null epoch, or an
-  // epoch different from the one left in source_position. This can also
-  // quarantine an older namespace's unrelated high sequence. Err hidden.
-  await db.batch([
-    ...moderationLockStatements(db),
-    db.prepare(`UPDATE account_state SET held = 2, origin_us = NULL, inactive_us = NULL
-      WHERE active = 0 AND held <> 2 AND cursor > ?
-        AND EXISTS (SELECT 1 FROM cursor WHERE id = 1 AND time_us = ?
-          AND COALESCE(namespace, '') = ? AND written_cursor <> time_us)`)
-      .bind(position.witnessedSeq ?? -1, position.cursor, position.namespace ?? ""),
-  ]);
-  if (await db.prepare("SELECT 1 FROM account_state WHERE held = 2 LIMIT 1").first()) {
-    log.error("[ingest] automatic reactivation stopped for rollback takedowns with no reliable origin (held = 2); see docs/advanced/jetstream-failover.md");
-  }
 }
 
 const inactiveOf = (update: AccountUpdate | undefined) =>

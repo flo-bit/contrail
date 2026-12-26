@@ -32,6 +32,8 @@ import {
   forgetTakeover,
   isPositionLost,
   isIdleTimeout,
+  noteQuiet,
+  FAILOVER_AFTER_MS,
   resumeSession,
   type LiveSession,
 } from "./failover";
@@ -43,7 +45,6 @@ import {
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
-  quarantineRollbackTakedowns,
   upsertAccountUpdate,
   WitnessedPositionTracker,
 } from "./live-ingest";
@@ -127,7 +128,6 @@ export async function runPersistent(
 
   while (!signal?.aborted) {
     const position = await getLivePosition(db, services);
-    await quarantineRollbackTakedowns(db, position, log);
     const session: LiveSession = takeover ?? resumeSession(position, pooled);
     if (session.verify && options?.createSubscription) {
       throw new JetstreamPositionError(
@@ -155,7 +155,13 @@ export async function runPersistent(
       if (pooled && !stream.failure && !stream.progressed && !signal?.aborted) {
         stream.failure = new Error(`${session.service} closed the connection without sending anything new`);
       }
-      if (pooled && (stream.progressed || isIdleTimeout(stream.failure))) reconnectAttempts = 0;
+      if (isIdleTimeout(stream.failure)) {
+        if (!signal?.aborted) await noteQuiet(db, await getLivePosition(db, services), log);
+        reconnectAttempts = 0;
+        await sleepAbortable(1_000, signal);
+        continue;
+      }
+      if (stream.progressed) reconnectAttempts = 0;
       if (stream.failure) {
         failure = stream.failure;
         throw failure;
@@ -166,15 +172,13 @@ export async function runPersistent(
       // Retrying a lost position until the service accepts the number again, at
       // another event, would turn this error into silent loss.
       if (isPositionLost(err) && !session.fence.replaces) await saveRejected(db, position);
-      if (!pooled && !position.rollback && isPositionLost(err)) throw err;
+      if (!pooled && isPositionLost(err)) throw err;
       log.error(`${failure ? "Jetstream connection" : "Persistent ingestion"} error: ${err}`);
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
       log.log(`Reconnecting in ${delay}ms (attempt ${reconnectAttempts})...`);
       await sleepAbortable(delay, signal);
-      if ((pooled || position.rollback) && failure && !signal?.aborted) {
-        // Silence arrives here too: the client ends a connection that delivered
-        // nothing for a minute. Read again, as the stream may have saved more.
+      if (pooled && failure && !signal?.aborted) {
         try {
           const current = await getLivePosition(db, services);
           if (session.fence.replaces && current.namespace !== session.fence.namespace) {
@@ -224,6 +228,7 @@ async function streamAndFlush(
   // different service: nothing this stream reads can be saved any more then.
   const streamAbort = new AbortController();
   let replaced: unknown;
+  let lastProgress = Date.now();
   const subscription = opts.createSubscription
     ? opts.createSubscription(cursor, signal)
     : new JetstreamLiveSubscription({
@@ -309,6 +314,7 @@ async function streamAndFlush(
     unprovenThrough = null;
     pendingCursor = Math.max(pendingCursor ?? 0, event.seq);
     progressed = true;
+    lastProgress = Date.now();
   };
   // Commits from `excludeRepos.dids` dropped before buffering, counted in the
   // diagnostics with the next checkpoint.
@@ -437,7 +443,6 @@ async function streamAndFlush(
         }
       }
     }
-
   };
   const flush = (last = false): Promise<void> => {
     const work = flushPending.catch(() => {}).then(() => flushWork(last));
@@ -450,6 +455,10 @@ async function streamAndFlush(
   // the next event or abort. Errors log and retry next interval rather than
   // propagate, so transient DB hiccups don't force a reconnect.
   const flushTimer = setInterval(() => {
+    if (Date.now() - lastProgress >= FAILOVER_AFTER_MS) {
+      log.warn(`[ingest] no verified progress on ${session.service}; quiet or stalled, staying on this service`);
+      lastProgress = Date.now();
+    }
     flush().catch((err) => {
       log.error(`Timer flush failed: ${err}`);
       if (isNamespaceReplacedError(err)) {

@@ -199,6 +199,6 @@ an open limit.
 
 Limits: omissions in each instance are fixed, each actor's own events keep
 their order, and clocks have a constant error. Each generated history ends in
-steady events: a stall is only recognized by later ones. Random incidents deliver
+steady events. A connected stall alone does not trigger failover. Random incidents deliver
 an event in 300 ms or less. Separate cases require progress at 600 ms, and a
 synthetic transport exercises a rewind with over 10,000 tied frames.

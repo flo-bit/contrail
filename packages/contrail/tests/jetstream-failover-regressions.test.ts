@@ -198,13 +198,13 @@ describe.each(MODES)("when to move, %s", (mode) => {
     expect(result.errors.join()).toContain("closed the connection");
   });
 
-  it("leaves a stalled service although its last event had no witnessedAt", async () => {
-    const scenario = sparse(mode, [20, 40, 120, 180, 240, 300, 360]);
+  it("does not leave a quiet service because its last event had no witnessedAt", async () => {
+    const scenario = sparse(mode, [20, 40, 120, 180, 240, 300, 360], { partial: true });
     scenario.world.instances[0] = instance(5_000, { witnessedAtOf: { 5_001: null }, stalls: [{ from: 90 * S, to: 50 * MIN }] });
     scenario.world.hosts.east = steady(0);
     const result = await runScenario(scenario);
     expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.services).toEqual([EAST]);
   });
 
   it("leaves a service that goes on without witnessedAt instead of reading the same events forever", async () => {
@@ -322,7 +322,7 @@ describe("scheduled, a stretch of events without witnessedAt while the other ser
   });
 
   it("fails visibly once a run cannot get past what it has to read again", async () => {
-    const result = await runScenario(stretch(599, { deliveryMs: 40, partial: true }));
+    const result = await runScenario(stretch(599, { deliveryMs: 60, partial: true }));
     expect(result.violations).toEqual([]);
     const reached = result.checkpoints.at(-1)!.time_us;
     expect(reached).toBeGreaterThan(5_549);
@@ -332,7 +332,7 @@ describe("scheduled, a stretch of events without witnessedAt while the other ser
 
   // What was stored grows until reading it again takes the whole run, so in the
   // end the saved number is reached with no time left, or only just not.
-  it.each([31, 33, 37, 41, 43, 70, 130, 400, 900])("no run that has events waiting ends without progress or an error, %s ms each", async (deliveryMs) => {
+  it.each([45, 50, 61, 66, 74, 82, 86, 130, 400, 900])("no run that has events waiting ends without progress or an error, %s ms each", async (deliveryMs) => {
     const scenario = gap("scheduled", 599, { deliveryMs, partial: true });
     const result = await runScenario(scenario);
     expect(result.violations).toEqual([]);
@@ -343,8 +343,7 @@ describe("scheduled, a stretch of events without witnessedAt while the other ser
     expect(failed).toEqual(expect.arrayContaining(runs));
   });
 
-  // 400 events of 28 ms are 11.2 of the 12.5 s a run has for the service once
-  // nothing with a witnessedAt came for two minutes.
+  // Even a long reread can end at a genuinely quiet live edge.
   it.each([400, 440, 100])("a quiet stream is no failure after %s of them were read again", async (count) => {
     const scenario = gap("scheduled", count, { deliveryMs: 28 });
     scenario.world.ops = scenario.world.ops.slice(0, 300 + count);
@@ -353,14 +352,12 @@ describe("scheduled, a stretch of events without witnessedAt while the other ser
     expect(result.errors.filter((e) => e.includes("Error:"))).toEqual([]);
     expect(await getLivePosition(result.db, services)).toMatchObject({ service: EAST, cursor: 5_299 + count, witnessedSeq: 5_299, failingSince: null });
 
-    // Another service that comes up later has what followed the last event with a
-    // witnessedAt, so ingestion moves. It still takes two minutes, and no run fails.
+    // A peer becoming available cannot change a quiet source into a failure.
     scenario.world.hosts.west = [{ from: 0, to: "refused" }, { from: 27 * MIN, to: 1 }];
     const moved = await runScenario(scenario);
     expect(moved.violations).toEqual([]);
     expect(moved.errors.filter((e) => e.includes("Error:"))).toEqual([]);
-    expect(moved.services).toEqual([EAST, WEST]);
-    expect(moved.serviceTimes[1]).toBeGreaterThan(29 * MIN);
+    expect(moved.services).toEqual([EAST]);
   });
 });
 
@@ -508,18 +505,18 @@ describe("scheduled, a host that never answers", () => {
     expect(result.errors.filter((e) => e.includes("did not answer") || e.includes("timed out")).length).toBe(11);
   });
 
-  it("a host that opens connections and never sends anything does not take the turn of the others", async () => {
-    const result = await runScenario(busy("scheduled", { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "mute" }], west: steady(1) } }));
+  it("warns on connected silence without probing any peer", async () => {
+    const result = await runScenario(busy("scheduled", { hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "mute" }], west: steady(1) } }, { partial: true }));
     expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST, WEST]);
-    expect(result.serviceTimes[1]).toBeGreaterThan(14 * MIN);
-    expect(result.serviceTimes[1]).toBeLessThan(17 * MIN);
+    expect(result.services).toEqual([EAST]);
+    expect(result.connections.every((c) => c.host === "east")).toBe(true);
+    expect(result.warnings.join()).toContain("quiet or stalled");
   });
 
   it("a service that showed newer events and then hangs does not take the turn of a third", async () => {
     const north = instance(700, { delay: 300_000, skew: -20 * MIN });
     const scenario = busy("scheduled", {
-      hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "mute" }], west: [{ from: 0, to: 1 }, { from: 13 * MIN + 40 * S, to: "mute" }], north: steady(2) },
+      hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "refused" }], west: [{ from: 0, to: 1 }, { from: 12 * MIN, to: "mute" }], north: steady(2) },
     }, { pool: ["east", "west", "north"] });
     scenario.world.instances.push(north);
     const result = await runScenario(scenario);
@@ -527,15 +524,13 @@ describe("scheduled, a host that never answers", () => {
     expect(result.services).toEqual([EAST, "https://north"]);
   });
 
-  it("a connected silent service does not take the turn of one that has newer events", async () => {
+  it("resets a hard failure after a quiet reconnect", async () => {
     const result = await runScenario(busy("scheduled", {
-      instances: [instance(5_000, { delay: 200_000, stalls: [{ from: 10 * MIN, to: 500 * MIN }] }), instance(90, { seqStep: 3, delay: 900_000 })],
-    }));
+      hosts: { east: [{ from: 0, to: 0 }, { from: 10 * MIN, to: "refused" }, { from: 11 * MIN, to: "mute" }], west: steady(1) },
+    }, { partial: true }));
     expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST, WEST]);
-    // Two minutes of silence, then two minutes of evidence against it.
-    expect(result.serviceTimes[1]).toBeGreaterThan(14 * MIN);
-    expect(result.serviceTimes[1]).toBeLessThan(17 * MIN);
+    expect(result.connections.every((c) => c.host === "east")).toBe(true);
+    expect((await getLivePosition(result.db, services)).failingSince).toBeNull();
   });
 });
 
@@ -599,6 +594,27 @@ describe("bounded recovery", () => {
       new Set(), undefined, lookup, { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
     expect(cut.lastCursor).toBe(101);
     expect(cut.position?.anchors.some((a) => a.collection === PROOF_COLLECTION)).toBe(false);
+  });
+  it("keeps proof bursts on the correct side of a 50-record cut with held dependent actors", async () => {
+    const cfg = failoverConfig(["east", "west"]);
+    cfg.collections.rsvp!.discover = false;
+    const dependent = (seq: number) => frame(seq, "commit", {
+      rev: createTid(BASE + seq, 1), collection: cfg.collections.rsvp!.collection, operation: "create",
+      rkey: `r${seq}`, record: COMMIT.record, cid: `bafy${seq}`,
+    });
+    vi.stubGlobal("fetch", async () => new Response("", { status: 426 }));
+    wire.custom = async function* () {
+      for (let seq = 101; seq <= 150; seq++) yield dependent(seq);
+      for (let seq = 151; seq <= 850; seq++) yield frame(seq, "commit", {
+        rev: createTid(BASE + seq, 1), collection: PROOF_COLLECTION, operation: "delete", rkey: "self",
+      });
+      yield dependent(851);
+    };
+    const { chunks, stats } = await ingestEvents(cfg, 100, undefined, new Set(), undefined, async (dids) => new Set(dids),
+      { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
+    expect(stats.actorLookups).toBe(1);
+    expect(chunks.map((part) => [part.events.length, part.lastCursor, part.position?.witnessedSeq])).toEqual([[50, 850, 850], [1, 851, 851]]);
+    expect(chunks[0]?.position?.anchors[0]?.collection).toBe(PROOF_COLLECTION);
   });
   it.each([9_995, 9_996, 9_997, 10_001])("resumes inside a busy rewind with %i tied timestamps", async (count) => {
     const db = await prepared();
@@ -675,7 +691,7 @@ describe("bounded recovery", () => {
     [-1, 0, "missingOp", false, false],
     [1, 0, "sibling", true, false], [-1, 0, "none", true, false],
     [0, 90_000, "sibling", true, false], [0, 90_000, "later", true, false],
-    [1, 0, "later", true, false], [1, 0, "stalled", true, true],
+    [1, 0, "later", true, false], [1, 0, "stalled", true, false],
     [1, 0, "continued", false, true],
   ] as const)("activity with delays %i/%i ms, %s, silent=%s", async (olderMs, latestMs, shape, silent, eligible) => {
     const db = await prepared();
@@ -710,7 +726,7 @@ describe("bounded recovery", () => {
     for (let run = 0; run < 5 && !session; run++) {
       dials = frames = 0;
       session = await findTakeover(db, config, services, await getLivePosition(db, services), {
-        failure: silent ? "silent" : new Error("offline"), limitMs: 30_000, log: config.logger!,
+        failure: new Error(silent ? "WebSocket idle timeout" : "offline"), limitMs: 30_000, log: config.logger!,
       });
       expect(dials).toBeLessThanOrEqual(4);
       expect(frames).toBeLessThanOrEqual(10_000);
@@ -815,6 +831,42 @@ describe("decoder continuity", () => {
   });
 });
 
+describe("incremental checkpoints during takeover", () => {
+  it.each(["before", "after"])("keeps the first batch and fences a stale writer when the second fails %s commit", async (when) => {
+    const db = await prepared();
+    const anchor = { did: A, collection: COMMIT.collection!, rkey: "k100", rev: createTid(BASE + 100, 1), witnessedUs: BASE + 100 * S };
+    await db.prepare("UPDATE cursor SET anchors = ?, witnessed_us = ?, failing_since = 0").bind(JSON.stringify([anchor]), anchor.witnessedUs).run();
+    const starts: number[] = [];
+    wire.custom = async function* (url) {
+      if (url.hostname === "east") throw new Error("offline");
+      const from = Number(url.searchParams.get("cursor"));
+      starts.push(from);
+      for (let seq = 70; seq <= 190; seq++) {
+        const at = BASE + seq * S;
+        if ((from < 1e15 ? seq : at) < from) continue;
+        const event = JSON.parse(commit(seq));
+        event.payload.witnessedAt = iso(at);
+        yield JSON.stringify(event);
+      }
+    };
+    let batches = 0;
+    const unreliable: Database = { ...db, async batch(work) {
+      if (++batches !== 2) return db.batch(work);
+      if (when === "after") await db.batch(work);
+      throw new Error("batch two failed");
+    } };
+    await expect(runIngestCycle(unreliable, config, {}, { schemaInitialized: true })).rejects.toThrow("batch two failed");
+    const saved = when === "after" ? 169 : 119;
+    expect(await getLivePosition(db, services)).toMatchObject({ service: WEST, cursor: saved, witnessedSeq: saved });
+    expect(await getLastCursor(db)).toBe(saved);
+    await expect(save(db, 200, BASE, { namespace: null })).rejects.toThrow();
+    await runIngestCycle(db, config);
+    expect(starts.at(-1)).toBe(saved);
+    expect(await getLivePosition(db, services)).toMatchObject({ service: WEST, cursor: 190 });
+    expect(Number((await db.prepare("SELECT COUNT(*) AS n FROM records_event").first<{ n: number }>())!.n)).toBe(121);
+  });
+});
+
 describe("writers that lost the namespace", () => {
   it("checks startup against one snapshot even if a writer moves immediately after it", async () => {
     const db = await prepared();
@@ -822,7 +874,7 @@ describe("writers that lost the namespace", () => {
     let moved = false;
     const racing: Database = { ...db, prepare(sql) {
       const stmt = db.prepare(sql);
-      if (!sql.includes("FROM source_position")) return stmt;
+      if (!sql.includes("JOIN source_position")) return stmt;
       return { ...stmt, async first<T>() {
         const row = await stmt.first<T>();
         if (!moved) {
@@ -1051,104 +1103,35 @@ describe("a release without namespaces that still writes after a move", () => {
     await expect(runIngestCycle(db, failoverConfig(hosts), { maxDrainMs: 500 })).rejects.toThrow("older release");
     expect(await getLastCursor(db)).toBe(530);
   });
-  it("keeps an unaffected pre-rollback hold eligible for a real later activation", async () => {
-    const db = await prepared();
-    await db.batch(accountUpdateStatements(db, [
-      { did: A, active: false, cursor: 99, timeUs: BASE, originUs: BASE },
-    ], config));
-    await oldWriter(db, 101, "sim");
-    wire.custom = async function* () {
-      yield commit(100);
-      yield frame(101, "identity", { identity: { did: A } });
-      yield frame(102, "account", { account: { did: A, active: true, time: iso(BASE + S) } });
-    };
-    await runIngestCycle(db, config, { maxDrainMs: 500 });
-    expect(await db.prepare("SELECT active, held FROM account_state").first()).toEqual({ active: 1, held: 0 });
-  });
-
-  it.each(MODES)("quarantines stale non-null account metadata before any visible write, %s", async (mode) => {
-    const db = await prepared();
-    await save(db, 100, BASE, toWest(100));
-    const epoch = "sim~west";
-    await db.batch(accountUpdateStatements(db, [
-      { did: A, active: false, cursor: 98, timeUs: BASE, originUs: BASE + 10 * S },
-      { did: A, active: true, cursor: 99, timeUs: BASE, originUs: BASE + 60 * S },
-    ], config, epoch));
-    // The old release left the last activation's origin, an earlier inactive
-    // mark and held=0. Its display clock gives no usable lower bound either.
-    await db.prepare("UPDATE account_state SET active=0, status='takendown', cursor=101, time_us=? WHERE did=?").bind(BASE, A).run();
-    await oldWriter(db, 101, epoch);
-    await db.batch(recomputeModerationStatements(db, config, [A]));
-    const read = () => db.prepare(`SELECT active, held, (SELECT COUNT(*) FROM moderation_hidden WHERE kind='account') AS hides FROM account_state`).first();
-    expect(await read()).toMatchObject({ active: 0, held: 0, hides: 1 });
-    const observations: unknown[] = [];
-    const observed: Database = { dialect: db.dialect, prepare: (sql) => db.prepare(sql), batch: async (statements) => {
-      const result = await db.batch(statements);
-      observations.push(await read());
-      return result;
-    } };
-    const run = async (seq: number, next: string) => {
-      const stop = new AbortController();
-      wire.custom = async function* () {
-        yield frame(seq, "identity", { identity: { did: A } });
-        if (seq === 100) yield frame(101, "account", { account: { did: A, active: false, time: iso(BASE + 90 * S) } });
-        yield next;
-        stop.abort();
-      };
-      if (mode === "scheduled") await runIngestCycle(observed, config, { maxDrainMs: 500 });
-      else await runPersistent(observed, config, { signal: stop.signal, batchSize: 1 });
-    };
-    await run(100, frame(102, "identity", { identity: { did: A } }));
-    expect((await getLivePosition(db, services)).rollback).toBeUndefined();
-    await run(102, frame(103, "account", { account: { did: A, active: true, time: iso(BASE + 60 * S) } }));
-    await save(db, 3, BASE, { namespace: "east2", replaces: { namespace: "west", cursor: 103, service: EAST } });
-    await run(3, frame(4, "account", { account: { did: A, active: true, time: iso(BASE + 60 * S) } }));
-    expect(await getLastCursor(db)).toBe(4);
-    expect(await read()).toMatchObject({ active: 0, held: 2, hides: 1 });
-    expect(observations.length).toBeGreaterThanOrEqual(4);
-    for (const row of observations) expect(row).toMatchObject({ active: 0, hides: 1 });
-  });
-
-  it.each([[true, true], [false, true], [true, false], [false, false]])("checks a rollback commit when the frozen proof expired, matches=%s ordered=%s", async (matches, ordered) => {
-    const db = await prepared();
-    await save(db, 7, BASE, toWest(100));
-    // A global identity event followed the last rollback commit.
-    await oldWriter(db, 531, "sim~west");
-    await db.prepare("UPDATE cursor SET failing_since = 0").run();
-    if (!ordered) {
-      await db.prepare("DELETE FROM source_position").run();
-      await db.prepare("UPDATE cursor SET written_cursor = -time_us").run();
+  it.each(MODES)("stops without a dial before or after a move, even for the right epoch, %s", async (mode) => {
+    for (const moved of [false, true]) {
+      const db = await prepared();
+      if (moved) await save(db, 7, BASE, toWest(100));
+      await db.batch(accountUpdateStatements(db, [
+        { did: A, active: false, cursor: 99, timeUs: BASE, originUs: BASE },
+      ], config));
+      await oldWriter(db, 101, moved ? "sim~west" : "sim");
+      let dials = 0;
+      wire.custom = async function* () { dials++; yield commit(102); };
+      const run = mode === "scheduled" ? runIngestCycle(db, config) : runPersistent(db, config);
+      await expect(run).rejects.toThrow(/older release.*restore.*rebuild/);
+      await expect(assertServingSourceCompatibility(db)).rejects.toThrow(/older release/);
+      expect(await getLastCursor(db)).toBe(101);
+      expect(dials).toBe(0);
+      expect(await db.prepare("SELECT active FROM account_state").first()).toEqual({ active: 0 });
     }
-    await db.prepare(`INSERT INTO record_versions (uri, did, collection, rkey, operation, source_id, source_epoch, source_revision, source_time_us, source_cursor, indexed_at, projection_token)
-      VALUES ('at://did:plc:a/x/k530', ?, ?, 'k530', 'create', 'jetstream', ?, ?, ?, '530', ?, 'rollback')`)
-      .bind(A, COMMIT.collection, ordered ? "sim~west" : null, createTid(BASE + 530, 1), BASE, (Date.now() + 1) * 1_000).run();
-    vi.stubGlobal("fetch", async (url: URL) => new URL(String(url)).searchParams.get("cursor") === "7"
-      ? Response.json({ error: "CursorTooOld" }, { status: 400 }) : new Response("", { status: 426 }));
-    wire.custom = async function* () {
-      yield matches ? commit(530) : frame(530, "identity", { identity: { did: A } });
-      yield frame(531, "identity", { identity: { did: A } }, BASE + S);
-      yield frame(532, "identity", { identity: { did: A } }, BASE + 2 * S);
-    };
-    const upgraded = failoverConfig(ordered ? ["east", "west"] : ["west"]);
-    if (!ordered) delete upgraded.orderedSource;
-    const cycle = runIngestCycle(db, upgraded, { maxDrainMs: 2_000 });
-    if (matches) await cycle;
-    else await expect(cycle).rejects.toThrow();
-    expect(await getLastCursor(db)).toBe(matches ? 532 : 531);
-    const position = await getLivePosition(db, services);
-    expect(position.witnessedSeq).toBe(matches ? 532 : 7);
-    expect(position.namespace === "west").toBe(!matches);
   });
-  it("is fine after a rollback that named the service and its epoch", async () => {
+
+  it("rejects the obsolete negative marker and preserves existing quarantined takedowns", async () => {
     const db = await prepared();
+    await db.batch(accountUpdateStatements(db, [{ did: A, active: false, cursor: 99, timeUs: BASE }], config));
+    await db.prepare("UPDATE account_state SET held = 2").run();
     await save(db, 7, BASE, toWest(100));
-    await oldWriter(db, 9, "sim~west");
-    wire.custom = async function* (url) {
-      const cursor = Number(url.searchParams.get("cursor"));
-      for (const seq of [7, 9, 10]) if (seq >= cursor) yield frame(seq, "identity", { identity: { did: A } });
-    };
-    await runIngestCycle(db, config, { maxDrainMs: 500 });
-    expect(await getLastCursor(db)).toBe(10);
+    await db.batch(accountUpdateStatements(db, [{ did: A, active: true, cursor: 8, timeUs: BASE + S, originUs: BASE + S }], config, "sim~west", true));
+    expect(await db.prepare("SELECT active, held FROM account_state").first()).toEqual({ active: 0, held: 2 });
+    await db.prepare("DELETE FROM source_position").run();
+    await db.prepare("UPDATE cursor SET written_cursor = -time_us").run();
+    await expect(getLivePosition(db, [WEST])).rejects.toThrow(/older release/);
   });
 });
 

@@ -245,7 +245,7 @@ describe("existing databases", () => {
     expect(await position(db)).toMatchObject({ time_us: 78, witnessed_seq: 78, witnessed_us: BASE_US + 1 });
   });
 
-  it("survives a writer from before the columns existed", async () => {
+  it("refuses advancement by a writer from before the columns existed", async () => {
     const db = createTestDb();
     wire.frames = [commit(10, BASE_US)];
     await runIngestCycle(db, CONFIG, { maxDrainMs: 2_000 });
@@ -254,7 +254,7 @@ describe("existing databases", () => {
       .prepare("INSERT INTO cursor (id, time_us) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET time_us = excluded.time_us")
       .bind(20)
       .run();
-    // The position is then older than the seq, which only means more replay.
+    await expect(runIngestCycle(db, CONFIG)).rejects.toThrow(/older release.*restore.*rebuild/);
     expect(await position(db)).toMatchObject({ time_us: 20, witnessed_us: BASE_US, witnessed_seq: 10 });
   });
 });

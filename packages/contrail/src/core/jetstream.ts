@@ -39,7 +39,7 @@ import { isDid } from "@atcute/lexicons/syntax";
 import {
   maybeOptimize,
 } from "./maintenance";
-import { findTakeover, forgetTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
+import { findTakeover, forgetTakeover, isPositionLost, isIdleTimeout, noteQuiet, resumeSession, type LiveSession } from "./failover";
 import {
   accountUpdate,
   proofCollections,
@@ -47,7 +47,6 @@ import {
   commitToIngestEvent,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
-  quarantineRollbackTakedowns,
   upsertAccountUpdate,
   WitnessedPositionTracker,
 } from "./live-ingest";
@@ -466,8 +465,6 @@ export async function ingestEvents(
   knownActors?: (dids: string[]) => Promise<Set<string>>,
   /** @internal The namespace this drain reads in. */
   session?: LiveSession,
-  /** @internal End the drain this early when nothing was received by then. */
-  maxSilenceMs?: number,
   /** @internal Once something new was received, end the drain when nothing
    * more arrives for this long. */
   idleFlushMs = Infinity,
@@ -487,7 +484,6 @@ export async function ingestEvents(
 }> {
   const budget = resolveScheduledIngestBudget(budgetInput);
   const deadline = Date.now() + budget.maxDrainMs;
-  let silenceDeadline = Date.now() + (maxSilenceMs ?? budget.maxDrainMs);
   let received = false;
   let lastNewAt = 0;
   const collected: IngestEvent[] = [];
@@ -799,11 +795,6 @@ export async function ingestEvents(
     }
     if (isResumeOverlap(event)) {
       lastRereadAt = Date.now();
-      // Give a packet just beyond the saved boundary a chance to arrive.
-      // Never extend the overall run, nor extend on each new unstamped event.
-      if (event.seq === effectiveStartCursor) {
-        silenceDeadline = Math.min(deadline, Math.max(silenceDeadline, lastRereadAt + 1_000));
-      }
     } else {
       storedThrough = Math.max(storedThrough ?? 0, event.seq);
       tracker.account(event);
@@ -883,13 +874,14 @@ export async function ingestEvents(
       // not get one extra next() after any threshold has been reached.
       // After a pause in what arrives, the source has nothing more for now.
       const remainingMs =
-        (received ? Math.min(deadline, lastNewAt + idleFlushMs) : silenceDeadline) - Date.now();
+        (received ? Math.min(deadline, lastNewAt + idleFlushMs) : deadline) - Date.now();
       if (remainingMs <= 0) {
         stats.stopReason = "drain-time";
         break;
       }
 
-      const step = await nextWithDeadline(iterator, remainingMs).catch((error) => {
+      const step = await nextWithDeadline(iterator, remainingMs).catch((error): typeof INGEST_TIMEOUT => {
+        if (stats.connections && isIdleTimeout(error)) return INGEST_TIMEOUT;
         if (session) session.sourceFailed = true;
         throw error;
       });
@@ -1026,23 +1018,19 @@ async function drainPool(
   drain: (
     session: LiveSession,
     maxDrainMs: number,
-    maxSilenceMs?: number,
   ) => ReturnType<typeof ingestEvents>,
 ) {
   const deadline = Date.now() + maxDrainMs;
   const left = () => Math.max(1, deadline - Date.now());
-  // Once nothing was saved for a while, half the time is kept for looking elsewhere,
-  // unless the service delivers after all.
-  const reserve = progressOverdue(position) ? Math.floor(maxDrainMs / 2) : 0;
-  const drainOf = async (session: LiveSession, maxSilenceMs?: number) => {
-    const drained = await drain(session, left(), maxSilenceMs);
+  const drainOf = async (session: LiveSession) => {
+    const drained = await drain(session, left());
     const { stats, position: reached } = drained;
     if (reached?.unproven) {
       getLogger(config).error(
         `[ingest] ${session.service} only sent new events without a witnessedAt. They are stored up to ` +
           `seq ${drained.lastCursor}, and read again from seq ${reached.witnessedSeq} until one has it`,
       );
-      return { session, drained, silent: true };
+      return { session, drained };
     }
     if (drained.lastCursor !== session.committed) return { session, drained };
     const failure =
@@ -1057,20 +1045,26 @@ async function drainPool(
       session.sourceFailed = true;
       throw new Error(`${session.service} ${failure}`);
     }
-    return { session, drained, silent: true };
+    return { session, drained };
   };
   let failure: unknown;
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await drainOf(current, Math.max(1, left() - reserve));
-      return result.silent ? ((await takeOver(result.drained.position?.unproven ? "unproven" : "silent")) ?? result) : result;
+      const result = await drainOf(current);
+      if (result.drained.position?.unproven) {
+        // Sustained malformed data is a source failure, unlike no data. If
+        // no safe takeover is available we still store this exact prefix.
+        return (await takeOver(new Error("new events without a witnessedAt"))) ?? result;
+      }
+      if (result.drained.lastCursor === current.committed) await noteQuiet(db, position, getLogger(config));
+      return result;
     } catch (error) {
       // A database that fails says nothing about the service.
       if (!current.sourceFailed) throw error;
       current.sourceFailed = false;
       failure = error;
       const delay = RECONNECT_DELAYS_MS[attempt];
-      if (isPositionLost(error) || delay === undefined || left() - reserve <= delay) break;
+      if (isPositionLost(error) || delay === undefined || position.failingSince !== null || left() <= delay) break;
       await sleepAbortable(delay);
     }
   }
@@ -1080,9 +1074,6 @@ async function drainPool(
   return next;
 
   async function takeOver(cause: unknown) {
-    if (maxDrainMs <= 5_000 && progressOverdue(position)) {
-      getLogger(config).warn("[ingest] a short maxDrainMs may not cover failover handshakes; use the default 25000 ms if search stalls");
-    }
     const session = await findTakeover(db, config, services, position, {
       failure: cause,
       log: getLogger(config),
@@ -1092,7 +1083,7 @@ async function drainPool(
     if (!session) return null;
     try {
       const result = await drainOf(session);
-      return result.silent ? null : result;
+      return result.drained.lastCursor === session.committed || result.drained.position?.unproven ? null : result;
     } catch (error) {
       if (!session.sourceFailed) throw error;
       if (isPositionLost(error)) {
@@ -1173,7 +1164,6 @@ async function ingestCycle(
   await prepareLiveIngestSession(db, config, services, s);
 
   let position = await getLivePosition(db, services);
-  await quarantineRollbackTakedowns(db, position, log);
   if (pooled && position.cursor === null) {
     // Do not move the start forward on each failed attempt.
     await saveInitialCursor(db, Date.now() * 1_000 - JETSTREAM_V1_BRIDGE_OVERLAP_US);
@@ -1247,7 +1237,7 @@ async function ingestCycle(
   // A read, then its batches. Another read follows from the saved position
   // only while more is known to wait, see the end of the loop.
   for (;;) {
-    const drain = (session: LiveSession, drainMs: number, maxSilenceMs?: number) =>
+    const drain = (session: LiveSession, drainMs: number) =>
       ingestEvents(
         config,
         session.cursor,
@@ -1256,7 +1246,6 @@ async function ingestCycle(
         (dids) => knownAccountDids(db, config, dids),
         knownActors,
         session,
-        maxSilenceMs,
         reads > 0 ? IDLE_FLUSH_MS : undefined,
       );
     let session = resumeSession(position, pooled);
@@ -1268,10 +1257,11 @@ async function ingestCycle(
         drained = await drain(session, Math.max(1, readDeadline - Date.now()));
       } catch (error) {
         if (!session.sourceFailed) throw error;
+        if (isPositionLost(error)) await saveRejected(db, position);
         sample(`a further read failed: ${String(error)}`);
         break;
       }
-    } else if (pooled || position.rollback) {
+    } else if (pooled) {
       // What is left of the time to read: setting up took some of it.
       ({ session, drained } = await drainPool(
         db, config, services, position, session, Math.max(1, readDeadline - Date.now()), drain,

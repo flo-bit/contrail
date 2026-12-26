@@ -108,9 +108,7 @@ describe.each(MODES)("two services, %s", (mode) => {
     const result = await run({});
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST]);
-    // Others are only asked once the history has ended and east is quiet too.
-    const last = scenario(mode, {}).world.ops.at(-1)!.at;
-    expect(result.connections.every((c) => c.host === "east" || c.at > last + 2 * MIN)).toBe(true);
+    expect(result.connections.every((c) => c.host === "east")).toBe(true);
   });
 
   it("rides out a short outage on the exact cursor", async () => {
@@ -130,10 +128,12 @@ describe.each(MODES)("two services, %s", (mode) => {
     for (const c of result.connections) if (c.host === "west" && c.cursor < 1e15) expect(c.cursor).toBeLessThan(5_000);
   });
 
-  it("switches from a connected silent service once another one shows newer events", async () => {
-    const result = await run({ instances: [east({ stalls: [{ from: 10 * MIN, to: 500 * MIN }] }), west()] });
+  it("does not probe or switch when connected but silent even if a peer is ahead", async () => {
+    const result = await run({ instances: [east({ stalls: [{ from: 10 * MIN, to: 500 * MIN }] }), west()] }, { partial: true });
     expect(result.violations).toEqual([]);
-    expect(result.services).toEqual([EAST, WEST]);
+    expect(result.services).toEqual([EAST]);
+    expect(result.connections.every((c) => c.host === "east")).toBe(true);
+    expect(result.warnings.join()).toContain("quiet or stalled");
   });
 
   it("does not switch when the filters are quiet everywhere", async () => {
