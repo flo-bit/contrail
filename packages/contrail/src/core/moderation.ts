@@ -557,13 +557,15 @@ export async function knownAccountDids(
  * `inactive_us` is the latest origin time of any deactivation, and is kept while
  * the actor is active. It is only lowered by an activation that follows in the
  * sequence of a service that was never left. A deactivation without an origin
- * time counts from when the service saw it. Deactivations always apply, and those that arrive after a move are held
+ * time counts from the validated witness or local receipt. Deactivations always
+ * apply, and those that arrive after a move are held
  * as well, as the replay may still bring an older activation. */
 export function accountUpdateStatements(
   db: Database,
   updates: AccountUpdate[],
   config: ContrailConfig,
   epoch: string | null = config.orderedSource?.epoch ?? null,
+  afterMove = epoch !== (config.orderedSource?.epoch ?? null),
 ): Statement[] {
   if (!updates.length) return [];
   const knownChecks = [
@@ -581,8 +583,8 @@ export function accountUpdateStatements(
     "COALESCE(account_state.inactive_us, CASE WHEN account_state.active = 0 THEN COALESCE(account_state.origin_us, account_state.time_us) END)";
   const crossing =
     "(account_state.source <> excluded.source OR COALESCE(account_state.epoch, '') <> COALESCE(excluded.epoch, ''))";
-  // The namespace of a move is part of the epoch.
-  const moved = epoch !== (config.orderedSource?.epoch ?? null) ? 1 : 0;
+  // During a rollback the configured epoch may itself include the namespace.
+  const moved = afterMove ? 1 : 0;
   const held = `(account_state.active = 0 AND (account_state.held = 1 OR ${crossing}))`;
   stmts.push(...updates.flatMap((u) => (u.after ? [u.after, u] : [u])).map((u) =>
     db

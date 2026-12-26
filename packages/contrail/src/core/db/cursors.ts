@@ -90,6 +90,9 @@ export interface LivePosition {
   savedAt: number | null;
   /** When the service was first seen failing since the last checkpoint. */
   failingSince: number | null;
+  /** A legacy writer advanced past the saved proof. Even one service must
+   * verify before reading. The epoch scopes the search for rollback commits. */
+  rollback?: { source: string; epoch: string | null };
   /** The service once said that it does not have `cursor`. */
   rejected: boolean;
   /** Progress of the search for another service from this position. */
@@ -108,6 +111,7 @@ export async function getLivePosition(
       `SELECT c.time_us, c.witnessed_seq, c.witnessed_us, c.anchors, c.saved_at,
          c.failing_since, c.rejected_cursor, c.search, c.namespace, c.written_cursor,
          (SELECT epoch FROM source_position WHERE id = 1) AS epoch,
+         (SELECT source FROM source_position WHERE id = 1) AS source,
          (SELECT value FROM _contrail_meta WHERE key = ?) AS service
        FROM (SELECT 1 AS id) one LEFT JOIN cursor c ON c.id = one.id`,
     )
@@ -123,6 +127,7 @@ export async function getLivePosition(
       search: string | null;
       namespace: string | null;
       written_cursor: number | null;
+      source: string | null;
       epoch: string | null;
       service: string | null;
     }>();
@@ -131,7 +136,8 @@ export async function getLivePosition(
   if (
     row?.namespace &&
     row.time_us !== row.written_cursor &&
-    !row.epoch?.endsWith(`~${row.namespace}`)
+    !row.epoch?.endsWith(`~${row.namespace}`) &&
+    !(row.epoch === null && row.time_us !== null && row.written_cursor === -row.time_us)
   ) {
     throw new Error(
       `an older release saved cursor ${row.time_us} after ingestion had moved to ${row.service}; ` +
@@ -140,7 +146,10 @@ export async function getLivePosition(
   }
   const service = row?.service ?? services[0]!;
   if (!services.includes(service)) throw serviceMismatch(services, service);
+  const rollback = row?.time_us != null && row.written_cursor !== null &&
+    row.time_us !== row.written_cursor && !isJetstreamTimestampCursor(row.time_us);
   return {
+    ...(rollback ? { rollback: { source: row.source ?? "jetstream", epoch: row.epoch } } : {}),
     service,
     cursor: row?.time_us ?? null,
     witnessedSeq: row?.witnessed_seq ?? null,
@@ -200,53 +209,50 @@ export async function assertJetstreamServiceCompatibility(
   }
 }
 
-async function getCursorNamespace(db: Database): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT namespace FROM cursor WHERE id = 1")
-    .first<{ namespace: string | null }>();
-  return row?.namespace ?? null;
-}
-
 export async function assertServingSourceCompatibility(
   db: Database,
   orderedSource?: OrderedSourceConfig,
 ): Promise<void> {
   if (!orderedSource) return;
-  let existing = await getServingSourcePosition(db);
+  // Never compare the epoch before a move with the namespace after it.
+  const snapshot = () => db.prepare(`SELECT s.source, s.epoch, s.cursor, c.namespace, c.time_us
+    FROM source_position s LEFT JOIN cursor c ON c.id = s.id WHERE s.id = 1`)
+    .first<{ source: string; epoch: string; cursor: string; namespace: string | null; time_us: number | null }>();
+  let existing = await snapshot();
   if (!existing) {
     await db
       .prepare(
         `INSERT INTO source_position (id, source, epoch, cursor, updated_at)
-         SELECT 1, ?, ?, CAST(time_us AS TEXT), ? FROM cursor WHERE id = 1
+         SELECT 1, ?, CASE WHEN namespace IS NULL OR substr(base, length(base) - length(namespace)) = '~' || namespace
+           THEN base ELSE base || '~' || namespace END, CAST(time_us AS TEXT), ?
+         FROM cursor CROSS JOIN (SELECT CAST(? AS TEXT) AS base) configured WHERE id = 1
          ON CONFLICT(id) DO NOTHING`,
       )
       .bind(
         orderedSource.source,
-        namespacedEpoch(orderedSource.epoch, await getCursorNamespace(db))!,
         Date.now(),
+        orderedSource.epoch,
       )
       .run();
-    existing = await getServingSourcePosition(db);
+    existing = await snapshot();
     if (!existing) return;
   }
   if (
-    existing.position.source !== orderedSource.source ||
-    existing.position.epoch !== orderedSource.epoch
+    existing.source !== orderedSource.source ||
+    existing.epoch !== orderedSource.epoch
   ) {
     // After a takeover the durable epoch is the configured one plus the token
     // of the current namespace.
     if (
-      existing.position.source === orderedSource.source &&
-      existing.position.epoch.startsWith(`${orderedSource.epoch}~`) &&
-      existing.position.epoch ===
-        namespacedEpoch(orderedSource.epoch, await getCursorNamespace(db))
+      existing.source === orderedSource.source &&
+      existing.epoch === namespacedEpoch(orderedSource.epoch, existing.namespace)
     ) {
       return;
     }
-    const sourcePositionCursor = Number(existing.position.cursor);
-    const liveCursor = await getLastCursor(db);
+    const sourcePositionCursor = Number(existing.cursor);
+    const liveCursor = existing.time_us;
     const pendingV2Transition =
-      existing.position.source === orderedSource.source &&
+      existing.source === orderedSource.source &&
       Number.isSafeInteger(sourcePositionCursor) &&
       isJetstreamTimestampCursor(sourcePositionCursor) &&
       liveCursor !== null &&
@@ -255,7 +261,7 @@ export async function assertServingSourceCompatibility(
     throw new Error(
       `configured ordered source ${orderedSource.source}/${orderedSource.epoch} ` +
         `does not match durable source position ` +
-        `${existing.position.source}/${existing.position.epoch}`,
+        `${existing.source}/${existing.epoch}`,
     );
   }
 }

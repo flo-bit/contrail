@@ -36,11 +36,14 @@ import {
   findTakeover,
   forgetTakeover,
   isPositionLost,
+  isIdleTimeout,
   resumeSession,
   type LiveSession,
 } from "./failover";
 import {
-  accountOriginUs,
+  accountUpdate,
+  proofCollections,
+  PROOF_COLLECTION,
   commitToIngestEvent,
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
@@ -166,6 +169,7 @@ export async function runPersistent(
       if (pooled && !stream.failure && !stream.progressed && !signal?.aborted) {
         stream.failure = new Error(`${session.service} closed the connection without sending anything new`);
       }
+      if (pooled && (stream.progressed || isIdleTimeout(stream.failure))) reconnectAttempts = 0;
       if (stream.failure) {
         failure = stream.failure;
         throw failure;
@@ -176,13 +180,13 @@ export async function runPersistent(
       // Retrying a lost position until the service accepts the number again, at
       // another event, would turn this error into silent loss.
       if (isPositionLost(err) && !session.fence.replaces) await saveRejected(db, position);
-      if (!pooled && isPositionLost(err)) throw err;
+      if (!pooled && !position.rollback && isPositionLost(err)) throw err;
       log.error(`${failure ? "Jetstream connection" : "Persistent ingestion"} error: ${err}`);
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
       log.log(`Reconnecting in ${delay}ms (attempt ${reconnectAttempts})...`);
       await sleepAbortable(delay, signal);
-      if (pooled && failure && !signal?.aborted) {
+      if ((pooled || position.rollback) && failure && !signal?.aborted) {
         // Silence arrives here too: the client ends a connection that delivered
         // nothing for a minute. Read again, as the stream may have saved more.
         try {
@@ -251,7 +255,7 @@ async function streamAndFlush(
         verify: session.verify,
         verifyCollection: session.verifyCollection,
         includeStart: session.includeStart,
-        wantedCollections: collections,
+        wantedCollections: proofCollections(collections, session.provable, session.verifyCollection),
         ...(cursor !== null ? { cursor } : {}),
         signal: streamAbort.signal,
         onConnectionOpen() { log.log("Connected to Jetstream v2"); },
@@ -386,7 +390,7 @@ async function streamAndFlush(
           knownDids,
           trailingStatements: [
             ...early.statements,
-            ...accountUpdateStatements(db, accounts, config, sourceEpoch),
+            ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null),
             ...jetstreamCheckpointStatements(db, config, lastCursor, position, fence),
           ],
         });
@@ -579,7 +583,7 @@ async function streamAndFlush(
 
       if (result.done) break;
       const event = result.value;
-      if (unprovenSince !== null && Date.now() - unprovenSince > Math.max(UNPROVEN_MS, rereadMs)) {
+      if (event.witnessed_us === undefined && unprovenSince !== null && Date.now() - unprovenSince > Math.max(UNPROVEN_MS, rereadMs)) {
         failure = new Error(
           `${session.service} goes on without a witnessedAt. What it sent is stored, and read again ` +
             `from seq ${tracker.position()?.witnessedSeq} until an event has one`,
@@ -597,6 +601,10 @@ async function streamAndFlush(
         continue;
       }
 
+      if (event.kind === "commit" && event.commit.collection === PROOF_COLLECTION && !collections.includes(PROOF_COLLECTION)) {
+        accounted(event);
+        continue;
+      }
       if (event.kind === "commit" && repositoryExcludedByDid(config, event.did)) {
         pendingExcluded++;
       } else if (event.kind === "commit" && repositoryAllowed(config, event.commit.collection, event.did)) {
@@ -638,14 +646,7 @@ async function streamAndFlush(
           ),
         );
       } else if (event.kind === "account") {
-        bufferAccount({
-          did: event.did,
-          active: event.account.active,
-          status: event.account.status,
-          timeUs: event.time_us,
-          originUs: accountOriginUs(event),
-          cursor: event.seq,
-        });
+        bufferAccount(accountUpdate(event));
       } else if (
         event.kind === "identity" &&
         event.identity.handle !== undefined

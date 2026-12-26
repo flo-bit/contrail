@@ -132,9 +132,37 @@ export function accountOriginUs(event: JetstreamLiveEvent): number | null {
   return originUs !== null && originUs <= Date.now() * 1_000 + MAX_ORIGIN_AHEAD_US ? originUs : null;
 }
 
-/** Several, because a service may drop a commit from its archive once a later
- * one replaced it. */
-const ANCHORS = 5;
+/** A missing origin must still hold a takedown. Use the validated witness or,
+ * without one, receipt time. Display time can be arbitrarily far in the future. */
+export function accountUpdate(event: Extract<JetstreamLiveEvent, { kind: "account" }>): AccountUpdate {
+  const originUs = accountOriginUs(event);
+  let timeUs = event.time_us;
+  if (!event.account.active && originUs === null) {
+    const now = Date.now() * 1_000;
+    const seen = event.witnessed_us ?? now;
+    // Never lower an otherwise plausible hold because a witness clock is slow.
+    timeUs = timeUs <= now + MAX_ORIGIN_AHEAD_US ? Math.max(timeUs, seen) : seen;
+  }
+  return {
+    did: event.did, active: event.account.active, status: event.account.status,
+    timeUs, originUs, cursor: event.seq,
+  };
+}
+
+/** A few recent commits plus samples across separate ten-second buckets.
+ * A single applyWrites or repeated updates of one record cannot fill them. */
+const ANCHORS = 10;
+const BUCKET_US = 10_000_000;
+
+/** A sparse filter may see no commits for longer than retention. In a pool
+ * use profiles for proof only when they are not already projected. */
+export const PROOF_COLLECTION = "app.bsky.actor.profile";
+export function proofCollections(collections: string[], pooled: boolean, verify?: string) {
+  // The actual proof takes precedence if only one filter slot is left.
+  const limit = verify && !collections.includes(verify) && verify !== PROOF_COLLECTION ? 99 : 100;
+  return pooled && collections.length > 0 && collections.length < limit && !collections.includes(PROOF_COLLECTION)
+    ? [...collections, PROOF_COLLECTION] : collections;
+}
 
 export const anchorKey = (anchor: Omit<CommitAnchor, "witnessedUs">) =>
   [anchor.did, anchor.collection, anchor.rkey, anchor.rev].join(" ");
@@ -161,11 +189,18 @@ export class WitnessedPositionTracker {
     if (event.kind !== "commit") return;
     const { collection, rkey, rev } = event.commit;
     const anchor = { did: event.did, collection, rkey, rev, witnessedUs };
-    const key = anchorKey(anchor);
-    this.#anchors = [
-      anchor,
-      ...this.#anchors.filter((known) => anchorKey(known) !== key).slice(0, ANCHORS - 1),
-    ];
+    const next = [anchor];
+    const buckets = new Set([Math.floor(witnessedUs / BUCKET_US)]);
+    for (const known of this.#anchors) {
+      if (known.did === anchor.did && known.rev === rev) continue;
+      const bucket = Math.floor(known.witnessedUs / BUCKET_US);
+      const repeated = known.did === anchor.did && known.collection === collection && known.rkey === rkey;
+      if ((repeated || next.length >= 5) && buckets.has(bucket)) continue;
+      buckets.add(bucket);
+      next.push(known);
+      if (next.length === ANCHORS) break;
+    }
+    this.#anchors = next;
   }
 
   position(): WitnessedPosition | null {

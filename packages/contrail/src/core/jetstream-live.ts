@@ -155,6 +155,7 @@ async function withTimeout<T>(
   parent: AbortSignal | undefined,
   work: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
+  parent?.throwIfAborted();
   const limit = new AbortController();
   let end!: (error: unknown) => void;
   const ended = new Promise<never>((_, reject) => (end = reject));
@@ -163,8 +164,7 @@ async function withTimeout<T>(
     ANSWER_TIMEOUT_MS,
   );
   const onAbort = () => end(parent!.reason);
-  if (parent?.aborted) onAbort();
-  else parent?.addEventListener("abort", onAbort, { once: true });
+  parent?.addEventListener("abort", onAbort, { once: true });
   const running = work(limit.signal);
   running.catch(() => {});
   try {
@@ -361,6 +361,10 @@ export interface JetstreamLiveSubscriptionOptions {
    * name pointed at another instance does not. With "timestamp", the first event
    * must have been witnessed at or after the cursor. */
   verify?: { seq: number; witnessedUs: number } | "timestamp";
+  /** Only for finding candidate commits, never for a continuity read. */
+  allowArchiveFloor?: boolean;
+  /** Count even frames the client filters out during a bounded search. */
+  onFrame?: () => void;
   /** Also yield the event at `cursor`, which the client drops as already seen. */
   includeStart?: boolean;
   /** Collection of the event to verify, in case the filter no longer has it. */
@@ -455,12 +459,13 @@ export class JetstreamLiveSubscription
       kinds: options.kinds ?? ["commit", "identity", "account"],
       signal: options.signal,
       liveTransport: tapTransport(transport, (frame) => {
+        options.onFrame?.();
         envelope = readWireEnvelope(frame);
         if (envelope && verify) verifyStart(envelope);
       }, this.#wireCursor),
       onError: (error) => options.onConnectionError?.({ error }),
       onInfo: (info) => {
-        if (info.name === "OutdatedCursor") {
+        if (info.name === "OutdatedCursor" && !options.allowArchiveFloor) {
           throw new JetstreamLiveHistoryExpiredError(
             `Jetstream timestamp cursor is older than the live retention window${info.message ? `: ${info.message}` : ""}`,
           );

@@ -41,7 +41,9 @@ import {
 } from "./maintenance";
 import { findTakeover, forgetTakeover, isPositionLost, progressOverdue, resumeSession, type LiveSession } from "./failover";
 import {
-  accountOriginUs,
+  accountUpdate,
+  proofCollections,
+  PROOF_COLLECTION,
   commitToIngestEvent,
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
@@ -393,11 +395,12 @@ export async function ingestEvents(
 }> {
   const budget = resolveScheduledIngestBudget(budgetInput);
   const deadline = Date.now() + budget.maxDrainMs;
-  const silenceDeadline = Date.now() + (maxSilenceMs ?? budget.maxDrainMs);
+  let silenceDeadline = Date.now() + (maxSilenceMs ?? budget.maxDrainMs);
   let received = false;
   const collected: IngestEvent[] = [];
 
   const collections = getCollectionNsids(config);
+  const proofOnly = (collection: string) => collection === PROOF_COLLECTION && !collections.includes(collection);
   const dependentCollections = new Set(getDependentNsids(config));
   const discoverableCollections = new Set(getDiscoverableNsids(config));
   const provisionalKnownDids = knownDids
@@ -471,7 +474,7 @@ export async function ingestEvents(
     verify: session?.verify,
     verifyCollection: session?.verifyCollection,
     includeStart: session?.includeStart,
-    wantedCollections: collections,
+    wantedCollections: proofCollections(collections, !!session?.provable, session?.verifyCollection),
     ...(requestedCursor !== null ? { cursor: requestedCursor } : {}),
     signal: subscriptionAbort.signal,
     onConnectionOpen() {
@@ -519,6 +522,7 @@ export async function ingestEvents(
     if (event.kind === "commit") {
       const { commit } = event;
       stats.commitObservations++;
+      if (proofOnly(commit.collection)) return;
       const observation = jetstreamCommitObservation(event);
       const dedupeKey = JSON.stringify([
         sourceId,
@@ -598,7 +602,7 @@ export async function ingestEvents(
       }
     } else if (event.kind === "account") {
       if (accountSourceItem(event)) return;
-      const update: AccountUpdate = { did: event.did, active: event.account.active, status: event.account.status, timeUs: event.time_us, originUs: accountOriginUs(event), cursor: event.seq };
+      const update = accountUpdate(event);
       if (
         !knownAccounts ||
         accountUpdates.has(event.did) ||
@@ -617,7 +621,7 @@ export async function ingestEvents(
   // position still moves past what it stored, and the next drain reads from the
   // last proof over it.
   let storedThrough: number | null = null;
-  const reread = { count: 0, through: 0, firstAt: 0, lastAt: 0 };
+  let lastRereadAt: number | undefined;
   const isProvable = (event: Ev) =>
     !session?.provable || event.witnessed_us !== undefined;
 
@@ -635,9 +639,12 @@ export async function ingestEvents(
       );
     }
     if (isResumeOverlap(event)) {
-      reread.lastAt = Date.now();
-      if (reread.count++ === 0) reread.firstAt = reread.lastAt;
-      reread.through = event.seq;
+      lastRereadAt = Date.now();
+      // Give a packet just beyond the saved boundary a chance to arrive.
+      // Never extend the overall run, nor extend on each new unstamped event.
+      if (event.seq === effectiveStartCursor) {
+        silenceDeadline = Math.min(deadline, Math.max(silenceDeadline, lastRereadAt + 1_000));
+      }
     } else {
       storedThrough = Math.max(storedThrough ?? 0, event.seq);
       tracker.account(event);
@@ -660,6 +667,7 @@ export async function ingestEvents(
   // A dependent event from an unconfirmed actor waits here, with everything
   // after it so source order is kept, until one lookup resolves the window.
   const heldEvents: Ev[] = [];
+  let heldProof: Ev | undefined;
   const heldActors = new Set<string>();
   // Events that are dropped whoever wrote them never cost a lookup.
   const needsActorLookup = (event: Ev): boolean =>
@@ -691,6 +699,11 @@ export async function ingestEvents(
     for (const event of events) {
       if (await accountEvent(event)) return true;
     }
+    // Only after every earlier event was admitted or deliberately dropped.
+    if (heldProof) {
+      await accountEvent(heldProof);
+      heldProof = undefined;
+    }
     return false;
   };
   let thresholdReached = false;
@@ -719,6 +732,13 @@ export async function ingestEvents(
       }
       const event = step.value;
       if (isProvable(event) && !isResumeOverlap(event)) received = true;
+      if (heldEvents.length && event.kind === "commit" && proofOnly(event.commit.collection)) {
+        // Profile traffic must not fill a held window and spend another actor
+        // lookup. A later accounted event can cover all these no-ops at once.
+        heldProof = event;
+        continue;
+      }
+      heldProof = undefined;
       const lookup = needsActorLookup(event);
       if (
         lookup &&
@@ -762,17 +782,13 @@ export async function ingestEvents(
     stats.lastAccountedCursor = storedThrough;
     position.unproven = true;
   }
-  // A quiet stream leaves time after the saved number, more than the events before
-  // it took to arrive. Reaching that number is not enough: what is stored grows
-  // until reading it again fills the run, so a run that is stuck often just does.
-  const pace = (reread.lastAt - reread.firstAt) / Math.max(1, reread.count - 1);
+  // A short quiet tail is ambiguous: packets can arrive in bursts. Reserve a
+  // fixed margin rather than guessing the next gap from the average pace.
   const rereadCut =
     storedThrough === null &&
-    reread.count > 0 &&
+    lastRereadAt !== undefined &&
     stats.stopReason === "drain-time" &&
-    Date.now() - reread.lastAt <=
-      // The saved event itself may not be sent any more, after a change of filters.
-      Math.max(2 * pace, reread.through >= effectiveStartCursor! ? 0 : budget.maxDrainMs / 10);
+    Date.now() - lastRereadAt < Math.min(1_000, budget.maxDrainMs / 10);
 
   // Never read the transport cursor again here: it may have moved when a frame
   // was buffered but not yielded. The constructor cursor captured above and the
@@ -877,7 +893,7 @@ async function drainPool(
   for (let attempt = 0; ; attempt++) {
     try {
       const result = await drainOf(current, Math.max(1, left() - reserve));
-      return result.silent ? ((await takeOver("silent")) ?? result) : result;
+      return result.silent ? ((await takeOver(result.drained.position?.unproven ? "unproven" : "silent")) ?? result) : result;
     } catch (error) {
       // A database that fails says nothing about the service.
       if (!current.sourceFailed) throw error;
@@ -894,6 +910,9 @@ async function drainPool(
   return next;
 
   async function takeOver(cause: unknown) {
+    if (maxDrainMs <= 5_000 && progressOverdue(position)) {
+      getLogger(config).warn("[ingest] a short maxDrainMs may not cover failover handshakes; use the default 25000 ms if search stalls");
+    }
     const session = await findTakeover(db, config, services, position, {
       failure: cause,
       log: getLogger(config),
@@ -959,7 +978,7 @@ async function ingestCycle(
 
   let position = await getLivePosition(db, services);
   if (pooled && position.cursor === null) {
-    // Otherwise a first service that is down could never be left.
+    // Do not move the start forward on each failed attempt.
     await saveInitialCursor(db, Date.now() * 1_000 - JETSTREAM_V1_BRIDGE_OVERLAP_US);
     position = await getLivePosition(db, services);
   }
@@ -1000,7 +1019,7 @@ async function ingestCycle(
     );
   let session = resumeSession(position, pooled);
   let drained: Awaited<ReturnType<typeof ingestEvents>>;
-  if (pooled) {
+  if (pooled || position.rollback) {
     ({ session, drained } = await drainPool(
       db, config, services, position, session, budget.maxDrainMs, drain,
     ));
@@ -1083,7 +1102,7 @@ async function ingestCycle(
         isFinalBatch && lastCursor !== null
           ? [
               ...earlyDiagnostics(),
-              ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
+              ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch, fence.namespace !== null),
               ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
             ]
           : namespaceGuardStatements(db, fence),
@@ -1112,7 +1131,7 @@ async function ingestCycle(
   ) {
     await db.batch([
       ...earlyDiagnostics(),
-      ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch),
+      ...accountUpdateStatements(db, accountUpdates, config, sourceEpoch, fence.namespace !== null),
       ...jetstreamCheckpointStatements(db, config, lastCursor, witnessed, fence),
     ]);
     databaseSubBatchesCommitted++;

@@ -7,7 +7,7 @@ import {
   isJetstreamTimestampCursor,
   type JetstreamLiveEvent,
 } from "./jetstream-live";
-import { anchorKey } from "./live-ingest";
+import { anchorKey, proofCollections } from "./live-ingest";
 import {
   saveFailingSince,
   saveSearch,
@@ -26,6 +26,7 @@ export const FAILOVER_OVERLAP_US = 60 * 1_000_000;
 /** Longest time, and most events, one connection of the search may take. */
 const PROBE_MS = 3_000;
 const PROBE_EVENTS = 10_000;
+const MAX_PROBES = 4;
 
 /** An event as one instance numbered and stamped it. No other instance has the
  * same pair, so a stream that starts with it comes from that instance. */
@@ -73,8 +74,11 @@ export function resumeSession(position: LivePosition, pooled: boolean): LiveSess
   if (cursor === null || isJetstreamTimestampCursor(cursor)) {
     return pooled ? { ...session, verify: "timestamp" } : session;
   }
-  if (!pooled && !position.rejected) return session;
+  if (!pooled && !position.rejected && !position.rollback) return session;
   if (witnessedSeq === null || witnessedUs === null || witnessedSeq > cursor) {
+    if (position.rollback) throw new JetstreamPositionError(
+      `Cannot verify rollback cursor ${cursor} on ${service}; see docs/advanced/jetstream-failover.md`,
+    );
     if (pooled) {
       throw new Error(
         `no witnessed time was saved from ${service} yet, so its position cannot be ` +
@@ -92,6 +96,7 @@ export function resumeSession(position: LivePosition, pooled: boolean): LiveSess
   return {
     ...session,
     cursor: witnessedSeq,
+    provable: pooled || !!position.rollback,
     start,
     verify: start,
     // Saved when the last event was a commit.
@@ -130,6 +135,7 @@ async function read(
     collections: string[];
     kinds?: Array<"commit">;
     limitMs: number;
+    budget: { events: number };
     signal?: AbortSignal;
   },
   onEvent: (event: JetstreamLiveEvent & { witnessed_us: number }) => boolean,
@@ -149,12 +155,15 @@ async function read(
     abort.signal.addEventListener("abort", () => resolve(), { once: true }),
   );
   void (async () => {
-    let events = 0;
     const subscription = new JetstreamLiveSubscription({
       url: options.service,
       cursor: options.cursor,
       wantedCollections: options.collections,
       kinds: options.kinds,
+      allowArchiveFloor: !!options.kinds,
+      // Stop before handing off the limiting frame. It will be read again
+      // from the last stamped event, even if the client drops this one.
+      onFrame: () => { if (--options.budget.events === 0) cut(); },
       verify: options.verify,
       signal: abort.signal,
     });
@@ -162,7 +171,6 @@ async function read(
       if (end) return;
       const { witnessed_us } = event;
       if (witnessed_us !== undefined && onEvent({ ...event, witnessed_us })) return finish("done");
-      if (++events >= PROBE_EVENTS) return finish("cut");
     }
     finish("closed");
   })().catch((error) =>
@@ -186,10 +194,14 @@ interface ServiceSearch {
   /** Where one of our commits is looked for: window, and time within it. */
   window?: number;
   fromUs?: number;
+  /** Proof of the last inspected event, even inside the initial rewind. */
+  scan?: SeenEvent;
+  /** Earlier candidates whose overlap could not be proven. */
+  skipped?: string[];
   /** Where it was found the last time. */
   foundUs?: number;
   /** The commit, and by how much the times of the two services differ. */
-  anchor?: CommitAnchor & { offsetUs: number };
+  anchor?: CommitAnchor & { offsetUs: number; seq?: number };
   /** It has events after our last one. */
   newer?: boolean;
   /** First event of an unbroken read up to the commit, and how far it got. */
@@ -198,9 +210,37 @@ interface ServiceSearch {
   proven?: boolean;
 }
 interface Search {
+  /** Candidates only, never used as stream proofs. */
+  rollback?: { cursor: number; anchors: CommitAnchor[] };
   /** Whose turn it is, so that a slow service cannot starve the others. */
   next: number;
   services: Record<string, ServiceSearch>;
+}
+
+/** v0.42 stored commit revisions but not witnessedAt. Locate commits it
+ * accounted for, including when identity traffic followed the last one. Its
+ * display time is only a search hint. Even a matching seq would not identify
+ * this instance: recovery must prove the overlap and replace the namespace. */
+async function rollbackAnchors(db: Database, position: LivePosition): Promise<CommitAnchor[]> {
+  const { source, epoch } = position.rollback!;
+  const cursor = String(position.cursor);
+  const { results } = await db.prepare(`SELECT did, collection, rkey, source_revision AS rev,
+      source_time_us, source_cursor FROM record_versions
+    WHERE source_id = ? AND COALESCE(source_epoch, '') = ? AND source_revision IS NOT NULL
+      AND indexed_at > ?
+      AND (length(source_cursor) < ? OR (length(source_cursor) = ? AND source_cursor <= ?))
+    ORDER BY length(source_cursor) DESC, source_cursor DESC LIMIT 32`)
+    .bind(source, epoch ?? "", (position.savedAt ?? 0) * 1_000, cursor.length, cursor.length, cursor)
+    .all<Omit<CommitAnchor, "witnessedUs"> & { source_time_us: number; source_cursor: string }>();
+  const anchors: CommitAnchor[] = [];
+  for (const { source_time_us, source_cursor, ...commit } of results) {
+    if (!/^\d+$/.test(source_cursor) || Number(source_cursor) <= (position.witnessedSeq ?? 0)) continue;
+    if (anchors.some((a) => a.did === commit.did && a.rev === commit.rev)) continue;
+    if (!isJetstreamTimestampCursor(source_time_us) || !Number.isSafeInteger(source_time_us)) continue;
+    anchors.push({ ...commit, witnessedUs: source_time_us });
+    if (anchors.length === 10) break;
+  }
+  return anchors;
 }
 
 const MINUTE_US = 60_000_000;
@@ -256,7 +296,7 @@ export async function findTakeover(
     limitMs: number;
   },
 ): Promise<LiveSession | null> {
-  const { cursor, failingSince, witnessedUs: lastUs } = position;
+  const { cursor, failingSince } = position;
   const { failure, log, signal, limitMs } = options;
   if (cursor === null) return null;
   const silent = failure === "silent" || isIdleTimeout(failure);
@@ -272,8 +312,16 @@ export async function findTakeover(
     if (failingSince === null) await saveFailingSince(db, position, Date.now());
     if (!longEnough) return null;
   }
-  const collections = getCollectionNsids(config);
-  const anchors = position.anchors.filter((anchor) => collections.includes(anchor.collection));
+  const collections = proofCollections(getCollectionNsids(config), true);
+  const saved = JSON.stringify(position.search);
+  let search = (position.search as Search | null) ?? { next: 0, services: {} };
+  if (position.rollback && search.rollback?.cursor !== cursor) {
+    search = { next: 0, services: {}, rollback: { cursor, anchors: await rollbackAnchors(db, position) } };
+    await saveSearch(db, position, search);
+  }
+  const rollback = position.rollback ? search.rollback?.anchors : undefined;
+  const anchors = (rollback?.length ? rollback : position.anchors).filter((anchor) => collections.includes(anchor.collection));
+  const lastUs = rollback?.[0]?.witnessedUs ?? position.witnessedUs;
   if (isJetstreamTimestampCursor(cursor) || lastUs === null || anchors.length === 0) {
     // A time alone is no position on another service: its clock may differ, and
     // events would be skipped without a trace.
@@ -295,6 +343,8 @@ export async function findTakeover(
 
   const wanted = new Map(anchors.map((anchor) => [anchorKey(anchor), anchor]));
   const windows = searchWindows(anchors[0]!);
+  const budget = { events: PROBE_EVENTS };
+  let probes = MAX_PROBES;
   const until = Date.now() + limitMs;
   /** A step that ended without an event is only believed after this long. A
    * shorter one is repeated first thing in the next run. */
@@ -308,8 +358,8 @@ export async function findTakeover(
     };
     for (;;) {
       const stepMs = Math.min(PROBE_MS, until - Date.now());
-      if (stepMs <= 0 || signal?.aborted) return "later";
-      const step = { service, collections, limitMs: stepMs, signal };
+      if (stepMs <= 0 || signal?.aborted || probes-- <= 0 || budget.events <= 0) return "later";
+      const step = { service, collections, limitMs: stepMs, signal, budget };
       const full = stepMs >= fullMs;
 
       if (!state.anchor) {
@@ -323,16 +373,18 @@ export async function findTakeover(
           return "no";
         }
         const from = state.fromUs ?? window[0];
-        let reached = from;
+        const before = state.scan?.seq;
         const end = await read(
-          { ...step, cursor: from, verify: "timestamp", kinds: ["commit"] },
+          { ...step, cursor: state.scan?.seq ?? from, verify: state.scan ?? "timestamp", kinds: ["commit"] },
           (event) => {
             if (event.kind !== "commit") return false;
-            reached = Math.max(reached, event.witnessed_us);
-            const known = wanted.get(anchorKey({ did: event.did, ...event.commit }));
+            state.scan = { seq: event.seq, witnessedUs: event.witnessed_us };
+            const key = anchorKey({ did: event.did, ...event.commit });
+            const known = state.skipped?.includes(key) ? undefined : wanted.get(key);
             if (known) {
               state.anchor = {
                 ...known,
+                seq: event.seq,
                 witnessedUs: event.witnessed_us,
                 offsetUs: event.witnessed_us - known.witnessedUs,
               };
@@ -342,19 +394,23 @@ export async function findTakeover(
         );
         if (end === "failed") return "no";
         if (state.anchor) {
+          delete state.scan;
           delete state.window;
           delete state.fromUs;
           delete state.foundUs;
-        } else if (end === "cut" && reached > from) {
-          state.fromUs = reached;
-        } else if (end === "cut" && !full) {
+        } else if ((end === "cut" || end === "closed") && state.scan?.seq !== before) {
+          continue;
+        } else if (end === "cut" && (!full || budget.events <= 0)) {
+          if (budget.events <= 0) log.warn(`[ingest] no verifiable continuation on ${service}`);
           return "later";
+        } else if (before !== undefined && (end === "expired" || end === "lost")) {
+          // The continuation was compacted or the host was repointed. Search
+          // the same window by time again, never trust the next seq blindly.
+          delete state.scan;
+          return "no";
         } else {
-          const known = state.foundUs !== undefined;
-          let next = known ? 0 : (state.window ?? 0) + 1;
-          // Nothing older is there either.
-          if (end === "expired") while (windows[next] && windows[next]![0] <= from) next++;
-          state.window = next;
+          state.window = state.foundUs !== undefined ? 0 : (state.window ?? 0) + 1;
+          delete state.scan;
           delete state.fromUs;
           delete state.foundUs;
         }
@@ -367,22 +423,31 @@ export async function findTakeover(
         // showed for the same commit. That difference may also be an old delay of
         // either service, so against a silent one an event must be newer with and
         // without it.
+        const before = state.scan?.seq;
+        const shared = state.anchor;
         const end = await read(
           {
             ...step,
             // The subscription starts this much earlier, see its constructor.
-            cursor:
-              sinceUs + (silent ? Math.max(0, offsetUs) : offsetUs) + JETSTREAM_V1_BRIDGE_OVERLAP_US,
-            verify: "timestamp",
+            cursor: state.scan?.seq ??
+              (sinceUs + (silent ? Math.max(0, offsetUs) : offsetUs) + JETSTREAM_V1_BRIDGE_OVERLAP_US),
+            verify: state.scan ?? "timestamp",
           },
           (event) => {
+            state.scan = { seq: event.seq, witnessedUs: event.witnessed_us };
+            // Siblings of one repository commit share a stamp. A later op in
+            // that same commit suffices during an outage, not during silence.
+            if (!silent && event.kind === "commit" && event.did === shared.did &&
+              event.commit.rev === shared.rev && shared.seq !== undefined && event.seq > shared.seq &&
+              event.witnessed_us === shared.witnessedUs && shared.witnessedUs - offsetUs === lastUs) return true;
             const seenUs = event.witnessed_us - offsetUs;
             const otherUs = silent ? event.witnessed_us : seenUs;
             return Math.min(seenUs, otherUs) > sinceUs && Math.max(seenUs, otherUs) <= untilUs;
           },
         );
         if (end !== "done") {
-          if (end === "cut" && !full) return "later";
+          if (end === "cut" && (budget.events <= 0 || !full)) return "later";
+          if (end === "cut" && state.scan?.seq !== before && state.scan!.witnessedUs < untilUs) continue;
           // Look the commit up again next time: the name may stand for another
           // instance by then.
           const foundUs = state.anchor.witnessedUs;
@@ -390,7 +455,9 @@ export async function findTakeover(
           if (end !== "failed") state.foundUs = foundUs;
           return "no";
         }
+        delete state.scan;
         state.newer = true;
+        if (longEnough) continue;
       }
       if (!longEnough) return "no";
       if (state.proven) return "proven";
@@ -414,20 +481,28 @@ export async function findTakeover(
           return state.proven || event.witnessed_us > target.witnessedUs;
         },
       );
-      if (state.proven) continue;
+      if (state.proven) return "proven";
       if (end === "cut" && state.at?.seq !== before) continue;
       if (end === "cut" && !full) return "later";
-      // Another instance answers there now, or its archive does not reach back.
-      if (end !== "failed" && end !== "cut") forget();
+      if (end === "failed") return "no";
+      // An unusable overlap does not disqualify a later shared commit. Never
+      // shorten the overlap or continue past an unverified gap.
+      const skipped = [...(state.skipped ?? []), targetKey];
+      forget();
+      if (skipped.length < wanted.size) {
+        state.skipped = skipped;
+        continue;
+      }
+      log.warn(`[ingest] could not prove an uninterrupted overlap on ${service}`);
       return "no";
     }
   };
 
   const others = services.filter((service) => service !== position.service);
-  const candidates =
-    silent || isPositionLost(failure) ? [...others, position.service] : others;
-  const saved = JSON.stringify(position.search);
-  const search = (position.search as Search | null) ?? { next: 0, services: {} };
+  const candidates = position.rollback && isPositionLost(failure)
+    ? [position.service, ...others]
+    : silent || isPositionLost(failure) ? [...others, position.service] : others;
+  if (!candidates.length) return null;
   let found: string | null = null;
   let unfinished = false;
   const first = search.next % candidates.length;
@@ -439,7 +514,8 @@ export async function findTakeover(
     // An unfinished one goes on first in the next run. Not twice in a row for the
     // current service: silent as it is, it would use up the time of every run. If
     // the attempt with a proven service fails, the next one has its turn.
-    const yields = verdict === "proven" || (service === position.service && turn === 0);
+    const yields = verdict === "proven" || (turn === 0 &&
+      (service === position.service || probes < 0 || budget.events <= 0));
     search.next = yields ? index + 1 : index;
     if (verdict === "proven") found = service;
     else unfinished = true;
@@ -454,7 +530,7 @@ export async function findTakeover(
   if (!found) return null;
 
   const { anchor, first: start } = search.services[found]!;
-  const { offsetUs: _, ...shared } = anchor!;
+  const { offsetUs: _, seq: _seq, ...shared } = anchor!;
   log.warn(
     `[ingest] trying to continue at ${found} from a commit both have, because ` +
       `${position.service} makes no progress (${failure})`,
