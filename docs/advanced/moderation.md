@@ -48,7 +48,7 @@ Publish `tools.atmo.moderation.action` records to a configured moderator's repo:
 ```
 
 - `subject`: DID (hides entire account) or AT URI (hides that record; optional `subjectCid` pins one version, optional `expiresAt` sets expiry).
-- `!hide` / `!takedown` enforce in SQL (`404` on `getRecord`/`getProfile`, excluded from lists, search, feeds, and relation counts). Other values attach as presentation labels.
+- `!hide` / `!takedown` enforce in SQL (`404` on `getRecord`/`getProfile`, excluded from lists, search, network queries and relation counts). Other values attach as presentation labels.
 - **Never put reasons, reporter identities, or notes in public actions** — the validator rejects extra fields; keep private context in reports.
 - Delete the action record to undo it. Live ingestion + periodic PDS reconciliation keep actions in sync.
 
@@ -58,7 +58,7 @@ Jetstream account events apply automatically for any actor this instance holds d
 
 - `active: false` (`deleted`, `deactivated`, `takendown`, `suspended`) hides the actor and all their records in SQL. Deletion retains rows invisibly rather than treating an unverified event as a permanent purge.
 - Reactivation restores visibility unless another hide/takedown applies. After ingestion has moved to another Jetstream service, only a reactivation that provably happened later does ([details](./jetstream-failover.md#accounts-that-were-taken-down)).
-- An account event for an actor this instance holds no data for is not stored. If that actor's first record arrives later, the earlier event is unknown and the record is visible. A scheduled run keeps such an event only when the record follows in the same run, before 100 more account events of unknown actors.
+- An account event for an actor this instance holds no data for is not stored. If that actor's first record arrives later, the earlier event is unknown and the record is visible. A scheduled run keeps such an event only when the record follows in the same read before the pending account lookup runs (up to 100 unresolved actors).
 - Alluvium exports omit inactive/deleted accounts as of their head, but a fresh export alone does not establish ongoing account state.
 - Built-in queries enforce visibility automatically. In custom raw-SQL queries, filter with `visibleRecordSql(alias)`.
 

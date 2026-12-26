@@ -61,11 +61,9 @@ import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type
 /** Candidates saved in one transaction, together with the position they reach. */
 const BATCH_SIZE = 50;
 
-/** Time after which a scheduled cycle starts no work, from its start. The only
- * limit of a cycle: it reads during the first half, starts batches until four
- * fifths, and the rest is for the work that follows saving. What is under way
- * finishes, so a cycle can end later; with a cron that runs every minute the
- * next cycle may then overlap it, which the fencing of positions allows. */
+/** Target for scheduled record ingestion, not a hard runtime limit. Reads
+ * get the first half and further batches start until four fifths. The first
+ * batch, in-flight work and optional maintenance can run late. */
 export const DEFAULT_SCHEDULED_INGEST_DEADLINE_MS = 50_000;
 /** Share of the deadline in which a cycle may read from the source. */
 const READ_SHARE = 0.5;
@@ -89,8 +87,7 @@ export const SCHEDULED_INGEST_METADATA_BYTES = 512;
 /** What one read of a scheduled cycle holds at most. Fixed: a cycle saves and
  * releases a read before the next one, so it holds one at a time. Not a ceiling
  * on process memory: the record that reaches the byte threshold is kept, held
- * events wait beside the read, and the known-actor cache of an instance is
- * not bounded. A cycle has no number of records.
+ * events wait beside the read. Actor confirmations last only this read.
  * `maxDrainMs` is the time of a single `ingestEvents()` read. Persistent
  * ingestion has its own streaming lifecycle and does not use these. */
 export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
@@ -121,42 +118,6 @@ export interface ScheduledIngestBudget {
   maxAccountUpdates: number;
   maxActorLookups: number;
   maxSerializedBytes: number;
-}
-
-/** Options of released versions for a scheduled cycle. None has an effect any
- * more: a cycle reads up to 2,000 records or 4 MiB at a time, saves them in
- * batches of 50, each with the position it reaches, and reads on from there
- * while more is waiting, until one fixed deadline. Passing any of them logs
- * a warning that names it, once for each `IngestState` or `Contrail`
- * instance. Remove them; the type is kept so that existing call sites
- * compile. */
-export interface ScheduledIngestOptions {
-  /** @deprecated No effect. */
-  maxDrainMs?: number;
-  /** @deprecated No effect. */
-  timeoutMs?: number;
-  /** @deprecated No effect: a cycle has no number of records. */
-  maxCandidates?: number;
-  /** @deprecated No effect. */
-  maxIdentityUpdates?: number;
-  /** @deprecated No effect. */
-  maxAccountUpdates?: number;
-  /** @deprecated No effect. */
-  maxActorLookups?: number;
-  /** @deprecated No effect. */
-  maxSerializedBytes?: number;
-}
-
-/** What to tell a caller that passed options to a scheduled cycle, or null. */
-export function ignoredScheduledIngestOptions(options: unknown): string | null {
-  if (options === undefined || options === null) return null;
-  const names = typeof options === "object" ? Object.keys(options) : ["a time as a number"];
-  if (names.length === 0) return null;
-  return (
-    `scheduled ingestion takes no options any more; ignored: ${names.join(", ")}. ` +
-    "A cycle reads on through a backlog within a fixed deadline of " +
-    `${DEFAULT_SCHEDULED_INGEST_DEADLINE_MS / 1_000} s and has no record limit. Remove the options`
-  );
 }
 
 /** @internal Timing and bounds of a cycle for this package's own callers (the
@@ -264,7 +225,7 @@ export interface ScheduledIngestCollectionStats {
  * handle changes, the account events and the position up to its last accounted
  * event. Parts follow each other in source order, so every one that is saved
  * leaves a position behind that all earlier events are stored for. */
-export interface ScheduledIngestChunk {
+interface ScheduledIngestChunk {
   events: IngestEvent[];
   lastCursor: number | null;
   position: WitnessedPosition | null;
@@ -332,12 +293,9 @@ export function resolveScheduledIngestBudget(
 
 /** Mutable state that persists across ingest cycles within the same process. */
 export interface IngestState {
-  /** Known actors. Persistent ingestion loads the complete set once; scheduled
-   * ingestion only keeps the actors it has confirmed so far. */
+  /** Persistent ingestion loads the complete set once. Scheduled cycles never use it. */
   cachedKnownDids?: Set<string>;
   schemaInitialized: boolean;
-  /** @internal The warnings about options were logged once. */
-  optionsWarned?: boolean;
 }
 
 export function createIngestState(): IngestState {
@@ -451,6 +409,34 @@ function jetstreamCommitObservation(
 export async function ingestEvents(
   config: ContrailConfig,
   cursor: number | null,
+  budgetInput: Partial<ScheduledIngestBudget> | { timeoutMs?: number } | number = {},
+  knownDids?: Set<string>,
+  /** Resolves which account-event actors this instance holds data for. When
+   * set, network-wide account traffic for unknown actors is dropped before it
+   * spends the `maxAccountUpdates` budget. */
+  knownAccounts?: (dids: string[]) => Promise<Set<string>>,
+  /** Resolves which authors of dependent-collection events are known. When
+   * set, `knownDids` only needs to hold the actors confirmed so far; the rest
+   * are looked up in batches during the drain, before they can spend the
+   * candidate budget. */
+  knownActors?: (dids: string[]) => Promise<Set<string>>,
+) {
+  // Preserve the single-read API, including its original 250-candidate
+  // default and whole-read account and handle coalescing.
+  const options: Partial<ScheduledIngestBudget> & { timeoutMs?: number } =
+    typeof budgetInput === "number" ? { maxDrainMs: budgetInput } : budgetInput;
+  const { chunks, lastCursor, stats } = await readEvents(
+    config, cursor, { ...options, maxCandidates: options.maxCandidates ?? 250 }, knownDids, knownAccounts, knownActors,
+    { chunkSize: Infinity },
+  );
+  const { events, identityUpdates, accountUpdates } = chunks[0]!;
+  return { events, lastCursor, identityUpdates: new Map(identityUpdates), accountUpdates, stats };
+}
+
+/** @internal One read for the incremental writer. */
+export async function readEvents(
+  config: ContrailConfig,
+  cursor: number | null,
   budgetInput: Partial<ScheduledIngestBudget> | { timeoutMs?: number } | number =
     DEFAULT_SCHEDULED_INGEST_BUDGET,
   knownDids?: Set<string>,
@@ -463,18 +449,14 @@ export async function ingestEvents(
    * are looked up in batches during the drain, before they can spend the
    * candidate budget. */
   knownActors?: (dids: string[]) => Promise<Set<string>>,
-  /** @internal The namespace this drain reads in. */
-  session?: LiveSession,
-  /** @internal Once something new was received, end the drain when nothing
-   * more arrives for this long. */
-  idleFlushMs = Infinity,
+  { session, idleFlushMs = Infinity, chunkSize = BATCH_SIZE }: {
+    session?: LiveSession;
+    idleFlushMs?: number;
+    chunkSize?: number;
+  } = {},
 ): Promise<{
-  events: IngestEvent[];
-  /** The same events and account updates, in the parts they are saved in. */
   chunks: ScheduledIngestChunk[];
   lastCursor: number | null;
-  identityUpdates: Map<string, string>;
-  accountUpdates: AccountUpdate[];
   /** Witnessed position of the last accounted event, when the service sent one. */
   position: WitnessedPosition | null;
   /** The time went into reading events again that are stored already, and there
@@ -486,6 +468,7 @@ export async function ingestEvents(
   const deadline = Date.now() + budget.maxDrainMs;
   let received = false;
   let lastNewAt = 0;
+  let unstampedDeadline = Infinity;
   const collected: IngestEvent[] = [];
 
   const collections = getCollectionNsids(config);
@@ -804,7 +787,7 @@ export async function ingestEvents(
   // Fully handle one item, then report whether a work threshold was reached.
   const accountEvent = async (event: Ev): Promise<boolean> => {
     // A seq shared by several observations must not straddle a checkpoint.
-    if (collected.length - chunkedEvents >= BATCH_SIZE && event.seq !== accountedSeq) closeChunk();
+    if (collected.length - chunkedEvents >= chunkSize && event.seq !== accountedSeq) closeChunk();
     accountedSeq = event.seq;
     stats.observedSourceItems++;
     await handleEvent(event);
@@ -874,7 +857,7 @@ export async function ingestEvents(
       // not get one extra next() after any threshold has been reached.
       // After a pause in what arrives, the source has nothing more for now.
       const remainingMs =
-        (received ? Math.min(deadline, lastNewAt + idleFlushMs) : deadline) - Date.now();
+        Math.min(deadline, received ? lastNewAt + idleFlushMs : unstampedDeadline) - Date.now();
       if (remainingMs <= 0) {
         stats.stopReason = "drain-time";
         break;
@@ -894,9 +877,16 @@ export async function ingestEvents(
         break;
       }
       const event = step.value;
-      if (isProvable(event) && !isResumeOverlap(event)) {
-        received = true;
-        lastNewAt = Date.now();
+      if (!isResumeOverlap(event)) {
+        if (isProvable(event)) {
+          received = true;
+          lastNewAt = Date.now();
+        } else if (session?.start && !received && unstampedDeadline === Infinity) {
+          // New malformed data, not silence. Give a following stamp a chance
+          // to cover this prefix, but leave time to try a healthy peer during
+          // a sustained gap. Never shorten the reread of stored events.
+          unstampedDeadline = Date.now() + IDLE_FLUSH_MS;
+        }
       }
       if (heldEvents.length && event.kind === "commit" && proofOnly(event.commit.collection)) {
         // Profile traffic must not fill a held window and spend another actor
@@ -964,11 +954,8 @@ export async function ingestEvents(
   if (position?.unproven) stats.lastAccountedCursor = lastCursor;
   stats.safeEndingCursor = lastCursor;
   return {
-    events: collected,
     chunks,
     lastCursor,
-    identityUpdates: new Map(chunks.flatMap((chunk) => chunk.identityUpdates)),
-    accountUpdates: chunks.flatMap((chunk) => chunk.accountUpdates),
     position,
     rereadCut,
     stats,
@@ -1018,7 +1005,7 @@ async function drainPool(
   drain: (
     session: LiveSession,
     maxDrainMs: number,
-  ) => ReturnType<typeof ingestEvents>,
+  ) => ReturnType<typeof readEvents>,
 ) {
   const deadline = Date.now() + maxDrainMs;
   const left = () => Math.max(1, deadline - Date.now());
@@ -1094,23 +1081,16 @@ async function drainPool(
   }
 }
 
-/** Run one scheduled ingest cycle: read, save in batches with their position,
- * and read on while more is waiting, within a fixed deadline. `options` are
- * those of earlier releases and have no effect; passing any logs a warning. */
+/** Run a scheduled cycle using the fixed read and save windows. */
 export async function runIngestCycle(
   db: Database,
   config: ContrailConfig,
-  options?: ScheduledIngestOptions | number,
   state?: IngestState,
 ): Promise<void> {
-  const s = state ?? createIngestState();
-  const ignored = ignoredScheduledIngestOptions(options);
-  // Once for a process that keeps its state, not with every cycle.
-  if (ignored && !s.optionsWarned) {
-    getLogger(config).warn(`[ingest] ${ignored}`);
-    s.optionsWarned = true;
+  if (arguments.length > 3 || (state !== undefined && typeof state?.schemaInitialized !== "boolean")) {
+    throw new TypeError("Scheduled options were removed. Use runIngestCycle(db, config, state?) and allow for a 50-second cycle plus in-flight work.");
   }
-  await runScheduledIngest(db, config, {}, s);
+  await runScheduledIngest(db, config, {}, state);
 }
 
 /** @internal `runIngestCycle` with the timing of this package's own callers. */
@@ -1124,7 +1104,9 @@ export async function runScheduledIngest(
     await ingestCycle(db, config, internals, state);
   } catch (error) {
     if (!isNamespaceReplacedError(error)) throw error;
-    // Nothing is lost: the other cycle saved the position everyone resumes from.
+    // A legacy writer trips the same constraint. Surface its restore guidance
+    // rather than reporting an ordinary overlap.
+    await getLivePosition(db, jetstreamServices(config.jetstreams ?? DEFAULT_JETSTREAMS));
     getLogger(config).warn(
       "[ingest] an overlapping cycle moved ingestion to another Jetstream service; this one was discarded",
     );
@@ -1148,8 +1130,7 @@ async function ingestCycle(
   const scheduledUrls = config.jetstreams ?? DEFAULT_JETSTREAMS;
   const services = jetstreamServices(scheduledUrls);
   const pooled = services.length > 1;
-  // One deadline for the cycle. It reads until `readDeadline`, starts no batch
-  // after `saveDeadline`, and what follows saving ends at `deadline`.
+  // One clock for the read, further batches and identity enrichment.
   const wallStartedAt = Date.now();
   const readDeadline = wallStartedAt + plan.readMs;
   const saveDeadline = wallStartedAt + plan.saveMs;
@@ -1170,25 +1151,7 @@ async function ingestCycle(
     position = await getLivePosition(db, services);
   }
 
-  // Known actors for filtering dependent collections
-  const dependentCollections = getDependentNsids(config);
-  let knownDids: Set<string> | undefined;
-
-  if (dependentCollections.length > 0) {
-    // Scheduled isolates are recycled nearly every run, so loading the whole
-    // actor set here would scan the index each time. Only the actors a cycle
-    // meets are looked up; confirmed ones stay cached while the isolate lives.
-    knownDids = s.cachedKnownDids ??= new Set<string>();
-  }
-  const confirmed = knownDids;
-  const knownActors = confirmed
-    ? async (dids: string[]) => {
-        const known = await lookupKnownActorDids(db, config, dids);
-        for (const did of known) confirmed.add(did);
-        return known;
-      }
-    : undefined;
-
+  const dependent = getDependentNsids(config).length > 0;
   const dropped = emptyDropCounts();
   // `excludeRepos.pds` decides admission, so its lookups are part of saving a
   // batch, bounded as they were: an author not decided is admitted, as one
@@ -1237,19 +1200,27 @@ async function ingestCycle(
   // A read, then its batches. Another read follows from the saved position
   // only while more is known to wait, see the end of the loop.
   for (;;) {
+    // A read starts after the previous one committed. Recheck membership in
+    // durable storage; neither a warm isolate nor a prior provisional discovery
+    // can admit a dependent event. Persistent ingestion keeps its own full set.
+    const knownDids = dependent ? new Set<string>() : undefined;
+    const knownActors = knownDids && (async (dids: string[]) => {
+      const known = await lookupKnownActorDids(db, config, dids);
+      for (const did of known) knownDids.add(did);
+      return known;
+    });
     const drain = (session: LiveSession, drainMs: number) =>
-      ingestEvents(
+      readEvents(
         config,
         session.cursor,
         { ...plan.read, maxDrainMs: drainMs },
         knownDids,
         (dids) => knownAccountDids(db, config, dids),
         knownActors,
-        session,
-        reads > 0 ? IDLE_FLUSH_MS : undefined,
+        { session, idleFlushMs: reads > 0 ? IDLE_FLUSH_MS : undefined },
       );
     let session = resumeSession(position, pooled);
-    let drained: Awaited<ReturnType<typeof ingestEvents>>;
+    let drained: Awaited<ReturnType<typeof readEvents>>;
     if (reads > 0) {
       // A further read is an extra. If the source fails it now, the cycle ends
       // with what it saved, and the next one meets the failure as its first read.
@@ -1269,8 +1240,11 @@ async function ingestCycle(
     } else {
       try {
         drained = await drain(session, Math.max(1, readDeadline - Date.now()));
+        if (drained.stats.connections && drained.lastCursor === session.committed) {
+          await noteQuiet(db, position, log);
+        }
       } catch (error) {
-        if (isPositionLost(error)) await saveRejected(db, position);
+        if (session.sourceFailed && isPositionLost(error)) await saveRejected(db, position);
         throw error;
       }
     }
@@ -1280,7 +1254,7 @@ async function ingestCycle(
     const sourceEpoch = namespacedEpoch(config.orderedSource?.epoch, fence.namespace);
     const { chunks, stats } = drained;
     for (const key of Object.keys(total) as Array<keyof typeof total>) total[key] += stats[key];
-    retainedAccountUpdates += drained.accountUpdates.length;
+    for (const chunk of chunks) retainedAccountUpdates += chunk.accountUpdates.length;
     dropped.excludedRepository += stats.excludedRepository;
     for (const message of stats.diagnosticSamples) sample(message);
     warningSamples.omitted += stats.diagnosticSamplesOmitted;

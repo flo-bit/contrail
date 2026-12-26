@@ -14,7 +14,7 @@ import { runIngestCycle } from "./scheduled-cycle";
 import { assertJetstreamServiceCompatibility, assertServingSourceCompatibility, getLivePosition } from "../src/core/db";
 import { findTakeover } from "../src/core/failover";
 import { jetstreamCheckpointStatements, proofCollections, PROOF_COLLECTION } from "../src/core/live-ingest";
-import { ingestEvents } from "../src/core/jetstream";
+import { readEvents } from "../src/core/jetstream";
 import { refreshStaleIdentities } from "../src/core/identity";
 import { accountUpdateStatements, recomputeModerationStatements } from "../src/core/moderation";
 import { JetstreamLiveSubscription } from "../src/core/jetstream-live";
@@ -558,6 +558,7 @@ async function prepared(cursor = 100) {
 }
 
 describe("bounded recovery", () => {
+  const readOptions = { session: { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } } };
   it("reserves filter space for verification and never displaces a configured collection", () => {
     const filters = Array.from({ length: 99 }, (_, i) => `org.example.c${i}`);
     expect(proofCollections(filters, false)).toEqual(filters);
@@ -583,15 +584,15 @@ describe("bounded recovery", () => {
       yield put(702, "did:plc:b", collection);
     };
     const lookup = vi.fn(async (dids: string[]) => new Set(dids));
-    const drain = await ingestEvents(cfg, 100, { maxActorLookups: 1, maxCandidates: 2, maxDrainMs: 5_000 },
-      new Set(), undefined, lookup, { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
+    const drain = await readEvents(cfg, 100, { maxActorLookups: 1, maxCandidates: 2, maxDrainMs: 5_000 },
+      new Set(), undefined, lookup, readOptions);
     expect(lookup.mock.calls).toEqual([[[A, "did:plc:b"]]]);
-    expect(drain.events.map((event) => event.did)).toEqual([A, "did:plc:b"]);
+    expect(drain.chunks.flatMap((chunk) => chunk.events).map((event) => event.did)).toEqual([A, "did:plc:b"]);
     expect(drain.lastCursor).toBe(702);
     expect(drain.stats.observedSourceItems).toBe(602);
     expect(drain.position?.anchors.some((a) => a.collection === PROOF_COLLECTION)).toBe(true);
-    const cut = await ingestEvents(cfg, 100, { maxActorLookups: 1, maxCandidates: 1, maxDrainMs: 5_000 },
-      new Set(), undefined, lookup, { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
+    const cut = await readEvents(cfg, 100, { maxActorLookups: 1, maxCandidates: 1, maxDrainMs: 5_000 },
+      new Set(), undefined, lookup, readOptions);
     expect(cut.lastCursor).toBe(101);
     expect(cut.position?.anchors.some((a) => a.collection === PROOF_COLLECTION)).toBe(false);
   });
@@ -610,8 +611,7 @@ describe("bounded recovery", () => {
       });
       yield dependent(851);
     };
-    const { chunks, stats } = await ingestEvents(cfg, 100, undefined, new Set(), undefined, async (dids) => new Set(dids),
-      { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
+    const { chunks, stats } = await readEvents(cfg, 100, undefined, new Set(), undefined, async (dids) => new Set(dids), readOptions);
     expect(stats.actorLookups).toBe(1);
     expect(chunks.map((part) => [part.events.length, part.lastCursor, part.position?.witnessedSeq])).toEqual([[50, 850, 850], [1, 851, 851]]);
     expect(chunks[0]?.position?.anchors[0]?.collection).toBe(PROOF_COLLECTION);
@@ -949,6 +949,35 @@ describe("account state across a move", () => {
     expect(await hidden(db)).toBe(true);
     expect(await db.prepare("SELECT inactive_us FROM account_state").first()).toEqual({ inactive_us: BASE + 40 * S });
   });
+  it("keeps a takedown before the first record across a batch cut and a service move", async () => {
+    const db = await prepared();
+    const newcomer = "did:plc:newcomer";
+    const byNewcomer = (raw: string) => {
+      const message = JSON.parse(raw);
+      message.payload.did = newcomer;
+      if (message.payload.account) message.payload.account.did = newcomer;
+      return JSON.stringify(message);
+    };
+    wire.custom = async function* () {
+      yield commit(100);
+      yield byNewcomer(account(101, false, 90));
+      for (let seq = 102; seq <= 151; seq++) yield commit(seq);
+      yield byNewcomer(commit(152));
+    };
+    await runIngestCycle(db, config);
+    expect(await getLastCursor(db)).toBe(152);
+    await save(db, 7, BASE, toWest(152));
+    const inactive = () => db.prepare("SELECT active FROM account_state WHERE did = ?").bind(newcomer).first();
+    for (const [seq, origin] of [[8, 60], [9, 120]] as const) {
+      wire.custom = async function* () {
+        yield seq === 8 ? frame(7, "identity", { identity: { did: A } }) : byNewcomer(account(8, true, 60));
+        yield byNewcomer(account(seq, true, origin));
+      };
+      await runIngestCycle(db, config);
+      expect(await inactive()).toEqual({ active: seq === 8 ? 0 : 1 });
+    }
+  });
+
   const takenDown = { active: false, origin: 90, at: 91 };
 
   it.each<[string, Array<[boolean, number | null, number?]>, boolean[]]>([

@@ -22,12 +22,10 @@ import {
 } from "./core/db/records";
 import {
   createIngestState,
-  ignoredScheduledIngestOptions,
   runScheduledIngest,
   scheduledIngestReadMs,
   type ScheduledIngestInternals,
   type IngestState,
-  type ScheduledIngestOptions,
 } from "./core/jetstream";
 import {
   backfillPending,
@@ -190,17 +188,11 @@ export class Contrail {
     return getGraphStatus(this.getDb(db), this.config, actor, graphs);
   }
 
-  /** Run one ingestion cycle: catches up records from Jetstream and — when
-   * `config.labels` is set — labels from each configured labeler in parallel.
-   * The record cycle reads, saves what it read in batches of 50 records, each
-   * with the position it reaches, and reads on while there is a backlog,
-   * within a fixed deadline of 50 seconds. `options` are those of earlier
-   * releases and have no effect; passing any logs a warning. */
-  async ingest(options?: ScheduledIngestOptions, db?: Database): Promise<void> {
-    const ignored = ignoredScheduledIngestOptions(options);
-    if (ignored && !this._ingestState.optionsWarned) {
-      (this.config.logger ?? console).warn(`[ingest] ${ignored}`);
-      this._ingestState.optionsWarned = true;
+  /** Catch up records and, when configured, labels in parallel. The record
+   * cycle targets 50 seconds; its first batch and in-flight work can run late. */
+  async ingest(db?: Database): Promise<void> {
+    if (arguments.length > 1 || (db !== undefined && typeof db?.prepare !== "function")) {
+      throw new TypeError("Scheduled options were removed. Use contrail.ingest(db?) and allow for a 50-second cycle plus in-flight work.");
     }
     await this.runCycle({}, db);
   }

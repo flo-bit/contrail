@@ -156,7 +156,9 @@ export async function runPersistent(
         stream.failure = new Error(`${session.service} closed the connection without sending anything new`);
       }
       if (isIdleTimeout(stream.failure)) {
-        if (!signal?.aborted) await noteQuiet(db, await getLivePosition(db, services), log);
+        if (!signal?.aborted && !stream.progressed && !session.fence.replaces) {
+          await noteQuiet(db, position, log);
+        }
         reconnectAttempts = 0;
         await sleepAbortable(1_000, signal);
         continue;
@@ -171,8 +173,10 @@ export async function runPersistent(
       if (signal?.aborted) break;
       // Retrying a lost position until the service accepts the number again, at
       // another event, would turn this error into silent loss.
-      if (isPositionLost(err) && !session.fence.replaces) await saveRejected(db, position);
-      if (!pooled && isPositionLost(err)) throw err;
+      if (isPositionLost(failure)) {
+        if (!session.fence.replaces) await saveRejected(db, position);
+        if (!pooled) throw err;
+      }
       log.error(`${failure ? "Jetstream connection" : "Persistent ingestion"} error: ${err}`);
       const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30_000);
       reconnectAttempts++;
@@ -181,10 +185,12 @@ export async function runPersistent(
       if (pooled && failure && !signal?.aborted) {
         try {
           const current = await getLivePosition(db, services);
-          if (session.fence.replaces && current.namespace !== session.fence.namespace) {
-            // The other service failed before anything was saved from it. That says
-            // nothing about the current one, which is tried again first.
-            if (isPositionLost(failure)) await forgetTakeover(db, current, session.service);
+          if (current.namespace !== session.fence.namespace) {
+            // Neither a failed candidate nor a replaced stream says anything
+            // about the health of the current service.
+            if (isPositionLost(failure) && session.fence.replaces?.namespace === current.namespace) {
+              await forgetTakeover(db, current, session.service);
+            }
           } else {
             takeover = await findTakeover(db, config, services, current, {
               failure,

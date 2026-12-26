@@ -344,9 +344,10 @@ describe("steady-state cost of recurring background work", () => {
       expect(idle.writes).toEqual([]);
       expect(await getLastCursor(db)).toBe(149);
 
-      // A crash before the checkpoint replays the same source range.
+      // Restore an earlier checkpoint in this fixture to measure replay.
+      // Moving only time_us would instead simulate a legacy writer.
       await db.batch([
-        db.prepare("UPDATE cursor SET time_us = 99"),
+        db.prepare("UPDATE cursor SET time_us = 99, written_cursor = 99"),
         db.prepare("UPDATE source_position SET cursor = '99'"),
       ]);
       const replay = await measure(db, () => runIngestCycle(db, CONFIG, budget));

@@ -47,7 +47,6 @@ vi.mock("../src/core/identity", async (importOriginal) => ({
 import {
   createIngestState,
   getLastCursor,
-  ingestEvents,
   initSchema,
   resolveConfig,
   type Database,
@@ -55,7 +54,7 @@ import {
 } from "../src/index";
 import { runIngestCycle } from "./scheduled-cycle";
 import { queryRecords } from "../src/index";
-import { DEFAULT_SCHEDULED_INGEST_BUDGET } from "../src/core/jetstream";
+import { readEvents, DEFAULT_SCHEDULED_INGEST_BUDGET } from "../src/core/jetstream";
 import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
 import { assertJetstreamServiceCompatibility } from "../src/core/db";
 import { TEST_POSTGRES, createTestDb } from "./helpers";
@@ -351,7 +350,7 @@ describe("a position with every part", () => {
       commit(50, { rkey: "r51" }),
       ...backlog(60, 52),
     ];
-    const result = await ingestEvents(config, 0);
+    const result = await readEvents(config, 0);
     expect(result.chunks.map((chunk) => [chunk.events.length, chunk.lastCursor])).toEqual([
       [51, 50],
       [50, 101],
@@ -365,6 +364,20 @@ describe("a position with every part", () => {
     expect(await rkeys(inner)).toEqual(expected(1, 51));
     await runIngestCycle(inner, config);
     expect(await rkeys(inner)).toEqual(expected(1, 111));
+  });
+
+  it("rejects a legacy writer that advances the marked cursor between batches", async () => {
+    const inner = createTestDb();
+    const { config } = setup();
+    source.events = backlog(180);
+    const db = faulty(inner, {
+      async onCommit(n) {
+        if (n === 1) await inner.prepare("UPDATE cursor SET time_us = 101").run();
+      },
+    });
+    await expect(runIngestCycle(db, config)).rejects.toThrow(/older release.*restore.*rebuild/);
+    expect(await rkeys(inner)).toEqual(expected(1, 50));
+    expect(await getLastCursor(inner)).toBe(101);
   });
 
   it("drops the rest once another writer moved to a different namespace", async () => {
@@ -503,10 +516,10 @@ describe("what a part carries besides records", () => {
       account(122, "did:plc:a2", false),
       ...backlog(60, 123),
     ];
-    const result = await ingestEvents(config, 0, { maxAccountUpdates: 2 });
+    const result = await readEvents(config, 0, { maxAccountUpdates: 2 });
     expect(result.stats.stopReason).toBe("count");
     expect(result.lastCursor).toBe(122);
-    expect(result.accountUpdates.map((update) => update.did)).toEqual(["did:plc:a1", "did:plc:a2"]);
+    expect(result.chunks.flatMap((chunk) => chunk.accountUpdates).map((update) => update.did)).toEqual(["did:plc:a1", "did:plc:a2"]);
     expect(result.chunks.map((chunk) => chunk.accountUpdates.length)).toEqual([0, 1, 1]);
   });
 });
@@ -536,7 +549,7 @@ describe("an account event before the actor's first record", () => {
     const { config } = setup();
     source.events = stream();
     // Nobody is known to the lookup: only the later record keeps the event.
-    const drained = await ingestEvents(config, 0, undefined, undefined, async () => new Set());
+    const drained = await readEvents(config, 0, undefined, undefined, async () => new Set());
     expect(drained.chunks.map((chunk) => chunk.accountUpdates)).toEqual([
       [expect.objectContaining({ did: NEW, cursor: 41, arriving: true })],
       [],
@@ -638,7 +651,7 @@ describe("handle changes", () => {
       identity(122, "new.test"),
       ...backlog(20, 123),
     ];
-    expect((await ingestEvents(config, 0)).chunks.map((chunk) => chunk.identityUpdates)).toEqual([
+    expect((await readEvents(config, 0)).chunks.map((chunk) => chunk.identityUpdates)).toEqual([
       [],
       [[ACTOR, "old.test"]],
       [[ACTOR, "new.test"]],

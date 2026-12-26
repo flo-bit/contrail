@@ -587,7 +587,7 @@ export function accountUpdateStatements(
     "COALESCE(account_state.inactive_us, CASE WHEN account_state.active = 0 THEN COALESCE(account_state.origin_us, account_state.time_us) END)";
   const crossing =
     "(account_state.source <> excluded.source OR COALESCE(account_state.epoch, '') <> COALESCE(excluded.epoch, ''))";
-  // During a rollback the configured epoch may itself include the namespace.
+  // Even within the new epoch, replay can bring older activations.
   const moved = afterMove ? 1 : 0;
   const held = `(account_state.active = 0 AND (account_state.held = 1 OR ${crossing}))`;
   stmts.push(...updates.flatMap((u) => (u.after ? [u.after, u] : [u])).map((u) =>

@@ -310,6 +310,27 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
     process.stdout.write(`[scheduled-ingest-reads] ${JSON.stringify(measured)}\n`);
   });
 
+  it("rechecks durable membership for a warm dependent-heavy backlog", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: T0 });
+    resolver();
+    const { config, summaries } = setup({ dependent: true });
+    const db = createTestDb();
+    await initSchema(db, config);
+    const state = fresh();
+    source.events = Array.from({ length: 500 }, (_, n) => commit(n + 1, { did: author(n) }));
+    await runIngestCycle(db, config, {}, state);
+    source.events = Array.from({ length: 10_000 }, (_, n) =>
+      commit(501 + n, { did: author(n % 500), collection: FOLLOW }));
+    const tally = { db: 0 };
+    await runIngestCycle(metered(db, { dbMs: 5 }, tally), config, {}, state);
+    const { reads, actor_lookups } = summaries().at(-1);
+    measured["10,000 dependent records by 500 repeat authors, warm state, 5 ms/call"] = { reads, actor_lookups, dbCalls: tally.db };
+    expect(await count(db, "SELECT COUNT(*) AS n FROM records_follow")).toBe(10_000);
+    expect(await getLastCursor(db)).toBe(10_500);
+    expect(actor_lookups).toBe(5);
+    expect(state.cachedKnownDids).toBeUndefined();
+  });
+
   describe("a cheap backlog: 20,000 records by authors that are known", () => {
     const start = async () => {
       const { config, summaries, warnings } = setup();
@@ -398,90 +419,58 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
     });
   });
 
-  describe("options of earlier releases", () => {
-    const start = async () => {
-      const { config, summaries, warnings } = setup();
-      const inner = createTestDb();
-      await initSchema(inner, config);
-      await knownAuthors(inner);
-      source.events = backlog(5_000);
-      return { config, summaries, warnings, inner };
-    };
+  it("does not trust an earlier read after all durable evidence is gone", async () => {
+    resolver();
+    const { config } = setup({ dependent: true });
+    const db = createTestDb();
+    await initSchema(db, config);
+    await knownAuthors(db);
+    const state = fresh();
+    const follow = (seq: number) => commit(seq, { did: author(1), collection: FOLLOW });
+    source.events = [follow(1)];
+    await publicCycle(db, config, state);
+    await db.prepare("DELETE FROM identities WHERE did = ?").bind(author(1)).run();
+    source.events = [follow(2), commit(3, { did: author(1) }), follow(4)];
+    await publicCycle(db, config, state);
+    expect((await db.prepare("SELECT rkey FROM records_follow ORDER BY rkey").all()).results).toEqual([{ rkey: "r1" }, { rkey: "r4" }]);
+    expect(await getLastCursor(db)).toBe(4);
+  });
 
-    // As applications call it. There is one scheduled path: what they passed
-    // changes nothing, and is named in a warning.
-    it.each([
-      ["as atmo-rsvp sets them", { maxDrainMs: 20_000, maxCandidates: 2_000 }, "maxDrainMs, maxCandidates"],
-      ["a cap of 250", { maxCandidates: 250 }, "maxCandidates"],
-      ["a byte limit above what a read holds", { maxSerializedBytes: 64 * 1024 * 1024 }, "maxSerializedBytes"],
-      // Of an unreleased build. Not in the type any more, so only from JavaScript.
-      ["an option that was never released", { maxRequests: 100 }, "maxRequests"],
-      ["a time as a number", 15_000, "a time as a number"],
-    ] as const)("%s: the cycle is the same, and says what it ignored", async (_name, options, named) => {
-      const { config, summaries, warnings, inner } = await start();
-      const state = fresh();
-      await publicCycle(inner, config, options as never, state);
-      expect(await getLastCursor(inner)).toBe(5_000);
-      expect(await stored(inner)).toBe(5_000);
-      expect(source.connections).toEqual([0, 2_000, 4_000]);
-      // The bounds of a read and the deadline are the fixed ones.
-      expect(summaries()[0]).toMatchObject({
-        reads: 3, deadline_ms: 50_000, max_drain_ms: 25_000, max_candidates: 2_000,
-        max_serialized_bytes: 4 * 1024 * 1024, max_account_updates: 500, max_actor_lookups: 20,
-        max_identity_updates: 250,
-      });
-      expect(warnings()).toEqual([
-        `[ingest] scheduled ingestion takes no options any more; ignored: ${named}. ` +
-          "A cycle reads on through a backlog within a fixed deadline of 50 s and has no record limit. Remove the options",
-      ]);
+  it("rejects old scheduling arguments with migration guidance", async () => {
+    const { config } = setup();
+    const db = createTestDb();
+    const { Contrail } = await import("../src/contrail");
+    const { createWorker } = await import("../src/worker/index");
+    for (const old of [15_000, { maxCandidates: 250 }, { maxDrainMs: 20_000 }, {}]) {
+      await expect(publicCycle(db, config, old as never)).rejects.toThrow(/options were removed.*50-second/);
+      await expect(new Contrail({ ...config, db }).ingest(old as never)).rejects.toThrow(/options were removed.*50-second/);
+      expect(() => createWorker(config, { scheduledIngest: old } as never)).toThrow(/Remove scheduledIngest/);
+    }
+    expect(source.connections).toEqual([]);
+  });
 
-      // Once for a state that is kept, and again for a call without one.
-      await publicCycle(inner, config, options as never, state);
-      expect(warnings()).toHaveLength(1);
-      await publicCycle(inner, config, options as never);
-      expect(warnings()).toHaveLength(2);
-    });
-
-    it("the seam that shapes a cycle is not part of the package's API", async () => {
-      const api = await import("../src/index");
-      for (const name of ["ingestWithin", "runScheduledIngest", "scheduledIngestReadMs", "ignoredScheduledIngestOptions"]) {
-        expect(api).not.toHaveProperty(name);
-      }
-      expect(api.Contrail.prototype).not.toHaveProperty("ingestWithin");
-      // `ingest` and `runIngestCycle` take nothing that shapes one: see above.
-      expect(api.runIngestCycle.length).toBe(4);
-    });
-
-    it("no options, or empty ones: no warning", async () => {
-      for (const options of [undefined, {}]) {
-        const { config, summaries, warnings, inner } = await start();
-        source.connections = [];
-        await publicCycle(inner, config, options, fresh());
-        expect(await getLastCursor(inner)).toBe(5_000);
-        expect(summaries()[0]).toMatchObject({ reads: 3 });
-        expect(warnings()).toEqual([]);
-      }
-    });
-
-    it("through Contrail.ingest and the Worker's scheduledIngest as well", async () => {
-      const { Contrail } = await import("../src/contrail");
-      const { createWorker } = await import("../src/worker/index");
-      for (const how of ["ingest", "worker"] as const) {
-        const { config, summaries, warnings, inner } = await start();
-        source.connections = [];
-        const options = { maxDrainMs: 20_000, maxCandidates: 250 };
-        if (how === "ingest") {
-          await new Contrail({ ...config, db: inner }).ingest(options);
-        } else {
-          let pending: Promise<unknown> = Promise.resolve();
-          const worker = createWorker(config, { scheduledIngest: options, backfillRetries: false });
-          await worker.scheduled({} as never, { DB: inner }, { waitUntil: (work: Promise<unknown>) => void (pending = work) } as never);
-          await pending;
-        }
-        expect(await getLastCursor(inner)).toBe(5_000);
-        expect(summaries()[0]).toMatchObject({ reads: 3, max_candidates: 2_000 });
-        expect(warnings()).toEqual([expect.stringContaining("ignored: maxDrainMs, maxCandidates.")]);
-      }
+  it("keeps chunks, timing and proof sessions private, including on the public one-read API", async () => {
+    const api = await import("../src/index");
+    for (const name of ["ingestWithin", "runScheduledIngest", "scheduledIngestReadMs", "readEvents", "DEFAULT_SCHEDULED_INGEST_DEADLINE_MS"]) {
+      expect(api).not.toHaveProperty(name);
+    }
+    const { config, summaries } = setup();
+    const db = createTestDb();
+    await initSchema(db, config);
+    await knownAuthors(db);
+    source.events = backlog(5_000);
+    const one = await api.ingestEvents(config, 0);
+    expect(Object.keys(one).sort()).toEqual(["accountUpdates", "events", "identityUpdates", "lastCursor", "stats"]);
+    expect(one.events).toHaveLength(250);
+    expect(one.lastCursor).toBe(250);
+    source.connections = [];
+    await publicCycle(db, config, fresh());
+    expect(await stored(db)).toBe(5_000);
+    expect(source.connections).toEqual([0, 2_000, 4_000]);
+    expect(summaries()[0]).toMatchObject({
+      reads: 3, deadline_ms: 50_000, max_drain_ms: 25_000, max_candidates: 2_000,
+      max_serialized_bytes: 4 * 1024 * 1024, max_account_updates: 500, max_actor_lookups: 20,
+      max_identity_updates: 250,
     });
   });
 

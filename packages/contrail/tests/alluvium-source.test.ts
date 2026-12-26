@@ -1112,8 +1112,7 @@ describe("Alluvium export bootstrap", () => {
     });
     expect(result.recordsLoaded).toBe(25);
 
-    // Zero pre-insert version/record SELECTs, zero _contrail_projection_state guards,
-    // and zero unused feed_items fan-out statements!
+    // No pre-insert version/record SELECTs or _contrail_projection_state guards.
     expect(
       loadingPreparedSql.filter((sql) =>
         /SELECT\b.*\bFROM\s+(record_versions|records_event|records_rsvp)\s+WHERE\s+uri\s+IN/i.test(

@@ -24,7 +24,7 @@ pnpm bench:cost --sizes 1000,10000 --actors 100 --operations 100 --seed 42
 
 Each fixture gets a fresh, disposable **local-only D1** in a Worker using this app's pinned Wrangler. The Worker bundles the current Contrail source, not potentially stale `dist` files. State is removed afterward, including on failure; there is no remote database option and no deployment, production cursor reset or backfill. Each run freezes the application clock and seeds the same content and relationships. External fetches during workloads are prohibited and counted; unexpected warnings/errors fail the run.
 
-`--sizes` counts **posts**, not total rows. Each post has one comment and one reaction; every fourth post also adds a reaction to one hot parent. Profiles, follows, labels, indexes, FTS and ordering state add further rows. Actor count controls follower fanout and ownership concentration independently of corpus size.
+`--sizes` counts **posts**, not total rows. Each post has one comment and one reaction; every fourth post also adds a reaction to one hot parent. Profiles, follows, labels, indexes, FTS and ordering state add further rows. Actor count controls the follow graph and ownership concentration independently of corpus size.
 
 Presets are cumulative:
 
