@@ -202,9 +202,15 @@ interface ServiceSearch {
   foundUs?: number;
   /** The commit, and by how much the times of the two services differ. */
   anchor?: CommitAnchor & { offsetUs: number };
-  /** The operation at our last stamp, independently seen in the activity read.
-   * Discovery may have stopped at a different, earlier shared revision. */
-  tied?: SeenEvent;
+  /** Exact inclusive position of the discovery match on this instance. */
+  anchorSeq?: number;
+  /** Activity evidence is relative to the source condition. */
+  silent?: boolean;
+  /** Actual position of our latest commit on this candidate. Discovery may
+   * have stopped at an earlier shared revision with a different delay. */
+  latest?: SeenEvent;
+  /** Only usable if the latest commit is absent from the activity window. */
+  fallback?: boolean;
   /** It has events after our last one. */
   newer?: boolean;
   /** First event of an unbroken read up to the commit, and how far it got. */
@@ -385,6 +391,7 @@ export async function findTakeover(
             const key = anchorKey({ did: event.did, ...event.commit });
             const known = state.skipped?.includes(key) ? undefined : wanted.get(key);
             if (known) {
+              state.anchorSeq = event.seq;
               state.anchor = {
                 ...known,
                 witnessedUs: event.witnessed_us,
@@ -420,39 +427,70 @@ export async function findTakeover(
       }
 
       const { offsetUs } = state.anchor;
+      if (state.silent !== silent) {
+        // Never reuse outage evidence to move away from a now quiet service.
+        state.silent = silent;
+        delete state.scan;
+        delete state.latest;
+        delete state.fallback;
+        delete state.newer;
+      }
       if (!state.newer) {
-        // Its times are compared with ours after removing the difference both
-        // showed for the same commit. That difference may also be an old delay of
-        // either service, so against a silent one an event must be newer with and
-        // without it.
         const before = state.scan?.seq;
         const latest = anchors[0]!;
+        const matchLatest = latest.witnessedUs === lastUs;
+        // For an outage, continue from the verified discovery operation if it
+        // was earlier. Projecting its delay onto the latest one can exclude an
+        // entire tie. Silence still requires the separate one-minute margin.
+        const earlierMatch = !silent && matchLatest && anchorKey(state.anchor) !== anchorKey(latest);
+        const start = state.scan ?? (earlierMatch && state.anchorSeq !== undefined
+          ? { seq: state.anchorSeq, witnessedUs: state.anchor.witnessedUs }
+          : undefined);
+        const from = sinceUs + (silent ? Math.max(0, offsetUs) : offsetUs);
         const end = await read(
           {
             ...step,
             // The subscription starts this much earlier, see its constructor.
-            cursor: state.scan?.seq ??
-              (sinceUs + (silent ? Math.max(0, offsetUs) : offsetUs) + JETSTREAM_V1_BRIDGE_OVERLAP_US),
-            verify: state.scan ?? "timestamp",
+            cursor: start?.seq ?? (from + JETSTREAM_V1_BRIDGE_OVERLAP_US),
+            verify: start ?? "timestamp",
           },
           (event) => {
             state.scan = { seq: event.seq, witnessedUs: event.witnessed_us };
-            // Siblings of one repository commit share a stamp. A later op in
-            // that same commit suffices during an outage, not during silence.
-            if (!silent && latest.witnessedUs === lastUs && event.kind === "commit" &&
-                event.did === latest.did && event.commit.rev === latest.rev) {
-              if (event.commit.collection === latest.collection && event.commit.rkey === latest.rkey) {
-                state.tied = state.scan;
-              } else if (state.tied && event.seq > state.tied.seq && event.witnessed_us === state.tied.witnessedUs) {
-                return true;
+            const known = event.kind === "commit"
+              ? wanted.get(anchorKey({ did: event.did, ...event.commit })) : undefined;
+            if (known) {
+              if (matchLatest && known === latest) {
+                state.latest = state.scan;
+                delete state.fallback;
               }
+              // A saved operation is never evidence of new activity itself.
+              return false;
             }
             const seenUs = event.witnessed_us - offsetUs;
+            // Against a silent service require later activity with and without
+            // offset correction: the difference may just be historical lag.
             const otherUs = silent ? event.witnessed_us : seenUs;
-            return Math.min(seenUs, otherUs) > sinceUs && Math.max(seenUs, otherUs) <= untilUs;
+            const plausible = Math.min(seenUs, otherUs) > sinceUs && Math.max(seenUs, otherUs) <= untilUs;
+            if (!matchLatest) return plausible;
+
+            const sibling = event.kind === "commit" && event.did === latest.did && event.commit.rev === latest.rev;
+            if (state.latest) {
+              const elapsed = event.witnessed_us - state.latest.witnessedUs;
+              if (silent) return plausible && lastUs + elapsed > sinceUs && lastUs + elapsed <= untilUs;
+              return event.seq > state.latest.seq && (elapsed > 0 || (elapsed === 0 && sibling));
+            }
+            // Without the exact operation, this could be an earlier sibling.
+            if (sibling) return false;
+            if (silent) return plausible;
+            // A compacted latest commit may never arrive. Defer the older
+            // anchor's estimate until the end of history or until the search
+            // has covered our full cross-service reordering allowance.
+            if (plausible) state.fallback = true;
+            return !!state.fallback && seenUs > lastUs + FAILOVER_OVERLAP_US + JETSTREAM_V1_BRIDGE_OVERLAP_US;
           },
         );
-        if (end !== "done") {
+        const exhausted = end === "closed" || (end === "cut" && full && budget.events > 0 && state.scan?.seq === before);
+        if (end !== "done" && !(exhausted && state.fallback)) {
           if (end === "cut" && (budget.events <= 0 || !full)) return "later";
           if (end === "cut" && state.scan?.seq !== before && state.scan!.witnessedUs < untilUs) continue;
           // Look the commit up again next time: the name may stand for another
@@ -463,7 +501,8 @@ export async function findTakeover(
           return "no";
         }
         delete state.scan;
-        delete state.tied;
+        delete state.latest;
+        delete state.fallback;
         state.newer = true;
         if (longEnough) continue;
       }
@@ -534,7 +573,7 @@ export async function findTakeover(
   }
   if (JSON.stringify(search) !== saved) await saveSearch(db, position, search);
   // Silence everywhere is a quiet network, not a failing service.
-  const evidence = Object.values(search.services).some((state) => state.newer);
+  const evidence = Object.values(search.services).some((state) => state.silent && state.newer);
   if (silent && evidence !== (failingSince !== null) && (evidence || !unfinished)) {
     await saveFailingSince(db, position, evidence ? Date.now() : null);
   }

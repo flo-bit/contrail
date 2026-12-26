@@ -663,6 +663,61 @@ describe("bounded recovery", () => {
     expect(result.services).toEqual(same ? [EAST, WEST] : [EAST]);
   });
 
+  it.each([
+    // Differential delays on both sides of the old projected boundary.
+    [1, 0, "sibling", false, true], [-1, 0, "none", false, false],
+    [6_000, -3_000, "sibling", false, true], [-4_000, 5_000, "none", false, false],
+    [6_000, -3_000, "later", false, true], [-4_000, 5_000, "intervening", false, false],
+    // Missing newest operation: the old shared commit and real later activity
+    // must still be usable. The old commit alone is not evidence of activity.
+    [1, 0, "missing", false, true], [-1, 0, "missingQuiet", false, false],
+    [-1, 0, "missingOp", false, false],
+    [1, 0, "sibling", true, false], [-1, 0, "none", true, false],
+    [0, 90_000, "sibling", true, false], [0, 90_000, "later", true, false],
+    [1, 0, "later", true, false], [1, 0, "stalled", true, true],
+    [1, 0, "continued", false, true],
+  ] as const)("activity with delays %i/%i ms, %s, silent=%s", async (olderMs, latestMs, shape, silent, eligible) => {
+    const db = await prepared();
+    const anchor = (n: number) => ({ did: A, collection: COMMIT.collection!, rkey: `k${n}`, rev: createTid(BASE + n, 1), witnessedUs: BASE + n * S });
+    await db.prepare("UPDATE cursor SET anchors = ?, witnessed_us = ?, failing_since = 0, saved_at = 0")
+      .bind(JSON.stringify([anchor(100), anchor(80)]), BASE + 100 * S).run();
+    const older = BASE + 80 * S + olderMs * 1_000;
+    const latest = BASE + 100 * S + latestMs * 1_000;
+    const rows = [{ n: 80, at: older, rkey: "k80" }];
+    if (shape === "intervening") rows.push({ n: 99, at: latest - S, rkey: "other" });
+    if (!shape.startsWith("missing")) rows.push({ n: 100, at: latest, rkey: "k100" });
+    if (shape === "continued") {
+      for (let i = 0; i < 10_001; i++) rows.push({ n: 99, at: latest, rkey: `other${i}` });
+    }
+    if (shape === "sibling" || shape === "continued" || shape === "missingOp") rows.push({ n: 100, at: latest, rkey: "sibling" });
+    if (shape === "later" || shape === "missing" || shape === "stalled") {
+      rows.push({ n: 101, at: latest + (shape === "stalled" ? 90 : 1) * S, rkey: "later" });
+    }
+    let dials = 0;
+    let frames = 0;
+    wire.custom = async function* (url) {
+      dials++;
+      if (url.hostname !== "west") return;
+      const from = Number(url.searchParams.get("cursor"));
+      for (const [i, { n, at, rkey }] of rows.entries()) {
+        if ((from < 1e15 ? i + 1 : at) < from) continue;
+        frames++;
+        yield JSON.stringify({ $type: "message", payload: { ...JSON.parse(commit(n)).payload, seq: i + 1, rkey, witnessedAt: iso(at) } });
+      }
+    };
+    let session;
+    for (let run = 0; run < 5 && !session; run++) {
+      dials = frames = 0;
+      session = await findTakeover(db, config, services, await getLivePosition(db, services), {
+        failure: silent ? "silent" : new Error("offline"), limitMs: 30_000, log: config.logger!,
+      });
+      expect(dials).toBeLessThanOrEqual(4);
+      expect(frames).toBeLessThanOrEqual(10_000);
+    }
+    if (eligible) expect(session).toMatchObject({ service: WEST, cursor: 1, includeStart: true });
+    else expect(session).toBeNull();
+  });
+
   it.each(MODES)("uses a partial archive only when the complete overlap is present, %s", async (mode) => {
     // The west clock puts the commit in a wide window that straddles the
     // archive floor. A clamped start is fine for discovery, not for proof.
