@@ -1,7 +1,8 @@
 // Keep this import first, see the file.
 import { noDidDocuments } from "./offline.mjs";
 import { createWorker } from "../../dist/worker/index.js";
-import { Contrail } from "../../dist/index.js";
+// The internal seam is not part of the built package's API.
+import { Contrail, ingestWithin } from "../../src/contrail.ts";
 import { jetstreamCheckpointStatements } from "../../src/core/live-ingest.ts";
 
 const config = (env) => ({
@@ -61,12 +62,12 @@ export default {
   },
   // A cycle that reads for 6 s instead of 25 s, so that a run of this test
   // does not take minutes. Applications cannot set that: this is the internal
-  // seam, on a second instance over the same database. The Worker above is
-  // initialized by the first `fetch`.
+  // seam, from the sources, on a second instance over the same database. The
+  // Worker above is initialized by the first `fetch`. `createWorker.scheduled`
+  // itself runs in `workerd-smoke`.
   scheduled: (_event, env, ctx) =>
     ctx.waitUntil(
-      (contrail ??= new Contrail(config(env)))
-        .ingestWithin({ deadlineMs: 12_000 }, env.DB)
+      ingestWithin((contrail ??= new Contrail(config(env))), { deadlineMs: 12_000 }, env.DB)
         .catch((error) => console.error(`[ingest] scheduled cycle failed: ${error}`)),
     ),
 };

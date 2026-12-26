@@ -153,11 +153,10 @@ export class Contrail {
       (this.config.logger ?? console).warn(`[ingest] ${ignored}`);
       this._ingestState.optionsWarned = true;
     }
-    await this.ingestWithin({}, db);
+    await this.runCycle({}, db);
   }
 
-  /** @internal `ingest` with the timing of this package's own callers. */
-  async ingestWithin(internals: ScheduledIngestInternals, db?: Database): Promise<void> {
+  private async runCycle(internals: ScheduledIngestInternals, db?: Database): Promise<void> {
     const d = this.getDb(db);
     await this.ensureInitialized(d);
     // The cycle would otherwise initialize the schema a second time.
@@ -373,4 +372,15 @@ export class Contrail {
  *  to the ones given to the Contrail constructor). */
 export interface AppOptions extends CreateAppOptions {
   db?: Database;
+}
+
+/** @internal `Contrail.ingest` with other timing, for this package's dev
+ * command and its tests. Not exported from the package and not supported:
+ * applications cannot shape a scheduled cycle. */
+export function ingestWithin(
+  contrail: Contrail,
+  internals: ScheduledIngestInternals,
+  db?: Database,
+): Promise<void> {
+  return contrail["runCycle"](internals, db);
 }

@@ -662,6 +662,89 @@ describe.skipIf(TEST_POSTGRES)("follow-up work of a scheduled cycle", () => {
     });
   });
 
+  // Found in review of 04f510d: a cycle hands all its authors over at once,
+  // and the helper read the identities of all of them before it looked at the
+  // clock. 20,000 authors with 10 s left and 110 ms a read: 400 reads, 44 s.
+  describe("a long list of authors and little time", () => {
+    const many = Array.from({ length: 20_000 }, (_, n) => author(n));
+    const slowReads = (inner: Database, tally: { db: number; identitySelects: number }) => metered(inner, { dbMs: 110 }, tally);
+
+    it("the deadline is checked before every read of identities", async () => {
+      const { config } = setup(false);
+      const inner = createTestDb();
+      await initSchema(inner, config);
+      const seen = network();
+      const tally = { db: 0, identitySelects: 0 };
+      const lookups = { deadline: Date.now() + 10_000, made: 0, skipped: 0, failed: 0 };
+      const started = Date.now();
+      await refreshStaleIdentities(slowReads(inner, tally), many, config, lookups);
+      // What is under way when the time is up may finish: a read, or the four
+      // writes of the lookups that are open. On this clock they add up.
+      expect(Date.now() - started).toBeLessThanOrEqual(10_000 + 6 * 110);
+      expect(tally.identitySelects).toBeLessThan(95);
+      // And the time went into lookups from the first read on, not only reads.
+      expect(lookups.made).toBeGreaterThan(40);
+      expect(seen.identity).toBe(lookups.made);
+      expect(lookups.made + lookups.skipped).toBe(20_000);
+      expect(await count(inner, "SELECT COUNT(*) AS n FROM identities WHERE handle IS NOT NULL")).toBe(lookups.made);
+    });
+
+    it("authors whose identity is fresh cost reads until the deadline and no more", async () => {
+      const { config } = setup(false);
+      const inner = createTestDb();
+      await initSchema(inner, config);
+      for (let n = 0; n < 20_000; n += 50) {
+        await inner
+          .prepare(`INSERT INTO identities (did, handle, resolved_at, attempted_at) VALUES ${Array(50).fill("(?, 'h.test', ?, ?)").join(", ")}`)
+          .bind(...Array.from({ length: 50 }, (_, k) => [author(n + k), T0, T0]).flat())
+          .run();
+      }
+      const seen = network();
+      const tally = { db: 0, identitySelects: 0 };
+      const lookups = { deadline: Date.now() + 10_000, made: 0, skipped: 0, failed: 0 };
+      const started = Date.now();
+      await refreshStaleIdentities(slowReads(inner, tally), many, config, lookups);
+      expect(Date.now() - started).toBeLessThanOrEqual(10_000 + 110);
+      expect(tally.identitySelects).toBe(91);
+      expect(seen.identity).toBe(0);
+      // What was not looked at any more is counted.
+      expect(lookups).toMatchObject({ made: 0, skipped: 20_000 - 91 * 50 });
+    });
+
+    it("a cycle with thousands of new authors and a slow database ends with its deadline", async () => {
+      // A second a database call: reading and saving take the cycle to 40 s,
+      // and the lookups of what it saved get the 10 s that are left.
+      const { ticks } = await cycles({ events: byNewAuthors(2_000), pace: { dbMs: 1_000 }, net: { fetchMs: 100 }, max: 1 });
+      report("2,000 new authors, database call 1 s, one cycle", ticks);
+      const [tick] = ticks;
+      expect(tick!.error).toBeUndefined();
+      expect(tick).toMatchObject({ stop: "save-time", cursor: tick!.stored });
+      expect(tick!.stored).toBeGreaterThanOrEqual(500);
+      // What is under way at the deadline may finish: here up to four writes
+      // of a second each, which add up on this clock. 04f510d read on for the
+      // identities of every author first.
+      expect(tick!.seconds).toBeLessThanOrEqual(55);
+      expect(tick!.lookups).toBeGreaterThan(0);
+    });
+
+    it("a configured DID resolver that does not listen to the signal is not waited for", async () => {
+      vi.useRealTimers();
+      const db = createTestDb();
+      const { config } = setup(false, {
+        networkOverrides: { resolver: { resolve: () => new Promise(() => {}) } },
+      });
+      await initSchema(db, config);
+      // The resolver service has no answer, so the directory is asked: never answers.
+      vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
+      const lookups = { deadline: Date.now() + 200, made: 0, skipped: 0, failed: 0 };
+      const started = Date.now();
+      await refreshStaleIdentities(db, [author(1), author(2)], config, lookups);
+      // Before, this never returned.
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(lookups).toMatchObject({ made: 2 });
+    });
+  });
+
   it("a lookup that hangs is cut off, and nothing is saved for it", async () => {
     vi.useRealTimers();
     const db = createTestDb();

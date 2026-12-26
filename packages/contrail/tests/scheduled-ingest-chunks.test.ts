@@ -163,6 +163,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+// The tests below that pass a bound (`maxCandidates`, `maxSerializedBytes`)
+// do so through `tests/scheduled-cycle.ts`, the internal seam, to cut a read
+// with a few events and look at what that leaves. Applications cannot set
+// these; that their options are ignored is in `scheduled-ingest-reads`.
 describe("default budget under a backlog", () => {
   it("has no fixed number of records: it reads 2,000 at a time, and on from there", async () => {
     // What one read holds, not what a cycle takes.
@@ -210,7 +214,7 @@ describe("default budget under a backlog", () => {
     });
   });
 
-  it.each([250, 2_000])("keeps an explicit cap of %i", async (maxCandidates) => {
+  it.each([250, 2_000])("a read that is cut at %i candidates saves that many, and the position", async (maxCandidates) => {
     const db = createTestDb();
     const { config, summaries } = setup();
     source.events = backlog(2_300);
@@ -225,7 +229,7 @@ describe("default budget under a backlog", () => {
     });
   });
 
-  it("keeps the byte limit as a hard bound", async () => {
+  it("a read that is cut for its bytes saves what it holds, and the position", async () => {
     const db = createTestDb();
     const { config, summaries } = setup();
     source.events = backlog(300);

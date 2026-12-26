@@ -71,9 +71,11 @@ import { accountUpdateStatements, knownAccountDids, MODERATION_ACTION_NSID, type
 /** Candidates saved in one transaction, together with the position they reach. */
 const BATCH_SIZE = 50;
 
-/** Time one scheduled cycle has, from its start. The only limit of a cycle:
- * it reads during the first half, saves until four fifths, and the rest is for
- * the work that follows saving. A cron that runs every minute is not overlapped. */
+/** Time after which a scheduled cycle starts no work, from its start. The only
+ * limit of a cycle: it reads during the first half, starts batches until four
+ * fifths, and the rest is for the work that follows saving. What is under way
+ * finishes, so a cycle can end later; with a cron that runs every minute the
+ * next cycle may then overlap it, which the fencing of positions allows. */
 export const DEFAULT_SCHEDULED_INGEST_DEADLINE_MS = 50_000;
 /** Share of the deadline in which a cycle may read from the source. */
 const READ_SHARE = 0.5;
@@ -94,9 +96,11 @@ const MAX_REMEMBERED_AUTHORS = 20_000;
  * this allowance. */
 export const SCHEDULED_INGEST_METADATA_BYTES = 512;
 
-/** What one read of a scheduled cycle holds at most. Fixed: this bounds the
- * memory of a cycle, which saves and releases a read before the next one. A
- * cycle has no number of records.
+/** What one read of a scheduled cycle holds at most. Fixed: a cycle saves and
+ * releases a read before the next one, so it holds one at a time. Not a ceiling
+ * on process memory: the record that reaches the byte threshold is kept, held
+ * events wait beside the read, and the known-actor cache of an instance is
+ * not bounded. A cycle has no number of records.
  * `maxDrainMs` is the time of a single `ingestEvents()` read. Persistent
  * ingestion has its own streaming lifecycle and does not use these. */
 export const DEFAULT_SCHEDULED_INGEST_BUDGET = Object.freeze({
@@ -129,12 +133,13 @@ export interface ScheduledIngestBudget {
   maxSerializedBytes: number;
 }
 
-/** Options of earlier releases for a scheduled cycle. None has an effect any
+/** Options of released versions for a scheduled cycle. None has an effect any
  * more: a cycle reads up to 2,000 records or 4 MiB at a time, saves them in
  * batches of 50, each with the position it reaches, and reads on from there
- * while more is waiting, within one fixed deadline. Passing any of them logs
- * a warning that names it. Remove them; the type is kept so that existing
- * call sites compile. */
+ * while more is waiting, until one fixed deadline. Passing any of them logs
+ * a warning that names it, once for each `IngestState` or `Contrail`
+ * instance. Remove them; the type is kept so that existing call sites
+ * compile. */
 export interface ScheduledIngestOptions {
   /** @deprecated No effect. */
   maxDrainMs?: number;
@@ -165,7 +170,8 @@ export function ignoredScheduledIngestOptions(options: unknown): string | null {
 }
 
 /** @internal Timing and bounds of a cycle for this package's own callers (the
- * dev command) and its tests. Not for applications. */
+ * dev command) and its tests. Not for applications, and not exported from the
+ * package. */
 export interface ScheduledIngestInternals {
   /** Time of the cycle. */
   deadlineMs?: number;
@@ -1255,10 +1261,13 @@ async function ingestCycle(
         break;
       }
     } else if (pooled) {
-      ({ session, drained } = await drainPool(db, config, services, position, session, plan.readMs, drain));
+      // What is left of the time to read: setting up took some of it.
+      ({ session, drained } = await drainPool(
+        db, config, services, position, session, Math.max(1, readDeadline - Date.now()), drain,
+      ));
     } else {
       try {
-        drained = await drain(session, plan.readMs);
+        drained = await drain(session, Math.max(1, readDeadline - Date.now()));
       } catch (error) {
         if (isPositionLost(error)) await saveRejected(db, position);
         throw error;
@@ -1421,7 +1430,7 @@ async function ingestCycle(
   //   or an earlier one. Their markers are in the database until it is done.
   const lookups: IdentityLookups = { deadline, made: 0, skipped: 0, failed: 0 };
   let identityRefreshFailures = 0;
-  let followers: FollowerBackfillDrain = { completed: 0, deferred: 0, failures: 0, inserted: 0, errors: [] };
+  let followers: FollowerBackfillDrain = { completed: 0, deferred: 0, retired: 0, failures: 0, inserted: 0, errors: [] };
   await Promise.all([
     authors.size > 0 && Date.now() < deadline
       ? refreshStaleIdentities(db, [...authors], config, lookups).catch((error) => {
@@ -1430,7 +1439,8 @@ async function ingestCycle(
         })
       : undefined,
     backfillsFollowers
-      ? drainPendingFollowerBackfills(db, config, deadline).then(
+      ? // The `excludeRepos.pds` lookups of followers share the allowance of the cycle.
+        drainPendingFollowerBackfills(db, config, deadline, { budget: exclusionLookup.budget, deadline }).then(
           (result) => {
             followers = result;
             for (const message of result.errors) sample(message);
@@ -1484,6 +1494,7 @@ async function ingestCycle(
     identity_refresh_failures: identityRefreshFailures + lookups.failed,
     follower_backfills_completed: followers.completed,
     follower_backfills_deferred: followers.deferred,
+    follower_backfills_retired: followers.retired,
     constellation_inserted: followers.inserted,
     constellation_failures: followers.failures,
     connections: total.connections,

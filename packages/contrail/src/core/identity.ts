@@ -238,7 +238,9 @@ export interface IdentityLookups {
   deadline: number;
   /** Lookups started. */
   made: number;
-  /** Lookups not started: the deadline had passed, or the resolver is slow. */
+  /** Lookups not started: the deadline had passed, or the resolver is slow.
+   * Counts every author that was not looked at any more, also one whose
+   * identity may have been fresh. */
   skipped: number;
   /** Lookups that were cut off, or whose result could not be saved. */
   failed: number;
@@ -264,10 +266,16 @@ export async function refreshStaleIdentities(
   if (unique.length === 0) return;
 
   const staleThreshold = Date.now() - STALE_MS;
-  const toRefresh: Array<[string, CachedIdentity | undefined]> = [];
 
+  // A chunk at a time: read which of its identities are missing or stale,
+  // look those up, then the next. So the deadline is checked before every
+  // read, and a long list does not spend the time on reading alone.
   const BATCH = 50;
   for (let i = 0; i < unique.length; i += BATCH) {
+    if (lookups && (Date.now() >= lookups.deadline || lookups.resolverSlow)) {
+      lookups.skipped += unique.length - i;
+      return;
+    }
     const chunk = unique.slice(i, i + BATCH);
     const placeholders = chunk.map(() => "?").join(",");
     const rows = await db
@@ -276,34 +284,35 @@ export async function refreshStaleIdentities(
       .all<CachedIdentity>();
 
     const found = new Map((rows.results ?? []).map((r) => [r.did, r]));
+    const toRefresh: Array<[string, CachedIdentity | undefined]> = [];
     for (const did of chunk) {
       const cached = found.get(did);
       if (!cached || (cached.attempted_at ?? cached.resolved_at) < staleThreshold) {
         toRefresh.push([did, cached]);
       }
     }
-  }
 
-  let next = 0;
-  const worker = async () => {
-    while (next < toRefresh.length) {
-      const [did, cached] = toRefresh[next++]!;
-      const left = lookups ? lookups.deadline - Date.now() : Infinity;
-      if (lookups && (left <= 0 || lookups.resolverSlow)) {
-        lookups.skipped++;
-        continue;
+    let next = 0;
+    const worker = async () => {
+      while (next < toRefresh.length) {
+        const [did, cached] = toRefresh[next++]!;
+        const left = lookups ? lookups.deadline - Date.now() : Infinity;
+        if (lookups && (left <= 0 || lookups.resolverSlow)) {
+          lookups.skipped++;
+          continue;
+        }
+        if (lookups) lookups.made++;
+        const signal = lookups && AbortSignal.timeout(Math.min(BOUNDED_LOOKUP_TIMEOUT_MS, left));
+        try {
+          await fetchAndSave(db, did, cached, config, signal);
+        } catch {
+          // Silently skip unresolvable identities
+          if (!lookups) continue;
+          lookups.failed++;
+          if (signal!.aborted && did.startsWith("did:plc:")) lookups.resolverSlow = true;
+        }
       }
-      if (lookups) lookups.made++;
-      const signal = lookups && AbortSignal.timeout(Math.min(BOUNDED_LOOKUP_TIMEOUT_MS, left));
-      try {
-        await fetchAndSave(db, did, cached, config, signal);
-      } catch {
-        // Silently skip unresolvable identities
-        if (!lookups) continue;
-        lookups.failed++;
-        if (signal!.aborted && did.startsWith("did:plc:")) lookups.resolverSlow = true;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: lookups ? BOUNDED_LOOKUP_CONCURRENCY : 1 }, worker));
+    };
+    await Promise.all(Array.from({ length: lookups ? BOUNDED_LOOKUP_CONCURRENCY : 1 }, worker));
+  }
 }

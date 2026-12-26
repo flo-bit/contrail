@@ -8,7 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { CAC } from "cac";
-import { Contrail } from "../../contrail.js";
+import { Contrail, ingestWithin } from "../../contrail.js";
 import { createSqliteDatabase } from "../../adapters/sqlite.js";
 import { getBackfillStatus } from "../../core/status.js";
 import type { ContrailConfig, Database } from "../../core/types.js";
@@ -321,7 +321,7 @@ async function runSqliteDev(
     ingesting = true;
     try {
       // The option is the time to read; a cycle's deadline is twice that.
-      await contrail.ingestWithin({ deadlineMs: 2 * ingestTimeoutMs });
+      await ingestWithin(contrail, { deadlineMs: 2 * ingestTimeoutMs });
       await contrail.retryBackfill(
         { timeoutMs: Math.min(5_000, ingestTimeoutMs) },
         db,

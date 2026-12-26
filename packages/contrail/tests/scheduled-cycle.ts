@@ -2,7 +2,10 @@ import type { ContrailConfig, Database, IngestState } from "../src/index";
 import { runScheduledIngest } from "../src/core/jetstream";
 
 /** How a test shapes a cycle: the time it reads for, and bounds of a read small
- * enough to cut one with a few events. Applications cannot set any of this. */
+ * enough to cut one with a few events. Applications cannot set any of this:
+ * it goes through `runScheduledIngest`, which the package does not export.
+ * A test that passes a bound here checks what a cut read leaves behind, not
+ * that a caller can cap a cycle. */
 export interface TestCycle {
   maxDrainMs?: number;
   maxCandidates?: number;

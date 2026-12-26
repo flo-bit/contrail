@@ -432,7 +432,8 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       ["as atmo-rsvp sets them", { maxDrainMs: 20_000, maxCandidates: 2_000 }, "maxDrainMs, maxCandidates"],
       ["a cap of 250", { maxCandidates: 250 }, "maxCandidates"],
       ["a byte limit above what a read holds", { maxSerializedBytes: 64 * 1024 * 1024 }, "maxSerializedBytes"],
-      ["one that never existed", { maxRequests: 100 }, "maxRequests"],
+      // Of an unreleased build. Not in the type any more, so only from JavaScript.
+      ["an option that was never released", { maxRequests: 100 }, "maxRequests"],
       ["a time as a number", 15_000, "a time as a number"],
     ] as const)("%s: the cycle is the same, and says what it ignored", async (_name, options, named) => {
       const { config, summaries, warnings, inner } = await start();
@@ -452,9 +453,21 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
           "A cycle reads on through a backlog within a fixed deadline of 50 s and has no record limit. Remove the options",
       ]);
 
-      // A process that keeps its state is told once.
+      // Once for a state that is kept, and again for a call without one.
       await publicCycle(inner, config, options as never, state);
       expect(warnings()).toHaveLength(1);
+      await publicCycle(inner, config, options as never);
+      expect(warnings()).toHaveLength(2);
+    });
+
+    it("the seam that shapes a cycle is not part of the package's API", async () => {
+      const api = await import("../src/index");
+      for (const name of ["ingestWithin", "runScheduledIngest", "scheduledIngestReadMs", "ignoredScheduledIngestOptions"]) {
+        expect(api).not.toHaveProperty(name);
+      }
+      expect(api.Contrail.prototype).not.toHaveProperty("ingestWithin");
+      // `ingest` and `runIngestCycle` take nothing that shapes one: see above.
+      expect(api.runIngestCycle.length).toBe(4);
     });
 
     it("no options, or empty ones: no warning", async () => {
@@ -669,6 +682,45 @@ describe.skipIf(TEST_POSTGRES)("reads of one scheduled cycle", () => {
       expect(only).toMatchObject({ stored: 100, reads: 1, stop: "drain-time" });
       expect(Date.now() - startedAt).toBeGreaterThanOrEqual(2_900);
     }, 15_000);
+
+    it("the first read gets what is left of the time to read, not a full one after setting up", async () => {
+      const { config, summaries, inner } = await start();
+      source.events = backlog(100);
+      source.liveAfter = 100;
+      // Every database call before the first connection takes 400 ms, real time.
+      const raw = new WeakMap<object, Statement>();
+      let setupCalls = 0;
+      const wait = () =>
+        source.connections.length === 0
+          ? (setupCalls++, new Promise((resolve) => setTimeout(resolve, 400)))
+          : undefined;
+      const wrap = (statement: Statement): Statement => {
+        const wrapped: Statement = {
+          bind: (...values: unknown[]) => wrap(statement.bind(...values)),
+          run: async () => (await wait(), statement.run()),
+          all: async <T,>() => (await wait(), statement.all<T>()),
+          first: async <T,>() => (await wait(), statement.first<T>()),
+        };
+        raw.set(wrapped, statement);
+        return wrapped;
+      };
+      const slowStart: Database = {
+        dialect: inner.dialect,
+        prepare: (sql) => wrap(inner.prepare(sql)),
+        batch: async (statements) => (await wait(), inner.batch(statements.map((s) => raw.get(s)!))),
+      };
+      // A cycle that reads until 4 s after its start.
+      await runIngestCycle(slowStart, config, { maxDrainMs: 4_000 }, fresh());
+      const [summary] = summaries();
+      expect(summary).toMatchObject({ stop_reason: "drain-time", reads: 1 });
+      expect(await stored(inner)).toBe(100);
+      // Setting up took `setupMs`. The read ended 4 s after the start of the
+      // cycle all the same: on 04f510d it ended 4 s after the setup.
+      const setupMs = setupCalls * 400;
+      expect(setupCalls).toBeGreaterThanOrEqual(2);
+      expect(summary.wall_ms).toBeGreaterThanOrEqual(4_000);
+      expect(summary.wall_ms).toBeLessThan(4_000 + setupMs / 2);
+    }, 30_000);
 
     it("none when the source fails the further read: the cycle ends with what it saved", async () => {
       const { config, summaries, inner } = await start();

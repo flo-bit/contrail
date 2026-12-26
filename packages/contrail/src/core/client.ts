@@ -92,6 +92,25 @@ const DEFAULT_DID_RESOLVER: DidDocumentResolver = new CompositeDidDocumentResolv
   },
 });
 
+/** Settle with `promise`, or reject once `signal` aborts, whichever is first. */
+function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function getPDSViaDidDoc(
   did: Did,
   config?: ContrailConfig,
@@ -99,8 +118,9 @@ async function getPDSViaDidDoc(
 ): Promise<string | undefined> {
   signal?.throwIfAborted();
   const resolver = config?.networkOverrides?.resolver ?? DEFAULT_DID_RESOLVER;
-  const doc = await resolver.resolve(did as Did<"plc"> | Did<"web">, { signal });
-  signal?.throwIfAborted();
+  // A configured resolver may not listen to the signal. The caller does not
+  // wait for it then.
+  const doc = await untilAborted(resolver.resolve(did as Did<"plc"> | Did<"web">, { signal }), signal);
   return doc.service
     ?.find((s) => s.id === "#atproto_pds")
     ?.serviceEndpoint.toString();
