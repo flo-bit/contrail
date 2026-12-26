@@ -58,6 +58,7 @@ import {
 } from "./core/moderation-sync";
 import {
   getGraphStatus,
+  GraphQueryError,
   mergeSources,
   localGraphSource,
   syncGraph,
@@ -152,7 +153,7 @@ export class Contrail {
     const { networkOf, graphs, ...rest } = options ?? {};
     const d = this.getDb(db);
     if (networkOf === undefined) {
-      if (graphs?.length) throw new TypeError("graphs requires networkOf");
+      if (graphs?.length) throw new GraphQueryError("InvalidGraphQuery", "graph requires networkOf");
       return queryRecords(d, this.config, { collection, ...rest });
     }
     const graph = await localGraphSource(d, this.config, { networkOf, graphs });

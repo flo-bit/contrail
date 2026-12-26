@@ -66,9 +66,9 @@ if (!sync.ok || sync.data.graphs.some((g) => g.status === "unavailable")) {
 const page = await client.get("com.example.event.listRecords", { params: { networkOf: did } });
 ```
 
-`POST <namespace>.syncGraph` needs a token bound to that exact method. It syncs only the issuer; optional `actor` checks that identity (`ActorMismatch`, 403). The route uses the request's `waitUntil` when available. It accepts no freshness overrides. A token on GET is ignored. Without the grant in config there is no sync route.
+`POST <namespace>.syncGraph` needs a token bound to that exact method. It syncs only the issuer; optional `actor` checks that identity (`ActorMismatch`, 403). The route uses the request's `waitUntil` when available. The POST body accepts at most 32 entries in `graphs`, counting repeats before deduplication, and no freshness overrides. A token on GET is ignored. Without the grant in config there is no sync route.
 
-For multiple graphs, pass the same selection as `graphs: ["bluesky", "watch"]` to sync and server queries, and `graph: ["bluesky", "watch"]` to GET. Omitting aliases uses the same default everywhere. With no unambiguous default you must name them. A hidden owner yields no sync work (`[]`) and empty query results.
+For multiple graphs, pass the same selection as `graphs: ["bluesky", "watch"]` to sync and server queries, and `graph: ["bluesky", "watch"]` to GET. Omitting aliases uses the same default everywhere. With no unambiguous default you must name them. A hidden owner yields no sync work (`[]`) and empty query results. The trusted server's `graphStatus(did)` inspects stored sync metadata even for hidden owners. It is not a public visibility check.
 
 `syncGraph(actor, { graphs?, maxAgeMs?, timeoutMs?, waitUntil? }, db?)` reads public records from that actor's PDS. Check each graph's status, not just HTTP success:
 

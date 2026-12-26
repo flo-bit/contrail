@@ -309,6 +309,7 @@ export async function getGraphStatus(
   actor: string,
   graphs?: readonly string[],
 ): Promise<GraphSyncState[]> {
+  if (!isDid(actor)) throw invalid("actor must be a DID");
   const selected = graphs?.length ? selectGraphs(config, graphs) : Object.values(getGraphs(config));
   if (selected.length === 0) throw invalid("graphs are not configured");
   const now = Date.now();

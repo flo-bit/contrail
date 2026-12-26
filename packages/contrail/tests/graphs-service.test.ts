@@ -205,6 +205,21 @@ describe("syncGraph as read preparation, and anonymous reads", () => {
     expect(requests).toEqual([]);
   });
 
+  it("bounds the raw POST selection before deduplication", async () => {
+    const { app, requests, contrail } = await setup();
+    const graphs = Array(32).fill("bluesky");
+    const refusal = await prepare(app, { graphs: [...graphs, "bluesky"] }, await token());
+    expect(refusal.status).toBe(400);
+    expect(refusal.body.error).toBe("InvalidRequest");
+    await expect(contrail.graphStatus("alice.test")).rejects.toMatchObject({ error: "InvalidGraphQuery" });
+    await expect(contrail.query("post", { graphs })).rejects.toMatchObject({ error: "InvalidGraphQuery" });
+    expect(requests).toEqual([]);
+    const accepted = await prepare(app, { graphs }, await token());
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.graphs).toHaveLength(1);
+    expect(requests).toEqual([`${issuer} app.bsky.graph.follow`]);
+  });
+
   it("requires the expected actor to be the issuer before any work", async () => {
     const { app, db, requests } = await setup();
     // Signed in as `issuer`, about to read `other`'s network.
@@ -322,6 +337,7 @@ describe("graph Lexicons", () => {
     expect(list.defs.main.errors.map((e: any) => e.name)).toEqual(["InvalidGraphQuery", "GraphNotSynced"]);
     const sync = result.generated["com.example.syncGraph"] as any;
     expect(sync.defs.main.type).toBe("procedure");
+    expect(sync.defs.main.input.schema.properties.graphs.maxLength).toBe(32);
     expect(Object.keys(sync.defs.main.input.schema.properties).sort()).toEqual(["actor", "graphs"]);
     expect(result.methods).toContain("com.example.syncGraph");
 

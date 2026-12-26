@@ -769,6 +769,7 @@ function buildGeneratedLexicons(
               properties: {
                 graphs: {
                   type: "array",
+                  maxLength: 32,
                   items: { type: "string", knownValues: graphAliases },
                   description: "Graphs to sync (same default as networkOf)",
                 },
