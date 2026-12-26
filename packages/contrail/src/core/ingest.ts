@@ -150,6 +150,10 @@ export interface IngestRecordsOptions {
   knownActorCache?: Set<string>;
   /** Statements committed after projection in the same database batch. */
   trailingStatements?: Statement[];
+  /** @internal Further statements for the same batch, from what it admits:
+   * the accepted events and the actors they make known. Called once for every
+   * attempt of the projection, so it must only build statements. */
+  admittedStatements?: (accepted: IngestEvent[], discoveredDids: string[]) => Statement[];
   /** Private extensions own their version state and must never touch public tables. */
   projection?: IngestProjection;
   skipDiagnostics?: boolean;
@@ -609,6 +613,7 @@ export async function ingestRecords(
         : ingestDiagnosticsStatement(db, diagnosticCounts);
     const trailingStatements = [
       ...(diagnostics ? [diagnostics] : []),
+      ...(options.admittedStatements?.(subjectFiltered, discoveredDids) ?? []),
       ...(options.trailingStatements ?? []),
     ];
 

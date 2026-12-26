@@ -121,12 +121,14 @@ export type {
 } from "./core/ingest";
 export {
   createIngestState,
+  DEFAULT_SCHEDULED_INGEST_DEADLINE_MS,
   ingestEvents,
   runIngestCycle,
 } from "./core/jetstream";
 export type {
   IngestState,
   ScheduledIngestBudget,
+  ScheduledIngestChunk,
   ScheduledIngestOptions,
 } from "./core/jetstream";
 export { JetstreamLiveHistoryExpiredError } from "./core/jetstream-live";

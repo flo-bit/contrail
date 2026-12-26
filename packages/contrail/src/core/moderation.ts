@@ -40,6 +40,10 @@ export interface AccountUpdate {
   /** A deactivation this activation followed in the same batch. */
   after?: AccountUpdate;
   cursor: number;
+  /** The actor is not known yet, but a record of it follows in the same drain,
+   * possibly in a later transaction. Stored without the check for a known
+   * actor, so that the state is there when the record arrives. */
+  arriving?: boolean;
 }
 
 /** Accept only canonical DID subjects and DID-authority record URIs. */
@@ -591,7 +595,7 @@ export function accountUpdateStatements(
       .prepare(
         `INSERT INTO account_state (did, active, status, source, epoch, cursor, time_us, origin_us, held, inactive_us)
     SELECT ?, CAST(? AS INTEGER), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), ${u.active ? 0 : moved}, CAST(? AS BIGINT)
-    WHERE EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}
+    WHERE ${u.arriving ? "1 = 1" : `EXISTS (SELECT 1 FROM account_state WHERE did = ?) OR ${knownChecks.join(" OR ")}`}
     ON CONFLICT(did) DO UPDATE SET active = excluded.active, status = excluded.status,
       source = excluded.source, epoch = excluded.epoch, cursor = excluded.cursor, time_us = excluded.time_us,
       origin_us = excluded.origin_us,
@@ -616,8 +620,7 @@ export function accountUpdateStatements(
         u.timeUs,
         u.originUs ?? null,
         u.active ? null : (u.originUs ?? u.timeUs),
-        u.did,
-        ...knownChecks.map(() => u.did),
+        ...(u.arriving ? [] : [u.did, ...knownChecks.map(() => u.did)]),
       ),
   ));
   const token = moderationDirtyToken();

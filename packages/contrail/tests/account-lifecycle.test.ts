@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { JetstreamLiveEvent, Database } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { createTestDb, makeEvent, TEST_CONFIG } from "./helpers";
 import {
   initSchema,
   ingestRecords,
   ingestEvents,
-  runIngestCycle,
   runPersistent,
   queryRecords,
   getLastCursor,

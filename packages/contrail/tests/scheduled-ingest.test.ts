@@ -49,14 +49,21 @@ vi.mock("../src/core/jetstream-live", async (importOriginal) => {
   return { ...actual, JetstreamLiveSubscription: MockJetstreamSubscription };
 });
 
+// These cycles store records of made-up authors. Their identity lookups are
+// not what is tested here, and went to the real resolver and PLC directory.
+vi.mock("../src/core/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/core/identity")>()),
+  refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),
+}));
+
 import {
   getLastCursor,
   initSchema,
   resolveConfig,
-  runIngestCycle,
   type Database,
   type Logger,
 } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { runGatedFeedPrune } from "../src/core/maintenance";
 import {
   loadKnownActorDids,
@@ -353,7 +360,7 @@ describe("bounded scheduled ingest cycles", () => {
     expect(source.requestedCursors).toHaveLength(0);
   });
 
-  it("batches the independently capped identity updates", async () => {
+  it("saves the independently capped identity updates with the position, in one batch", async () => {
     const real = createTestDb();
     const output = logger();
     const configured = config(output.value);
@@ -403,7 +410,7 @@ describe("bounded scheduled ingest cycles", () => {
       maxIdentityUpdates: 2,
     });
 
-    expect(batchCalls).toBe(2); // one identity batch, then one cursor batch
+    expect(batchCalls).toBe(1);
     expect(
       (await real.prepare("SELECT did, handle FROM identities ORDER BY did").all())
         .results,

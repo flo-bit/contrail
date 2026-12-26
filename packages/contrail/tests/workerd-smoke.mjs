@@ -165,7 +165,15 @@ const child = spawn(
   ],
   {
     cwd: PACKAGE_ROOT,
-    env: { ...process.env, CI: "true", NO_COLOR: "1" },
+    // No banner means no check for a newer Wrangler at the npm registry, and no
+    // usage reports: this test is local only.
+    env: {
+      ...process.env,
+      CI: "true",
+      NO_COLOR: "1",
+      WRANGLER_HIDE_BANNER: "true",
+      WRANGLER_SEND_METRICS: "false",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   },
 );
@@ -322,6 +330,13 @@ try {
       `${label} cycle did not degrade throwing CPU telemetry to null`,
     );
   }
+
+  // tests/workerd/offline.mjs logs every request it refuses.
+  assert(
+    !output.includes("[offline] refused"),
+    "the Worker tried to reach the network:\n" +
+      output.split("\n").filter((line) => line.includes("[offline] refused")).slice(0, 10).join("\n"),
+  );
 
   console.log(
     `workerd smoke passed: ${first.cursor} -> ${second.cursor}; ` +

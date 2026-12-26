@@ -20,12 +20,12 @@ import { vi } from "vitest";
 import {
   initSchema,
   resolveConfig,
-  runIngestCycle,
   runPersistent,
   saveCursor,
   type Database,
   type Statement,
 } from "../../src/index";
+import { runIngestCycle } from "../scheduled-cycle";
 import { runModerationCycle } from "../../src/core/moderation-sync";
 import { createTestDb } from "../helpers";
 import { EVENT_NSID, RSVP_NSID, rng } from "./sim";

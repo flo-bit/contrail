@@ -9,7 +9,8 @@ import {
   type Instance, type Op, type Scenario, type World,
 } from "./sync-sim/failover";
 import { createTestDb } from "./helpers";
-import { getLastCursor, initSchema, runIngestCycle, runPersistent, type Database } from "../src/index";
+import { getLastCursor, initSchema, runPersistent, type Database } from "../src/index";
+import { runIngestCycle } from "./scheduled-cycle";
 import { assertJetstreamServiceCompatibility, assertServingSourceCompatibility, getLivePosition } from "../src/core/db";
 import { findTakeover } from "../src/core/failover";
 import { jetstreamCheckpointStatements, proofCollections, PROOF_COLLECTION } from "../src/core/live-ingest";
