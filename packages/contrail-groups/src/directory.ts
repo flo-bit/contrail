@@ -43,10 +43,22 @@ export interface PublicQuery {
   /** Only these groups (at most 100 DIDs), for naming the groups an
    * application already holds, such as the authors of a page of events. */
   groups?: readonly string[];
+  /** `name` (default): by name, then DID. `rank`: the groups the
+   * application gave a rank (`updatePublicRanks`) first, highest first, then
+   * the rest; by name, then DID, within one rank and among the rest. A cursor
+   * holds its order: one from the other order is refused. */
+  order?: "name" | "rank";
+}
+
+/** One group's rank for `listPublic({ order: "rank" })`: any finite number,
+ * higher first, or `null` to clear it. */
+export interface PublicRank {
+  did: string;
+  rank: number | null;
 }
 
 export interface PublicPage {
-  /** By name, then DID. */
+  /** In the order asked for: by name, then DID, unless `order: "rank"`. */
   groups: PublicGroup[];
   /** Absent on the last page. */
   cursor?: string;
@@ -112,6 +124,12 @@ const DEFAULT_REFRESH = 1;
 const MOST_REFRESH = 50;
 const WORDS = 8;
 const QUERY = 200;
+/** Most groups one `updatePublicRanks` call may name. */
+const MOST_RANKS = 500;
+/** Ranks in one statement: 50 rows of two bound parameters (DID, rank) are
+ * exactly D1's limit of 100 a statement, so nothing more may be bound in it.
+ * 500 ranks are 10 statements of one batch. */
+const RANKS_PER_STATEMENT = 50;
 /** After a failed read a group is left alone for this long times the square
  * of the failures in a row (up to `MOST_FAILURES`), so that one that keeps
  * failing does not hold the others back. */
@@ -178,6 +196,12 @@ const TABLE = [
    )`,
   `CREATE INDEX IF NOT EXISTS groups_directory_by_name
      ON groups_directory (public, name_key, group_did)`,
+  // The application's order: a rank per group, nothing else. A rank never
+  // lists a group; `list` reads it only beside a row it lists anyway.
+  `CREATE TABLE IF NOT EXISTS groups_directory_rank (
+     group_did TEXT PRIMARY KEY,
+     rank REAL NOT NULL
+   )`,
 ];
 const ready = new WeakMap<object, Promise<void>>();
 
@@ -192,18 +216,27 @@ const unbase64 = (text: string) =>
     Uint8Array.from(atob(text.replaceAll("-", "+").replaceAll("_", "/")), (char) => char.charCodeAt(0)),
   );
 
-function position(cursor: string): [string, string] {
+const isRank = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+/** Where a page ends: `[name, did]` by name, `[rank or null, name, did]` by
+ * rank, so that a cursor of one order is not one of the other. A rank is a
+ * double, written by `JSON.stringify` in the shortest form that reads back
+ * as the same double, so the cursor holds exactly the stored value. */
+function position(cursor: string, ranked: false): [string, string];
+function position(cursor: string, ranked: true): [number | null, string, string];
+function position(cursor: string, ranked: boolean): unknown[] {
   try {
     if (cursor.length > 4096) throw new TypeError();
     const value: unknown = JSON.parse(unbase64(cursor));
     if (
       Array.isArray(value) &&
-      value.length === 2 &&
-      typeof value[0] === "string" &&
-      typeof value[1] === "string" &&
+      value.length === (ranked ? 3 : 2) &&
+      typeof value.at(-2) === "string" &&
+      typeof value.at(-1) === "string" &&
+      (!ranked || value[0] === null || isRank(value[0])) &&
       base64(JSON.stringify(value)) === cursor
     )
-      return [value[0], value[1]];
+      return value;
   } catch {
     // Not one of ours.
   }
@@ -317,7 +350,24 @@ export function directory(
       await prepared();
       const limit = input.limit ?? (input.groups ? Math.max(input.groups.length, 1) : PAGE);
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MOST) throw new TypeError("invalid limit");
-      const after = input.cursor === undefined ? undefined : position(input.cursor);
+      if (input.order !== undefined && input.order !== "name" && input.order !== "rank")
+        throw new TypeError("invalid order");
+      const ranked = input.order === "rank";
+      // By rank, highest first: a ranked group below the cursor's rank, or at
+      // it and after its name, or any unranked one; past the ranked ones, only
+      // unranked ones after the cursor's name.
+      const [after, from] =
+        input.cursor === undefined
+          ? [undefined, ""]
+          : !ranked
+            ? [position(input.cursor, false), "AND (d.name_key, d.group_did) > (?, ?)"]
+            : (([rank, name, did]) =>
+                rank === null
+                  ? [[name, did], "AND r.rank IS NULL AND (d.name_key, d.group_did) > (?, ?)"]
+                  : [[rank, rank, name, did],
+                     "AND (r.rank IS NULL OR r.rank < ? OR (r.rank = ? AND (d.name_key, d.group_did) > (?, ?)))"])(
+                position(input.cursor, true),
+              );
       const terms = words(input.query);
       if (input.groups && input.groups.length > MOST) throw new TypeError(`at most ${MOST} groups at a time`);
       if (input.groups && !input.groups.every(isDid))
@@ -325,8 +375,9 @@ export function directory(
       const { results } = await db
         .prepare(
           `SELECT d.group_did, d.space_uri, d.name, d.name_key, d.description, d.website, d.avatar,
-                  d.join_policy, d.checked_at
+                  d.join_policy, d.checked_at${ranked ? ", r.rank" : ""}
            FROM groups_directory d
+           ${ranked ? "LEFT JOIN groups_directory_rank r ON r.group_did = d.group_did" : ""}
            WHERE d.public = 1 AND d.checked_at > ? AND d.stale_at < d.checked_at
              AND d.group_did IN (${approved})
              AND EXISTS (SELECT 1 FROM spaces_watches w
@@ -337,8 +388,8 @@ export function directory(
              AND NOT EXISTS (SELECT 1 FROM groups_spaces s WHERE s.space_uri = d.space_uri AND s.wrote_at > 0)
              ${input.groups ? "AND d.group_did IN (SELECT value FROM json_each(?))" : ""}
              ${terms.map(() => `AND d.search_key LIKE ? ESCAPE '\\'`).join(" ")}
-             ${after ? "AND (d.name_key, d.group_did) > (?, ?)" : ""}
-           ORDER BY d.name_key, d.group_did LIMIT ?`,
+             ${from}
+           ORDER BY ${ranked ? "CASE WHEN r.rank IS NULL THEN 1 ELSE 0 END, r.rank DESC, " : ""}d.name_key, d.group_did LIMIT ?`,
         )
         .bind(now - options.maxAgeMs, hosts, ...(input.groups ? [JSON.stringify([...input.groups])] : []), ...terms.map((word) => `%${escape(word)}%`), ...(after ?? []), limit + 1)
         .all<{
@@ -351,9 +402,13 @@ export function directory(
           avatar: string | null;
           join_policy: string | null;
           checked_at: number | string;
+          rank?: number | null;
         }>();
       const page = results.slice(0, limit);
       const last = page.at(-1);
+      // A REAL comes back as the same double it was stored as; -0 reads as 0.
+      const end = last && (ranked ? [last.rank == null ? null : Number(last.rank) || 0, last.name_key, last.group_did]
+        : [last.name_key, last.group_did]);
       return {
         groups: page.map((row) => ({
           did: row.group_did,
@@ -365,10 +420,49 @@ export function directory(
           space: row.space_uri,
           checkedAt: Number(row.checked_at),
         })),
-        ...(results.length > limit && last
-          ? { cursor: base64(JSON.stringify([last.name_key, last.group_did])) }
-          : {}),
+        ...(results.length > limit && end ? { cursor: base64(JSON.stringify(end)) } : {}),
       };
+    },
+
+    /** The application's ranks, in one call: set the ranks given, clear
+     * those given as `null`, leave every other group's as it is. A rank is
+     * kept for any DID: it is read only beside a group `list` lists anyway,
+     * so it can never make one appear. Ranks are bound as parameters, never
+     * carried in JSON: SQLite reads a JSON number to about 15 digits (and the
+     * largest doubles as infinity), a bound double exactly. */
+    async ranks(input: readonly PublicRank[]): Promise<void> {
+      if (!Array.isArray(input)) throw new TypeError("expected an array of ranks");
+      if (input.length > MOST_RANKS) throw new TypeError(`at most ${MOST_RANKS} groups at a time`);
+      const seen = new Set<string>();
+      for (const item of input as readonly unknown[]) {
+        const { did, rank } = (item ?? {}) as { did?: unknown; rank?: unknown };
+        if (typeof did !== "string" || !isDid(did)) throw new TypeError("expected group DIDs");
+        if (rank !== null && !isRank(rank)) throw new TypeError("invalid rank: a finite number, or null");
+        if (seen.has(did)) throw new TypeError("a group may be given once");
+        seen.add(did);
+      }
+      if (!input.length) return;
+      await prepared();
+      const set = input.filter((item): item is { did: string; rank: number } => item.rank !== null);
+      const cleared = input.filter((item) => item.rank === null);
+      const statements = [
+        ...(cleared.length
+          ? [db.prepare(`DELETE FROM groups_directory_rank WHERE group_did IN (SELECT value FROM json_each(?))`)
+              .bind(JSON.stringify(cleared.map((item) => item.did)))]
+          : []),
+        ...Array.from({ length: Math.ceil(set.length / RANKS_PER_STATEMENT) }, (_, chunk) => {
+          const rows = set.slice(chunk * RANKS_PER_STATEMENT, (chunk + 1) * RANKS_PER_STATEMENT);
+          return db
+            .prepare(
+              `INSERT INTO groups_directory_rank (group_did, rank)
+               VALUES ${rows.map(() => "(?, ?)").join(", ")}
+               ON CONFLICT (group_did) DO UPDATE SET rank = excluded.rank`,
+            )
+            .bind(...rows.flatMap((item) => [item.did, item.rank || 0]));
+        }),
+      ];
+      if (statements.length === 1) await statements[0]!.run();
+      else await db.batch(statements);
     },
 
     /** The groups to open now, one query: those with no row, those marked
