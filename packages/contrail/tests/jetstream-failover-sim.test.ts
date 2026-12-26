@@ -380,15 +380,11 @@ describe("incidents with gaps, kept from failures", () => {
     expect(unexplained(result, scenario)).toEqual([]);
   });
 
-  // Open: each connection of the search lasts three seconds and starts ten seconds
-  // before what it looks for. Documented in docs/advanced/jetstream-failover.md.
-  it.each([[151, true], [172, true], [191, true], [193, true], [202, false]])("persistent %s reaches the end with 300 ms per event; with 600 ms it stays without losing anything: %s", async (seed, stays) => {
+  it.each([151, 172, 191, 193, 202])("persistent %s reaches the end at both 300 and 600 ms per event", async (seed) => {
     const scenario = generateGapScenario(seed, "persistent");
     expect((await runScenario({ ...scenario, deliveryMs: 300 })).violations).toEqual([]);
     const slow = await runScenario({ ...scenario, deliveryMs: 600 });
-    if (stays) expect(slow.stopped).toContain("delivers too slowly");
-    else expect(slow.stopped).toBeNull();
-    expect(unexplained(slow, scenario)).toEqual([]);
+    expect(slow.violations).toEqual([]);
   });
 });
 

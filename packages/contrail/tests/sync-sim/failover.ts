@@ -52,6 +52,7 @@ export interface Op {
   handle?: string;
   /** Error of the origin's clock: commit revision or relay time. */
   originSkew?: number;
+  missingOrigin?: boolean;
 }
 
 export interface Instance {
@@ -64,6 +65,9 @@ export interface Instance {
   retention?: number;
   /** A fresh archive: holds nothing before this index of the history. */
   firstOp?: number;
+  /** Compacted or never received operations, by history index. */
+  omit?: number[];
+  displaySkew?: number;
   /** Extra delay per actor, up to this: instances see actors in a different order. */
   jitter?: number;
   /** Older servers do not send `witnessedAt`. */
@@ -109,12 +113,9 @@ function rowsOf(world: World, instance: Instance): Row[] {
     return { op, index, arrival };
   });
   stamped.sort((a, b) => a.arrival - b.arrival || a.index - b.index);
-  // Not clamped: two instances must not end up with the same stamps.
-  let last = -Infinity;
-  return stamped.filter((row) => row.index >= (instance.firstOp ?? 0)).map(({ op, index, arrival }, n) => {
-    // Strictly increasing with seq, as upstream guarantees.
-    last = Math.max(last + 1, arrival + instance.skew);
-    return { op, index, arrival, witnessed: last, seq: instance.seqBase + n * instance.seqStep };
+  const omitted = new Set(instance.omit);
+  return stamped.filter((row) => row.index >= (instance.firstOp ?? 0) && !omitted.has(row.index)).map(({ op, index, arrival }, n) => {
+    return { op, index, arrival, witnessed: arrival + instance.skew, seq: instance.seqBase + n * instance.seqStep };
   });
 }
 
@@ -127,9 +128,9 @@ const revOf = (op: Op) => createTid(BASE + op.at + (op.originSkew ?? 0), 1);
 
 function frame(instance: Instance, row: Row): string {
   const { op } = row;
-  const time = iso(row.witnessed);
+  const time = iso(row.witnessed + (instance.displaySkew ?? 0));
   const override = instance.witnessedAtOf?.[row.seq];
-  const witnessedAt = instance.noWitnessedAt || override === null ? undefined : (override ?? time);
+  const witnessedAt = instance.noWitnessedAt || override === null ? undefined : (override ?? iso(row.witnessed));
   const body =
     op.kind === "commit"
       ? {
@@ -146,7 +147,7 @@ function frame(instance: Instance, row: Row): string {
               did: op.did,
               active: op.active,
               ...(op.active ? {} : { status: "takendown" }),
-              time: iso(op.at + (op.originSkew ?? 0)),
+              ...(op.missingOrigin ? {} : { time: iso(op.at + (op.originSkew ?? 0)) }),
             },
           };
   return JSON.stringify({
@@ -214,7 +215,8 @@ function resolveCursor(index: number, cursor: number) {
   return from < floor ? { from: floor, info: "OutdatedCursor" } : { from, since: at };
 }
 
-export async function simFetch(input: URL | string): Promise<Response> {
+export async function simFetch(input: URL | string, init?: RequestInit): Promise<Response> {
+  if (active!.dialMs) await sleep(active!.dialMs, init?.signal ?? undefined);
   const url = new URL(String(input));
   const target = resolveHost(url);
   // Like a runtime whose fetch has no timeout of its own.
@@ -244,9 +246,11 @@ async function drive(work: Promise<unknown>): Promise<void> {
   let settled = false;
   void work.finally(() => { settled = true; });
   while (!settled) {
-    for (let turn = 0; turn < 3 && !settled; turn++) await new Promise((resolve) => setImmediate(resolve));
+    // Drain microtasks (including all continuations of a delivered packet)
+    // before stepping to the next timer. Database work can span several turns.
+    await new Promise((resolve) => setImmediate(resolve));
     if (settled || active!.pending > 0) continue;
-    await vi.advanceTimersToNextTimerAsync();
+    vi.advanceTimersToNextTimer();
   }
   await work;
 }
@@ -281,14 +285,16 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
       }
       const collections = url.searchParams.getAll("collections");
       const kinds = url.searchParams.getAll("kinds");
-      let next = start.from!;
+      const rows = run.rows[index]!;
+      let next = rows.findIndex((row) => row.seq >= start.from!);
+      if (next < 0) next = rows.length;
       let quietMs = 0;
       try {
         while (!signal.aborted) {
           if (resolveHost(url) !== index) throw new Error("connection reset");
-          const row = run.rows[index]!.find((r) => r.seq >= next && r.arrival <= now());
-          if (row) {
-            next = row.seq + 1;
+          const row = rows[next];
+          if (row && row.arrival <= now()) {
+            next++;
             if (start.since !== undefined && row.witnessed < start.since) continue;
             if (kinds.length && !kinds.includes(row.op.kind)) continue;
             if (row.op.kind === "commit" && collections.length && !collections.includes(row.op.collection!)) continue;
@@ -303,8 +309,11 @@ export function simTransport(options: { onConnect?: () => void } = {}) {
           if (quietMs >= IDLE_TIMEOUT_MS) {
             throw new Error("WebSocket idle timeout elapsed with no message");
           }
-          await sleep(1_000, signal);
-          quietMs += 1_000;
+          const change = run.world.hosts[url.hostname]!.find((state) => state.from > now());
+          const wake = Math.min(row?.arrival ?? Infinity, change?.from ?? Infinity);
+          const waitMs = Math.min(IDLE_TIMEOUT_MS - quietMs, Math.ceil((wake - now()) / S) * 1_000);
+          await sleep(waitMs, signal);
+          quietMs += waitMs;
         }
       } finally {
         // The client settles its iteration only once the socket has closed.
@@ -366,10 +375,12 @@ export interface Scenario {
   /** From the n-th connection to this host on, its name stands for another
    * instance: a change between the search for a service and its use. */
   redial?: { host: string; after: number; to: number };
-  /** Time to open a socket. */
+  /** Simulated time for each HTTP preflight and each socket open. */
   dialMs?: number;
   /** The database rejects every write transaction in these windows. */
   writesDown?: Array<{ from: number; to: number }>;
+  /** RSVP admission requires an already known actor. */
+  dependentRsvp?: boolean;
   /** From then on runs are configured without the rsvp collection. */
   dropRsvpAt?: number;
   /** Where the saved starting time lies before the history. */
@@ -405,6 +416,7 @@ export interface Outcome {
 }
 
 interface ProofRow {
+  service: string;
   time_us: number;
   witnessed_seq: number | null;
   witnessed_us: number | null;
@@ -451,7 +463,19 @@ async function checkCheckpoint(db: Database, run: Running, durable: Durable, out
     (await db.prepare("SELECT uri, source_revision FROM record_versions").all<{ uri: string; source_revision: string }>())
       .results.map((row) => [row.uri, row.source_revision]),
   );
+  const accounts = new Map((await db.prepare("SELECT did, active, cursor, epoch, inactive_us FROM account_state").all<{
+    did: string; active: number; cursor: number; epoch: string; inactive_us: number | null;
+  }>()).results.map((row) => [row.did, row]));
+  for (const [did, op] of latest(covered, "account", (event) => event.did)) {
+    const state = accounts.get(did);
+    const seq = run.rows[index]!.find((row) => row.op === op)!.seq;
+    if (!state || (state.epoch === durable.epoch && state.cursor < seq &&
+      !(op.active && !state.active && Number(state.inactive_us) >= BASE + op.at + (op.originSkew ?? 0)))) {
+      out.push(`C3 ${host} cursor=${durable.time_us} missing account event for ${did} at ${seq}`);
+    }
+  }
   for (const [uri, op] of latest(covered, "commit", uriOf)) {
+    if (op.collection === "app.bsky.actor.profile") continue;
     const held = versions.get(uri);
     if (held === undefined || held < revOf(op)) {
       out.push(`C1 ${host} cursor=${durable.time_us} but ${uri} is at ${held ?? "<none>"}, missing op at ${op.at / S}s`);
@@ -470,8 +494,6 @@ async function whyStopped(db: Database, run: Running, scenario: Scenario): Promi
   if (!saved?.anchors) return null;
   const lastUs = Number(saved.witnessed_us) - BASE;
   const anchors = JSON.parse(saved.anchors) as Array<{ did: string; collection: string; rkey: string; rev: string; witnessedUs: number }>;
-  // What one connection of the search, three seconds, gets to see.
-  const probe = run.deliveryMs ? Math.floor(3_000 / run.deliveryMs) : Infinity;
   const reasons: string[] = [];
   for (const host of scenario.pool) {
     const target = run.world.hosts[host]!.at(-1)!.to;
@@ -496,13 +518,11 @@ async function whyStopped(db: Database, run: Running, scenario: Scenario): Promi
       if (!stamped(row)) continue;
       const offset = row!.witnessed - (witnessedUs - BASE);
       const next = from(lastUs + offset);
-      // On the way to the commit, from 70 seconds before it, each connection starts
-      // ten seconds before the point the last one has reached, and has to get past it.
-      const way = rows.filter(({ op, witnessed }) => op.kind === "commit" && witnessed <= row!.witnessed && witnessed >= row!.witnessed - 70 * S);
-      const overlap = Math.max(...way.map(({ witnessed: at }) => way.filter((o) => o.witnessed < at && o.witnessed >= at - 10 * S).length));
-      if (overlap >= probe - 1) reason = "delivers too slowly";
-      else if (!stamped(rows[next])) reason = "no witnessedAt right after the saved position";
-      else if (!rows.slice(next, next + probe).some((later) => stamped(later) && later.witnessed - offset > lastUs)) reason = "no witnessedAt soon after the saved position";
+      if (!stamped(rows[next])) reason = "no witnessedAt right after the saved position";
+      else if (!rows.slice(next).some((later) => stamped(later) &&
+        (later.witnessed - offset > lastUs || (later.witnessed - offset === lastUs &&
+          later.seq > row!.seq && later.op.kind === "commit" && later.op.did === anchor.did &&
+          revOf(later.op) === anchor.rev)))) reason = "no stamped event after the saved position";
       else if (!stamped(rows[from(row!.witnessed - 70 * S)])) reason = "no witnessedAt where the read up to the shared commit starts";
       else return null;
     }
@@ -515,7 +535,7 @@ async function checkFinal(db: Database, world: World, config: ReturnType<typeof 
   const all = async <T>(sql: string) => (await db.prepare(sql).all<T>()).results;
   for (let pass = 0; pass < 20; pass++) await runModerationCycle(db, config, Date.now() + 10_000);
 
-  const last = latest(world.ops, "commit", uriOf);
+  const last = latest(world.ops.filter((op) => op.collection !== "app.bsky.actor.profile"), "commit", uriOf);
   const live = new Map([...last].filter(([, op]) => op.op !== "delete"));
   const accounts = latest(world.ops, "account", (op) => op.did);
   const hidden = new Set<string>();
@@ -565,6 +585,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   const { world } = scenario;
   const logged = { ...quiet, error: (...parts: unknown[]) => { outcome.errors.push(parts.join(" ")); } };
   const config = { ...failoverConfig(scenario.pool), logger: logged };
+  if (scenario.dependentRsvp) config.collections.rsvp!.discover = false;
   const random = rng(scenario.seed ?? 1);
   const run: Running = {
     world,
@@ -593,7 +614,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     const { results } = await inner
       .prepare(
         `SELECT did, active, origin_us, inactive_us,
-           (SELECT COUNT(*) FROM moderation_hidden h WHERE h.subject = account_state.did) AS hides
+           (SELECT COUNT(*) FROM moderation_hidden h WHERE h.subject = account_state.did AND h.kind = 'account') AS hides
          FROM account_state`,
       )
       .all<{ did: string; active: number; origin_us: number; inactive_us: number; hides: number }>();
@@ -637,19 +658,23 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
     previous = durable;
     await checkCheckpoint(inner, run, durable, outcome.violations);
   };
-  // Statements run as soon as they are called, so the reads around a transaction
-  // see nothing of another writer.
   const readProof = () =>
-    inner.prepare("SELECT time_us, witnessed_seq, witnessed_us, saved_at, failing_since, namespace FROM cursor WHERE id = 1").first<ProofRow>();
+    inner.prepare(`SELECT time_us, witnessed_seq, witnessed_us, saved_at, failing_since, namespace,
+      (SELECT value FROM _contrail_meta WHERE key = 'jetstream_v2_service') AS service FROM cursor WHERE id = 1`).first<ProofRow>();
   const checkProof = (before: ProofRow | null, after: ProofRow | null) => {
     if (!after || after.witnessed_seq === null || Number(after.time_us) >= 1e15) return;
     const [number, proof] = [Number(after.time_us), Number(after.witnessed_seq)];
-    if (before?.namespace === after.namespace && Number(before.time_us) === number && Number(before.witnessed_seq) === proof) return;
+    if (before?.namespace === after.namespace && before.service === after.service &&
+      Number(before.time_us) === number && Number(before.witnessed_seq) === proof &&
+      before.witnessed_us === after.witnessed_us) return;
     if (proof > number) outcome.violations.push(`W1 the proof ${proof} is after the saved number ${number}`);
-    const sent = world.instances.some((instance, index) =>
-      !instance.noWitnessedAt && instance.witnessedAtOf?.[proof] === undefined &&
-      run.rows[index]!.some((row) => row.seq === proof && BASE + row.witnessed === Number(after.witnessed_us)));
-    if (!sent) outcome.violations.push(`W2 no service ever sent ${proof} with the saved witnessed time`);
+    const host = new URL(after.service).hostname;
+    const index = run.delivered.get(`${host}|${number}`);
+    const sent = index !== undefined && !world.instances[index]!.noWitnessedAt &&
+      world.instances[index]!.witnessedAtOf?.[proof] === undefined &&
+      run.delivered.get(`${host}|${proof}`) === index &&
+      run.rows[index]!.some((row) => row.seq === proof && BASE + row.witnessed === Number(after.witnessed_us));
+    if (!sent) outcome.violations.push(`W2 ${host} did not send ${proof} with the saved witnessed time`);
     if (
       scenario.pool.length > 1 && before?.namespace === after.namespace && Number(before.witnessed_seq ?? -1) === proof &&
       (before.saved_at !== after.saved_at || before.failing_since !== after.failing_since)
@@ -665,6 +690,14 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
       run.pending--;
     }
   };
+  // Model one serial writer. Include observations in its turn, including on
+  // asynchronous PGlite. Competing ticks still read and prepare concurrently.
+  let writing = Promise.resolve();
+  function write<T>(work: () => Promise<T>) {
+    const result = writing.then(work);
+    writing = result.then(() => {}, () => {});
+    return result;
+  }
   const originals = new WeakMap<object, Statement>();
   // Handles are written best effort in their own batches: one that fails loses
   // them, with one service as with several. Nothing else may.
@@ -677,7 +710,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
         if (sql.startsWith("UPDATE identities SET handle")) handleOf.set(originals.get(bound)!, values[3]);
         return bound;
       },
-      run: () => tracked(() => statement.run()),
+      run: () => tracked(() => write(() => statement.run())),
       all: <T,>() => tracked(() => statement.all<T>()),
       first: <T,>() => tracked(() => statement.first<T>()),
     };
@@ -687,7 +720,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   const db: Database = {
     dialect: inner.dialect,
     prepare: (sql) => wrap(inner.prepare(sql), sql),
-    batch: (statements) => tracked(() => commit(statements.map((statement) => originals.get(statement)!))),
+    batch: (statements) => tracked(() => write(() => commit(statements.map((statement) => originals.get(statement)!)))),
   };
   async function commit(statements: Statement[]) {
       const fault = armed ? scenario.faults?.find((f) => f.at === batches) : undefined;
@@ -699,7 +732,9 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
         if (did !== undefined) lostHandles[failsBefore ? "add" : "delete"](did);
       }
       if (failsBefore) throw new Error("injected: failed before commit");
-      const [before, result, after] = await Promise.all([readProof(), inner.batch(statements), readProof()]);
+      const before = await readProof();
+      const result = await inner.batch(statements);
+      const after = await readProof();
       checkProof(before, after);
       await observe();
       await checkAccounts();
@@ -715,7 +750,7 @@ export async function runScenario(scenario: Scenario, inner: Database = createTe
   try {
     await initSchema(inner, config);
     if (!scenario.fresh) await saveCursor(inner, BASE - (scenario.startEarlier ?? 0), config.orderedSource);
-    for (const did of new Set(world.ops.map((op) => op.did))) {
+    for (const did of new Set(world.ops.filter((op) => op.collection !== "app.bsky.actor.profile").map((op) => op.did))) {
       await inner
         .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'initial', NULL, ?)")
         .bind(did, Date.now())

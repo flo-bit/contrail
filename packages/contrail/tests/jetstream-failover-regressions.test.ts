@@ -10,8 +10,11 @@ import {
 } from "./sync-sim/failover";
 import { createTestDb } from "./helpers";
 import { getLastCursor, initSchema, runIngestCycle, runPersistent, type Database } from "../src/index";
-import { assertJetstreamServiceCompatibility, getLivePosition } from "../src/core/db";
-import { jetstreamCheckpointStatements } from "../src/core/live-ingest";
+import { assertJetstreamServiceCompatibility, assertServingSourceCompatibility, getLivePosition } from "../src/core/db";
+import { findTakeover } from "../src/core/failover";
+import { jetstreamCheckpointStatements, proofCollections, PROOF_COLLECTION } from "../src/core/live-ingest";
+import { ingestEvents } from "../src/core/jetstream";
+import { refreshStaleIdentities } from "../src/core/identity";
 import { accountUpdateStatements } from "../src/core/moderation";
 import { JetstreamLiveSubscription } from "../src/core/jetstream-live";
 
@@ -463,29 +466,21 @@ describe.each(MODES)("what the search for another service needs, %s", (mode) => 
     expect((await getLivePosition(result.db, services)).cursor).toBeGreaterThanOrEqual(5_031);
   });
 
-  // Open: the search takes the oldest of the last five commits, at 4:40 or 4:50. The
-  // read up to it starts 70 s earlier, at an event without a witnessedAt. From the
-  // newest one, at 5:20 or later, it would work.
-  it.fails("tries a later commit when the read up to the first one cannot be verified", async () => {
-    expect((await runScenario(outage(190, 230))).services).toEqual([EAST, WEST]);
-  });
-  it("until then stays without losing anything", async () => {
-    await staysWithoutLoss(outage(190, 230));
+  it("tries a later commit when the read up to the first one cannot be verified", async () => {
+    const result = await runScenario(outage(190, 230));
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
   });
 
-  // Open: each connection of the search lasts three seconds and starts ten seconds
-  // before what it looks for, so history has to arrive much faster than it happened.
   it.each([
-    [2_000, 300, true], [2_000, 500, false],
-    [200, 50, true], [200, 70, false],
-  ])("one event every %s ms, sent again in %s ms each: moves %s", async (every, deliveryMs, moves) => {
+    [2_000, 300], [2_000, 500], [200, 50], [200, 70],
+  ])("continues by seq with one event every %s ms, sent again in %s ms each", async (every, deliveryMs) => {
     const count = Math.min(900, 20 * 60_000 / every);
     // The same history ends ten minutes after east fails, whatever its density.
     const start = 10 * MIN - Math.floor(count / 2) * every * 1_000;
     const scenario = sparse(mode, [], { until: 40 * MIN, deliveryMs, budget: { maxCandidates: 5_000 }, batchSize: 50 });
     scenario.world.ops = Array.from({ length: count }, (_, n) => op(0, { at: start + n * every * 1_000, rkey: `r${n}` }));
     scenario.world.hosts.east![1]!.from = 10 * MIN;
-    if (!moves) return void (await staysWithoutLoss(scenario));
     const result = await runScenario(scenario);
     expect(result.violations).toEqual([]);
     expect(result.services).toEqual([EAST, WEST]);
@@ -566,7 +561,157 @@ async function prepared(cursor = 100) {
   return db;
 }
 
+describe("bounded recovery", () => {
+  it("reserves filter space for verification and never displaces a configured collection", () => {
+    const filters = Array.from({ length: 99 }, (_, i) => `org.example.c${i}`);
+    expect(proofCollections(filters, false)).toEqual(filters);
+    expect(proofCollections(filters, true)).toEqual([...filters, PROOF_COLLECTION]);
+    expect(proofCollections(filters, true, "org.example.removed")).toEqual(filters);
+    const full = [...filters, "org.example.last"];
+    expect(proofCollections(full, true)).toEqual(full);
+  });
+
+  it("does not spend actor lookups or candidates on proof profiles in a held window", async () => {
+    const cfg = failoverConfig(["east", "west"]);
+    cfg.collections.rsvp!.discover = false;
+    const collection = cfg.collections.rsvp!.collection!;
+    const put = (seq: number, did: string, nsid: string) => frame(seq, "commit", {
+      did, rev: createTid(BASE + seq, 1), collection: nsid, operation: "create", rkey: "self",
+      record: { $type: nsid }, cid: `bafy${seq}`,
+    });
+    vi.stubGlobal("fetch", async () => new Response("", { status: 426 }));
+    wire.custom = async function* (url) {
+      expect(url.searchParams.getAll("collections")).toContain(PROOF_COLLECTION);
+      yield put(101, A, collection);
+      for (let seq = 102; seq < 702; seq++) yield put(seq, "did:plc:proof", PROOF_COLLECTION);
+      yield put(702, "did:plc:b", collection);
+    };
+    const lookup = vi.fn(async (dids: string[]) => new Set(dids));
+    const drain = await ingestEvents(cfg, 100, { maxActorLookups: 1, maxCandidates: 2, maxDrainMs: 5_000 },
+      new Set(), undefined, lookup, { service: EAST, cursor: 100, committed: 100, provable: true, anchors: [], fence: { namespace: null } });
+    expect(lookup.mock.calls).toEqual([[[A, "did:plc:b"]]]);
+    expect(drain.events.map((event) => event.did)).toEqual([A, "did:plc:b"]);
+    expect(drain.lastCursor).toBe(702);
+  });
+  it("resumes inside a busy rewind, even with 10,001 tied timestamps", async () => {
+    const db = await prepared();
+    const anchor = { did: A, collection: COMMIT.collection!, rkey: "k100", rev: createTid(BASE + 100, 1), witnessedUs: BASE + 100 * S };
+    await db.prepare("UPDATE cursor SET anchors = ?, witnessed_us = ?, failing_since = 0").bind(JSON.stringify([anchor]), anchor.witnessedUs).run();
+    let dials = 0;
+    wire.custom = async function* (url) {
+      dials++;
+      const from = Number(url.searchParams.get("cursor"));
+      for (let seq = 1; seq <= 10_003; seq++) {
+        const at = BASE + (seq <= 10_001 ? 35 : seq === 10_002 ? 100 : 110) * S;
+        if ((from < 1e15 ? seq : at) < from) continue;
+        yield JSON.stringify({ $type: "message", payload: { ...JSON.parse(commit(seq === 10_002 ? 100 : 1)).payload, seq, witnessedAt: iso(at) } });
+      }
+    };
+    let session;
+    for (let run = 0; run < 8 && !session; run++) {
+      dials = 0;
+      session = await findTakeover(db, config, services, await getLivePosition(db, services), {
+        failure: new Error("offline"), limitMs: 30_000, log: config.logger!,
+      });
+      expect(dials).toBeLessThanOrEqual(4);
+    }
+    expect(session).toMatchObject({ service: WEST, cursor: 1, includeStart: true });
+  });
+
+  it.each(MODES)("keeps a shared commit through a missing multi-op burst, %s", async (mode) => {
+    const scenario = sparse(mode, [15, 50, 50, 50, 50, 50, 50, 130], { dialMs: 600, until: 20 * MIN });
+    scenario.world.ops.forEach((op, i) => { op.rkey = `r${i}`; });
+    scenario.world.instances[1]!.omit = [1, 2, 3, 4, 5, 6];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it.each(MODES)("checks dependent actors across overlapping ticks and reconnects, %s", async (mode) => {
+    const scenario = sparse(mode, [], { dependentRsvp: true, overlaps: [4 * MIN, 5 * MIN], dialMs: 650, until: 20 * MIN });
+    const collection = "community.lexicon.calendar.rsvp";
+    scenario.world.ops = [op(20), op(110, { collection, record: {
+      $type: collection, n: 1, subject: { uri: `at://${A}/${COMMIT.collection}/k20` },
+    } }), op(120)];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it.each(MODES)("recognizes a later sibling with the same witnessed time, %s", async (mode) => {
+    const scenario = sparse(mode, [30, 30]);
+    scenario.world.ops[1]!.rkey = "sibling";
+    scenario.world.instances[0]!.omit = [1];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it.each(MODES)("uses a partial archive only when the complete overlap is present, %s", async (mode) => {
+    // The west clock puts the commit in a wide window that straddles the
+    // archive floor. A clamped start is fine for discovery, not for proof.
+    const scenario = sparse(mode, [1, 10, 95, 160, 220], { until: 35 * MIN });
+    scenario.world.hosts.east![1]!.from = 200 * S;
+    scenario.world.instances[1] = instance(90, { firstOp: 1, skew: -20 * MIN });
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    scenario.world.instances[1]!.firstOp = 3;
+    const stopped = await runScenario({ ...scenario, partial: true });
+    expect(stopped.violations).toEqual([]);
+    expect(stopped.services).toEqual([EAST]);
+    expect(stopped.errors.length).toBeGreaterThan(5);
+  });
+
+  it.each(MODES)("fences account replay with missing origin, skewed display and concurrent moderation, %s", async (mode) => {
+    const scenario = sparse(mode, [], { dialMs: 550, overlaps: [4 * MIN, 5 * MIN], until: 20 * MIN });
+    scenario.world.instances[1]!.displaySkew = 120 * MIN;
+    scenario.world.ops = [op(20), { at: 110 * S, did: A, kind: "account", active: false, missingOrigin: true },
+      op(120, { did: "did:plc:moderator", collection: "tools.atmo.moderation.action", record: {
+        $type: "tools.atmo.moderation.action", subject: A, action: "!hide", createdAt: iso(BASE + 120 * S),
+      } }),
+      { at: 130 * S, did: A, kind: "account", active: true, originSkew: -5 * S }, op(150)];
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+  });
+
+  it.each(MODES)("can move with only proof profiles on a sparse filter, %s", async (mode) => {
+    const scenario = sparse(mode, [20, 130]);
+    vi.mocked(refreshStaleIdentities).mockClear();
+    scenario.world.ops[0]!.collection = PROOF_COLLECTION;
+    scenario.world.ops[0]!.did = "did:plc:proof";
+    const result = await runScenario(scenario);
+    expect(result.violations).toEqual([]);
+    expect(result.services).toEqual([EAST, WEST]);
+    expect(await result.db.prepare("SELECT rkey FROM records_event").first()).toEqual({ rkey: "k130" });
+    expect(await result.db.prepare("SELECT 1 FROM record_versions WHERE collection = 'app.bsky.actor.profile'").first()).toBeNull();
+    expect(await result.db.prepare("SELECT 1 FROM identities WHERE did = 'did:plc:proof'").first()).toBeNull();
+    expect(vi.mocked(refreshStaleIdentities).mock.calls.flatMap((call) => call[1])).not.toContain("did:plc:proof");
+  });
+});
+
 describe("writers that lost the namespace", () => {
+  it("checks startup against one snapshot even if a writer moves immediately after it", async () => {
+    const db = await prepared();
+    await save(db, 7, BASE, toWest(100));
+    let moved = false;
+    const racing: Database = { ...db, prepare(sql) {
+      const stmt = db.prepare(sql);
+      if (!sql.includes("FROM source_position")) return stmt;
+      return { ...stmt, async first<T>() {
+        const row = await stmt.first<T>();
+        if (!moved) {
+          moved = true;
+          await save(db, 3, BASE, { namespace: "east2", replaces: { namespace: "west", cursor: 7, service: EAST } });
+        }
+        return row;
+      } };
+    } };
+    await assertServingSourceCompatibility(racing, config.orderedSource);
+    expect(moved).toBe(true);
+    expect((await getLivePosition(db, services)).namespace).toBe("east2");
+  });
   it("roll back every chunk of records and the handles", async () => {
     const db = await prepared();
     wire.custom = async function* () {
@@ -615,6 +760,19 @@ describe("account state across a move", () => {
     }
     return seen;
   };
+  it("does not make a future display time a permanent hold, even in a merged batch", async () => {
+    const db = await prepared();
+    await save(db, 7, BASE, toWest(100));
+    wire.custom = async function* () {
+      yield frame(7, "identity", { identity: { did: A } });
+      yield frame(8, "account", { time: "2099-01-01T00:00:00Z", account: { did: A, active: false } }, BASE + 40 * S);
+      yield account(9, false, 30);
+      yield account(10, true, 35);
+    };
+    await runIngestCycle(db, config, { maxDrainMs: 500 });
+    expect(await hidden(db)).toBe(true);
+    expect(await db.prepare("SELECT inactive_us FROM account_state").first()).toEqual({ inactive_us: BASE + 40 * S });
+  });
   const takenDown = { active: false, origin: 90, at: 91 };
 
   it.each<[string, Array<[boolean, number | null, number?]>, boolean[]]>([
@@ -768,6 +926,36 @@ describe("a release without namespaces that still writes after a move", () => {
     wire.custom = async function* () { yield frame(7, "identity", {}); };
     await expect(runIngestCycle(db, failoverConfig(hosts), { maxDrainMs: 500 })).rejects.toThrow("older release");
     expect(await getLastCursor(db)).toBe(530);
+  });
+  it.each([[true, true], [false, true], [true, false], [false, false]])("checks a rollback commit when the frozen proof expired, matches=%s ordered=%s", async (matches, ordered) => {
+    const db = await prepared();
+    await save(db, 7, BASE, toWest(100));
+    // A global identity event followed the last rollback commit.
+    await oldWriter(db, 531, "sim~west");
+    await db.prepare("UPDATE cursor SET failing_since = 0").run();
+    if (!ordered) {
+      await db.prepare("DELETE FROM source_position").run();
+      await db.prepare("UPDATE cursor SET written_cursor = -time_us").run();
+    }
+    await db.prepare(`INSERT INTO record_versions (uri, did, collection, rkey, operation, source_id, source_epoch, source_revision, source_time_us, source_cursor, indexed_at, projection_token)
+      VALUES ('at://did:plc:a/x/k530', ?, ?, 'k530', 'create', 'jetstream', ?, ?, ?, '530', ?, 'rollback')`)
+      .bind(A, COMMIT.collection, ordered ? "sim~west" : null, createTid(BASE + 530, 1), BASE, (Date.now() + 1) * 1_000).run();
+    vi.stubGlobal("fetch", async (url: URL) => new URL(String(url)).searchParams.get("cursor") === "7"
+      ? Response.json({ error: "CursorTooOld" }, { status: 400 }) : new Response("", { status: 426 }));
+    wire.custom = async function* () {
+      yield matches ? commit(530) : frame(530, "identity", { identity: { did: A } });
+      yield frame(531, "identity", { identity: { did: A } }, BASE + S);
+      yield frame(532, "identity", { identity: { did: A } }, BASE + 2 * S);
+    };
+    const upgraded = failoverConfig(ordered ? ["east", "west"] : ["west"]);
+    if (!ordered) delete upgraded.orderedSource;
+    const cycle = runIngestCycle(db, upgraded, { maxDrainMs: 2_000 });
+    if (matches) await cycle;
+    else await expect(cycle).rejects.toThrow();
+    expect(await getLastCursor(db)).toBe(matches ? 532 : 531);
+    const position = await getLivePosition(db, services);
+    expect(position.witnessedSeq).toBe(matches ? 532 : 7);
+    expect(position.namespace === "west").toBe(!matches);
   });
   it("is fine after a rollback that named the service and its epoch", async () => {
     const db = await prepared();
