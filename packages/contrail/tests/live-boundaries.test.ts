@@ -416,6 +416,108 @@ describe("subject admission before selection", () => {
     expect(await visible()).toEqual([]);
   });
 
+  it.each(["peer", "winner", "conflict", "restart", "positive restart", "missing", "filtered"])("rechecks a negative arrival when the subject changes: %s", async (kind) => {
+    const { db, config, hidden, state, visible } = await start({ collections: {
+      ...subjectConfig, post: { collection: POST, recordFilter: (r) => !r.reject },
+    } });
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    const discover = () => ingestRecords(db, [createIngestEvent({
+      did: Y, rkey: "peer", operation: "create", collection: POST, value: { reject: kind === "filtered" }, cid: "peer", timeUs: 1,
+    })], config);
+    const reply = directed(54, 4, X, Y);
+    const peerWins = () => ingestRecords(db, [createIngestEvent({
+      did: X, rkey: "shared", operation: "create", collection: REPLY, value: { subject: Y }, cid: "cid54", timeUs: reply.time_us,
+      source: { id: "jetstream", epoch: "test", revision: reply.commit.rev, cursor: "54" },
+    })], config, { knownDids: new Set([X, Y]) });
+    const positive = kind === "positive restart";
+    if (positive) await discover();
+    sequence([account(2, false, 90), ...filler, reply]);
+    let before, attempts = 0, writes = 0;
+    const writer: Database = { ...db, prepare(sql) {
+      if (sql.includes("INSERT INTO account_state")) writes++;
+      return db.prepare(sql);
+    }, async batch(work) {
+      attempts++;
+      if (attempts === 2 && kind === "conflict") await peerWins();
+      const result = await db.batch(work);
+      if (attempts === 1) {
+        expect(await getLastCursor(db)).toBe(53);
+        before = [await state(), await hidden()];
+        if (kind !== "missing" && !positive) await discover();
+        if (kind === "winner") await peerWins();
+        if (kind.endsWith("restart")) throw new Error("restart after first checkpoint");
+      }
+      return result;
+    } };
+    const cycle = runIngestCycle(writer, config, { schemaInitialized: true });
+    if (kind.endsWith("restart")) {
+      await expect(cycle).rejects.toThrow("restart after first checkpoint");
+      await runIngestCycle(db, config);
+    } else await cycle;
+    expect(await getLastCursor(db)).toBe(54);
+    expect(before).toEqual(positive ? [{ active: 0 }, true] : [null, false]);
+    const admitted = kind !== "missing" && kind !== "filtered";
+    const held = admitted && kind !== "restart";
+    expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual(admitted ? { cid: "cid54" } : null);
+    expect([await state(), await hidden(), (await visible()).length]).toEqual([held ? { active: 0 } : null, held, admitted && !held ? 1 : 0]);
+    expect(attempts).toBe(kind.endsWith("restart") ? 1 : kind === "conflict" ? 3 : 2);
+    // A negative read rechecks the transition once per touched attempt, not
+    // once per record. Positive previews have already persisted the hold.
+    expect(writes).toBe(attempts);
+  });
+
+  it("retries only touched transitions and stops carrying them after admission", async () => {
+    const { db, config, hidden, visible } = await start({ collections: subjectConfig });
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    const writes: number[] = [];
+    let pending = 0;
+    const writer: Database = { ...db, prepare(sql) {
+      if (sql.includes("INSERT INTO account_state")) pending++;
+      return db.prepare(sql);
+    }, async batch(work) {
+      const result = await db.batch(work);
+      writes.push(pending);
+      pending = 0;
+      if (await getLastCursor(db) === 103) {
+        await ingestRecords(db, [createIngestEvent({ did: Y, rkey: "peer", operation: "create", collection: POST,
+          value: {}, cid: "peer", timeUs: 1 })], config);
+      }
+      return result;
+    } };
+    sequence([account(2, false, 90), ...filler, ...fill(54), put(103, "did:plc:end"),
+      directed(104, 3, X, Y), ...fill(105), directed(154, 4, X, Y)]);
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    expect(await getLastCursor(db)).toBe(154);
+    expect(writes).toEqual([1, 0, 1, 0]);
+    expect(await hidden()).toBe(true);
+    expect(await visible()).toEqual([]);
+    expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual({ cid: "cid154" });
+  });
+
+  it.each([false, true])("carries ordered transitions through a rejected batch before a peer discovery, released=%s", async (released) => {
+    const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
+    await save(7, 1);
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    sequence([account(8, false, 90), account(9, true, 120), ...fill(10), put(59, "did:plc:end"),
+      account(60, false, 140), directed(61, 3, X, Y), ...fill(62),
+      account(111, true, released ? 160 : 130), directed(112, 4, X, Y)]);
+    const writer: Database = { ...db, async batch(work) {
+      const result = await db.batch(work);
+      if (await getLastCursor(db) === 110) {
+        expect(await db.prepare("SELECT did FROM account_state WHERE did = ?").bind(X).first()).toBeNull();
+        await ingestRecords(db, [createIngestEvent({ did: Y, rkey: "peer", operation: "create", collection: POST,
+          value: {}, cid: "peer", timeUs: 1 })], config);
+      }
+      return result;
+    } };
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    expect(await getLastCursor(db)).toBe(112);
+    const row = await db.prepare("SELECT active, cursor, inactive_us FROM account_state WHERE did = ?").bind(X)
+      .first<{ active: number; cursor: number; inactive_us: number }>();
+    expect([row?.active, Number(row?.cursor), Number(row?.inactive_us), await hidden(), (await visible()).length])
+      .toEqual([released ? 1 : 0, released ? 111 : 60, (BASE + 140) * 1000, !released, released ? 1 : 0]);
+  });
+
   it.each([false, true])("omits a quiet filter tombstone unless there is an eligible put, known subject=%s", async (known) => {
     const { db, config } = await start({ collections: { ...subjectConfig, reply: {
       ...subjectConfig.reply, recordFilter: (r) => !r.reject, recordFilterTombstones: false,
@@ -893,6 +995,81 @@ describe("proof and storage boundaries", () => {
     await saveCursor(db, 8, config.orderedSource);
     expect(await db.prepare("SELECT epoch, cursor FROM source_position").first()).toEqual({ epoch: "test~west", cursor: "8" });
   });
+});
+
+describe.each([false, true])("fresh persistent start, pooled=%s", (pooled) => {
+  it.each(["persistent", "advanced", "scheduled"])("dials the actual winner after a stale empty read, winner=%s", async (winner) => {
+    const advanced = winner === "advanced";
+    vi.useFakeTimers({ toFake: ["Date"], now: BASE });
+    const db = createTestDb();
+    const config = configuration({ jetstreams: pooled ? [EAST, WEST] : [EAST] });
+    await initSchema(db, config);
+    const first = new AbortController(), delayed = new AbortController();
+    const bridge = BASE * 1000 - 10_000_000;
+    const starts: unknown[] = [];
+    const published = () => db.prepare("SELECT epoch, cursor FROM source_position").first();
+    source.open = async function* (cursor, url) {
+      starts.push([cursor, url, await getLastCursor(db), await published()]);
+      if (starts.length === 1) {
+        if (winner === "scheduled") throw idle();
+        if (advanced) yield put(1);
+        first.abort();
+        return;
+      }
+      if (advanced && cursor === 1) yield put(2, X, REPLY);
+      if (!advanced && cursor === bridge) yield put(1);
+      delayed.abort();
+    };
+    let raced = false;
+    const writer: Database = { ...db, prepare(sql) {
+      const statement = db.prepare(sql);
+      if (!sql.includes("SELECT c.time_us, c.witnessed_seq")) return statement;
+      return { ...statement, bind: (...values) => {
+        const bound = statement.bind(...values);
+        return { ...bound, first: async <T,>() => {
+          const snapshot = await bound.first<T>();
+          if (!raced) {
+            raced = true;
+            if (winner === "scheduled") await runIngestCycle(db, config, { schemaInitialized: true });
+            else await runPersistent(db, config, { signal: first.signal });
+            vi.setSystemTime(BASE + 60_000);
+          }
+          return snapshot;
+        } };
+      } };
+    } };
+    await runPersistent(writer, config, { signal: delayed.signal });
+    const dial = (n: number) => [n, EAST, n, { epoch: "test", cursor: String(n) }];
+    // A scheduled starter pins the lower bound but publishes no source
+    // position on an empty read. The persistent starter must seed the winner.
+    expect(starts).toEqual([winner === "scheduled" ? [bridge, EAST, bridge, null] : dial(bridge), dial(advanced ? 1 : bridge)]);
+    expect(await getLastCursor(db)).toBe(advanced ? 2 : 1);
+    expect(await published()).toEqual({ epoch: "test", cursor: advanced ? "2" : "1" });
+    expect(await db.prepare("SELECT did FROM records_post").first()).toEqual({ did: X });
+    if (advanced) expect(await db.prepare("SELECT did FROM records_reply").first()).toEqual({ did: X });
+  });
+});
+
+it("rolls back the persistent bridge with ordered publication before any dial", async () => {
+  const db = createTestDb();
+  const config = configuration({ jetstreams: [EAST] });
+  await initSchema(db, config);
+  const stop = new AbortController();
+  let pulls = 0, pinning = false;
+  source.open = async function* () { pulls++; stop.abort(); };
+  const broken: Database = { ...db, prepare(sql) {
+    if (sql.includes("INSERT INTO cursor") && sql.includes("DO NOTHING")) pinning = true;
+    return db.prepare(sql);
+  }, async batch(work) {
+    if (!pinning) return db.batch(work);
+    expect(work).toHaveLength(2);
+    // Fail inside the real transaction after both statements have run.
+    return db.batch([...work, db.prepare("UPDATE cursor SET time_us = NULL WHERE id = 1")]);
+  } };
+  await expect(runPersistent(broken, config, { signal: stop.signal })).rejects.toThrow(/not.null/i);
+  expect(pulls).toBe(0);
+  expect(await getLastCursor(db)).toBeNull();
+  expect(await db.prepare("SELECT cursor FROM source_position").first()).toBeNull();
 });
 
 it("uses the winner's bridge if two pinned invocations start together", async () => {

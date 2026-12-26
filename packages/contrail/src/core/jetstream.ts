@@ -1259,6 +1259,10 @@ async function ingestCycle(
       knownActorCache: knownDids, warningSamples, exclusionLookup,
     });
     saved = committed;
+    // A negative preview isn't final: a peer may establish a missing subject
+    // before we project a later candidate. Keep the original transitions in
+    // order, only through this bounded read. They grant no eligibility.
+    let unresolved: AccountUpdate[] = [];
     let outOfTime = false;
     for (const chunk of chunks) {
       const { lastCursor } = chunk;
@@ -1283,6 +1287,14 @@ async function ingestCycle(
       const excluded = chunk.excludedRepository
         ? ingestDiagnosticsStatement(db, { excluded_repository: chunk.excludedRepository })
         : null;
+      // Recheck only actors touched again. The same transactional existence
+      // check covers both our own puts and a peer winning on a guard retry.
+      let accounts = chunk.accountUpdates;
+      if (unresolved.length) {
+        const touched = new Set(chunk.events.map((event) => event.did));
+        for (const update of accounts) touched.add(update.did);
+        accounts = [...unresolved.filter((update) => touched.has(update.did)), ...accounts];
+      }
       // Handle changes are UPDATE-only, so those of unknown actors are no-ops.
       const updatedAt = Date.now();
       const checkpoint = (removed?: ReadonlySet<string>) => [
@@ -1292,7 +1304,7 @@ async function ingestCycle(
         ...(lastCursor !== null
           ? [
               ...(excluded ? [excluded] : []),
-              ...accountUpdateStatements(db, chunk.accountUpdates, config, sourceEpoch, fence.namespace !== null, drained.knownBefore, removed),
+              ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, drained.knownBefore, removed),
               ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
             ]
           : namespaceGuardStatements(db, fence)),
@@ -1337,6 +1349,11 @@ async function ingestCycle(
         }
       } else {
         await db.batch(checkpoint());
+      }
+      if (chunk !== chunks[chunks.length - 1] && (unresolved.length || chunk.accountUpdates.length)) {
+        unresolved = [...unresolved, ...chunk.accountUpdates].filter(
+          (update) => !update.arriving && !drained.knownBefore.has(update.did),
+        );
       }
       batchesCommitted++;
       savedCandidates += chunk.events.length;

@@ -9,7 +9,7 @@ jetstreams: [
 ],
 ```
 
-The first entry is used on a new database. Even with one service, scheduled ingestion saves the initial timestamp boundary before connecting. A rollback of the first batch does not move that boundary forward on retry. Each host name must stand for one instance, not a load balancer. Works for scheduled and persistent ingestion. `runPersistent` with a custom `createSubscription` accepts one service only.
+The first entry is used on a new database. Both scheduled ingestion and the built-in persistent subscription pin the initial timestamp before connecting, even with one service. If several writers start together, the first pin wins. Each starter reads the saved position before dialing, so a failed first batch cannot move the lower bound forward on retry. Each host name must stand for one instance, not a load balancer. Works for scheduled and persistent ingestion. `runPersistent` with a custom `createSubscription` accepts one service only.
 
 ## When it moves
 

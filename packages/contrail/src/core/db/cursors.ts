@@ -198,6 +198,16 @@ export async function assertJetstreamServiceCompatibility(
   }
 }
 
+function initialSourcePositionStatement(db: Database, orderedSource: OrderedSourceConfig): Statement {
+  return db.prepare(
+    `INSERT INTO source_position (id, source, epoch, cursor, updated_at)
+     SELECT 1, ?, CASE WHEN namespace IS NULL OR substr(base, length(base) - length(namespace)) = '~' || namespace
+       THEN base ELSE base || '~' || namespace END, CAST(time_us AS TEXT), ?
+     FROM cursor CROSS JOIN (SELECT CAST(? AS TEXT) AS base) configured WHERE id = 1
+     ON CONFLICT(id) DO NOTHING`,
+  ).bind(orderedSource.source, Date.now(), orderedSource.epoch);
+}
+
 export async function assertServingSourceCompatibility(
   db: Database,
   orderedSource?: OrderedSourceConfig,
@@ -215,20 +225,7 @@ export async function assertServingSourceCompatibility(
   let existing = await snapshot();
   if (!orderedSource) return;
   if (!existing) {
-    await db
-      .prepare(
-        `INSERT INTO source_position (id, source, epoch, cursor, updated_at)
-         SELECT 1, ?, CASE WHEN namespace IS NULL OR substr(base, length(base) - length(namespace)) = '~' || namespace
-           THEN base ELSE base || '~' || namespace END, CAST(time_us AS TEXT), ?
-         FROM cursor CROSS JOIN (SELECT CAST(? AS TEXT) AS base) configured WHERE id = 1
-         ON CONFLICT(id) DO NOTHING`,
-      )
-      .bind(
-        orderedSource.source,
-        Date.now(),
-        orderedSource.epoch,
-      )
-      .run();
+    await initialSourcePositionStatement(db, orderedSource).run();
     existing = await snapshot();
     if (!existing) return;
   }
@@ -553,13 +550,13 @@ export async function saveSearch(
 
 /** Fix where a new database starts before the first connection, so that failed
  * attempts cannot move the start later. The first writer wins. */
-export async function saveInitialCursor(db: Database, timeUs: number): Promise<void> {
-  await db
-    .prepare(
-      "INSERT INTO cursor (id, time_us, written_cursor, saved_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-    )
-    .bind(timeUs, timeUs, Date.now())
-    .run();
+export async function saveInitialCursor(db: Database, timeUs: number, orderedSource?: OrderedSourceConfig): Promise<void> {
+  const pin = db.prepare(
+    "INSERT INTO cursor (id, time_us, written_cursor, saved_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+  ).bind(timeUs, timeUs, Date.now());
+  // Publish only the durable winner, never the losing starter's timestamp.
+  if (orderedSource) await db.batch([pin, initialSourcePositionStatement(db, orderedSource)]);
+  else await pin.run();
 }
 
 /** Raised by the database when another writer changed the namespace. */

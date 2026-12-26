@@ -17,6 +17,7 @@ import {
   isNamespaceReplacedError,
   loadKnownActorDids,
   namespacedEpoch,
+  saveInitialCursor,
   saveRejected,
 } from "./db";
 import { processRecords } from "./ingest";
@@ -121,7 +122,14 @@ export async function runPersistent(
   let takeover: LiveSession | null = null;
 
   while (!signal?.aborted) {
-    const position = await getLivePosition(db, services);
+    let position = await getLivePosition(db, services);
+    if (position.cursor === null && !options?.createSubscription) {
+      // A concurrent starter may have pinned an earlier bridge or already
+      // saved a seq. Build both scope and the actual dial from the winner.
+      const initial = new JetstreamLiveSubscription({ url: position.service }).cursor;
+      await saveInitialCursor(db, initial, config.orderedSource);
+      position = await getLivePosition(db, services);
+    }
     // Reuse the full set on ordinary reconnects. A peer may have committed
     // new actors before the position we are about to resume, even on the
     // same service. Read the position first so a racing discovery is replayed.
@@ -272,9 +280,8 @@ async function streamAndFlush(
         onConnectionError(event) { log.error("Jetstream v2 error:", event.error); },
       });
 
-  // A fresh v2 subscription begins from a timestamp-domain overlap bridge.
-  // Persist that exact lower bound before the first pull so failed connection
-  // attempts cannot create progressively newer bridges and skip the outage.
+  // A custom transport may supply its own initial coordinate. Persist it
+  // before the first pull. Built-in subscriptions already have a pinned start.
   const initialCursor = cursor === null ? subscription.cursor : null;
   if (initialCursor !== null && initialCursor !== undefined) {
     if (!Number.isSafeInteger(initialCursor) || initialCursor < 0) {
