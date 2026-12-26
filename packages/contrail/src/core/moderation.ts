@@ -554,6 +554,45 @@ export async function knownAccountDids(
   return known;
 }
 
+/** A peer starting inside a read can publish an account checkpoint without
+ * the carried takedown. After a move the inactivity mark only increases. We
+ * can supply a missing stronger mark at an exact checkpoint in this history,
+ * never at a different or later one. Only the matching prefix matters: once
+ * released, an unproven activation stays active until the next deactivation. */
+function reconcileCoveredHold(
+  db: Database,
+  history: AccountUpdate[],
+  source: string,
+  epoch: string | null,
+  mark: string,
+): Statement[] {
+  if (history.length < 2 || history.some((u, i) => i > 0 && u.cursor <= history[i - 1]!.cursor)) return [];
+  let hold = history[0]!;
+  let strongest = hold.originUs ?? hold.timeUs;
+  let released = false;
+  const statements: Statement[] = [];
+  for (const u of history.slice(1)) {
+    if (!u.active) {
+      hold = u;
+      strongest = Math.max(strongest, u.originUs ?? u.timeUs);
+      released = false;
+    } else if (u.originUs != null && u.originUs > strongest) {
+      released = true;
+    }
+    // Leave a valid release in place. Otherwise restore the last real hold
+    // and its own cursor. No insert, synthetic cursor or stale-event bypass.
+    const restore = u.active && !released;
+    statements.push(db.prepare(`UPDATE account_state SET inactive_us = ?${restore ? `,
+        active = 0, held = 1, status = ?, cursor = ?, time_us = ?, origin_us = ?` : ""}
+      WHERE did = ? AND source = ? AND epoch IS NOT DISTINCT FROM CAST(? AS TEXT)
+        AND cursor = ? AND active = ? AND origin_us IS NOT DISTINCT FROM CAST(? AS BIGINT)
+        AND held <> 2 AND (${mark} IS NULL OR ${mark} < ?)`)
+      .bind(strongest, ...(restore ? [hold.status ?? "inactive", hold.cursor, hold.timeUs, hold.originUs ?? null] : []),
+        u.did, source, epoch, u.cursor, u.active ? 1 : 0, u.originUs ?? null, strongest));
+  }
+  return statements;
+}
+
 /** Account state and the source checkpoint are committed in the same batch.
  * Duplicate/stale lifecycle events cannot reverse newer actor state. Unknown
  * inactive statuses fail closed through active=0. Deleted data remains retained
@@ -583,6 +622,7 @@ export function accountUpdateStatements(
   afterMove = epoch !== (config.orderedSource?.epoch ?? null),
   knownBefore?: ReadonlySet<string>,
   removedAuthors?: ReadonlySet<string>,
+  histories?: ReadonlyMap<string, AccountUpdate[]>,
 ): Statement[] {
   if (!updates.length) return [];
   const knownChecks = [
@@ -607,6 +647,9 @@ export function accountUpdateStatements(
   // have deleted an actor's last row. Evidence observed before projection
   // still counts for lifecycle, never for dependent collection discovery.
   const eligible = (u: AccountUpdate) => u.arriving || knownBefore?.has(u.did) || removedAuthors?.has(u.did);
+  if (afterMove && histories) for (const history of histories.values()) {
+    stmts.push(...reconcileCoveredHold(db, history, config.orderedSource?.source ?? "jetstream", epoch, mark));
+  }
   stmts.push(...updates.map((u) =>
     db
       .prepare(

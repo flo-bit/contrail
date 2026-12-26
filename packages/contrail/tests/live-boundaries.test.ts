@@ -494,6 +494,189 @@ describe("subject admission before selection", () => {
     expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual({ cid: "cid154" });
   });
 
+  describe.each(["alone", "paused", "finished", "conflict"])("overlapping lifecycle checkpoints: %s", (schedule) => {
+    it.each(["stale", "missing", "valid", "valid then missing", "weaker hold then stale"])("preserves the full read with a %s release", async (kind) => {
+      const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
+      await save(7, 1);
+      await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+      const valid = kind.startsWith("valid");
+      const weaker = kind === "weaker hold then stale";
+      const suffix = weaker ? [account(59, false, 100), account(60, true, 130)]
+        : [account(59, true, valid ? 160 : kind === "stale" ? 130 : undefined),
+          ...(kind === "valid then missing" ? [account(60, true)] : [])];
+      const last = 58 + suffix.length, cut = last + 50;
+      sequence([account(8, false, 140), ...fill(9), put(58, "did:plc:end1"), ...suffix,
+        ...fill(last + 1), put(cut, "did:plc:end2"), directed(cut + 1, 4, X, Y)]);
+      const lifecycle = async () => {
+        const row = await db.prepare("SELECT active, held, cursor, inactive_us FROM account_state WHERE did = ?").bind(X)
+          .first<{ active: number; held: number; cursor: number; inactive_us: number | null }>();
+        return row && [row.active, row.held, Number(row.cursor), row.inactive_us === null ? null : Number(row.inactive_us)];
+      };
+      const snapshot = async () => [await lifecycle(), await hidden(), (await visible()).length];
+      let resume!: () => void, reached!: () => void;
+      const wait = new Promise<void>((resolve) => { resume = resolve; });
+      const paused = new Promise<void>((resolve) => { reached = resolve; });
+      let peer: Promise<void> | undefined, attempts = 0, checks = 0, upserts = 0;
+      const b: Database = { ...db, async batch(work) {
+        const result = await db.batch(work);
+        if (await getLastCursor(db) === cut) {
+          expect(await lifecycle()).toEqual([1, 0, last, weaker ? (BASE + 100) * 1000 : null]);
+          expect(await db.prepare("SELECT did FROM records_reply").first()).toBeNull();
+          reached();
+          await wait;
+        }
+        return result;
+      } };
+      const a: Database = { ...db, prepare(sql) {
+        if (sql.includes("UPDATE account_state SET inactive_us")) checks++;
+        if (sql.includes("INSERT INTO account_state")) upserts++;
+        return db.prepare(sql);
+      }, async batch(work) {
+        attempts++;
+        if (attempts === 3 && schedule === "conflict") { resume(); await peer; }
+        const result = await db.batch(work);
+        if (attempts === 1) {
+          expect(await getLastCursor(db)).toBe(58);
+          expect(await lifecycle()).toBeNull();
+          await ingestRecords(db, [createIngestEvent({ did: Y, rkey: "peer", operation: "create", collection: POST,
+            value: {}, cid: "peer", timeUs: 1 })], config);
+          if (schedule !== "alone") {
+            peer = runIngestCycle(b, config, { schemaInitialized: true });
+            await Promise.race([paused, peer]);
+            if (schedule === "finished") { resume(); await peer; }
+          }
+        }
+        return result;
+      } };
+      let afterA;
+      try {
+        await runIngestCycle(a, config, { schemaInitialized: true });
+        afterA = await snapshot();
+      } finally {
+        resume();
+        await peer;
+      }
+      const expected = [[valid ? 1 : 0, valid ? 0 : 1, valid ? last : weaker ? 59 : 8, (BASE + 140) * 1000], !valid, valid ? 1 : 0];
+      expect(await getLastCursor(db)).toBe(cut + 1);
+      expect(attempts).toBe(schedule === "conflict" ? 4 : 3);
+      expect(checks).toBe(attempts * suffix.length);
+      expect(upserts).toBe(1 + (attempts - 1) * (1 + suffix.length));
+      expect(await db.prepare("SELECT cid FROM records_reply").first()).toEqual({ cid: `cid${cut + 1}` });
+      expect([afterA, await snapshot()]).toEqual([expected, expected]);
+    });
+  });
+
+  it("reconciles an arriving hold if a peer crosses the checkpoint before our first commit", async () => {
+    const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
+    await save(7, 1);
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    await ingestRecords(db, [createIngestEvent({ did: Y, rkey: "peer", operation: "create", collection: POST,
+      value: {}, cid: "peer", timeUs: 1 })], config);
+    const prefix = [account(8, false, 140), ...fill(9), put(58, "did:plc:end1")];
+    const suffix = [account(59, true, 130), ...fill(60), put(109, "did:plc:end2"), directed(110, 4, X, Y)];
+    sequence([...prefix, ...suffix]);
+    let ran = false;
+    const writer: Database = { ...db, async batch(work) {
+      if (!ran) {
+        ran = true;
+        sequence(prefix);
+        await runIngestCycle(db, config, { schemaInitialized: true });
+        expect(await getLastCursor(db)).toBe(58);
+        sequence(suffix);
+        await runIngestCycle(db, config, { schemaInitialized: true });
+        expect(await getLastCursor(db)).toBe(110);
+        expect(await visible()).toHaveLength(1);
+      }
+      return db.batch(work);
+    } };
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    expect(await hidden()).toBe(true);
+    expect(await visible()).toHaveLength(0);
+  });
+
+  it.each(["stale", "valid"])("covers a finished peer beyond the first admitted batch: %s", async (kind) => {
+    const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
+    await save(7, 1);
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    const discover = (did: string) => ingestRecords(db, [createIngestEvent({ did, rkey: "peer", operation: "create",
+      collection: POST, value: {}, cid: "peer", timeUs: 1 })], config);
+    const second = directed(161, 5, X, Z);
+    second.commit.rkey = "second";
+    sequence([account(8, false, 140), ...fill(9), put(58, "did:plc:end1"),
+      account(59, true, kind === "valid" ? 160 : 130), directed(60, 4, X, Y), ...fill(61),
+      account(110, true), ...fill(111), put(160, "did:plc:end2"), second]);
+    let attempts = 0, afterPut;
+    const writer: Database = { ...db, async batch(work) {
+      const result = await db.batch(work);
+      if (++attempts === 1) {
+        expect(await getLastCursor(db)).toBe(58);
+        await discover(Z);
+        await runIngestCycle(db, config, { schemaInitialized: true });
+        expect(await getLastCursor(db)).toBe(161);
+        expect(await db.prepare("SELECT cursor FROM account_state WHERE did = ?").bind(X).first()).toEqual({ cursor: 110 });
+        await discover(Y);
+      } else if (attempts === 2) afterPut = [await hidden(), (await visible()).length];
+      return result;
+    } };
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    const expected = kind === "valid" ? [false, 2] : [true, 0];
+    expect([afterPut, [await hidden(), (await visible()).length]]).toEqual([expected, expected]);
+    expect(await db.prepare("SELECT inactive_us FROM account_state WHERE did = ?").bind(X).first()).toEqual({ inactive_us: (BASE + 140) * 1000 });
+  });
+
+  it("does not apply an upcoming release before its checkpoint", async () => {
+    const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
+    await save(7, 1);
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    sequence([account(8, false, 140), ...fill(9), put(58, "did:plc:end1"),
+      account(59, true, 130), directed(60, 4, X, Y), ...fill(61), account(110, true, 160)]);
+    let atPut;
+    const writer: Database = { ...db, async batch(work) {
+      const result = await db.batch(work);
+      if (await getLastCursor(db) === 58) {
+        await ingestRecords(db, [createIngestEvent({ did: Y, rkey: "peer", operation: "create", collection: POST,
+          value: {}, cid: "peer", timeUs: 1 })], config);
+      } else if (await getLastCursor(db) === 109) atPut = [await hidden(), (await visible()).length];
+      return result;
+    } };
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    expect(await getLastCursor(db)).toBe(110);
+    expect([atPut, await hidden(), (await visible()).length]).toEqual([[true, 0], false, 1]);
+  });
+
+  it.each(["later", "different origin", "stronger", "quarantine", "fenced"])("does not replay a carry over a %s checkpoint", async (kind) => {
+    const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
+    await save(7, 1);
+    await db.prepare("INSERT INTO backfills (did, collection) VALUES (?, ?)").bind(X, POST).run();
+    const quarantine = kind === "quarantine";
+    sequence([account(8, false, 140), ...fill(9), put(58, "did:plc:end1"),
+      account(59, !quarantine, 130), ...fill(60), put(109, "did:plc:end2"), directed(110, 4, X, Y)]);
+    const inspect = () => db.prepare("SELECT active, cursor, origin_us, inactive_us, held FROM account_state WHERE did = ?").bind(X).first();
+    let before;
+    const writer: Database = { ...db, async batch(work) {
+      const result = await db.batch(work);
+      if (await getLastCursor(db) === 58) {
+        await ingestRecords(db, [createIngestEvent({ did: Y, rkey: "peer", operation: "create", collection: POST,
+          value: {}, cid: "peer", timeUs: 1 })], config);
+        const cursor = kind === "later" ? 111 : 59;
+        await db.batch(accountUpdateStatements(db, [{ did: X, cursor, timeUs: stamp(cursor).time_us, active: !quarantine,
+          originUs: (BASE + (kind === "different origin" || kind === "later" ? 160 : 130)) * 1000, arriving: true }], config, "test~west"));
+        if (quarantine) await db.prepare("UPDATE account_state SET held = 2 WHERE did = ?").bind(X).run();
+        if (kind === "stronger") await db.prepare("UPDATE account_state SET inactive_us = ? WHERE did = ?").bind((BASE + 180) * 1000, X).run();
+        if (kind === "fenced") await db.batch(jetstreamCheckpointStatements(db, config, 9, null, {
+          namespace: "east-again", replaces: { namespace: "west", cursor: 58, service: EAST },
+        }));
+        before = await inspect();
+      }
+      return result;
+    } };
+    await runIngestCycle(writer, config, { schemaInitialized: true });
+    expect(await getLastCursor(db)).toBe(kind === "fenced" ? 9 : 110);
+    expect(await inspect()).toEqual(before);
+    expect(await hidden()).toBe(quarantine);
+    expect(await visible()).toHaveLength(quarantine || kind === "fenced" ? 0 : 1);
+  });
+
   it.each([false, true])("carries ordered transitions through a rejected batch before a peer discovery, released=%s", async (released) => {
     const { db, config, hidden, visible, save } = await start({ collections: subjectConfig });
     await save(7, 1);

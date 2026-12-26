@@ -1264,7 +1264,7 @@ async function ingestCycle(
     // order, only through this bounded read. They grant no eligibility.
     let unresolved: AccountUpdate[] = [];
     let outOfTime = false;
-    for (const chunk of chunks) {
+    for (const [index, chunk] of chunks.entries()) {
       const { lastCursor } = chunk;
       // A batch without candidates saves an accounted range (identity-only,
       // filtered-only) or account events. The initial bound is already durable.
@@ -1295,6 +1295,20 @@ async function ingestCycle(
         for (const update of accounts) touched.add(update.did);
         accounts = [...unresolved.filter((update) => touched.has(update.did)), ...accounts];
       }
+      // A peer may already have finished this read, even before our first
+      // commit. Anchor at a deactivation being applied now (including carries).
+      // Only a matching durable account checkpoint can use the read-ahead.
+      let histories: Map<string, AccountUpdate[]> | undefined;
+      if (fence.namespace !== null && accounts.some((u) => !u.active)) {
+        histories = new Map();
+        for (const u of accounts) {
+          if (!u.active && !histories.has(u.did)) histories.set(u.did, []);
+          histories.get(u.did)?.push(u);
+        }
+        for (let i = index + 1; i < chunks.length; i++) {
+          for (const u of chunks[i]!.accountUpdates) histories.get(u.did)?.push(u);
+        }
+      }
       // Handle changes are UPDATE-only, so those of unknown actors are no-ops.
       const updatedAt = Date.now();
       const checkpoint = (removed?: ReadonlySet<string>) => [
@@ -1304,7 +1318,8 @@ async function ingestCycle(
         ...(lastCursor !== null
           ? [
               ...(excluded ? [excluded] : []),
-              ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, drained.knownBefore, removed),
+              ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null,
+                drained.knownBefore, removed, histories),
               ...jetstreamCheckpointStatements(db, config, lastCursor, chunk.position, fence),
             ]
           : namespaceGuardStatements(db, fence)),
