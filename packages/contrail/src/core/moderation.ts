@@ -599,8 +599,10 @@ export function accountUpdateStatements(
         WHEN excluded.active = 0 THEN CASE WHEN ${mark} > excluded.inactive_us THEN ${mark} ELSE excluded.inactive_us END
         WHEN account_state.active = 0 AND NOT ${held} AND excluded.origin_us <= ${mark} THEN excluded.origin_us - 1
         ELSE ${mark} END,
-      held = CASE WHEN excluded.active = 0 AND (${moved} = 1 OR ${held}) THEN 1 ELSE 0 END
+      held = CASE WHEN account_state.held = 2 THEN 2
+        WHEN excluded.active = 0 AND (${moved} = 1 OR ${held}) THEN 1 ELSE 0 END
     WHERE (${crossing} OR excluded.cursor > account_state.cursor)
+      AND NOT (excluded.active = 1 AND account_state.held = 2)
       AND NOT (excluded.active = 1 AND ${held}
         AND (excluded.origin_us IS NULL OR excluded.origin_us <= ${mark}))`,
       )

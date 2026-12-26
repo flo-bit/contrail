@@ -48,6 +48,7 @@ import {
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
+  quarantineRollbackTakedowns,
   upsertAccountUpdate,
   WitnessedPositionTracker,
 } from "./live-ingest";
@@ -140,6 +141,7 @@ export async function runPersistent(
 
   while (!signal?.aborted) {
     const position = await getLivePosition(db, services);
+    await quarantineRollbackTakedowns(db, position, log);
     const session: LiveSession = takeover ?? resumeSession(position, pooled);
     if (session.verify && options?.createSubscription) {
       throw new JetstreamPositionError(

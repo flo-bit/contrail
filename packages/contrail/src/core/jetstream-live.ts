@@ -259,22 +259,21 @@ interface WireEnvelope {
 }
 
 const frameDecoder = new TextDecoder();
+const eventTypes = new Set(["commit", "identity", "account", "sync"].map((kind) => `${SUBSCRIBE_EVENTS_NSID}#${kind}`));
 
 function readWireEnvelope(frame: Uint8Array | string): WireEnvelope | null {
-  try {
-    const payload = JSON.parse(
-      typeof frame === "string" ? frame : frameDecoder.decode(frame),
-    )?.payload;
-    if (!Number.isSafeInteger(payload?.seq)) return null;
-    const witnessedUs = parseWitnessedAt(payload.witnessedAt);
-    return {
-      seq: payload.seq,
-      ...(witnessedUs === undefined ? {} : { witnessedUs }),
-    };
-  } catch {
-    // The client reports malformed frames itself.
-    return null;
+  const message = JSON.parse(typeof frame === "string" ? frame : frameDecoder.decode(frame));
+  // The client reports error frames via onError, but silently skips unknown
+  // envelopes. Neither can stand in for the inclusive proof or a data frame.
+  if (message?.$type === "error") return null;
+  const payload = message?.payload;
+  if (message?.$type !== "message") throw new Error("Unrecognized Jetstream envelope");
+  if (payload?.$type === `${SUBSCRIBE_EVENTS_NSID}#info`) return null;
+  if (!eventTypes.has(payload?.$type) || !Number.isSafeInteger(payload?.seq)) {
+    throw new Error("Unrecognized Jetstream event or sequence");
   }
+  const witnessedUs = parseWitnessedAt(payload.witnessedAt);
+  return { seq: payload.seq, ...(witnessedUs === undefined ? {} : { witnessedUs }) };
 }
 
 /** Show each raw frame to `onFrame` before the client decodes it.
@@ -407,6 +406,7 @@ export class JetstreamLiveSubscription
     const client = new Jetstream(options.url);
     const floor = options.includeStart ? this.#wireCursor - 1 : this.#wireCursor;
     const cursor = { load: async () => floor, async save() {} };
+    let transportFailure: unknown;
     const transport =
       options.liveTransport ??
       websocketTransport({
@@ -420,7 +420,12 @@ export class JetstreamLiveSubscription
             code: detail.code,
             reason: detail.reason,
           }),
-        onError: (error) => options.onConnectionError?.({ error }),
+        // Socket callbacks can run outside the iterator. Stop in the iterator
+        // rather than throwing an uncaught exception from such a callback.
+        onError: (error) => {
+          transportFailure ??= error ?? new Error("Jetstream transport failed");
+          options.onConnectionError?.({ error });
+        },
       });
 
     // The client decodes and yields one frame before it pulls the next, so one
@@ -459,11 +464,17 @@ export class JetstreamLiveSubscription
       kinds: options.kinds ?? ["commit", "identity", "account"],
       signal: options.signal,
       liveTransport: tapTransport(transport, (frame) => {
+        if (transportFailure !== undefined) throw transportFailure;
         options.onFrame?.();
         envelope = readWireEnvelope(frame);
         if (envelope && verify) verifyStart(envelope);
       }, this.#wireCursor),
-      onError: (error) => options.onConnectionError?.({ error }),
+      // The installed decoder otherwise reports malformed and subscription
+      // error frames and *continues*, even for the inclusive proof event.
+      onError: (error) => {
+        options.onConnectionError?.({ error });
+        throw error;
+      },
       onInfo: (info) => {
         if (info.name === "OutdatedCursor" && !options.allowArchiveFloor) {
           throw new JetstreamLiveHistoryExpiredError(
@@ -496,6 +507,7 @@ export class JetstreamLiveSubscription
       }
       preflightComplete = true;
       for await (const event of client.live(liveOptions)) {
+        if (transportFailure !== undefined) throw transportFailure;
         this.cursor = advanceJetstreamCursor(this.cursor, event.seq);
         if (event.kind === "commit" && extra.includes(event.commit.collection)) continue;
         const wire = envelope as WireEnvelope | null;
@@ -504,6 +516,7 @@ export class JetstreamLiveSubscription
           wire?.seq === event.seq ? wire.witnessedUs : undefined,
         );
       }
+      if (transportFailure !== undefined) throw transportFailure;
     } catch (error) {
       if (
         error instanceof JetstreamLiveHistoryExpiredError ||

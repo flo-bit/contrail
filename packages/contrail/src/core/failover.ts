@@ -201,7 +201,10 @@ interface ServiceSearch {
   /** Where it was found the last time. */
   foundUs?: number;
   /** The commit, and by how much the times of the two services differ. */
-  anchor?: CommitAnchor & { offsetUs: number; seq?: number };
+  anchor?: CommitAnchor & { offsetUs: number };
+  /** The operation at our last stamp, independently seen in the activity read.
+   * Discovery may have stopped at a different, earlier shared revision. */
+  tied?: SeenEvent;
   /** It has events after our last one. */
   newer?: boolean;
   /** First event of an unbroken read up to the commit, and how far it got. */
@@ -384,7 +387,6 @@ export async function findTakeover(
             if (known) {
               state.anchor = {
                 ...known,
-                seq: event.seq,
                 witnessedUs: event.witnessed_us,
                 offsetUs: event.witnessed_us - known.witnessedUs,
               };
@@ -424,7 +426,7 @@ export async function findTakeover(
         // either service, so against a silent one an event must be newer with and
         // without it.
         const before = state.scan?.seq;
-        const shared = state.anchor;
+        const latest = anchors[0]!;
         const end = await read(
           {
             ...step,
@@ -437,9 +439,14 @@ export async function findTakeover(
             state.scan = { seq: event.seq, witnessedUs: event.witnessed_us };
             // Siblings of one repository commit share a stamp. A later op in
             // that same commit suffices during an outage, not during silence.
-            if (!silent && event.kind === "commit" && event.did === shared.did &&
-              event.commit.rev === shared.rev && shared.seq !== undefined && event.seq > shared.seq &&
-              event.witnessed_us === shared.witnessedUs && shared.witnessedUs - offsetUs === lastUs) return true;
+            if (!silent && latest.witnessedUs === lastUs && event.kind === "commit" &&
+                event.did === latest.did && event.commit.rev === latest.rev) {
+              if (event.commit.collection === latest.collection && event.commit.rkey === latest.rkey) {
+                state.tied = state.scan;
+              } else if (state.tied && event.seq > state.tied.seq && event.witnessed_us === state.tied.witnessedUs) {
+                return true;
+              }
+            }
             const seenUs = event.witnessed_us - offsetUs;
             const otherUs = silent ? event.witnessed_us : seenUs;
             return Math.min(seenUs, otherUs) > sinceUs && Math.max(seenUs, otherUs) <= untilUs;
@@ -456,6 +463,7 @@ export async function findTakeover(
           return "no";
         }
         delete state.scan;
+        delete state.tied;
         state.newer = true;
         if (longEnough) continue;
       }
@@ -467,6 +475,7 @@ export async function findTakeover(
       const target = state.anchor;
       const targetKey = anchorKey(target);
       const before = state.at?.seq;
+      const freshFrames = budget.events === PROBE_EVENTS;
       const end = await read(
         state.at
           ? { ...step, cursor: state.at.seq, verify: state.at }
@@ -483,7 +492,9 @@ export async function findTakeover(
       );
       if (state.proven) return "proven";
       if (end === "cut" && state.at?.seq !== before) continue;
-      if (end === "cut" && !full) return "later";
+      // The limiting frame is deliberately not delivered. A partial frame
+      // budget, like a partial time budget, cannot disqualify an overlap.
+      if (end === "cut" && (!full || (!freshFrames && budget.events === 0))) return "later";
       if (end === "failed") return "no";
       // An unusable overlap does not disqualify a later shared commit. Never
       // shorten the overlap or continue past an unverified gap.
@@ -530,7 +541,7 @@ export async function findTakeover(
   if (!found) return null;
 
   const { anchor, first: start } = search.services[found]!;
-  const { offsetUs: _, seq: _seq, ...shared } = anchor!;
+  const { offsetUs: _, ...shared } = anchor!;
   log.warn(
     `[ingest] trying to continue at ${found} from a commit both have, because ` +
       `${position.service} makes no progress (${failure})`,

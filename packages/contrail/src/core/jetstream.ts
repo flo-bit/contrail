@@ -48,6 +48,7 @@ import {
   flushIdentityUpdates,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
+  quarantineRollbackTakedowns,
   upsertAccountUpdate,
   WitnessedPositionTracker,
 } from "./live-ingest";
@@ -625,13 +626,8 @@ export async function ingestEvents(
   const isProvable = (event: Ev) =>
     !session?.provable || event.witnessed_us !== undefined;
 
-  // Fully handle one item, then report whether a work threshold was reached.
-  const accountEvent = async (event: Ev): Promise<boolean> => {
-    stats.observedSourceItems++;
-    await handleEvent(event);
-    // handleEvent either retained, filtered, deduplicated, or deliberately
-    // handled the item. Only now is its cursor safe to checkpoint. Keep the
-    // representable checkpoint monotonic across deliberate overlap replay.
+  // Only for the fully accounted prefix, including deliberate no-ops.
+  const markAccounted = (event: Ev) => {
     if (isProvable(event) && !isResumeOverlap(event)) {
       stats.lastAccountedCursor = advanceJetstreamCursor(
         stats.lastAccountedCursor,
@@ -649,7 +645,13 @@ export async function ingestEvents(
       storedThrough = Math.max(storedThrough ?? 0, event.seq);
       tracker.account(event);
     }
+  };
 
+  // Fully handle one item, then report whether a work threshold was reached.
+  const accountEvent = async (event: Ev): Promise<boolean> => {
+    stats.observedSourceItems++;
+    await handleEvent(event);
+    markAccounted(event);
     if (
       stats.retainedCandidates >= budget.maxCandidates ||
       accountUpdates.size >= budget.maxAccountUpdates
@@ -667,7 +669,9 @@ export async function ingestEvents(
   // A dependent event from an unconfirmed actor waits here, with everything
   // after it so source order is kept, until one lookup resolves the window.
   const heldEvents: Ev[] = [];
-  let heldProof: Ev | undefined;
+  // At most one lightweight proof per held prefix (MAX_HELD_EVENTS). Never
+  // count these towards the held window or keep their profile bodies.
+  const heldProofs = new Map<number, Ev>();
   const heldActors = new Set<string>();
   // Events that are dropped whoever wrote them never cost a lookup.
   const needsActorLookup = (event: Ev): boolean =>
@@ -696,14 +700,13 @@ export async function ingestEvents(
         else unknownActors.add(did);
       }
     }
-    for (const event of events) {
+    for (const [index, event] of events.entries()) {
       if (await accountEvent(event)) return true;
+      // A cutoff above leaves this and every later proof for the next run.
+      const proof = heldProofs.get(index + 1);
+      if (proof) markAccounted(proof);
     }
-    // Only after every earlier event was admitted or deliberately dropped.
-    if (heldProof) {
-      await accountEvent(heldProof);
-      heldProof = undefined;
-    }
+    heldProofs.clear();
     return false;
   };
   let thresholdReached = false;
@@ -735,10 +738,14 @@ export async function ingestEvents(
       if (heldEvents.length && event.kind === "commit" && proofOnly(event.commit.collection)) {
         // Profile traffic must not fill a held window and spend another actor
         // lookup. A later accounted event can cover all these no-ops at once.
-        heldProof = event;
+        stats.observedSourceItems++;
+        stats.commitObservations++;
+        if (event.witnessed_us !== undefined || !heldProofs.has(heldEvents.length)) {
+          heldProofs.set(heldEvents.length, event.commit.operation === "delete"
+            ? event : { ...event, commit: { ...event.commit, record: undefined } });
+        }
         continue;
       }
-      heldProof = undefined;
       const lookup = needsActorLookup(event);
       if (
         lookup &&
@@ -977,6 +984,7 @@ async function ingestCycle(
   await prepareLiveIngestSession(db, config, services, s);
 
   let position = await getLivePosition(db, services);
+  await quarantineRollbackTakedowns(db, position, log);
   if (pooled && position.cursor === null) {
     // Do not move the start forward on each failed attempt.
     await saveInitialCursor(db, Date.now() * 1_000 - JETSTREAM_V1_BRIDGE_OVERLAP_US);
