@@ -81,7 +81,7 @@ For multiple graphs, pass the same selection as `graphs: ["bluesky", "watch"]` t
 
 Each listing is applied atomically. Failed pages, timeouts (default 30 seconds), overlong or malformed listings leave the previous set and timestamp untouched. Unfollows disappear on success. Duplicate targets count once, including authors whose records haven't been indexed yet. Targets do not become known indexed actors. Resolving the owner may cache the owner's identity.
 
-An active database lease prevents duplicate acquisition. A concurrent caller gets the stored state, not a wait loop. Failed attempts pause for 30 seconds by default. `contrail.graphStatus(actor)` inspects all configured graphs locally.
+An active database lease prevents duplicate acquisition. A caller that loses the lease does not wait: it gets `stale` if a complete set exists or `unavailable` during a first sync. Failed attempts, including over-limit listings, pause for 30 seconds by default. Repeated failures can leave a stale set usable indefinitely, including accounts the viewer has since unfollowed. `contrail.graphStatus(actor)` inspects all configured graphs locally.
 
 ## Migrating precomputed feeds
 
@@ -149,7 +149,7 @@ const rows = await db
   .all();
 ```
 
-`conditions` and `params` are always present. It throws `GraphQueryError` (`error`: `InvalidGraphQuery` or `GraphNotSynced`) for the same cases as above. If the actor is hidden by moderation the condition matches nothing, as on the built-in routes; `visibleRecordSql` alone would not know about the actor.
+`conditions` and `params` are always present. It throws `GraphQueryError` (`error`: `InvalidGraphQuery` or `GraphNotSynced`) for the same cases as above. If the actor is hidden by moderation the condition matches nothing, as on the built-in routes; `visibleRecordSql` alone would not know about the actor. Do not negate this condition to find non-members: that would match everyone for a hidden actor.
 
 Build the source per request and use it at once. It is checked against the graph's current `collection` and `subject` when built, and the condition itself only names the alias. For the same reason, when you change what an alias means while old and new code run side by side, use a new alias instead.
 
@@ -158,10 +158,11 @@ The table behind it is `graph_edges (actor, graph, subject)`, primary key in tha
 ## Limits
 
 - **No live updates.** Follows are not streamed. Freshness is the last `syncGraph`.
-- **Size.** Up to `maxRecords` records per actor and graph, read 100 per request, so 10,000 follows are 100 requests to the PDS plus the database work. That bounds the stored set, not the time or the subrequests a Worker plan allows: a very large account may not finish within the budget, and then fails rather than being cut short. An account over the limit cannot use that graph until you raise it.
+- **Size.** At most 100 records per PDS request, so 10,000 follows need at least 100 requests plus identity and database work. Budget for your Worker plan’s time and subrequest limits. A listing over `maxRecords` or out of time fails rather than being cut short. A previous complete set stays usable.
 - **Per graph.** Each graph is replaced on its own. A sync of two graphs can succeed for one and fail for the other; a read that selects both then needs both.
-- **Cost.** A fresh `syncGraph` checks visibility and exclusions, then reads each selected graph’s state. A refresh writes only the rows that changed. A `networkOf` read adds two small lookups; the main query still visits index rows in time order until it has a page, so an actor who follows few active authors in a large collection costs more rows than an unfiltered list.
+- **Sync cost.** A fresh `syncGraph` checks visibility and exclusions, then reads each selected graph’s state. A refresh lists all relationships and compares the full set even when nothing changed. It writes sync metadata and only the changed edges. New SQLite/D1 `graph_edges` tables use `WITHOUT ROWID` to avoid writing a separate primary-key index. Existing tables stay as they are; enabling graphs requires no record backfill.
+- **Read cost.** `networkOf` adds two small lookups. Depending on filters, indexes and planner statistics, the main query may seek by author and sort matches, or walk a time index until it fills the page. The latter can scan the whole collection for a sparse network. Check `EXPLAIN QUERY PLAN` on SQLite/D1 with representative data, including no matches.
 - **Excluded accounts.** An actor that `excludeRepos` keeps out of the index cannot be synced (`InvalidGraphQuery`). Sets stored before the exclusion stay, like records.
 - **Public records only.** Private or Spaces-held relationships are not read.
-- **Cleanup.** Rows for a removed graph alias or a deleted account stay until you delete them from `graph_edges` and `graph_sync`.
+- **Cleanup.** There is no automatic expiry. To erase a stored graph, stop syncs for that owner and alias and delete the matching rows from `graph_edges` and `graph_sync` together in one transaction.
 - With graphs off, nothing here exists: no tables, no parameters, no extra queries.

@@ -10,7 +10,7 @@
 import type { Did } from "@atcute/lexicons";
 import { isDid } from "@atcute/lexicons/syntax";
 import { getPDS, validateExternalUrl } from "./client";
-import { getDialect, isPostgresDialect } from "./dialect";
+import { getDialect, isPostgresDialect, type SqlDialect } from "./dialect";
 import { decideRepository } from "./exclusion";
 import { ownRecordKey } from "./ingest";
 import { isAccountHidden } from "./moderation";
@@ -21,13 +21,15 @@ import { getDefaultGraph, getGraphs, getNestedValue } from "./types";
  * deployments without `graphs` keep their fingerprint and init cost. */
 export const GRAPH_TABLES_KEY = "graph_tables";
 
-export function buildGraphSchema(bigintType: string): string[] {
+export function buildGraphSchema(dialect: SqlDialect): string[] {
+  const { bigintType } = dialect;
   return [
-    // The primary key is the read path: (actor, graph) → subjects, no duplicates.
+    // The primary key covers every column. Store new SQLite tables in that
+    // key order without a second index; existing rowid tables still work.
     `CREATE TABLE IF NOT EXISTS graph_edges (
       actor TEXT NOT NULL, graph TEXT NOT NULL, subject TEXT NOT NULL,
       PRIMARY KEY (actor, graph, subject)
-    )`,
+    )${isPostgresDialect(dialect) ? "" : " WITHOUT ROWID"}`,
     // One row per actor and graph. `synced_at` is set only by a complete sync.
     `CREATE TABLE IF NOT EXISTS graph_sync (
       actor TEXT NOT NULL, graph TEXT NOT NULL,
@@ -46,7 +48,7 @@ export async function ensureGraphTables(
   runDdl: (statement: string) => Promise<void>,
 ): Promise<void> {
   if (marker !== undefined || Object.keys(getGraphs(config)).length === 0) return;
-  for (const statement of buildGraphSchema(getDialect(db).bigintType)) await runDdl(statement);
+  for (const statement of buildGraphSchema(getDialect(db))) await runDdl(statement);
   await db
     .prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, 'v1') ON CONFLICT(key) DO NOTHING")
     .bind(GRAPH_TABLES_KEY)

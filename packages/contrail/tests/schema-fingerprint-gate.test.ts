@@ -228,6 +228,26 @@ describe("schema fingerprint gate", () => {
     expect(await getMeta(real, FTS_FINGERPRINTS_KEY)).toBe("{}");
   });
 
+  it("enables compact graph storage without rebuilding existing projections", async () => {
+    const db = createSqliteDatabase(":memory:");
+    await initSchema(db, SEARCH_CONFIG);
+    await ingestRecords(db, [makeEvent({ record: { name: "Meetup" } })], SEARCH_CONFIG);
+    const fingerprint = await getMeta(db, "schema_fingerprint");
+    const recording = recordingDb(db);
+    delete recording.db.dialect; // D1 uses the default SQLite dialect.
+    await initSchema(recording.db, resolveConfig({ ...SEARCH_CONFIG, graphs: true }));
+
+    expect(await getMeta(db, "schema_fingerprint")).toBe(fingerprint);
+    expect(await getMeta(db, "graph_tables")).toBe("v1");
+    expect(recording.prepares.join("\n")).not.toMatch(/records_event|record_versions|fts_event/i);
+    const ddl = (name: string) =>
+      db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").bind(name).first<{ sql: string }>();
+    expect((await ddl("graph_edges"))?.sql).toMatch(/WITHOUT ROWID/i);
+    expect((await ddl("graph_sync"))?.sql).not.toMatch(/WITHOUT ROWID/i);
+    const result = await queryRecords(db, SEARCH_CONFIG, { collection: "event", search: "Meetup" });
+    expect(result.records).toHaveLength(1);
+  });
+
   it("rejects retired settings and leaves legacy caches and pending work inert", async () => {
     const base = { namespace: "com.example", profiles: [], collections: { event: { collection: "com.example.event" } } };
     for (const old of [{ feeds: {} }, { constellation: false }, { serviceAuth: { methods: ["getFeed"] } }]) {
