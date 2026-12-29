@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ALLUVIUM_BOOTSTRAP_META_KEY,
   DEFAULT_ALLUVIUM_REWIND_US,
@@ -161,6 +161,28 @@ const ROWS: Row[] = [
 ];
 
 describe("Alluvium export bootstrap", () => {
+  it("drains profile enrichment before handoff and leaves the pinned catch-up cursor intact", async () => {
+    const resolved = resolveConfig({ namespace: "ex", collections: { event: { collection: EVENT } } });
+    const db = await freshDb(resolved);
+    const { fetchImpl } = service({ rows: ROWS });
+    const requests: string[] = [];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(String(input));
+      requests.push(url.pathname);
+      if (url.searchParams.has("identifier")) return Response.json({ did: DID, handle: "author.test", pds: "https://pds.example" });
+      return Response.json({ cid: "profile", value: { $type: "app.bsky.actor.profile", displayName: "Name" } });
+    });
+    try {
+      const result = await loadAlluviumExport(db, resolved, {
+        endpoint: ENDPOINT, fetch: fetchImpl, now: () => NOW_MS, profiles: true, transport: { batchSize: 1 },
+      });
+      expect(requests).toHaveLength(2);
+      expect(result.liveCursor).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      expect(await db.prepare("SELECT did FROM records_profile").first()).toEqual({ did: DID });
+      expect(await db.prepare("SELECT source_time_us FROM record_versions WHERE cid = 'profile'").first()).toEqual({ source_time_us: 0 });
+    } finally { fetcher.mockRestore(); }
+  });
+
   it("pins the head, loads the export in resumable batches, and hands off by time", async () => {
     const resolved = config();
     const db = await freshDb(resolved);

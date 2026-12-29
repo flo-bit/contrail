@@ -2,6 +2,8 @@ import type { CAC } from "cac";
 import { Contrail } from "../../contrail.js";
 import {
   backfillAll,
+  backfillProfilesViaWrangler,
+  backfillProfilesDatabase,
   bootstrapAlluvium,
   bootstrapAlluviumDatabase,
   labelsBackfillAll,
@@ -15,6 +17,8 @@ import {
   resolveAndLoadConfig,
   resolveValidationLexicons,
 } from "../shared.js";
+
+import type { ProfileStats } from "../../core/profile-backfill.js";
 
 interface BackfillOpts {
   config?: string;
@@ -30,11 +34,20 @@ interface BackfillOpts {
   maxAttempts: number;
   only?: string;
   alluvium?: boolean;
+  profiles?: boolean;
   alluviumEndpoint: string;
   alluviumToken?: string;
 }
 
-const VALID_ONLY = ["records", "labels"] as const;
+const VALID_ONLY = ["records", "labels", "profiles"] as const;
+
+function reportProfiles(stats: ProfileStats) {
+  console.log(`profiles: ${stats.authors} author visits, ${stats.resolved} resolutions, ${stats.fetched} records, ${stats.missing} absent, ${stats.failed} failed`);
+  if (stats.failed) {
+    console.error("Profile enrichment incomplete. Retry with backfill --only profiles before cutover.");
+    process.exitCode = 1;
+  }
+}
 
 export function registerBackfill(cli: CAC): void {
   cli
@@ -79,8 +92,9 @@ export function registerBackfill(cli: CAC): void {
     )
     .option(
       "--only <kind>",
-      "Run only one half: 'records' or 'labels'. Default: both."
+      "Run 'records', 'labels' or 'profiles'. Default: records and labels."
     )
+    .option("--profiles", "Enrich identities and missing profiles during --alluvium")
     .option(
       "--alluvium",
       "Bootstrap a fresh generation from an Alluvium export instead of PDSes",
@@ -103,6 +117,10 @@ export function registerBackfill(cli: CAC): void {
         process.exit(1);
       }
 
+      if ((options.profiles && !options.alluvium) || (only === "profiles" && options.alluvium)) {
+        console.error("Use --alluvium --profiles for a new index or --only profiles for an existing one.");
+        process.exit(1);
+      }
       if (options.sqlite && options.remote) {
         console.error("--sqlite cannot be combined with --remote");
         process.exit(1);
@@ -122,6 +140,14 @@ export function registerBackfill(cli: CAC): void {
         ? (await import("../../adapters/sqlite.js")).createSqliteDatabase(options.sqlite)
         : null;
 
+      if (only === "profiles") {
+        if (sqliteDb) {
+          const contrail = new Contrail({ ...config, lexicons });
+          await contrail.init(sqliteDb);
+          reportProfiles(await backfillProfilesDatabase(contrail, sqliteDb));
+        } else reportProfiles(await backfillProfilesViaWrangler(wrangler));
+        return;
+      }
       if (options.alluvium) {
         // An export holds records only, so `--only records` changes nothing.
         if (only === "labels") {
@@ -155,6 +181,7 @@ export function registerBackfill(cli: CAC): void {
           }
         };
         const alluvium = {
+          profiles: options.profiles,
           endpoint: options.alluviumEndpoint,
           token: options.alluviumToken ?? process.env.ALLUVIUM_TOKEN,
           onProgress,
@@ -169,6 +196,8 @@ export function registerBackfill(cli: CAC): void {
               deferIndexes: true,
             })
           : await bootstrapAlluvium({ ...wrangler, ...alluvium });
+        if (result.profiles) reportProfiles(result.profiles);
+        if (result.alreadyComplete && options.profiles) console.log("Use --only profiles to enrich an existing index.");
         console.log(
           result.alreadyComplete
             ? "alluvium: this database is already loaded; nothing to do"

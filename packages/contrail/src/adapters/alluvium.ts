@@ -2,6 +2,8 @@ import { isDid, isNsid, isRecordKey } from "@atcute/lexicons/syntax";
 import { getDialect, isPostgresDialect } from "../core/dialect";
 import { setMeta } from "../core/db/meta";
 import { sleepAbortable } from "../core/scheduling";
+import { backfillProfiles, profilePrefetch, type ProfileStats } from "../core/profile-backfill";
+import { indexedAuthors } from "../core/moderation";
 import {
   getLastCursor,
   loadKnownActorDids,
@@ -133,6 +135,8 @@ export interface AlluviumProgress {
 }
 
 export interface LoadAlluviumExportOptions {
+  /** Enrich admitted authors before handing off to live ingestion. */
+  profiles?: boolean;
   /** Alluvium HTTP origin. Default: {@link DEFAULT_ALLUVIUM_ENDPOINT}. */
   endpoint?: string | URL;
   /** Ordered source handed off to live ingestion. Default: `config.orderedSource`
@@ -172,6 +176,7 @@ export interface LoadAlluviumExportOptions {
 }
 
 export interface LoadAlluviumExportResult {
+  profiles?: ProfileStats;
   /** Position live ingestion resumes from: a timestamp cursor. */
   handoff: SourcePosition;
   /** The cursor live ingestion reads next. After a completed bootstrap has
@@ -868,6 +873,11 @@ export async function loadAlluviumExport(
   const snapshotId = `alluvium:${endpoint.host}:${state.cursor}`;
   let recordsLoaded = 0;
 
+  // Never compete with a fresh-bulk write for the same URI. An interrupted
+  // run is repaired by the final pass, including a resume during rebuild.
+  const prefetch = options.profiles && !config.moderation &&
+    !config.profiles?.some(p => collectionSet.has(typeof p === "string" ? p : p.collection))
+    ? profilePrefetch(db, config) : undefined;
   if (state.phase === "loading") {
     const knownDids =
       getDependentNsids(config).length > 0
@@ -921,6 +931,7 @@ export async function loadAlluviumExport(
       if (knownDids) {
         for (const did of result.discoveredDids) knownDids.add(did);
       }
+      prefetch?.offer(indexedAuthors(config, result.accepted));
       recordsLoaded += batch.length;
       emitProgress({
         phase: "loading",
@@ -1056,6 +1067,8 @@ export async function loadAlluviumExport(
         lastError = error;
         // Uncommitted records stay buffered while `after` already points past
         // them, so the next attempt continues without duplicating them.
+      } finally {
+        await prefetch?.drain();
       }
     }
 
@@ -1096,6 +1109,8 @@ export async function loadAlluviumExport(
       : {},
   );
 
+  const profiles = options.profiles ? await backfillProfiles(db, config, signal, prefetch?.stats) : undefined;
+  assertReplayable(state);
   const handoff: SourcePosition = {
     source: state.source.id,
     epoch: state.source.epoch,
@@ -1121,6 +1136,7 @@ export async function loadAlluviumExport(
     liveCursor: state.liveCursorUs,
     resumed,
     alreadyComplete: false,
+    ...(profiles ? { profiles } : {}),
     recordsLoaded,
   };
 }
