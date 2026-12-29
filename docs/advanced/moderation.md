@@ -4,6 +4,8 @@ Contrail enforces hides/takedowns and account lifecycle in SQL, independent of `
 
 ## Configure
 
+For new apps we recommend the `labels` block below. It works on its own: `moderation` and `serviceAuth` are for your own moderators and reports. Bluesky account labels are opt-in, separate from automatic [account lifecycle events](#account-lifecycle).
+
 ```ts
 const contrail = new Contrail({
   db,
@@ -24,7 +26,7 @@ const contrail = new Contrail({
         backfill: false,
         enforce: true,
         subjects: "known",
-        values: ["!takedown", "!hide", "!warn", "porn", "sexual", "nudity", "graphic-media", "spam"],
+        scope: "accounts",
       },
     ],
   },
@@ -32,7 +34,9 @@ const contrail = new Contrail({
 await contrail.init();
 ```
 
-Run `contrail lexicons generate` after enabling moderation. Don't list moderator DIDs inside `labels.sources` — they are added automatically as records-backed sources. Note: changing `moderators` or labeler trust settings (`enforce`, `values`, `subjects`) on an already-populated database does not rewrite previously stored labels or hidden state — start with a fresh database and backfill when changing moderation policy.
+Contrail automatically hides known accounts with active `!takedown` or `!hide` labels. Warnings such as `!warn` are for the UI, not automatic hides. Existing authors are checked gradually, even with `backfill: false`. This cannot guarantee every Bluesky AppView decision. See [account coverage and migration](./labels.md#account-coverage).
+
+Run `contrail lexicons generate` after enabling moderation. Don't list moderator DIDs inside `labels.sources`; they are added automatically as records-backed sources. Use a fresh database and backfill when changing moderators or an existing source's trust or scope. Stored labels and hidden state are not rewritten.
 
 ## Public moderator actions
 

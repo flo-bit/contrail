@@ -857,7 +857,15 @@ export async function loadAlluviumExport(
       startedAt,
       updatedAt: startedAt,
     };
-    await saveStateStatement(db, state, true).run();
+    // All record tables are empty and freshBulkLoad queues every imported
+    // author. Identities and relay backfills can still predate the snapshot.
+    const seeds = (config.labels?.sources ?? [])
+      .filter((s) => !s.records && s.scope === "accounts" && s.subjects === "known")
+      .map((s) => db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .bind(`label_account_seed:${s.did}`, JSON.stringify(["identities", "", true])));
+    if (seeds.length) await db.batch([saveStateStatement(db, state, true), ...seeds]);
+    else await saveStateStatement(db, state, true).run();
   }
 
   if (options.deferIndexes && state.phase === "loading") {

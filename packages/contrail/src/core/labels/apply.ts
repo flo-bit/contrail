@@ -7,6 +7,7 @@ import {
   subjectDid,
 } from "../moderation";
 import { batchedInQuery } from "../router/helpers";
+import { lookupKnownActorDids } from "../db/cursors";
 
 /** Wire shape of a single `com.atproto.label.defs#label` entry. Field names
  *  match the spec exactly. We accept the spec's ISO-8601 strings and
@@ -53,6 +54,7 @@ export async function applyLabels(
       l.src &&
       l.val &&
       l.cts &&
+      (options.source?.scope !== "accounts" || l.uri.startsWith("did:")) &&
       subjectDid(l.uri) &&
       l.val.length <= 128 &&
       (l.exp === undefined || typeof l.exp === "string") &&
@@ -83,13 +85,18 @@ export async function applyLabels(
             .map((l) => subjectDid(l.uri)!),
         ),
       ].filter((did) => !known.has(did));
-      const rows = await batchedInQuery<{ did: string }>(
-        db,
-        "SELECT did FROM identities WHERE did IN (__IN__)",
-        [],
-        dids,
-      );
-      for (const row of rows) known.add(row.did);
+      if (options.config) {
+        for (const did of await lookupKnownActorDids(db, options.config, dids)) known.add(did);
+      } else {
+        // Low-level callers without a collection config only have identity evidence.
+        const rows = await batchedInQuery<{ did: string }>(
+          db,
+          "SELECT did FROM identities WHERE did IN (__IN__)",
+          [],
+          dids,
+        );
+        for (const row of rows) known.add(row.did);
+      }
     }
   }
   let kept = 0;

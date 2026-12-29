@@ -659,6 +659,11 @@ export function resolveConfig(config: ContrailConfig): ResolvedContrailConfig {
   // Re-resolving a config must not retain records-backed trust from an old
   // moderator list. Such sources are always derived from current policy.
   let labels = config.labels ? { ...config.labels, sources: config.labels.sources.filter((s) => !s.records) } : undefined;
+  for (const source of labels?.sources ?? []) {
+    if (source.scope !== undefined && source.scope !== "accounts") {
+      throw new TypeError(`${source.did}: label source scope must be "accounts" or omitted`);
+    }
+  }
   if (config.moderation) {
     // A moderator's labels come only from its action records; a labeler stream
     // for the same DID would be ignored, so reject rather than drop it.

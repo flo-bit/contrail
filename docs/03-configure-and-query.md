@@ -8,6 +8,16 @@ import type { ContrailConfig } from "@atmo-dev/contrail";
 
 export default {
   namespace: "com.example",
+  // Recommended for new apps. Omit labels to opt out.
+  labels: {
+    sources: [{
+      did: "did:plc:ar7c4by46qjdydhdevvrndac",
+      scope: "accounts",
+      subjects: "known",
+      enforce: true,
+      backfill: false,
+    }],
+  },
   collections: {
     event: {
       collection: "community.lexicon.calendar.event",
@@ -39,6 +49,8 @@ export default {
   },
 } satisfies ContrailConfig;
 ```
+
+This opts into [Bluesky account labels](./advanced/labels.md#account-coverage). Contrail hides known accounts with `!takedown` or `!hide` in built-in queries. Other labels, including `!warn`, are for your UI. [Account lifecycle events](./advanced/moderation.md#account-lifecycle) apply independently, even without `labels`.
 
 ## Generated parameters
 

@@ -18,6 +18,8 @@ export interface LabelerSource {
   enforce?: boolean;
   values?: string[];
   subjects?: "known";
+  /** Only bare DID subjects. Omit to ingest both account and record labels. */
+  scope?: "accounts";
 }
 
 export interface LabelsConfig {
