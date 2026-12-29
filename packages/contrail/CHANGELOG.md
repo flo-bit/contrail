@@ -1,5 +1,16 @@
 # @atmo-dev/contrail
 
+## 0.44.0
+
+### Minor Changes
+
+- 8defe8e: Add opt-in `scope: "accounts"` for labelers. With `subjects: "known"`, Contrail checks existing and newly indexed authors by DID alone and accepts live labels even before identity resolution. The default scope still includes record labels. The backfill CLI now checks known accounts during bootstrap, including `--alluvium --profiles` and live-only sources. It exits nonzero on incomplete coverage. Resume with `backfill --only labels` without reimporting records.
+- 6d5adc6: Use `contrail backfill --alluvium --profiles` before production cutover. Existing indexes should run `contrail backfill --only profiles` on upgrade because list and record hydration no longer fetches missing profiles. Both live writers now checkpoint relevant identity changes, invalidate migrated PDS locations and queue missing author profiles or handle resolution. Record responses hydrate profiles from the index without refreshing day-old handles. Explicit profile lookup still reads through misses.
+
+### Patch Changes
+
+- 3287178: Use `WITHOUT ROWID` for new SQLite and D1 `graph_edges` tables to reduce writes when storing follows. Existing tables and PostgreSQL are unchanged. No migration or backfill is required.
+
 ## 0.43.0
 
 ### Minor Changes
