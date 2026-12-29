@@ -481,6 +481,21 @@ describe("Alluvium export bootstrap", () => {
     });
   });
 
+  it("defers optional work near expiry instead of losing a usable handoff", async () => {
+    const resolved = resolveConfig({ namespace: "ex", collections: { event: { collection: EVENT } } });
+    const db = await freshDb(resolved);
+    const { fetchImpl } = service({ rows: ROWS });
+    const result = await loadAlluviumExport(db, resolved, {
+      endpoint: ENDPOINT, fetch: fetchImpl, now: () => NOW_MS, profiles: true,
+      // Only a few minutes of replay left after the configured rewind.
+      replayWindowUs: DEFAULT_ALLUVIUM_REWIND_US + 3 * 60 * 1_000_000,
+    });
+    expect(result.profiles).toMatchObject({ deferred: true, resolved: 0, fetched: 0 });
+    expect(await getLastCursor(db)).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+    expect((await getAlluviumBootstrapState(db))?.phase).toBe("complete");
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM identities").first()).toEqual({ n: 0 });
+  });
+
   it("refuses to resume a bootstrap whose replay window has passed", async () => {
     const resolved = config();
     const db = await freshDb(resolved);

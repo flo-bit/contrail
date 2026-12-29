@@ -875,9 +875,13 @@ export async function loadAlluviumExport(
 
   // Never compete with a fresh-bulk write for the same URI. An interrupted
   // run is repaired by the final pass, including a resume during rebuild.
+  // Leave the rewind plus 15 minutes for handoff and live catch-up. Translate
+  // the source clock into a local fetch deadline for each bounded page.
+  const profileDeadline = () => Date.now() + Math.floor((state.liveCursorUs + replayWindowUs) / 1000)
+    - now() - 15 * 60_000;
   const prefetch = options.profiles && !config.moderation &&
     !config.profiles?.some(p => collectionSet.has(typeof p === "string" ? p : p.collection))
-    ? profilePrefetch(db, config) : undefined;
+    ? profilePrefetch(db, config, profileDeadline) : undefined;
   if (state.phase === "loading") {
     const knownDids =
       getDependentNsids(config).length > 0
@@ -1109,7 +1113,9 @@ export async function loadAlluviumExport(
       : {},
   );
 
-  const profiles = options.profiles ? await backfillProfiles(db, config, signal, prefetch?.stats) : undefined;
+  const profiles = options.profiles ? await backfillProfiles(db, config, {
+    signal, prefetched: prefetch?.stats, deadline: profileDeadline,
+  }) : undefined;
   assertReplayable(state);
   const handoff: SourcePosition = {
     source: state.source.id,

@@ -8,7 +8,11 @@ import { readIndexedProfiles, requestProfile } from "./router/profiles";
 import { collectionAcquisition, normalizeProfileConfig, recordsTableName, repositoryAllowed, type ContrailConfig, type Database, type IngestEvent } from "./types";
 
 const PAGE = 40;
-export interface ProfileStats { authors: number; resolved: number; fetched: number; missing: number; failed: number }
+export interface ProfileStats {
+  authors: number; resolved: number; fetched: number; missing: number; failed: number;
+  /** Stopped early to leave time for live replay. Resume with --only profiles. */
+  deferred?: boolean;
+}
 const emptyStats = (): ProfileStats => ({ authors: 0, resolved: 0, fetched: 0, missing: 0, failed: 0 });
 
 interface Actor { did: string; profiles: number }
@@ -128,17 +132,23 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
 /** Explicit repair scans admitted discoverable authors only. The index and
  * authoritative negative entries are the resume ledger, not a cursor that
  * could skip a failed author. Never invoked by scheduled ingestion. */
-export async function backfillProfiles(db: Database, config: ContrailConfig, signal?: AbortSignal, prefetched?: ProfileStats) {
+export async function backfillProfiles(db: Database, config: ContrailConfig,
+  { signal, prefetched, deadline = () => Infinity }: {
+    signal?: AbortSignal; prefetched?: ProfileStats; deadline?: () => number;
+  } = {},
+) {
   const stats = { ...(prefetched ?? emptyStats()), failed: 0 };
   for (const [key, collection] of Object.entries(config.collections)) {
     if (collectionAcquisition(collection).mode !== "discover") continue;
     let after = "";
     for (;;) {
       signal?.throwIfAborted();
+      if (deadline() <= Date.now()) return { ...stats, deferred: true };
       const { results } = await db.prepare(`SELECT DISTINCT r.did, 1 AS profiles FROM ${recordsTableName(key)} r
         WHERE r.did > ? AND ${visibleRecordSql("r")} ORDER BY r.did LIMIT ${PAGE}`).bind(after).all<Actor>();
       if (!results.length) break;
-      await enrich(db, config, results, stats);
+      const page = await enrich(db, config, results, stats, deadline());
+      if (page.deferred.size || deadline() <= Date.now()) return { ...stats, deferred: true };
       after = results.at(-1)!.did;
       if (results.length < PAGE) break;
     }
@@ -148,14 +158,16 @@ export async function backfillProfiles(db: Database, config: ContrailConfig, sig
 
 /** Opportunistic lane: keep at most one page in flight while importing.
  * The final keyset pass covers busy periods, interruptions and failures. */
-export function profilePrefetch(db: Database, config: ContrailConfig) {
+export function profilePrefetch(db: Database, config: ContrailConfig, deadline: () => number) {
   let running: Promise<void> | undefined;
   const stats = emptyStats();
   return {
     stats,
     offer(dids: string[]) {
       if (running || !dids.length) return;
-      running = enrich(db, config, dids.slice(0, PAGE).map(did => ({ did, profiles: 1 })), stats)
+      const until = Math.min(deadline(), Date.now() + 30_000);
+      if (until <= Date.now()) return;
+      running = enrich(db, config, dids.slice(0, PAGE).map(did => ({ did, profiles: 1 })), stats, until)
         .then(() => {}, error => config.logger?.warn(`Profile prefetch failed: ${error}`))
         .finally(() => { running = undefined; });
     },

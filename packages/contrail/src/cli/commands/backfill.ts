@@ -43,7 +43,8 @@ const VALID_ONLY = ["records", "labels", "profiles"] as const;
 
 function reportProfiles(stats: ProfileStats) {
   console.log(`profiles: ${stats.authors} author visits, ${stats.resolved} resolutions, ${stats.fetched} records, ${stats.missing} absent, ${stats.failed} failed`);
-  if (stats.failed) {
+  if (stats.deferred) console.error("Stopped optional enrichment to preserve the live replay window. Start live catch-up now.");
+  if (stats.failed || stats.deferred) {
     console.error("Profile enrichment incomplete. Retry with backfill --only profiles before cutover.");
     process.exitCode = 1;
   }
