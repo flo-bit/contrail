@@ -288,6 +288,10 @@ export async function getPDSUnchecked(
   }
 }
 
+// Share only lookups for the same durable version. An identity event changes
+// the token, so a migration never joins an older in-flight lookup.
+const durableLookups = new WeakMap<Database, Map<string, Promise<string | undefined>>>();
+
 async function resolvePDSCached(
   did: Did,
   db?: Database,
@@ -299,30 +303,43 @@ async function resolvePDSCached(
   let observed: number | null = null;
   if (db) {
     const cached = await db
-      .prepare("SELECT pds, handle, COALESCE(attempted_at, resolved_at) AS observed FROM identities WHERE did = ?")
+      .prepare("SELECT pds, handle, attempted_at, COALESCE(attempted_at, resolved_at) AS observed FROM identities WHERE did = ?")
       .bind(did)
-      .first<{ pds: string | null; handle: string | null; observed: number }>();
+      .first<{ pds: string | null; handle: string | null; attempted_at: number | null; observed: number }>();
     observed = cached?.observed ?? null;
     handleKnown = !!cached?.handle;
     if (cached?.pds) {
-      // Database-backed requests do not populate the process-only cache.
-      // A cached PDS may predate a newer repo_hosts exclusion. It is not
-      // fresh evidence for admission.
-      // A row with both a PDS and a handle is a complete cache hit. A row with
-      // a PDS but no handle is a *partial* resolution — slingshot can return a
-      // PDS without a handle under load — so fall through to re-resolve and
-      // fill the handle instead of stranding the row forever (this DB
-      // short-circuit previously meant the handle was never backfilled). We
-      // keep serving the known PDS meanwhile, including if the re-resolve fails.
-      if (cached.handle) return cached.pds;
+      // Heal partial rows, but do not retry an absent handle on every call.
+      // A migration clears pds, bypassing this throttle immediately.
+      if (cached.handle || (cached.attempted_at != null && Date.now() - cached.attempted_at < PDS_CACHE_TTL)) return cached.pds;
       knownPds = cached.pds;
     }
+    let pending = durableLookups.get(db);
+    if (!pending) durableLookups.set(db, pending = new Map());
+    const key = `${did}/${observed}`;
+    const current = pending.get(key);
+    if (current) return untilAborted(current, signal);
+    const lookup = lookupPds(did, db, config, signal, observed, handleKnown, knownPds);
+    pending.set(key, lookup);
+    try { return await lookup; } finally { pending.delete(key); }
   }
+  return lookupPds(did, db, config, signal, observed, handleKnown, knownPds);
+}
 
+async function lookupPds(
+  did: Did, db: Database | undefined, config: ContrailConfig | undefined, signal: AbortSignal | undefined,
+  observed: number | null, handleKnown: boolean, knownPds: string | undefined,
+): Promise<string | undefined> {
   const { identity: resolved, at, primed } = await resolveIdentityOnce(did, config, signal);
   // A partial row can itself be newer than the primed lookup. Do not
   // replace it while trying to fill a missing handle or PDS.
-  if (!resolved?.pds || resolved.did !== did || (primed && observed !== null && at < observed)) return knownPds;
+  if (primed && observed !== null && at < observed) return knownPds;
+  if (!resolved?.pds || resolved.did !== did) {
+    if (!db || !knownPds) return undefined;
+    await saveIdentity(db, did, undefined, at, observed, config);
+    return (await db.prepare("SELECT pds FROM identities WHERE did = ?")
+      .bind(did).first<{ pds: string | null }>())?.pds ?? undefined;
+  }
 
   if (db) {
     // A PDS-only repair must not roll a Jetstream handle back while a
