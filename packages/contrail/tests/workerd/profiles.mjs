@@ -7,6 +7,7 @@ import {
 const collection = "com.example.profile";
 const config = resolveConfig({
   namespace: "com.example",
+  networkOverrides: { additionalAllowedHosts: ["127.0.0.1"] },
   collections: {},
   profiles: [{ collection, shortName: "profile" }],
 });
@@ -167,7 +168,16 @@ export default {
       moderated.profiles[dids[3]],
       "Non-matching CID hide suppressed a profile",
     );
+    const fresh = "did:plc:missing";
+    const redirect = "did:plc:redirect";
+    await env.DB.batch([fresh, redirect].map(did => env.DB.prepare(
+      "INSERT INTO identities(did, handle, pds, resolved_at) VALUES (?, 'test.example', ?, ?)",
+    ).bind(did, env.TEST_PDS, Date.now())));
+    const fetched = await resolveProfiles(env.DB, config, [fresh, redirect]);
+    assert(fetched[fresh]?.[0].value?.displayName === "Local PDS", "Worker could not fetch a missing profile");
+    assert(!fetched[redirect]?.[0].uri, "Worker followed a PDS redirect");
     return Response.json({
+      fetched: fetched[fresh][0].cid,
       small: small.stats,
       large: large.stats,
       negative: negative.stats,

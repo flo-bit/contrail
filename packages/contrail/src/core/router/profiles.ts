@@ -289,12 +289,17 @@ export async function requestProfile(
   const uri = `at://${did}/${collection}/${rkey}`;
   const url = new URL("/xrpc/com.atproto.repo.getRecord", pds);
   url.search = new URLSearchParams({ repo: did, collection, rkey }).toString();
-  const response = await fetch(url.toString(), { signal, redirect: "error" });
-  const data = await response.json() as { error?: string; uri?: string; value?: unknown; cid?: string };
+  // workerd does not support redirect: "error" on all compatibility dates.
+  // Never follow a PDS redirect to a host we have not checked.
+  const response = await fetch(url.toString(), { signal, redirect: "manual" });
   if (!response.ok) {
-    if ([400, 404].includes(response.status) && data?.error === "RecordNotFound") return "missing" as const;
+    if (response.status === 400 || response.status === 404) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (failure?.error === "RecordNotFound") return "missing" as const;
+    } else await response.body?.cancel();
     throw new Error(`Profile lookup failed (${response.status})`);
   }
+  const data = await response.json() as { uri?: string; value?: unknown; cid?: string };
   if (!data?.value || typeof data.cid !== "string" || !data.cid || (data.uri && data.uri !== uri)) {
     throw new Error("Invalid profile response");
   }
