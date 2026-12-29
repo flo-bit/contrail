@@ -21,7 +21,9 @@ export function newAuthorStatements(db: Database, config: ContrailConfig, dids: 
         SELECT did, 1, ?, ? FROM authors a
         WHERE NOT EXISTS (SELECT 1 FROM record_versions v WHERE v.uri = a.uri)
           AND NOT EXISTS (SELECT 1 FROM ${table} p WHERE p.uri = a.uri)
-          AND NOT EXISTS (SELECT 1 FROM _contrail_meta m WHERE m.key = 'profile-absent:' || a.uri AND CAST(m.value AS BIGINT) > ?)
+          AND NOT EXISTS (SELECT 1 FROM _contrail_meta m WHERE m.key = 'profile-absent:' || a.uri
+            -- PostgreSQL can evaluate this predicate before the join, even for JSON metadata.
+            AND CASE WHEN m.key LIKE 'profile-absent:%' THEN CAST(m.value AS BIGINT) ELSE 0 END > ?)
         ON CONFLICT(did) DO UPDATE SET profiles = 1, generation = excluded.generation
         WHERE actor_work.profiles = 0`)
         .bind(...page.flatMap(did => [did, `at://${did}/${profile.collection}/${profile.rkey ?? "self"}`]),

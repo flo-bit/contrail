@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createTestDb } from "./helpers";
+import { createTestDb, TEST_POSTGRES } from "./helpers";
 import { getLastCursor, ingestRecords, initSchema, resolveActor, resolveConfig, resolveProfiles, runPersistent, type Database, type IngestEvent } from "../src/index";
 import { backfillProfiles, drainActorWork } from "../src/core/profile-backfill";
 import { newAuthorStatements } from "../src/core/actor-work";
@@ -88,6 +88,70 @@ async function backlog(count: number) {
     await db.batch(newAuthorStatements(db, config, page));
   }
 }
+
+it.runIf(TEST_POSTGRES)("checkpoints a live author batch after ANALYZE with unrelated JSON metadata", async () => {
+  await db.batch(Array.from({ length: 200 }, (_, i) => db.prepare(
+    "INSERT INTO _contrail_meta(key, value) VALUES (?, '{}')",
+  ).bind(`unrelated:${i}`)));
+  await db.prepare("ANALYZE _contrail_meta").run();
+  network(answer);
+  const controller = new AbortController();
+  const stop = setTimeout(() => controller.abort(), 5_000);
+  try {
+    await runPersistent(db, config, {
+      batchSize: 50, signal: controller.signal, flushIntervalMs: 60_000,
+      createSubscription: () => ({ cursor: 0, async *[Symbol.asyncIterator]() {
+        for (let seq = 1; seq <= 50; seq++) yield {
+          kind: "commit", seq, time_us: seq, did: `did:plc:new${seq}`,
+          commit: { collection: post, rev: String(seq), operation: "create", rkey: "self", cid: `c${seq}`, record: {} },
+        };
+        controller.abort();
+      } }),
+    });
+  } finally { clearTimeout(stop); }
+  expect(await getLastCursor(db)).toBe(50);
+  expect((await db.prepare("SELECT did FROM records_post").all()).results).toHaveLength(50);
+}, 15_000);
+
+it.each(["queue", "repair"])("isolates an oversized response and a PostgreSQL-invalid record during %s", async mode => {
+  const authors = [did, "did:plc:bad", "did:plc:large", "did:plc:z"];
+  await ingestRecords(db, authors.map(author => record(author)), config);
+  network(author => {
+    if (author === "did:plc:large") return Response.json({ cid: "huge", value: { text: "x".repeat(3_000_000) } });
+    if (author === "did:plc:bad" && TEST_POSTGRES) return Response.json({ cid: "nul", value: { text: "a\u0000b" } });
+    return answer();
+  });
+  const bad = TEST_POSTGRES ? ["did:plc:bad", "did:plc:large"] : ["did:plc:large"];
+  if (mode === "queue") {
+    await db.batch(newAuthorStatements(db, config, authors));
+    await drainActorWork(db, config, Date.now() + 10_000);
+    expect((await db.prepare("SELECT did, attempts FROM actor_work ORDER BY did").all()).results)
+      .toEqual(bad.map(did => ({ did, attempts: 1 })));
+  } else {
+    expect(await backfillProfiles(db, config)).toMatchObject({ failed: bad.length, fetched: authors.length - bad.length });
+  }
+  expect(await read()).toEqual(authors.filter(author => !bad.includes(author)).map(did => ({ did, cid: "fetched" })));
+  network(answer);
+  expect(await backfillProfiles(db, config)).toMatchObject({ failed: 0, fetched: bad.length });
+});
+
+it("propagates a storage outage without spending queue attempts or reporting repair success", async () => {
+  await backlog(3);
+  await ingestRecords(db, [record("did:plc:author0")], config);
+  network(answer);
+  const offline: Database = { ...db, prepare: sql => db.prepare(sql), batch: async () => { throw new Error("connection lost"); } };
+  await expect(drainActorWork(offline, config, Date.now() + 5000)).rejects.toThrow("connection lost");
+  await expect(backfillProfiles(offline, config)).rejects.toThrow("connection lost");
+  await db.prepare("UPDATE identities SET handle = NULL").run();
+  const failingSave: Database = { ...offline, prepare(sql) {
+    if (sql.startsWith("UPDATE identities")) throw new Error("write timeout");
+    return db.prepare(sql);
+  } };
+  await expect(drainActorWork(failingSave, config, Date.now() + 5000)).rejects.toThrow("write timeout");
+  expect((await db.prepare("SELECT attempts FROM actor_work").all()).results).toEqual(Array(3).fill({ attempts: 0 }));
+  await drainActorWork(db, config, Date.now() + 5000);
+  expect(await read()).toHaveLength(3);
+});
 
 it("gives fresh work priority over permanent failures and stops retrying them", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });

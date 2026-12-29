@@ -282,6 +282,30 @@ async function fetchMissingProfiles(
   await ingestRecords(db, events, config);
 }
 
+/** Bound the decoded body even for chunked or compressed PDS responses. */
+async function profileJson(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing profile response body");
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 1024 * 1024) {
+        reader.cancel().catch(() => {});
+        throw new Error("Profile response exceeds 1 MiB");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(text + decoder.decode()) as { error?: string; uri?: string; value?: unknown; cid?: string };
+}
+
 /** A getRecord response has no ordered revision. It can only fill a gap,
  * never outrank a Jetstream observation (including a catch-up delete). */
 export async function requestProfile(
@@ -296,12 +320,12 @@ export async function requestProfile(
   const response = await fetch(url.toString(), { signal, redirect: "manual" });
   if (!response.ok) {
     if (response.status === 400 || response.status === 404) {
-      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      const failure = await profileJson(response).catch(() => null);
       if (failure?.error === "RecordNotFound") return "missing" as const;
     } else await response.body?.cancel();
     throw new Error(`Profile lookup failed (${response.status})`);
   }
-  const data = await response.json() as { uri?: string; value?: unknown; cid?: string };
+  const data = await profileJson(response);
   if (!data?.value || typeof data.cid !== "string" || !data.cid || (data.uri && data.uri !== uri)) {
     throw new Error("Invalid profile response");
   }

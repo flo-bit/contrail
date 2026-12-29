@@ -18,6 +18,42 @@ const emptyStats = (): ProfileStats => ({ authors: 0, resolved: 0, fetched: 0, m
 interface Actor { did: string; profiles: number }
 interface Row { did: string; handle: string | null; pds: string | null; observed: number; resolved_at: number }
 
+/** Isolate only data errors. A busy, unavailable or misconfigured database
+ * must fail the drain without consuming the authors' retry budgets. */
+function isDataError(error: unknown): boolean {
+  const { code, errcode, message } = (error ?? {}) as { code?: string; errcode?: number; message?: string };
+  // SQLSTATE class 22 includes JSONB Unicode errors. D1 wraps SQLite's
+  // SQLITE_TOOBIG (18) in the message rather than exposing the code.
+  return /^22[A-Z0-9]{3}$/.test(code ?? "") || code === "SQLITE_TOOBIG" || errcode === 18 ||
+    !!message?.includes("SQLITE_TOOBIG");
+}
+
+async function storeProfiles(
+  db: Database, config: ContrailConfig, events: IngestEvent[], stats: ProfileStats, failed: Set<string>,
+): Promise<void> {
+  if (!events.length) return;
+  let result;
+  try {
+    result = await ingestRecords(db, events, config);
+  } catch (error) {
+    if (!isDataError(error)) throw error;
+    if (events.length === 1) {
+      failed.add(events[0]!.did);
+      return;
+    }
+    const mid = Math.floor(events.length / 2);
+    await storeProfiles(db, config, events.slice(0, mid), stats, failed);
+    await storeProfiles(db, config, events.slice(mid), stats, failed);
+    return;
+  }
+  stats.fetched += result.accepted.length;
+  const dropped = result.dropped;
+  if (dropped.invalidRecord || dropped.lexiconValidation || dropped.cidMismatch || dropped.cidEncoding || dropped.missingCid) {
+    const saved = new Set(result.accepted.map(e => e.uri));
+    for (const event of events) if (!saved.has(event.uri)) failed.add(event.did);
+  }
+}
+
 /** A bounded page, shared by CLI repair and live work. Network fanout is
  * capped separately from projection: one ingest transaction for the page. */
 async function enrich(db: Database, config: ContrailConfig, actors: Actor[], stats: ProfileStats, deadline = Infinity) {
@@ -50,8 +86,10 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
       const freshHandle = row?.handle && row.resolved_at > Date.now() - 86_400_000;
       if (freshHandle && row.pds) continue;
       if (Date.now() >= deadline) { deferred.add(did); continue; }
+      const lookup = await resolveIdentityOnce(did, config, timeout()).catch(() => null);
+      if (!lookup) { failed.add(did); continue; }
       try {
-        const { identity, at, primed } = await resolveIdentityOnce(did, config, timeout());
+        const { identity, at, primed } = lookup;
         if (!identity || identity.did !== did || (primed && at < (row?.observed ?? 0))) { failed.add(did); continue; }
         if (identity.pds && pdsExcluded(config, identity.pds)) {
           await saveRepositoryHost(db, config, did, identity.pds);
@@ -63,10 +101,17 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
         await saveIdentity(db, did, freshHandle ? { ...identity, handle: null } : identity,
           at, row?.observed ?? null, config);
         stats.resolved++;
-      } catch { failed.add(did); }
+      } catch (error) {
+        if (!isDataError(error)) {
+          pending.length = 0;
+          throw error;
+        }
+        failed.add(did);
+      }
     }
   }
-  await Promise.all([resolve(), resolve()]);
+  const workers = await Promise.allSettled([resolve(), resolve()]);
+  for (const worker of workers) if (worker.status === "rejected") throw worker.reason;
   // A concurrent event may have won the conditional identity write.
   const current = await rows();
   for (const did of allowed) {
@@ -117,14 +162,7 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
         ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(prefix + uri, until))));
     stats.missing += absent.length;
   }
-  if (events.length) {
-    const result = await ingestRecords(db, events.filter(stillCurrent), config);
-    stats.fetched += result.accepted.length;
-    if (result.dropped.invalidRecord || result.dropped.lexiconValidation || result.dropped.cidMismatch || result.dropped.cidEncoding || result.dropped.missingCid) {
-      const saved = new Set(result.accepted.map(e => e.uri));
-      for (const event of events) if (!saved.has(event.uri)) failed.add(event.did);
-    }
-  }
+  await storeProfiles(db, config, events.filter(stillCurrent), stats, failed);
   stats.failed += failed.size;
   return { failed, deferred };
 }
