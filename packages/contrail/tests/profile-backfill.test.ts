@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createTestDb } from "./helpers";
-import { getLastCursor, ingestRecords, initSchema, resolveActor, resolveConfig, runPersistent, type Database, type IngestEvent } from "../src/index";
+import { getLastCursor, ingestRecords, initSchema, resolveActor, resolveConfig, resolveProfiles, runPersistent, type Database, type IngestEvent } from "../src/index";
 import { backfillProfiles, drainActorWork } from "../src/core/profile-backfill";
 import { newAuthorStatements } from "../src/core/actor-work";
 
@@ -65,8 +65,8 @@ it("queues a previously resolved author, but not a cached absence or tombstone",
   expect(await resolveActor(db, "existing.test", config)).toBe(did);
   const absent = "did:plc:absent";
   const deleted = "did:plc:deleted";
-  await db.prepare("INSERT INTO _contrail_meta(key, value) VALUES (?, ?)")
-    .bind(`profile-absent:at://${absent}/${profile}/self`, String(Date.now() + 60_000)).run();
+  network(() => Response.json({ error: "RecordNotFound" }, { status: 400 }));
+  await resolveProfiles(db, config, [absent]);
   await ingestRecords(db, [record(deleted, profile, "delete")], config);
   const authors = [did, absent, deleted];
   await ingestRecords(db, authors.map(author => record(author)), config, {

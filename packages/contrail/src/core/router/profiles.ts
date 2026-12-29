@@ -245,8 +245,10 @@ async function fetchMissingProfiles(
       const { collection, rkey: configRkey } = profile;
       const rkey = configRkey ?? "self";
       const uri = `at://${did}/${collection}/${rkey}`;
-      const miss = (duration = 3_600_000) => {
-        misses.push({ key: missKey(uri), until: Date.now() + duration });
+      const miss = (absent = false) => {
+        const until = Date.now() + (absent ? 86_400_000 : 3_600_000);
+        misses.push({ key: missKey(uri), until });
+        if (absent) misses.push({ key: `profile-absent:${uri}`, until });
         return null;
       };
       try {
@@ -257,7 +259,7 @@ async function fetchMissingProfiles(
         }
 
         const result = await requestProfile(config, did, profile, pds, AbortSignal.timeout(3_000));
-        return result === "missing" ? miss(86_400_000) : result;
+        return result === "missing" ? miss(true) : result;
       } catch {
         return miss();
       }
