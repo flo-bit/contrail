@@ -582,6 +582,29 @@ describe("networkOf reads", () => {
 });
 
 describe("syncGraph", () => {
+  it("keeps populated SQLite rowid tables readable and refreshable across init", async () => {
+    if (process.env.CONTRAIL_TEST_DIALECT) return;
+    await setup({});
+    // The original graph_edges DDL. Initialize and populate a v1 snapshot.
+    await db.prepare(`CREATE TABLE graph_edges (
+      actor TEXT NOT NULL, graph TEXT NOT NULL, subject TEXT NOT NULL,
+      PRIMARY KEY (actor, graph, subject)
+    )`).run();
+    const config = { ...baseConfig({ graphs: true }), db };
+    const first = new Contrail(config);
+    await first.init();
+    pds.set(alice, FOLLOW, [bob]);
+    await first.syncGraph(alice);
+
+    const reopened = new Contrail(config);
+    await reopened.init();
+    expect(await db.prepare("SELECT rowid, subject FROM graph_edges").first()).toMatchObject({ subject: bob });
+    expect((await reopened.syncGraph(alice))[0]?.status).toBe("fresh");
+    pds.set(alice, FOLLOW, [carol]);
+    await reopened.syncGraph(alice, { maxAgeMs: 0 });
+    expect(await edges()).toEqual(["follow:carol"]);
+  });
+
   it.each([true, false])("sync before first post (cached owner: %s) never discovers targets or schedules fan-out", async (cached) => {
     const { contrail } = await setup();
     const target = "did:plc:unindexed";
