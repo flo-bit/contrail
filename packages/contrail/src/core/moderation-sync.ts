@@ -288,8 +288,8 @@ export async function runLabelBackfillQueue(
 
 export interface BootstrapBudget {
   due: number;
-  failures: number;
-  stopped: boolean;
+  failures: Map<string, number>;
+  stopped: Set<string>;
   pages: Map<string, number>;
 }
 
@@ -304,7 +304,7 @@ export async function drainLabelPage(
 ) {
   const sources = new Map(
     (config.labels?.sources ?? [])
-      .filter((s) => s.subjects === "known" && !s.records)
+      .filter((s) => s.subjects === "known" && !s.records && !budget?.stopped.has(s.did))
       .map((s) => [s.did, s]),
   );
   if (!sources.size || maxItems <= 0 || Date.now() >= deadline) return { attempted: 0, seeded: false };
@@ -332,7 +332,8 @@ export async function drainLabelPage(
   let attempted = 0;
   const worker = async () => {
     for (let row = queue.shift(); row; row = queue.shift()) {
-      if (Date.now() >= deadline || budget?.stopped) return;
+      if (Date.now() >= deadline) return;
+      if (budget?.stopped.has(row.src)) continue;
       attempted++;
       const source = sources.get(row.src)!;
       const state = states.get(row.src) ?? getLabelerState(db, row.src, source.endpoint, {
@@ -386,7 +387,7 @@ async function backfillOne(
         const failure = await response.json().catch(() => null) as { error?: string } | null;
         resetCursor = failure?.error === "InvalidCursor";
       }
-      if (budget && response.status === 429) budget.stopped = true;
+      if (budget && response.status === 429) budget.stopped.add(row.src);
       throw new Error(`queryLabels HTTP ${response.status}`);
     }
     const data = (await response.json()) as {
@@ -404,7 +405,7 @@ async function backfillOne(
       if (data.cursor) {
         const key = `${row.src}\0${row.did}`;
         const pages = (budget.pages.get(key) ?? 0) + 1;
-        if (pages >= 100) budget.stopped = true;
+        if (pages >= 100) budget.stopped.add(row.src);
         budget.pages.set(key, pages);
       } else budget.pages.delete(`${row.src}\0${row.did}`);
     }
@@ -428,8 +429,13 @@ async function backfillOne(
           .bind(data.cursor ?? null, data.cursor ? 0 : 1, ...guardArgs),
       ],
     });
+    budget?.failures.delete(row.src);
   } catch (error) {
-    if (budget && ++budget.failures >= 8) budget.stopped = true;
+    if (budget) {
+      const failures = (budget.failures.get(row.src) ?? 0) + 1;
+      budget.failures.set(row.src, failures);
+      if (failures >= 8) budget.stopped.add(row.src);
+    }
     await db
       .prepare(
         `UPDATE label_backfill_queue SET cursor = CASE WHEN CAST(? AS INTEGER) = 1 THEN NULL ELSE cursor END,

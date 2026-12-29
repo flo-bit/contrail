@@ -26,7 +26,7 @@ import {
   rebuildDerivedProjections,
   saveJetstreamCursor,
 } from "../src/core/db/records";
-import { bootstrapAlluviumDatabase } from "../src/workers/backfill";
+import { bootstrapAlluviumDatabase, labelsBackfillDatabase } from "../src/workers/backfill";
 
 const EVENT = "community.lexicon.calendar.event";
 const RSVP = "community.lexicon.calendar.rsvp";
@@ -242,13 +242,63 @@ describe("Alluvium export bootstrap", () => {
       expect(plan.results.some(r => r.detail.includes("(src=? AND did=?)"))).toBe(true);
       expect(first.accounts?.[0]).toMatchObject({ checked: 0, pending: 1, failed: 1, complete: false });
       expect(first.liveCursor).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      // Live catch-up replaces the timestamp with a v2 sequence. Both repair
+      // paths must still work without moving the record position.
+      const seq = 25_000_000_000;
+      await saveJetstreamCursor(db, seq);
+      const position = await getServingSourcePosition(db);
       await db.prepare("UPDATE label_backfill_queue SET next_attempt_at = 0").run();
+      const repair = await labelsBackfillDatabase({ db, config: resolved, accounts: true });
+      expect(repair.accounts?.[0]).toMatchObject({ checked: 1, hidden: 1, complete: true });
+      expect(await getLastCursor(db)).toBe(seq);
+      expect(await getServingSourcePosition(db)).toEqual(position);
       const retry = await loadAlluviumExport(db, resolved, options);
       expect(retry.alreadyComplete).toBe(true);
       expect(retry.accounts?.[0]).toMatchObject({ checked: 1, hidden: 1, pending: 0, failed: 0, complete: true });
       expect(attempts).toBe(2);
       expect(requests.filter(url => url.pathname === "/export")).toHaveLength(1);
-      expect(await getLastCursor(db)).toBe(first.liveCursor);
+      expect(retry.liveCursor).toBe(seq);
+      expect(await getLastCursor(db)).toBe(seq);
+      expect(await getServingSourcePosition(db)).toEqual(position);
+    } finally { statements.mockRestore(); fetcher.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it.each([200, 503])("retries a failed prefetch read and reports final coverage for HTTP %s", async status => {
+    const src = "did:plc:labels";
+    const warn = vi.fn();
+    const resolved = resolveConfig({ ...config(), logger: { log() {}, warn, error() {} }, labels: { sources: [{
+      did: src, endpoint: "https://labels.example", scope: "accounts", subjects: "known", backfill: false,
+    }, { did: "did:plc:history", endpoint: "https://history.example" }] } });
+    const db = await freshDb(resolved);
+    await db.prepare("INSERT INTO labeler_cursors (did, cursor) VALUES (?, 42)").bind(src).run();
+    const prepare = db.prepare.bind(db);
+    let failed = false;
+    const statements = vi.spyOn(db, "prepare").mockImplementation(sql => {
+      if (!failed && sql.includes("FROM label_backfill_queue") && sql.includes("AND did IN")) {
+        failed = true;
+        throw new Error("transient queue read");
+      }
+      return prepare(sql);
+    });
+    vi.stubGlobal("WebSocket", class extends EventTarget {
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("close"))); }
+      close() {}
+    });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }, { status }));
+    try {
+      const result = await loadAlluviumExport(db, resolved, { endpoint: ENDPOINT, fetch: service({ rows: ROWS }).fetchImpl,
+        now: () => NOW_MS, accounts: true, transport: { batchSize: 1 } });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("transient queue read"));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(result.accounts?.[0]).toMatchObject(status === 200
+        ? { checked: 1, pending: 0, complete: true } : { checked: 0, pending: 1, failed: 1, complete: false });
+      expect((await getAlluviumBootstrapState(db))?.phase).toBe("complete");
+      expect(await getLastCursor(db)).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      await saveJetstreamCursor(db, 25_000_000_000);
+      const historical = await labelsBackfillDatabase({ db, config: resolved, accounts: true });
+      expect(historical.cycles).toBe(2);
+      expect(historical.limited).toBeUndefined();
+      expect(await getLastCursor(db)).toBe(25_000_000_000);
     } finally { statements.mockRestore(); fetcher.mockRestore(); vi.unstubAllGlobals(); }
   });
 

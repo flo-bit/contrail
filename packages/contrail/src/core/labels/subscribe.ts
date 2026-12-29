@@ -276,8 +276,8 @@ async function pumpOneLabeler(
   let minCts: number | null = null;
   let recovering = false;
   let quietReplay = false;
+  const since = liveOnly ? await getMeta(db, sinceKey) : null;
   if (liveOnly) {
-    const since = await getMeta(db, sinceKey);
     // Only a clean, quiet first connection earns one replay from zero.
     // An interrupted attempt (including a crash before the first checkpoint)
     // must return to the live tip, not get stuck replaying an enormous log.
@@ -295,7 +295,9 @@ async function pumpOneLabeler(
             AND (completed = 1 OR cursor IS NOT NULL) LIMIT 1`).bind(source.did).first()
         : since === "connecting" || since === "recover";
       if (!quietReplay) startCursor = null;
-      await setMeta(db, sinceKey, recovering || quietReplay ? "recover" : "connecting");
+      // The CLI has not started any checks yet. A quiet or failed probe must
+      // not consume cron's one quiet replay or leave an interrupted marker.
+      if (!pumpOpts.anchor) await setMeta(db, sinceKey, recovering || quietReplay ? "recover" : "connecting");
     }
   }
 
@@ -336,6 +338,10 @@ async function pumpOneLabeler(
               ON CONFLICT(did) DO UPDATE SET cursor = excluded.cursor
               WHERE excluded.cursor > labeler_cursors.cursor`)
               .bind(source.did, seq),
+            // A successful CLI anchor joined the tip, not the quiet replay.
+            ...(firstCheckpoint && pumpOpts.anchor && Number(since) > 0 ? [db.prepare(
+              "DELETE FROM _contrail_meta WHERE key = ? AND value = ?",
+            ).bind(sinceKey, since)] : []),
             // A quiet replay can span multiple bounded cycles. Keep its
             // timestamp cutoff until the source has to rejoin at the tip.
             ...(firstCheckpoint && quietReplay ? [db.prepare(
@@ -460,6 +466,13 @@ async function pumpOneLabeler(
       log.log(`[labels] ${source.did} info: ${name}`);
       if (name === "OutdatedCursor") {
         outdated = true;
+        // A tip probe supplied no cursor. There is nothing to invalidate and
+        // it must not replace cron's quiet-start marker with recovery state.
+        if (pumpOpts.anchor && startCursor === null) {
+          cleanup();
+          resolveDone();
+          return;
+        }
         // Serialize the reset with close-time flushes. Never rewind a newer
         // checkpoint committed by another worker while this socket was open.
         flushPending = flush().then(async () => {

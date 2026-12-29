@@ -2,6 +2,7 @@ import { isDid, isNsid, isRecordKey } from "@atcute/lexicons/syntax";
 import { getDialect, isPostgresDialect } from "../core/dialect";
 import { setMeta } from "../core/db/meta";
 import { sleepAbortable } from "../core/scheduling";
+import { isJetstreamTimestampCursor } from "../core/jetstream-live";
 import { accountBackfill, type AccountCoverage } from "../core/account-backfill";
 import { backfillProfiles, profilePrefetch, type ProfileStats } from "../core/profile-backfill";
 import { indexedAuthors } from "../core/moderation";
@@ -808,7 +809,10 @@ export async function loadAlluviumExport(
     if (liveCursor === null) {
       throw new Error("Alluvium bootstrap did not persist its live cursor");
     }
-    const accounts = options.accounts ? await accountBackfill(db, config, () => enrichmentDeadline(liveCursor), signal)?.finish() : undefined;
+    // Once live ingestion crossed the timestamp bridge, the cursor is a
+    // sequence number, not a clock. Only the account pass's own cap applies.
+    const deadline = () => isJetstreamTimestampCursor(liveCursor) ? enrichmentDeadline(liveCursor) : Infinity;
+    const accounts = options.accounts ? await accountBackfill(db, config, deadline, signal)?.finish() : undefined;
     return {
       ...(accounts ? { accounts } : {}),
       handoff,

@@ -28,7 +28,7 @@ export function accountBackfill(db: Database, config: ContrailConfig,
   const started = Date.now();
   const until = () => Math.min(deadline(), started + 18 * 60 * 60_000);
   const remaining = () => until() - Date.now();
-  const budget: BootstrapBudget = { due: started, failures: 0, stopped: false, pages: new Map() };
+  const budget: BootstrapBudget = { due: started, failures: new Map(), stopped: new Set(), pages: new Map() };
   let running: Promise<void> | undefined;
   const ready: typeof sources = [];
   const scoped = { ...config, labels: { ...config.labels, sources: ready } };
@@ -39,6 +39,7 @@ export function accountBackfill(db: Database, config: ContrailConfig,
     for (const source of sources) {
       signal?.throwIfAborted();
       if (remaining() <= 0) break;
+      if (ready.includes(source)) continue;
       if (source.backfill === false) {
         // A missing live cursor is not a replay boundary. Do not start any
         // checks for this source until we can hand off to cron without a gap.
@@ -53,24 +54,28 @@ export function accountBackfill(db: Database, config: ContrailConfig,
 
   async function page(authors?: string[]) {
     signal?.throwIfAborted();
-    if (budget.stopped || remaining() <= 0) return false;
+    if (remaining() <= 0) return false;
     await initialize();
     const result = await drainLabelPage(db, scoped, Math.min(until(), Date.now() + 30_000), 40, 2, budget, authors);
     return result.attempted > 0 || result.seeded;
   }
 
-  let failure: unknown;
+  let prefetchFailed = false;
   return {
     offer(authors: string[], identities?: Promise<void>) {
-      if (running || failure || budget.stopped || !authors.length) return;
+      if (running || prefetchFailed || !authors.length) return;
       const batch = authors.slice(0, 40);
       running = Promise.resolve(identities).then(() => page(batch))
-        .then(() => {}, error => { failure = error; }).finally(() => { running = undefined; });
+        .then(() => {}, error => {
+          // All admitted authors were queued with the record checkpoint. The
+          // authoritative drain below can retry a failed opportunistic read.
+          prefetchFailed = true;
+          (config.logger ?? console).warn(`[labels] account prefetch failed: ${error}`);
+        }).finally(() => { running = undefined; });
     },
     join: () => running,
     async finish(): Promise<AccountCoverage[]> {
       await running;
-      if (failure) throw failure;
       while (await page()) { /* drain only work due at startup, never sleep for retries */ }
       const streams = new Set<string>();
       for (const source of sources) {

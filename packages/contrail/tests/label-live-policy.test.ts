@@ -133,18 +133,55 @@ describe("scheduled label ingestion", () => {
     expect(await cursor(db)).toBe(101);
   });
 
-  it("does not certify checks if a live-only labeler provides no starting sequence", async () => {
+  it.each(["quiet", "error", "outdated"])("does not certify a %s CLI anchor or consume cron's quiet replay", async probe => {
     const config = policy(["!hide"]);
     Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
     const { db } = await setup(config);
     await db.prepare("DELETE FROM labeler_cursors").run();
     vi.stubGlobal("WebSocket", class extends LabelSocket {
-      constructor(url: string) { super(url); this.close(); }
+      constructor(url: string) {
+        super(url);
+        queueMicrotask(() => {
+          if (LabelSocket.instances.length === 1 && probe === "error") this.dispatchEvent(new Event("error"));
+          if (LabelSocket.instances.length === 1 && probe === "outdated") this.frame({ name: "OutdatedCursor" }, "#info");
+          if (new URL(url).searchParams.get("cursor") === "0") this.frame({ seq: 50, labels: [] });
+          this.close();
+        });
+      }
     });
-    const fetch = vi.spyOn(globalThis, "fetch");
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }));
     expect((await labelsBackfillDatabase({ db, config, accounts: true })).accounts?.[0])
       .toMatchObject({ checked: 0, pending: 1, stream: false, complete: false });
     expect(fetch).not.toHaveBeenCalled();
+    await runLabelIngestCycle(db, config, 1000);
+    await runLabelIngestCycle(db, config, 1000);
+    expect(LabelSocket.instances.map(ws => new URL(ws.url).searchParams.get("cursor"))).toEqual([null, null, "0"]);
+    expect(await cursor(db)).toBe(50);
+    expect((await labelsBackfillDatabase({ db, config, accounts: true })).accounts?.[0]?.complete).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a failing source without starving another labeler's seed or lookups", async () => {
+    const config = policy(["!hide"]);
+    const other = "did:plc:healthy";
+    const source = config.labels!.sources[0]!;
+    Object.assign(source, { subjects: "known", scope: "accounts", backfill: false });
+    config.labels!.sources.push({ ...source, did: other });
+    const { db } = await setup(config);
+    await db.prepare("INSERT INTO labeler_cursors (did, cursor) VALUES (?, 9)").bind(other).run();
+    for (let n = 0; n < 12; n++) await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 0)")
+      .bind(`did:plc:known${n}`).run();
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) { super(url); this.close(); }
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => Response.json({ labels: [] }, {
+      status: new URL(String(input)).searchParams.get("sources") === src ? 503 : 200,
+    }));
+    const result = await labelsBackfillDatabase({ db, config, accounts: true });
+    expect(result.accounts?.[0]?.complete).toBe(false);
+    // The second worker may already have started one more lookup.
+    expect([8, 9]).toContain(result.accounts?.[0]?.failed);
+    expect(result.accounts?.[1]).toMatchObject({ checked: 13, pending: 0, seeded: true, complete: true });
   });
 
   it("fails a rejected handoff and rechecks completed accounts after rejoining the tip", async () => {

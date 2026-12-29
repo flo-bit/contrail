@@ -12,6 +12,7 @@
 import { Contrail } from "../contrail.js";
 import { accountBackfill, type AccountCoverage } from "../core/account-backfill.js";
 import { getLastCursor } from "../core/db/records.js";
+import { isJetstreamTimestampCursor } from "../core/jetstream-live.js";
 import { runLabelIngestCycle } from "../core/labels/subscribe.js";
 import {
   type ContrailConfig,
@@ -291,7 +292,9 @@ async function runLabelsBackfill(
     if (bootstrap) {
       if (bootstrap.phase !== "complete") throw new Error("Resume the unfinished export with --alluvium instead");
       const cursor = await getLastCursor(db) ?? bootstrap.liveCursorUs;
-      deadline = Math.floor((cursor + DEFAULT_ALLUVIUM_REPLAY_WINDOW_US) / 1000) - 15 * 60_000;
+      if (isJetstreamTimestampCursor(cursor)) {
+        deadline = Math.floor((cursor + DEFAULT_ALLUVIUM_REPLAY_WINDOW_US) / 1000) - 15 * 60_000;
+      }
     }
   }
   const coverage = async () => {
