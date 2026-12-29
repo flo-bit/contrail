@@ -199,36 +199,70 @@ async function seedAccountLabels(
   config: ContrailConfig,
   sources: string[],
   limit: number,
-): Promise<void> {
+): Promise<boolean> {
   const keys = sources.map((did) => `label_account_seed:${did}`);
   const progress = await getMetaValues(db, keys);
   const index = keys.findIndex((key) => progress.get(key) !== "done");
-  if (index < 0) return;
+  if (index < 0) return false;
   const key = keys[index]!;
-  const tables = [
-    ...getDiscoverableShortNames(config).sort().map(recordsTableName),
-    "identities",
-    "backfills",
-  ];
   const previous = progress.get(key);
-  const [position, after]: [number, string] = previous ? JSON.parse(previous) : [0, ""];
-  const table = tables[position];
-  const rows = table ? (await db
-    .prepare(`SELECT did FROM ${table} WHERE did > ? ORDER BY did LIMIT ?`)
+  // Only an empty, fresh Alluvium bootstrap can skip the record tables.
+  const [current, cursor, fresh]: [string, string, boolean?] = previous
+    ? JSON.parse(previous) : ["identities", ""];
+  const tables = ["identities", "backfills"];
+  if (!fresh) tables.push(...getDiscoverableShortNames(config).sort().map(recordsTableName));
+  const position = Math.max(0, tables.indexOf(current));
+  const table = tables[position]!;
+  const after = table === current ? cursor : "";
+  // One covering-index seek per distinct author. DISTINCT/LIMIT can still
+  // walk millions of duplicate entries before finding a second author.
+  const rows = (await db.prepare(`WITH RECURSIVE authors(did, n) AS (
+      SELECT (SELECT did FROM ${table} WHERE did > ? ORDER BY did LIMIT 1), 1
+      UNION ALL
+      SELECT (SELECT did FROM ${table} WHERE did > a.did ORDER BY did LIMIT 1), a.n + 1
+      FROM authors a WHERE a.did IS NOT NULL AND a.n < ?
+    ) SELECT did FROM authors WHERE did IS NOT NULL ORDER BY n`)
     .bind(after, limit)
-    .all<{ did: string }>()).results : [];
+    .all<{ did: string }>()).results;
   const dids = new Set(rows.map((row) => row.did).filter(isDid));
   // Exact-repo backfills alone do not confer acquisition membership.
   const known = table === "backfills" ? await lookupKnownActorDids(db, config, dids) : dids;
   const next = rows.length === limit
-    ? JSON.stringify([position, rows.at(-1)!.did])
-    : position + 1 < tables.length ? JSON.stringify([position + 1, ""]) : "done";
+    ? JSON.stringify([table, rows.at(-1)!.did, !!fresh])
+    : position + 1 < tables.length ? JSON.stringify([tables[position + 1], "", !!fresh]) : "done";
   await db.batch([
     ...enqueueLabelAuthors(db, sources[index]!, [...known]),
     db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE _contrail_meta.value = ?`)
       .bind(key, next, previous ?? null),
   ]);
+  return true;
+}
+
+/** A rejected live cursor may have skipped assertions or retractions. Replay
+ * known subjects in bounded pages, including authors no longer indexed. */
+async function recheckLabelGap(db: Database, sources: string[], limit: number): Promise<boolean> {
+  const keys = sources.map((did) => `label_recheck:${did}`);
+  const progress = await getMetaValues(db, keys);
+  const index = keys.findIndex((key) => progress.has(key));
+  if (index < 0) return false;
+  const key = keys[index]!;
+  const src = sources[index]!;
+  const previous = progress.get(key)!;
+  const [generation, after] = JSON.parse(previous) as [string, string];
+  const { results } = await db.prepare(`SELECT did FROM label_backfill_queue
+    WHERE src = ? AND did > ? ORDER BY did LIMIT ?`).bind(src, after, limit).all<{ did: string }>();
+  const last = results.at(-1)?.did;
+  await db.batch([
+    ...(last ? [db.prepare(`UPDATE label_backfill_queue SET completed = 0, cursor = NULL,
+      retries = 0, next_attempt_at = 0, generation = generation + 1
+      WHERE src = ? AND did > ? AND did <= ?`).bind(src, after, last)] : []),
+    results.length === limit
+      ? db.prepare("UPDATE _contrail_meta SET value = ? WHERE key = ? AND value = ?")
+          .bind(JSON.stringify([generation, last]), key, previous)
+      : db.prepare("DELETE FROM _contrail_meta WHERE key = ? AND value = ?").bind(key, previous),
+  ]);
+  return true;
 }
 
 interface LabelBackfillRow {
@@ -249,16 +283,26 @@ export async function runLabelBackfillQueue(
   maxItems = 100,
   concurrency = 8,
 ): Promise<number> {
+  return (await drainLabelPage(db, config, deadline, maxItems, concurrency)).attempted;
+}
+
+async function drainLabelPage(
+  db: Database,
+  config: ContrailConfig,
+  deadline: number,
+  maxItems = 100,
+  concurrency = 8,
+) {
   const sources = new Map(
     (config.labels?.sources ?? [])
       .filter((s) => s.subjects === "known" && !s.records)
       .map((s) => [s.did, s]),
   );
-  if (!sources.size || maxItems <= 0 || Date.now() >= deadline) return 0;
+  if (!sources.size || maxItems <= 0 || Date.now() >= deadline) return { attempted: 0, seeded: false };
   const accounts = [...sources.values()].filter((s) => s.scope === "accounts");
-  if (accounts.length) {
-    await seedAccountLabels(db, config, accounts.map((s) => s.did), Math.min(maxItems, 100));
-  }
+  const limit = Math.min(maxItems, 100);
+  const seeded = await recheckLabelGap(db, [...sources.keys()], limit) ||
+    await seedAccountLabels(db, config, accounts.map((s) => s.did), limit);
   const rows = await db
     .prepare(
       `SELECT src, did, cursor, retries, generation FROM label_backfill_queue
@@ -268,18 +312,25 @@ export async function runLabelBackfillQueue(
     .bind(Date.now(), ...sources.keys(), maxItems)
     .all<LabelBackfillRow>();
   const queue = [...rows.results];
+  const states = new Map<string, ReturnType<typeof getLabelerState>>();
   let attempted = 0;
   const worker = async () => {
     for (let row = queue.shift(); row; row = queue.shift()) {
       if (Date.now() >= deadline) return;
       attempted++;
-      await backfillOne(db, config, sources.get(row.src)!, row, deadline);
+      const source = sources.get(row.src)!;
+      const state = states.get(row.src) ?? getLabelerState(db, row.src, source.endpoint, {
+        ...config.networkOverrides,
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+      });
+      states.set(row.src, state);
+      await backfillOne(db, config, source, row, deadline, state);
     }
   };
   await Promise.all(
     Array.from({ length: Math.min(concurrency, queue.length) }, worker),
   );
-  return attempted;
+  return { attempted, seeded };
 }
 
 async function backfillOne(
@@ -288,15 +339,13 @@ async function backfillOne(
   source: NonNullable<ContrailConfig["labels"]>["sources"][number],
   row: LabelBackfillRow,
   deadline: number,
+  resolution: ReturnType<typeof getLabelerState>,
 ): Promise<void> {
   const queueGuard = "src = ? AND did = ? AND generation = ? AND completed = 0";
   const guardArgs = [row.src, row.did, row.generation];
   let resetCursor = false;
   try {
-    const state = await getLabelerState(db, row.src, source.endpoint, {
-      ...config.networkOverrides,
-      signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
-    });
+    const state = await resolution;
     if (!state?.endpoint) throw new Error("Labeler unavailable");
     const url = new URL("/xrpc/com.atproto.label.queryLabels", state.endpoint);
     url.searchParams.append("uriPatterns", row.did);
@@ -488,15 +537,16 @@ export async function runModerationCycle(
   config: ContrailConfig,
   deadline = Date.now() + 10_000,
   options: { reconcile?: boolean } = {},
-): Promise<{ backfilled: number; recountPages: number }> {
+): Promise<{ backfilled: number; recountPages: number; seeded: boolean }> {
   const log = config.logger ?? console;
   const step = (ms: number) => Math.min(deadline, Date.now() + ms);
   if (options.reconcile !== false)
     await reconcileModeratorActions(db, config, step(3_000));
   let backfilled = 0;
+  let seeded = false;
   let recountPages = 0;
   try {
-    backfilled = await runLabelBackfillQueue(db, config, step(5_000));
+    ({ attempted: backfilled, seeded } = await drainLabelPage(db, config, step(5_000)));
   } catch (error) {
     log.warn(`[labels] first-seen backfill cycle failed: ${error}`);
   }
@@ -505,7 +555,7 @@ export async function runModerationCycle(
   } catch (error) {
     log.warn(`[moderation] recount cycle failed: ${error}`);
   }
-  return { backfilled, recountPages };
+  return { backfilled, recountPages, seeded };
 }
 
 /** Long-lived equivalent of `runModerationCycle`. Loops immediately while
@@ -521,13 +571,13 @@ export async function runPersistentModeration(
   while (!signal?.aborted) {
     const reconcile = Date.now() - lastReconcile >= idleMs;
     if (reconcile) lastReconcile = Date.now();
-    const { backfilled, recountPages } = await runModerationCycle(
+    const { backfilled, recountPages, seeded } = await runModerationCycle(
       db,
       config,
       Date.now() + 10_000,
       { reconcile },
     );
-    if (backfilled || recountPages) continue;
+    if (backfilled || recountPages || seeded) continue;
     await new Promise<void>((resolve) => {
       const finish = () => {
         clearTimeout(timer);

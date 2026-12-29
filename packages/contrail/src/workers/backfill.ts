@@ -10,6 +10,7 @@
  * the user's D1 binding, then dispose the proxy on exit.
  */
 import { Contrail } from "../contrail.js";
+import { runLabelIngestCycle } from "../core/labels/subscribe.js";
 import {
   type ContrailConfig,
   type Database,
@@ -225,7 +226,7 @@ export async function bootstrapAlluvium(
 }
 
 export interface LabelsBackfillOptions {
-  /** Per-cycle subscribe timeout passed to `contrail.ingestLabels()`. Default: 60s. */
+  /** Per-cycle subscribe timeout for historical streams. Default: 60s. */
   cycleTimeoutMs?: number;
   /** Called after each cycle with whether any cursor advanced. */
   onCycle?: (info: { cycle: number; advanced: boolean }) => void;
@@ -244,7 +245,7 @@ export interface LabelsBackfillDatabaseOptions extends LabelsBackfillOptions {
 export interface LabelsBackfillAllResult {
   /** Total ingest cycles run before any labeler stopped advancing twice in a row. */
   cycles: number;
-  /** Whether labels were configured at all — false means we no-op'd. */
+  /** Whether at least one source opted into historical stream ingestion. */
   ran: boolean;
 }
 
@@ -255,9 +256,12 @@ async function runLabelsBackfill(
   db: Database,
   opts: LabelsBackfillOptions,
 ): Promise<LabelsBackfillAllResult> {
-  if (!contrail.config.labels || contrail.config.labels.sources.length === 0) {
-    return { cycles: 0, ran: false };
-  }
+  // A busy live-only stream may never go quiet. Neither subscribe to it nor
+  // count its cursor if a concurrent scheduled worker happens to advance it.
+  const sources = contrail.config.labels?.sources.filter((s) => !s.records && s.backfill !== false) ?? [];
+  if (!sources.length) return { cycles: 0, ran: false };
+  const historical = new Set(sources.map((s) => s.did));
+  const config = { ...contrail.config, labels: { ...contrail.config.labels, sources } };
   const timeoutMs = opts.cycleTimeoutMs ?? 60_000;
   let cycles = 0;
   let stable = 0;
@@ -271,7 +275,7 @@ async function runLabelsBackfill(
       ).results ?? [];
     for (const r of beforeRows) before.set(r.did, r.cursor);
 
-    await contrail.ingestLabels({ timeoutMs }, db);
+    await runLabelIngestCycle(db, config, timeoutMs);
     cycles++;
 
     const afterRows =
@@ -282,7 +286,7 @@ async function runLabelsBackfill(
       ).results ?? [];
     let advanced = false;
     for (const r of afterRows) {
-      if ((before.get(r.did) ?? -1) !== r.cursor) {
+      if (historical.has(r.did) && (before.get(r.did) ?? -1) !== r.cursor) {
         advanced = true;
         break;
       }

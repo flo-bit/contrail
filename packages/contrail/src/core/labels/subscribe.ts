@@ -115,7 +115,7 @@ const DEFAULT_BATCH_SIZE = 100;
 /** Unflushed batches retained before the socket is closed for a retry. */
 const MAX_BUFFERED_BATCHES = 20;
 const DEFAULT_FLUSH_INTERVAL_MS = 5_000;
-/** When a `backfill: false` labeler was first followed from now. */
+/** A quiet replay's cutoff (ms), or connecting/recover before a live checkpoint. */
 const LIVE_SINCE_KEY_PREFIX = "labeler_live_since:";
 const LIVE_SINCE_SKEW_MS = 5 * 60_000;
 
@@ -253,27 +253,24 @@ async function pumpOneLabeler(
     return;
   }
 
-  // First-time policy: cursor 0 = "from the beginning" if backfill is on
-  // (default), null = "from now" otherwise. After the first cycle we always
-  // resume from the saved cursor — `backfill` only flips the start point.
-  const isFirstRun = state.cursor === 0;
-  const backfill = source.backfill !== false;
+  const liveOnly = source.backfill === false;
+  const sinceKey = `${LIVE_SINCE_KEY_PREFIX}${source.did}`;
+  const started = Date.now();
   let startCursor: number | null = state.cursor;
-  // `backfill: false` without a saved cursor: a "from now" connection that
-  // saw no frame has no seq to resume from, so labels issued while scheduled
-  // ingestion was disconnected would be skipped indefinitely for a quiet
-  // labeler. Only the first such connection starts from now; later ones
-  // replay from 0, admitting labels created after that start (minus clock
-  // skew). Keep that cutoff on every reconnect: replay can span multiple
-  // bounded cycles, and a nonzero cursor does not prove it has caught up.
   let minCts: number | null = null;
-  if (!backfill) {
-    const sinceKey = `${LIVE_SINCE_KEY_PREFIX}${source.did}`;
-    const since = Number(await getMeta(db, sinceKey));
-    if (since > 0) minCts = since - LIVE_SINCE_SKEW_MS;
-    else if (isFirstRun) {
-      await setMeta(db, sinceKey, String(Date.now()));
-      startCursor = null;
+  let recovering = false;
+  let quietReplay = false;
+  if (liveOnly) {
+    const since = await getMeta(db, sinceKey);
+    // Only a clean, quiet first connection earns one replay from zero.
+    // An interrupted attempt (including a crash before the first checkpoint)
+    // must return to the live tip, not get stuck replaying an enormous log.
+    if (Number(since) > 0) minCts = Number(since) - LIVE_SINCE_SKEW_MS;
+    if (state.cursor === 0) {
+      quietReplay = minCts !== null;
+      recovering = since === "connecting" || since === "recover";
+      if (!quietReplay) startCursor = null;
+      await setMeta(db, sinceKey, recovering || quietReplay ? "recover" : "connecting");
     }
   }
 
@@ -285,6 +282,8 @@ async function pumpOneLabeler(
 
   const buffer: IncomingLabel[] = [];
   let highestSeq = state.cursor;
+  let outdated = false;
+  let failed = false;
   let flushPending: Promise<void> = Promise.resolve();
   let resolveDone!: () => void;
   let rejectDone!: (err: unknown) => void;
@@ -301,6 +300,7 @@ async function pumpOneLabeler(
       if (!buffer.length && seq <= state.cursor) return;
       const batch = buffer.splice(0);
       try {
+        const firstCheckpoint = liveOnly && !state.cursor && seq > 0;
         const kept = await applyLabels(db, batch, {
           source,
           config,
@@ -310,6 +310,15 @@ async function pumpOneLabeler(
               ON CONFLICT(did) DO UPDATE SET cursor = excluded.cursor
               WHERE excluded.cursor > labeler_cursors.cursor`)
               .bind(source.did, seq),
+            // A quiet replay can span multiple bounded cycles. Keep its
+            // timestamp cutoff until the source has to rejoin at the tip.
+            ...(firstCheckpoint && quietReplay ? [db.prepare(
+              "UPDATE _contrail_meta SET value = ? WHERE key = ? AND value = 'recover'",
+            ).bind(String(minCts! + LIVE_SINCE_SKEW_MS), sinceKey)] : []),
+            ...(firstCheckpoint && recovering && source.subjects === "known" ? [db.prepare(
+              `INSERT INTO _contrail_meta (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+            ).bind(`label_recheck:${source.did}`, JSON.stringify([crypto.randomUUID(), ""]))] : []),
           ],
         });
         state.cursor = seq;
@@ -359,20 +368,24 @@ async function pumpOneLabeler(
   }
 
   ws.addEventListener("error", (ev) => {
+    failed = true;
     cleanup();
     if (deadlineTimer) clearTimeout(deadlineTimer);
     pumpOpts.signal?.removeEventListener("abort", abortHandler);
-    rejectDone(new Error(`WebSocket error: ${(ev as ErrorEvent)?.message ?? "unknown"}`));
+    const error = new Error(`WebSocket error: ${(ev as ErrorEvent)?.message ?? "unknown"}`);
+    flush().then(() => rejectDone(error), rejectDone);
   });
 
-  ws.addEventListener("close", () => {
+  ws.addEventListener("close", (event) => {
+    if (event.wasClean === false) failed = true;
     if (deadlineTimer) clearTimeout(deadlineTimer);
     pumpOpts.signal?.removeEventListener("abort", abortHandler);
     clearInterval(flushTimer);
     flush().then(resolveDone, rejectDone);
   });
 
-  ws.addEventListener("message", async (ev) => {
+  ws.addEventListener("message", (ev) => {
+    if (outdated || failed) return;
     let bytes: Uint8Array;
     if (ev.data instanceof ArrayBuffer) {
       bytes = new Uint8Array(ev.data);
@@ -402,31 +415,29 @@ async function pumpOneLabeler(
       } else if (buffer.length >= batchSize) {
         flush().catch(flushFailed);
       }
-    } else if (frame.t === "#info") {
-      const name = String(frame.payload?.name ?? "");
+    } else if (frame.t === "#info" || (frame.op === -1 && frame.payload.error === "OutdatedCursor")) {
+      const name = String(frame.payload?.name ?? frame.payload.error ?? "");
       log.log(`[labels] ${source.did} info: ${name}`);
       if (name === "OutdatedCursor") {
-        // Labeler rewound its log — discard our cursor and let the next
-        // run start from the beginning. We don't reconnect here; the
-        // caller (or the persistent loop) will pick up the reset on retry.
-        try {
-          await flush();
-          await db
-            .prepare(
-              `INSERT INTO labeler_cursors (did, cursor)
-              VALUES (?, 0)
-              ON CONFLICT(did) DO UPDATE SET cursor = 0`,
-            )
-            .bind(source.did)
-            .run();
+        outdated = true;
+        // Serialize the reset with close-time flushes. Never rewind a newer
+        // checkpoint committed by another worker while this socket was open.
+        flushPending = flush().then(async () => {
+          await db.batch([
+            db.prepare(`INSERT INTO labeler_cursors (did, cursor) VALUES (?, 0)
+              ON CONFLICT(did) DO UPDATE SET cursor = 0 WHERE labeler_cursors.cursor = ?`)
+              .bind(source.did, state.cursor),
+            ...(liveOnly ? [db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, 'recover')
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+              .bind(sinceKey)] : []),
+          ]);
           highestSeq = state.cursor = 0;
-          cleanup();
-        } catch (err) {
-          cleanup();
-          rejectDone(err);
-        }
+          if (liveOnly) log.warn(`[labels] ${source.did} cursor expired; rejoining live, labels may have been missed`);
+        });
+        flushPending.then(cleanup, rejectDone);
       }
     } else if (frame.op === -1) {
+      failed = true;
       log.warn(`[labels] ${source.did} error frame: ${JSON.stringify(frame.payload)}`);
       cleanup();
     }
@@ -435,6 +446,10 @@ async function pumpOneLabeler(
   // Workers WebSocket doesn't always emit `open`; just await `done` directly.
   try {
     await done;
+    if (liveOnly && startCursor === null && !state.cursor && !recovering && !outdated && !failed && !pumpOpts.signal?.aborted) {
+      await db.prepare("UPDATE _contrail_meta SET value = ? WHERE key = ? AND value = 'connecting'")
+        .bind(String(started), sinceKey).run();
+    }
   } finally {
     cleanup();
     if (deadlineTimer) clearTimeout(deadlineTimer);

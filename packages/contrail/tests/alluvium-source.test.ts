@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { runLabelBackfillQueue } from "../src/core/moderation-sync";
 import {
   ALLUVIUM_BOOTSTRAP_META_KEY,
   DEFAULT_ALLUVIUM_REWIND_US,
@@ -161,6 +162,31 @@ const ROWS: Row[] = [
 ];
 
 describe("Alluvium export bootstrap", () => {
+  it("queues imported authors without rescanning fresh collections, but checks existing actor evidence", async () => {
+    const resolved = resolveConfig({ ...config(), labels: { sources: [{
+      did: "did:plc:labels", endpoint: "https://labels.example", scope: "accounts", subjects: "known", backfill: false,
+    }] } });
+    const db = await freshDb(resolved);
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES ('did:plc:identity', 0)").run();
+    await db.prepare("INSERT INTO backfills (did, collection, completed) VALUES ('did:plc:relay', ?, 1)").bind(EVENT).run();
+    await loadAlluviumExport(db, resolved, {
+      endpoint: ENDPOINT, source: SOURCE, fetch: service({ rows: ROWS }).fetchImpl, now: () => NOW_MS,
+    });
+    expect((await db.prepare("SELECT did FROM label_backfill_queue").all()).results).toEqual([{ did: DID }]);
+    const sql = vi.spyOn(db, "prepare");
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }));
+    try {
+      for (let i = 0; i < 5; i++) await runLabelBackfillQueue(db, resolved);
+      expect(sql.mock.calls.filter(([s]) => /WITH RECURSIVE authors/.test(s))).toHaveLength(2);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect((await db.prepare("SELECT did FROM label_backfill_queue WHERE completed = 1 ORDER BY did").all()).results)
+        .toEqual([{ did: DID }, { did: "did:plc:identity" }, { did: "did:plc:relay" }]);
+    } finally {
+      fetch.mockRestore();
+      sql.mockRestore();
+    }
+  });
+
   it("pins the head, loads the export in resumable batches, and hands off by time", async () => {
     const resolved = config();
     const db = await freshDb(resolved);

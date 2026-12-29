@@ -175,8 +175,17 @@ export async function syncModerationSources(
   for (const did of config.moderation?.moderators ?? []) {
     sources.set(did, { moderator: 1, enforced: 1 });
   }
+  // A re-added source must pick up authors indexed while it was absent.
+  // Use the previous (small) source table, not a scan of all metadata.
+  const accounts = (config.labels?.sources ?? [])
+    .filter((s) => !s.records && s.scope === "accounts" && s.subjects === "known")
+    .map((s) => s.did);
   await db.batch([
     ...moderationLockStatements(db),
+    db.prepare(`DELETE FROM _contrail_meta WHERE key IN (
+      SELECT 'label_account_seed:' || did FROM moderation_sources
+      ${accounts.length ? `WHERE did NOT IN (${accounts.map(() => "?").join(",")})` : ""}
+    )`).bind(...accounts),
     db.prepare("DELETE FROM moderation_sources"),
     ...[...sources].map(([did, s]) =>
       db

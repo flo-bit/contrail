@@ -1,7 +1,10 @@
 import { encode } from "@atcute/cbor";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDb, makeEvent, TEST_CONFIG } from "./helpers";
+import { labelsBackfillDatabase } from "../src/workers/backfill";
+import { runLabelBackfillQueue } from "../src/core/moderation-sync";
 import {
+  hydrateLabels,
   ingestRecords,
   initSchema,
   queryRecords,
@@ -73,6 +76,76 @@ afterEach(() => {
 });
 
 describe("scheduled label ingestion", () => {
+  it("one-off backfill ignores moving live-only cursors and moderator sources, even with history enabled elsewhere", async () => {
+    const config = resolveConfig({ ...policy(["!hide"]),
+      moderation: { moderators: ["did:plc:mod"], reports: false },
+      labels: { sources: [{ did: src, endpoint: "https://labels.example", subjects: "known", scope: "accounts", backfill: false }] },
+    });
+    const { db } = await setup(config);
+    expect(await labelsBackfillDatabase({ db, config, cycleTimeoutMs: 10 })).toEqual({ cycles: 0, ran: false });
+    expect(LabelSocket.instances).toHaveLength(0);
+    expect(await db.prepare("SELECT completed FROM label_backfill_queue").first()).toEqual({ completed: 0 });
+    const mixed = resolveConfig({ ...config, labels: { sources: [...config.labels!.sources,
+      { did: "did:plc:historic", endpoint: "https://history.example" }] } });
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) {
+        super(url);
+        void db.prepare("UPDATE labeler_cursors SET cursor = cursor + 1 WHERE did = ?").bind(src).run().then(() => this.close());
+      }
+    });
+    const result = await labelsBackfillDatabase({ db, config: mixed, cycleTimeoutMs: 1000,
+      onCycle: ({ cycle }) => { if (cycle > 3) throw new Error("busy stream stalled backfill"); } });
+    expect(result).toEqual({ cycles: 2, ran: true });
+    expect(await cursor(db)).toBe(12);
+    expect(LabelSocket.instances.map((ws) => new URL(ws.url).hostname)).toEqual(["history.example", "history.example"]);
+  });
+
+  it.each(["failed", "interrupted", "outdated"])("rejoins live after a %s start and rechecks known authors", async (failure) => {
+    const config = policy(["!hide"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    await db.prepare("UPDATE label_backfill_queue SET completed = 1").run();
+    if (failure !== "outdated") await db.prepare("UPDATE labeler_cursors SET cursor = 0").run();
+    if (failure === "interrupted") {
+      await db.prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, 'connecting')").bind(`labeler_live_since:${src}`).run();
+    } else {
+      const first = runLabelIngestCycle(db, config, 1000);
+      const ws = await socket();
+      if (failure === "failed") ws.dispatchEvent(new Event("error"));
+      else ws.frame({ name: "OutdatedCursor" }, "#info");
+      await first;
+      expect(await cursor(db)).toBe(0);
+    }
+    LabelSocket.instances = [];
+    const retry = runLabelIngestCycle(db, config, 1000);
+    const live = await socket();
+    expect(new URL(live.url).searchParams.has("cursor")).toBe(false);
+    live.frame({ seq: 23, labels: [{ ...label, uri: makeEvent().uri }] });
+    live.close();
+    await retry;
+    expect(await cursor(db)).toBe(23);
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ labels: [label] }));
+    await runLabelBackfillQueue(db, config);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(0);
+  });
+
+  it("does not keep replaying zero when a quiet replay is rejected", async () => {
+    const config = policy(["!hide"]);
+    config.labels!.sources[0]!.backfill = false;
+    const { db } = await setup(config);
+    await db.prepare("UPDATE labeler_cursors SET cursor = 0").run();
+    for (const expected of [null, "0", null, null]) {
+      LabelSocket.instances = [];
+      const work = runLabelIngestCycle(db, config, 1000);
+      const ws = await socket();
+      expect(new URL(ws.url).searchParams.get("cursor")).toBe(expected);
+      if (expected === "0") ws.frame({ name: "OutdatedCursor" }, "#info");
+      ws.close();
+      await work;
+    }
+  });
+
   it("advances record-only frames without lookups and enforces known authors without identities", async () => {
     const config = policy(["!takedown", "!warn"]);
     Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
@@ -100,6 +173,11 @@ describe("scheduled label ingestion", () => {
       { ...account, val: "!warn" },
     ]);
     expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(1);
+    expect((await hydrateLabels(db, [did], [src]))[did]?.map((l) => l.val)).toEqual(["!warn"]);
+    await ingestRecords(db, [makeEvent({ operation: "delete", time_us: Date.now() * 1000 + 1 })], config);
+    expect(await db.prepare("SELECT did FROM records_event").first()).toBeNull();
+    await cycle(14, [{ ...account, val: "!warn", neg: true, cts: new Date(Date.now() + 2000).toISOString() }]);
+    expect(await hydrateLabels(db, [did], [src])).toEqual({});
   });
 
   it("pumps every external source each cycle and resumes cursor-only checkpoints", async () => {

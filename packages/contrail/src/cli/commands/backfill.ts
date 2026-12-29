@@ -217,7 +217,9 @@ export function registerBackfill(cli: CAC): void {
             ? await labelsBackfillDatabase({ config, db: sqliteDb, lexicons })
             : await labelsBackfillAll(wrangler);
           console.log(
-            `labels: caught up after ${result.cycles} cycle${result.cycles === 1 ? "" : "s"}`
+            result.ran
+              ? `labels: caught up after ${result.cycles} cycle${result.cycles === 1 ? "" : "s"}`
+              : "labels: no historical streams configured"
           );
         }
       }
