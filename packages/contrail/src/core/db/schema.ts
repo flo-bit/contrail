@@ -885,11 +885,14 @@ export async function initSchema(
     fts,
   });
   const previous = `${baseFingerprint}:backfills-pending-v1`;
-  const fingerprint = `${previous}:actor-work-v1`;
+  const fingerprint = `${previous}:actor-work-v2`;
   const createActorWork = async () => {
     await runIdempotentDdl(db, `CREATE TABLE IF NOT EXISTS actor_work (
-      did TEXT PRIMARY KEY, profiles INTEGER NOT NULL, due BIGINT NOT NULL, generation TEXT NOT NULL)`);
-    await runIdempotentDdl(db, "CREATE INDEX IF NOT EXISTS idx_actor_work_due ON actor_work(due, did)");
+      did TEXT PRIMARY KEY, profiles INTEGER NOT NULL, due BIGINT NOT NULL, generation TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0)`);
+    await addColumnIfNotExists(db, "actor_work", "attempts", "INTEGER NOT NULL DEFAULT 0");
+    await runIdempotentDdl(db, "CREATE INDEX IF NOT EXISTS idx_actor_work_first ON actor_work(due, did) WHERE attempts = 0");
+    await runIdempotentDdl(db, "CREATE INDEX IF NOT EXISTS idx_actor_work_retry ON actor_work(due, did) WHERE attempts > 0");
   };
   // One steady-state read covers the schema, FTS, legacy migration, and
   // moderation policy gates.
@@ -951,7 +954,7 @@ export async function initSchema(
     for (const apply of options.extraSchemas ?? []) await apply(db);
     return;
   }
-  if (storedFingerprint === baseFingerprint || storedFingerprint === previous) {
+  if (storedFingerprint === baseFingerprint || storedFingerprint === previous || storedFingerprint === `${previous}:actor-work-v1`) {
     await createActorWork();
     // Additive index upgrades must not force an otherwise-current deployment
     // through the full schema path.

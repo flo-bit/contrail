@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createTestDb } from "./helpers";
-import { ingestRecords, initSchema, resolveConfig, type Database, type IngestEvent } from "../src/index";
+import { getLastCursor, ingestRecords, initSchema, resolveActor, resolveConfig, runPersistent, type Database, type IngestEvent } from "../src/index";
 import { backfillProfiles, drainActorWork } from "../src/core/profile-backfill";
 import { newAuthorStatements } from "../src/core/actor-work";
 
@@ -32,7 +32,7 @@ function network(get: (did: string) => Response | Promise<Response>) {
   return fetcher;
 }
 beforeEach(async () => { db = createTestDb(); await initSchema(db, config); });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it("repairs only admitted authors and resumes after transient failures without refetching successes or absence", async () => {
   await ingestRecords(db, [record(), record("did:plc:b"), record("did:plc:c"), record("did:plc:blocked"),
@@ -58,6 +58,86 @@ it.each(["update", "delete"] as const)("loses to an in-flight live %s and never 
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(await read()).toEqual(op === "delete" ? [] : [{ did, cid: "live" }]);
 });
+
+it("queues a previously resolved author, but not a cached absence or tombstone", async () => {
+  const fetcher = vi.fn(async () => Response.json({ did, pds, handle: "existing.test" }));
+  vi.stubGlobal("fetch", fetcher);
+  expect(await resolveActor(db, "existing.test", config)).toBe(did);
+  const absent = "did:plc:absent";
+  const deleted = "did:plc:deleted";
+  await db.prepare("INSERT INTO _contrail_meta(key, value) VALUES (?, ?)")
+    .bind(`profile-absent:at://${absent}/${profile}/self`, String(Date.now() + 60_000)).run();
+  await ingestRecords(db, [record(deleted, profile, "delete")], config);
+  const authors = [did, absent, deleted];
+  await ingestRecords(db, authors.map(author => record(author)), config, {
+    admittedStatements: () => newAuthorStatements(db, config, authors),
+  });
+  expect((await db.prepare("SELECT did FROM actor_work").all()).results).toEqual([{ did }]);
+  const pdsFetch = network(answer);
+  await drainActorWork(db, config, Date.now() + 5000);
+  expect(pdsFetch).toHaveBeenCalledTimes(1);
+  expect(await read()).toEqual([{ did, cid: "fetched" }]);
+});
+
+async function backlog(count: number) {
+  const dids = Array.from({ length: count }, (_, i) => `did:plc:author${i}`);
+  for (let i = 0; i < count; i += 50) {
+    const page = dids.slice(i, i + 50);
+    await db.batch(page.map(author => db.prepare("INSERT INTO identities(did, handle, pds, resolved_at) VALUES (?, ?, ?, ?)")
+      .bind(author, `${author.slice(8)}.test`, pds, Date.now())));
+    await db.batch(newAuthorStatements(db, config, page));
+  }
+}
+
+it("gives fresh work priority over permanent failures and stops retrying them", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  await backlog(1000);
+  const fetcher = network(author => author === did ? answer() : Response.json({ error: "RepoDeactivated" }, { status: 400 }));
+  const tick = async () => {
+    await drainActorWork(db, config, Date.now() + 5000);
+    vi.setSystemTime(Date.now() + 60_000);
+  };
+  for (let i = 0; i < 60; i++) await tick();
+  const firstHour = fetcher.mock.calls.length;
+  await db.prepare("INSERT INTO identities(did, handle, pds, resolved_at) VALUES (?, 'ok.test', ?, ?)").bind(did, pds, Date.now()).run();
+  await db.batch(newAuthorStatements(db, config, [did]));
+  await tick();
+  expect(await read()).toEqual([{ did, cid: "fetched" }]);
+  for (let i = 0; i < 180; i++) await tick();
+  expect(await db.prepare("SELECT * FROM actor_work").first()).toBeNull();
+  expect(fetcher).toHaveBeenCalledTimes(4_001);
+  console.log({ firstHour, healthyWaitCycles: 1, totalRequests: fetcher.mock.calls.length });
+}, 30_000);
+
+it("checkpoints four persistent batches while a real queue drain is waiting and joins it on shutdown", async () => {
+  await backlog(400);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const fetcher = network(async () => { await gate; return answer(); });
+  const controller = new AbortController();
+  const started = performance.now();
+  let stopped = false;
+  let checkpointMs = 0;
+  const running = runPersistent(db, config, {
+    batchSize: 50, signal: controller.signal, flushIntervalMs: 60_000,
+    createSubscription: () => ({ cursor: 0, async *[Symbol.asyncIterator]() {
+      for (let seq = 1; seq <= 200; seq++) yield {
+        kind: "commit", seq, time_us: seq, did: "did:plc:author0",
+        commit: { collection: post, rev: String(seq), operation: "create", rkey: `r${seq}`, cid: `c${seq}`, record: {} },
+      };
+      checkpointMs = performance.now() - started;
+      controller.abort();
+    } }),
+  }).finally(() => { stopped = true; });
+  try {
+    await vi.waitFor(() => expect(checkpointMs).toBeGreaterThan(0), { timeout: 3_000 });
+    expect(await getLastCursor(db)).toBe(200);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(stopped).toBe(false);
+    console.log({ queued: 400, records: 200, checkpointMs });
+  } finally { release(); await running; }
+  expect(fetcher).toHaveBeenCalledTimes(40);
+}, 15_000);
 
 it("enqueues once on admission and fetches without a read or a recurring author scan", async () => {
   const admit = () => ingestRecords(db, [record()], config, { admittedStatements: () => newAuthorStatements(db, config, [did]) });

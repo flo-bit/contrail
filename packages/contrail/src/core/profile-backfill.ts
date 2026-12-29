@@ -18,12 +18,13 @@ interface Row { did: string; handle: string | null; pds: string | null; observed
  * capped separately from projection: one ingest transaction for the page. */
 async function enrich(db: Database, config: ContrailConfig, actors: Actor[], stats: ProfileStats, deadline = Infinity) {
   const failed = new Set<string>();
+  const deferred = new Set<string>();
   const dids = actors.map(a => a.did).filter(isDid);
   const hidden = await hiddenSubjects(db, dids);
   const visible = dids.filter(did => !hidden.has(did));
   const { excluded } = await findExcludedRepositories(db, config, visible, { lookup: new Set() });
   const allowed = visible.filter(did => !excluded.has(did));
-  if (!allowed.length) return failed;
+  if (!allowed.length) return { failed, deferred };
   stats.authors += allowed.length;
   const profiles = (config.profiles ?? []).map(normalizeProfileConfig);
   const targets = new Set(actors.filter(a => a.profiles).map(a => a.did));
@@ -44,7 +45,7 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
       // An explicit repair also covers a missed event before the upgrade.
       const freshHandle = row?.handle && row.resolved_at > Date.now() - 86_400_000;
       if (freshHandle && row.pds) continue;
-      if (Date.now() >= deadline) { failed.add(did); continue; }
+      if (Date.now() >= deadline) { deferred.add(did); continue; }
       try {
         const { identity, at, primed } = await resolveIdentityOnce(did, config, timeout());
         if (!identity || identity.did !== did || (primed && at < (row?.observed ?? 0))) { failed.add(did); continue; }
@@ -66,7 +67,7 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
   const current = await rows();
   for (const did of allowed) {
     const row = current.get(did);
-    if (!excluded.has(did) && (!row?.pds || !row.handle)) failed.add(did);
+    if (!deferred.has(did) && !excluded.has(did) && (!row?.pds || !row.handle)) failed.add(did);
   }
   const events: IngestEvent[] = [];
   const misses: { did: string; uri: string }[] = [];
@@ -74,7 +75,7 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
   for (const item of indexed.missingProfiles) {
     const { did } = item;
     const pds = current.get(did)?.pds;
-    if (!pds || failed.has(did) || !repositoryAllowed(config, item.profile.collection, did) ||
+    if (!pds || failed.has(did) || deferred.has(did) || !repositoryAllowed(config, item.profile.collection, did) ||
       excluded.has(did) || cachedRepositoryDecision(config, did) === "excluded" || pdsExcluded(config, pds)) continue;
     if (!validateExternalUrl(pds, config.networkOverrides?.additionalAllowedHosts)) { failed.add(did); continue; }
     const host = new URL(pds).hostname;
@@ -86,7 +87,7 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
     while (groups.length) {
       const group = groups.shift()!;
       for (const { did, profile } of group) {
-        if (Date.now() >= deadline) { failed.add(did); continue; }
+        if (Date.now() >= deadline) { deferred.add(did); continue; }
         try {
           const event = await requestProfile(config, did, profile, current.get(did)!.pds!, timeout());
           if (event === "missing") misses.push({ did, uri: `at://${did}/${profile.collection}/${profile.rkey ?? "self"}` });
@@ -121,7 +122,7 @@ async function enrich(db: Database, config: ContrailConfig, actors: Actor[], sta
     }
   }
   stats.failed += failed.size;
-  return failed;
+  return { failed, deferred };
 }
 
 /** Explicit repair scans admitted discoverable authors only. The index and
@@ -166,11 +167,30 @@ export function profilePrefetch(db: Database, config: ContrailConfig) {
  * the back; never acknowledge a newer event that arrived during a lookup. */
 export async function drainActorWork(db: Database, config: ContrailConfig, deadline: number) {
   if (Date.now() >= deadline) return;
-  const { results } = await db.prepare(`SELECT did, profiles, generation FROM actor_work
-    WHERE due <= ? ORDER BY due, did LIMIT ${PAGE}`).bind(Date.now()).all<Actor & { generation: string }>();
+  // Two partial indexes: neither an outage nor a flood of new authors can
+  // force a scan. Reserve eight retry slots, lending unused capacity either way.
+  const now = Date.now();
+  const { results } = await db.prepare(`WITH fresh AS (
+      SELECT * FROM actor_work WHERE attempts = 0 AND due <= ? ORDER BY due, did LIMIT ${PAGE}
+    ), retries AS (
+      SELECT * FROM actor_work WHERE attempts > 0 AND due <= ? ORDER BY due, did LIMIT ${PAGE}
+    ) SELECT * FROM fresh UNION ALL SELECT * FROM retries ORDER BY due, did`)
+    .bind(now, now).all<Actor & { generation: string; attempts: number }>();
   if (!results.length) return;
-  const failed = await enrich(db, config, results, emptyStats(), deadline);
-  await db.batch(results.map(({ did, generation }) => failed.has(did)
-    ? db.prepare("UPDATE actor_work SET due = ? WHERE did = ? AND generation = ?").bind(Date.now() + 300_000, did, generation)
-    : db.prepare("DELETE FROM actor_work WHERE did = ? AND generation = ?").bind(did, generation)));
+  const fresh = results.filter(row => !row.attempts);
+  const retries = results.filter(row => row.attempts);
+  const take = Math.max(PAGE - 8, PAGE - retries.length);
+  const page = [...fresh.slice(0, take), ...retries].slice(0, PAGE);
+  const { failed, deferred } = await enrich(db, config, page, emptyStats(), deadline);
+  const updates = [];
+  for (const { did, generation, attempts } of page) {
+    if (failed.has(did) && attempts < 3) {
+      const due = Date.now() + 300_000 * 4 ** attempts;
+      updates.push(db.prepare(`UPDATE actor_work SET due = ?, attempts = attempts + 1, generation = ?
+        WHERE did = ? AND generation = ?`).bind(due, crypto.randomUUID(), did, generation));
+    } else if (failed.has(did) || !deferred.has(did)) {
+      updates.push(db.prepare("DELETE FROM actor_work WHERE did = ? AND generation = ?").bind(did, generation));
+    }
+  }
+  if (updates.length) await db.batch(updates);
 }

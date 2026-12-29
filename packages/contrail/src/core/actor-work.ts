@@ -4,20 +4,28 @@ import { cachedRepositoryDecision, excludesByPds, findExcludedRepositories } fro
 import { rulesFor } from "./exclusion-rules";
 import { applyIdentityEventStatement } from "./identity";
 import { identityPlaceholderStatements } from "./identity-store";
-import type { ContrailConfig, Database, Statement } from "./types";
+import { normalizeProfileConfig, recordsTableName, repositoryAllowed, type ContrailConfig, type Database, type Statement } from "./types";
 
-/** Called before inserting placeholders, in the same transaction. Only the
- * first admission schedules profile work. No periodic scan of authors. */
+/** Check only the authors admitted by this transaction. Having an identity
+ * (e.g. from notify or handle resolution) says nothing about profile coverage. */
 export function newAuthorStatements(db: Database, config: ContrailConfig, dids: string[]): Statement[] {
   const work: Statement[] = [];
-  if (config.profiles?.length) {
-    for (let i = 0; i < dids.length; i += 98) {
-      const page = dids.slice(i, i + 98);
-      work.push(db.prepare(`WITH authors(did) AS (VALUES ${page.map(() => "(?)").join(",")})
+  for (const profile of (config.profiles ?? []).map(normalizeProfileConfig)) {
+    const table = recordsTableName(profile.shortName ?? profile.collection);
+    const authors = dids.filter(did => repositoryAllowed(config, profile.collection, did));
+    const now = Date.now();
+    for (let i = 0; i < authors.length; i += 48) {
+      const page = authors.slice(i, i + 48);
+      work.push(db.prepare(`WITH authors(did, uri) AS (VALUES ${page.map(() => "(?, ?)").join(",")})
         INSERT INTO actor_work (did, profiles, due, generation)
-        SELECT did, 1, ?, ? FROM authors a WHERE NOT EXISTS (SELECT 1 FROM identities i WHERE i.did = a.did)
-        ON CONFLICT(did) DO UPDATE SET profiles = 1, generation = excluded.generation`)
-        .bind(...page, Date.now(), crypto.randomUUID()));
+        SELECT did, 1, ?, ? FROM authors a
+        WHERE NOT EXISTS (SELECT 1 FROM record_versions v WHERE v.uri = a.uri)
+          AND NOT EXISTS (SELECT 1 FROM ${table} p WHERE p.uri = a.uri)
+          AND NOT EXISTS (SELECT 1 FROM _contrail_meta m WHERE m.key = 'profile-absent:' || a.uri AND CAST(m.value AS BIGINT) > ?)
+        ON CONFLICT(did) DO UPDATE SET profiles = 1, generation = excluded.generation
+        WHERE actor_work.profiles = 0`)
+        .bind(...page.flatMap(did => [did, `at://${did}/${profile.collection}/${profile.rkey ?? "self"}`]),
+          now, crypto.randomUUID(), now));
     }
   }
   return [...work, ...identityPlaceholderStatements(db, dids, config)];
@@ -58,7 +66,7 @@ export async function identityStatements(
     if (handle === null) {
       statements.push(db.prepare(`INSERT INTO actor_work (did, profiles, due, generation)
         SELECT did, 0, ?, ? FROM identities WHERE did = ? ${guard.sql}
-        ON CONFLICT(did) DO UPDATE SET due = excluded.due, generation = excluded.generation`)
+        ON CONFLICT(did) DO UPDATE SET due = excluded.due, attempts = 0, generation = excluded.generation`)
         .bind(now, crypto.randomUUID(), did, ...guard.args));
     }
   }

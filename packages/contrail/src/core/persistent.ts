@@ -347,6 +347,34 @@ async function streamAndFlush(
   // the final flush always runs after any in-flight one.
   let flushPending: Promise<void> = Promise.resolve();
 
+  // Keep the checkpoint chain independent of resolver and PDS latency. One
+  // bounded lane, never a promise per flush. Queue work itself is durable;
+  // the author set is only a best-effort refresh hint for recent writers.
+  const recent = new Set<string>();
+  let enrichment: Promise<void> | undefined;
+  let queuePending = false;
+  const enrich = () => {
+    if (enrichment || (!queuePending && !recent.size)) return;
+    const authors = [...recent];
+    recent.clear();
+    queuePending = false;
+    enrichment = (async () => {
+      try {
+        await drainActorWork(db, config, Date.now() + 5_000);
+      } catch (error) {
+        log.warn(`Actor enrichment failed: ${error}`);
+      }
+      if (!authors.length) return;
+      try {
+        await refreshStaleIdentities(db, authors, config, {
+          deadline: Date.now() + 5_000, made: 0, skipped: 0, failed: 0,
+        });
+      } catch (error) {
+        log.warn(`Identity refresh failed: ${error}`);
+      }
+    })().finally(() => { enrichment = undefined; });
+  };
+
   const flushWork = async () => {
     const checkpoint = pendingCursor;
     pendingCursor = null;
@@ -418,15 +446,9 @@ async function streamAndFlush(
       }
       inFlightKnownDids = undefined;
 
-      const uniqueDids = indexedAuthors(config, accepted);
-      if (uniqueDids.length > 0) {
-        try {
-          await refreshStaleIdentities(db, uniqueDids, config, {
-            deadline: Date.now() + 5_000, made: 0, skipped: 0, failed: 0,
-          });
-        } catch (err) {
-          log.warn(`Identity refresh failed: ${err}`);
-        }
+      for (const did of indexedAuthors(config, accepted)) {
+        if (recent.size >= 2_000) break;
+        recent.add(did);
       }
 
       // Opt-in planner-stat maintenance (gated + persisted cadence).
@@ -453,12 +475,8 @@ async function streamAndFlush(
         }
       }
     }
-    if (checkpoint === null) return;
-    try {
-      await drainActorWork(db, config, Date.now() + 5_000);
-    } catch (error) {
-      log.warn(`Actor enrichment failed: ${error}`);
-    }
+    if (checkpoint !== null) queuePending = true;
+    enrich();
   };
   const flush = (): Promise<void> => {
     const work = flushPending.catch(() => {}).then(flushWork);
@@ -616,7 +634,7 @@ async function streamAndFlush(
       if (replaced) Promise.resolve(closing).catch(() => {});
       else await closing;
     } finally {
-      await flush();
+      try { await flush(); } finally { await enrichment; }
     }
   }
   if (replaced) throw replaced;
