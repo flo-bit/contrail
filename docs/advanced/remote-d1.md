@@ -15,8 +15,8 @@ Practical guide for populating a remote Cloudflare D1 database and evolving conf
 3. **Run the remote backfill:**
 
    ```bash
-   # Fast path: stream public collections from Alluvium
-   pnpm contrail backfill --remote --alluvium
+   # Recommended before production cutover: include author identities and profiles
+   pnpm contrail backfill --remote --alluvium --profiles
 
    # Or PDS backfill (required for app.bsky.* or collections not on Alluvium)
    pnpm contrail backfill --remote
@@ -30,6 +30,16 @@ Practical guide for populating a remote Cloudflare D1 database and evolving conf
    - An unfinished Alluvium bootstrap expires after 24 hours (`replayWindowUs`); after that, start on a fresh D1 database.
 
 5. **Verify before cutover**, then stop old ingestion/cron writers, deploy the updated Worker, and confirm `/status` advances cleanly.
+
+## Profile and identity repair
+
+`--profiles` is opt-in. Without it Alluvium loads just the export. For an **existing** index use `pnpm contrail backfill --remote --only profiles`, or replace `--remote` with `--sqlite ./candidate.sqlite`. This does not start discovery, rerun the export or move the live cursor. Use the same config and binding as the index.
+
+The CLI visits visible authors of admitted discoverable records in pages of 40, not arbitrary identities, referenced DIDs or `repos` publishers. It repairs stale or incomplete identities and missing configured profile records, honoring repository exclusions and moderation. Up to two identity lookups and saves run concurrently, then up to six PDS hosts, one request per host at a time. This adds external requests and D1 cost; the export-only timings below do not include it.
+
+Where safe, one page runs alongside the export. A final pass after rebuilding covers interruptions and authors missed while busy. Successful records and one-day `RecordNotFound` entries are the resume state. Rerunning walks the author indexes again but skips completed work. A profile fetch has no repository revision, so it only fills a gap: a live write or tombstone wins, including during catch-up. The bootstrap rechecks its replay window before handing off. Retry an interrupted export with the same flags. If the export finished but enrichment reported failures (nonzero exit), retry `--only profiles` and investigate persistent failures before cutover.
+
+`listRecords` and `getRecord` hydrate authors from the index. Explicit `getProfile` and default `resolveProfiles` still read through missing profiles. `indexedOnly` never fetches or writes. Handles on profiles are display data: a missed event may leave an old name until ingestion or explicit repair. Public handle routing uses a unique recent mapping; unknown, stale or ambiguous mappings require resolution. Never use a cached handle as proof of ownership.
 
 ## Very large datasets (local SQLite → chunked SQL import)
 
