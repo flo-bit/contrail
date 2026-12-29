@@ -358,6 +358,41 @@ describe("bounded scheduled ingest cycles", () => {
     expect(source.requestedCursors).toHaveLength(0);
   });
 
+  it("does not lose known identities behind global traffic or a retained-update cut", async () => {
+    const db = createTestDb();
+    const configured = config(logger().value);
+    await initSchema(db, configured);
+    await db.prepare("INSERT INTO identities(did, resolved_at) VALUES ('did:plc:a', 0), ('did:plc:b', 0)").run();
+    const change = (seq: number, did: string) => ({
+      kind: "identity", seq, time_us: seq, did, identity: { did, handle: `h${seq}.test` },
+    });
+    source.events = [
+      ...Array.from({ length: 510 }, (_, i) => change(i + 1, `did:plc:stranger${i}`)),
+      change(511, "did:plc:a"), change(512, "did:plc:b"), commit(513, "after"),
+    ] as unknown as typeof source.events;
+    await runIngestCycle(db, configured, { ...budget, maxIdentityUpdates: 1, maxReads: 1 });
+    expect(await getLastCursor(db)).toBe(511);
+    await runIngestCycle(db, configured, budget);
+    expect(await getLastCursor(db)).toBe(513);
+    expect((await db.prepare("SELECT handle FROM identities WHERE handle IS NOT NULL ORDER BY did").all()).results)
+      .toEqual([{ handle: "h511.test" }, { handle: "h512.test" }]);
+  });
+
+  it("re-resolves a known handle-less event even without dependent collections", async () => {
+    const db = createTestDb();
+    const configured = config(logger().value);
+    await initSchema(db, configured);
+    const did = "did:plc:moving";
+    await db.prepare("INSERT INTO identities(did, handle, pds, resolved_at) VALUES (?, 'old.test', 'https://old.test', 1)").bind(did).run();
+    source.events = [{ kind: "identity", time_us: 1, did, identity: { did } }] as unknown as typeof source.events;
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ did, handle: "moved.test", pds: "https://new.test" }));
+    try {
+      await runIngestCycle(db, configured, budget);
+      expect(await db.prepare("SELECT handle, pds FROM identities").first()).toEqual({ handle: "moved.test", pds: "https://new.test" });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally { fetcher.mockRestore(); }
+  });
+
   it("saves the independently capped identity updates with the position, in one batch", async () => {
     const real = createTestDb();
     const output = logger();

@@ -16,13 +16,16 @@ import {
   getLivePosition,
   isNamespaceReplacedError,
   loadKnownActorDids,
+  lookupKnownActorDids,
   namespacedEpoch,
   saveInitialCursor,
   saveRejected,
 } from "./db";
 import { processRecords } from "./ingest";
 import { refreshStaleIdentities } from "./identity";
-import { repositoryExcludedByDid } from "./exclusion";
+import { drainActorWork } from "./profile-backfill";
+import { cachedRepositoryDecision, repositoryExcludedByDid } from "./exclusion";
+import { committedIdentities, identityStatements, newAuthorStatements } from "./actor-work";
 import { ingestDiagnosticsStatement } from "./diagnostics";
 import { createIngestState } from "./jetstream";
 import {
@@ -43,7 +46,6 @@ import {
   proofCollections,
   PROOF_COLLECTION,
   commitToIngestEvent,
-  flushIdentityUpdates,
   jetstreamCheckpointStatements,
   prepareLiveIngestSession,
   WitnessedPositionTracker,
@@ -306,7 +308,7 @@ async function streamAndFlush(
   // the evidence needed to evaluate a later activation.
   const accountBuffer: AccountUpdate[] = [];
   // Latest handle per actor; flushed in DB batches instead of serially on the stream loop.
-  const identityBuffer = new Map<string, string>();
+  const identityBuffer = new Map<string, string | null>();
   // Highest fully handled v2 seq not yet committed. This includes identity
   // events, so a commit-quiet stream still advances and does not replay global
   // identity traffic forever after restart.
@@ -345,12 +347,6 @@ async function streamAndFlush(
   // the final flush always runs after any in-flight one.
   let flushPending: Promise<void> = Promise.resolve();
 
-  const flushIdentities = async (entries: Array<[string, string]>) => {
-    await flushIdentityUpdates(db, entries, batchSize, fence, (chunk, err) => {
-      log.warn(`Identity update batch failed (${chunk.length}): ${err}`);
-    });
-  };
-
   const flushWork = async () => {
     const checkpoint = pendingCursor;
     pendingCursor = null;
@@ -359,7 +355,7 @@ async function streamAndFlush(
     const position = tracker.position();
     const identityEntries = identityBuffer.size > 0 ? [...identityBuffer] : [];
     identityBuffer.clear();
-    if (buffer.length > 0 || accountBuffer.length > 0) {
+    if (buffer.length > 0 || accountBuffer.length > 0 || identityEntries.length > 0) {
       // Every buffered event is accounted synchronously before a flush can
       // start. Never derive progress from the adapter or from record cursors.
       if (checkpoint === null) throw new Error("Persistent ingest batch has no checkpoint");
@@ -378,9 +374,16 @@ async function streamAndFlush(
         // A local candidate keeps the event for the post-projection SQL
         // check. It cannot grant eligibility on its own.
         const accounts = accountBatch.filter((u) => knownBefore.has(u.did) || local.has(u.did));
+        const durable = await lookupKnownActorDids(db, config, identityEntries.map(([did]) => did));
+        const identities = await identityStatements(db, config,
+          identityEntries.filter(([did]) => durable.has(did) || local.has(did)), durable,
+          checkpoint, fence.namespace);
         ingestResult = await processRecords(db, batch, config, {
           knownActorCache: knownDids,
+          admittedStatements: (accepted) => newAuthorStatements(db, config,
+            indexedAuthors(config, accepted).filter(did => cachedRepositoryDecision(config, did) === "admitted")),
           checkpoint: (removed) => [
+            ...identities,
             ...early.statements,
             ...accountUpdateStatements(db, accounts, config, sourceEpoch, fence.namespace !== null, knownBefore, removed),
             ...jetstreamCheckpointStatements(db, config, checkpoint, position, fence),
@@ -405,6 +408,7 @@ async function streamAndFlush(
       // A takeover is durable with its first checkpoint.
       saved(checkpoint);
       fence = { namespace: fence.namespace };
+      committedIdentities(config, identityEntries);
       const { accepted, discoveredDids } = ingestResult;
 
       if (knownDids) {
@@ -414,14 +418,12 @@ async function streamAndFlush(
       }
       inFlightKnownDids = undefined;
 
-      if (identityEntries.length > 0) {
-        await flushIdentities(identityEntries);
-      }
-
       const uniqueDids = indexedAuthors(config, accepted);
       if (uniqueDids.length > 0) {
         try {
-          await refreshStaleIdentities(db, uniqueDids, config);
+          await refreshStaleIdentities(db, uniqueDids, config, {
+            deadline: Date.now() + 5_000, made: 0, skipped: 0, failed: 0,
+          });
         } catch (err) {
           log.warn(`Identity refresh failed: ${err}`);
         }
@@ -438,9 +440,6 @@ async function streamAndFlush(
         `Flushed ${accepted.length}/${batch.length} records. Cursor: ${checkpoint}`,
       );
     } else {
-      if (identityEntries.length > 0) {
-        await flushIdentities(identityEntries);
-      }
       if (checkpoint !== null) {
         const early = takeExcludedDiagnostics();
         try {
@@ -454,6 +453,12 @@ async function streamAndFlush(
         }
       }
     }
+    if (checkpoint === null) return;
+    try {
+      await drainActorWork(db, config, Date.now() + 5_000);
+    } catch (error) {
+      log.warn(`Actor enrichment failed: ${error}`);
+    }
   };
   const flush = (): Promise<void> => {
     const work = flushPending.catch(() => {}).then(flushWork);
@@ -465,18 +470,22 @@ async function streamAndFlush(
   // idle, which is the whole point — without it, buffered events strand until
   // the next event or abort. Errors log and retry next interval rather than
   // propagate, so transient DB hiccups don't force a reconnect.
+  let timerPending = false;
   const flushTimer = setInterval(() => {
     if (Date.now() - lastProgress >= FAILOVER_AFTER_MS) {
       log.warn(`[ingest] no verified progress on ${session.service}; quiet or stalled, staying on this service`);
       lastProgress = Date.now();
     }
+    // A slow enrichment must not build an unbounded chain of timer flushes.
+    if (timerPending) return;
+    timerPending = true;
     flush().catch((err) => {
       log.error(`Timer flush failed: ${err}`);
       if (isNamespaceReplacedError(err)) {
         replaced = err;
         streamAbort.abort();
       }
-    });
+    }).finally(() => { timerPending = false; });
   }, flushIntervalMs);
 
   const onAbort = () => {
@@ -581,9 +590,9 @@ async function streamAndFlush(
         accountBuffer.push(accountUpdate(event));
       } else if (
         event.kind === "identity" &&
-        event.identity.handle !== undefined
+        !repositoryExcludedByDid(config, event.did)
       ) {
-        identityBuffer.set(event.did, event.identity.handle);
+        identityBuffer.set(event.did, event.identity.handle ?? null);
       }
 
       accounted(event);
@@ -593,7 +602,7 @@ async function streamAndFlush(
       if (
         buffer.length >= batchSize ||
         accountBuffer.length >= batchSize * 10 ||
-        identityBuffer.size >= batchSize * 10
+        identityBuffer.size >= Math.min(500, batchSize * 10)
       ) {
         await flush();
       }

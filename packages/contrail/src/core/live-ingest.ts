@@ -16,14 +16,11 @@ import {
   saveJetstreamCursorStatement,
   saveJetstreamServiceStatement,
   saveOrderedSourcePositionStatement,
-  isNamespaceReplacedError,
-  namespaceGuardStatements,
   type CommitAnchor,
   type CursorFence,
   type WitnessedPosition,
 } from "./db";
 import { createIngestEvent, recordTimeUs } from "./ingest";
-import { applyIdentityEventStatement } from "./identity";
 import { type AccountUpdate } from "./moderation";
 
 type JetstreamCommitEvent = Extract<JetstreamLiveEvent, { kind: "commit" }>;
@@ -198,35 +195,4 @@ export function jetstreamCheckpointStatements(
       ? [saveOrderedSourcePositionStatement(db, config.orderedSource, cursor)]
       : []),
   ];
-}
-
-/** Flush buffered handle updates in bounded `db.batch()` chunks. Returns how
- * many chunks committed cleanly; per-chunk errors are forwarded to `onError`
- * rather than aborting forward progress, except that a writer whose namespace
- * was replaced has to stop. */
-export async function flushIdentityUpdates(
-  db: Database,
-  entries: ReadonlyArray<[string, string]>,
-  batchSize: number,
-  fence: CursorFence,
-  onError: (chunk: ReadonlyArray<[string, string]>, error: unknown) => void,
-): Promise<number> {
-  let committed = 0;
-  for (let index = 0; index < entries.length; index += batchSize) {
-    const chunk = entries.slice(index, index + batchSize);
-    try {
-      const updatedAt = Date.now();
-      await db.batch([
-        ...chunk.map(([did, handle]) =>
-          applyIdentityEventStatement(db, did, handle, updatedAt),
-        ),
-        ...namespaceGuardStatements(db, fence),
-      ]);
-      committed++;
-    } catch (error) {
-      if (isNamespaceReplacedError(error)) throw error;
-      onError(chunk, error);
-    }
-  }
-  return committed;
 }

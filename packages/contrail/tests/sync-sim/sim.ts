@@ -993,6 +993,10 @@ export async function shrink(
               { ...step, end: "close" },
               { ...step, batchSize: 50 },
               { ...step, batchSize: 1 },
+              // Preserve adjacent failures across the flush and its retry
+              // while moving both to the end of a shorter history.
+              ...(step.faults.length > 1 ? [{ ...step, batchSize: 50, deliver: 1,
+                faults: step.faults.map(fault => ({ ...fault, at: fault.at - Math.min(...step.faults.map(f => f.at)) + 1 })) }] : []),
               // An earlier failing transaction needs fewer operations before it.
               ...(step.faults.some((fault) => fault.at > 0)
                 ? [{ ...step, faults: step.faults.map((fault) => ({ ...fault, at: Math.max(0, fault.at - 1) })) }]
