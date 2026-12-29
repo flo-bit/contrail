@@ -130,6 +130,56 @@ describe("scheduled label ingestion", () => {
     expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(0);
   });
 
+  it("retries live when the deadline expires before the socket opens", async () => {
+    const config = policy(["!hide"]);
+    config.labels!.sources[0]!.backfill = false;
+    const { db } = await setup(config);
+    await db.prepare("UPDATE labeler_cursors SET cursor = 0").run();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const first = runLabelIngestCycle(db, config, 1000);
+    const connecting = await socket();
+    Object.defineProperty(connecting, "readyState", { get: () => connecting.closed ? 3 : 0 });
+    await vi.advanceTimersByTimeAsync(1000);
+    await first;
+    expect(connecting.closed).toBe(true);
+    LabelSocket.instances = [];
+    const retry = runLabelIngestCycle(db, config, 1000);
+    const live = await socket();
+    expect(new URL(live.url).searchParams.has("cursor")).toBe(false);
+    live.close();
+    await retry;
+  });
+
+  it("preserves a newer worker's replay cutoff when a stale socket reports OutdatedCursor", async () => {
+    const config = policy(["!hide"]);
+    config.labels!.sources[0]!.backfill = false;
+    const { db } = await setup(config);
+    const since = String(Date.now());
+    const key = `labeler_live_since:${src}`;
+    await db.prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, ?)").bind(key, since).run();
+    const stale = runLabelIngestCycle(db, config, 5000);
+    const lagging = await socket();
+    const newer = runLabelIngestCycle(db, config, 5000);
+    await vi.waitFor(() => expect(LabelSocket.instances).toHaveLength(2));
+    const current = LabelSocket.instances[1]!;
+    current.frame({ seq: 11, labels: [] });
+    current.close();
+    await newer;
+    lagging.frame({ name: "OutdatedCursor" }, "#info");
+    await stale;
+    expect(await cursor(db)).toBe(11);
+    expect(await db.prepare("SELECT value FROM _contrail_meta WHERE key = ?").bind(key).first()).toEqual({ value: since });
+    LabelSocket.instances = [];
+    const next = runLabelIngestCycle(db, config, 1000);
+    const resumed = await socket();
+    expect(new URL(resumed.url).searchParams.get("cursor")).toBe("11");
+    resumed.frame({ seq: 12, labels: [{ ...label, cts: new Date(Number(since) - 3_600_000).toISOString() }] });
+    resumed.close();
+    await next;
+    expect(await cursor(db)).toBe(12);
+    expect(await db.prepare("SELECT uri FROM labels").first()).toBeNull();
+  });
+
   it("does not keep replaying zero when a quiet replay is rejected", async () => {
     const config = policy(["!hide"]);
     config.labels!.sources[0]!.backfill = false;

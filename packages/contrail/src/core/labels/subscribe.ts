@@ -362,6 +362,8 @@ async function pumpOneLabeler(
   if (Number.isFinite(timeoutMs)) {
     deadlineTimer = setTimeout(() => {
       log.log(`[labels] ${source.did} cycle deadline reached, closing`);
+      // A timed-out handshake is not a quiet subscription. Check before close changes readyState.
+      if (ws.readyState === 0) failed = true;
       cleanup();
       flush().then(resolveDone, rejectDone);
     }, Math.max(0, deadline - Date.now()));
@@ -427,9 +429,11 @@ async function pumpOneLabeler(
             db.prepare(`INSERT INTO labeler_cursors (did, cursor) VALUES (?, 0)
               ON CONFLICT(did) DO UPDATE SET cursor = 0 WHERE labeler_cursors.cursor = ?`)
               .bind(source.did, state.cursor),
-            ...(liveOnly ? [db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, 'recover')
+            // If another worker advanced the cursor, preserve its replay cutoff too.
+            ...(liveOnly ? [db.prepare(`INSERT INTO _contrail_meta (key, value)
+              SELECT ?, 'recover' FROM labeler_cursors WHERE did = ? AND cursor = 0
               ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
-              .bind(sinceKey)] : []),
+              .bind(sinceKey, source.did)] : []),
           ]);
           highestSeq = state.cursor = 0;
           if (liveOnly) log.warn(`[labels] ${source.did} cursor expired; rejoining live, labels may have been missed`);
