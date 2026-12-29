@@ -723,7 +723,7 @@ describe("label admission and recovery", () => {
     const stale = action({ subject: actor, action: "!hide" }, "stale");
     await ingestRecords(db, [stale], config);
     await db
-      .prepare("INSERT INTO identities (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'moderator.example', ?, ?)")
       .bind(moderator, "https://pds.example", Date.now())
       .run();
     // Twelve remote actions, one per page; `stale` was deleted remotely.
@@ -759,7 +759,7 @@ describe("label admission and recovery", () => {
     const created = action({ subject: actor, action: "!hide" });
     await ingestRecords(db, [created], config);
     await db
-      .prepare("INSERT INTO identities (did, pds, resolved_at) VALUES (?, ?, ?)")
+      .prepare("INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'moderator.example', ?, ?)")
       .bind(moderator, "https://pds.example", Date.now())
       .run();
     let batches = 0;
@@ -794,7 +794,7 @@ describe("label admission and recovery", () => {
     );
     await db
       .prepare(
-        "INSERT INTO identities (did, pds, resolved_at) VALUES (?, ?, ?)",
+        "INSERT INTO identities (did, handle, pds, resolved_at) VALUES (?, 'moderator.example', ?, ?)",
       )
       .bind(moderator, "https://pds.example", Date.now())
       .run();

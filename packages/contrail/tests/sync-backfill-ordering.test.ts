@@ -19,6 +19,8 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+// The scripted PDS serves only the foreground requests under test.
+vi.mock("../src/core/profile-backfill", () => ({ drainActorWork: vi.fn() }));
 vi.mock("../src/core/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/core/identity")>()),
   refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),

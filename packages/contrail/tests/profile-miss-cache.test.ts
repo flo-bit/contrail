@@ -17,8 +17,7 @@ async function setup() {
     namespace: "rsvp.atmo",
     collections: {},
     profiles: [{ collection: "app.bsky.actor.profile", shortName: "profile" }],
-    // A day-old identity is re-resolved; keep its PDS fallback offline (the
-    // default DID resolver keeps the real fetch it was built with).
+    // Keep DID fallback offline.
     networkOverrides: {
       resolver: {
         resolve: async () => {
@@ -57,12 +56,11 @@ describe("profile miss cache survives the Contrail upgrade", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     vi.setSystemTime(Date.now() + 2 * HOUR);
     await read();
-    // The miss is retried, and the now day-old identity is re-resolved.
+    // Only the miss is retried. Reading a day-old handle costs no lookup.
     expect(
       fetcher.mock.calls.map((call) => new URL(String((call as unknown[])[0])).pathname),
     ).toEqual([
       "/xrpc/com.atproto.repo.getRecord",
-      "/xrpc/com.bad-example.identity.resolveMiniDoc",
       "/xrpc/com.atproto.repo.getRecord",
     ]);
   });

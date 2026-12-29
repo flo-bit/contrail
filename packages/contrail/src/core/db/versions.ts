@@ -203,7 +203,9 @@ export function selectMutationWinners(
     const version = versionForEvent(event);
     const batchWinner = winners.get(event.uri);
     const current = batchWinner?.version ?? durable.get(event.uri);
-    if (current && compareRecordVersions(version, current) <= 0) {
+    // A PDS profile read has no revision or source position. Even an old
+    // durable tombstone wins, including after a projection conflict retry.
+    if (current && (version.source_id === "pds-profile" || compareRecordVersions(version, current) <= 0)) {
       superseded++;
       continue;
     }

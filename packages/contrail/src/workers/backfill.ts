@@ -22,10 +22,24 @@ import {
   DEFAULT_D1_BATCH_SIZE,
   DEFAULT_REBUILD_CHUNK_SIZE,
   loadAlluviumExport,
+  getAlluviumBootstrapState,
   type AlluviumProgress,
   type AlluviumTransportOptions,
 } from "../adapters/alluvium.js";
 import { openWranglerD1 } from "./wrangler.js";
+import { backfillProfiles, type ProfileStats } from "../core/profile-backfill.js";
+
+export async function backfillProfilesDatabase(contrail: Contrail, db: Database) {
+  const bootstrap = await getAlluviumBootstrapState(db);
+  if (bootstrap && bootstrap.phase !== "complete") {
+    throw new Error("Resume the unfinished export with --alluvium --profiles instead");
+  }
+  return backfillProfiles(db, contrail.config);
+}
+
+export function backfillProfilesViaWrangler(opts: WranglerCommon) {
+  return withWrangler(opts, backfillProfilesDatabase);
+}
 
 interface WranglerCommon {
   config: ContrailConfig;
@@ -104,6 +118,7 @@ export async function backfillAll(
 }
 
 export interface AlluviumBootstrapOptions {
+  profiles?: boolean;
   /** Alluvium HTTP origin. Default: {@link DEFAULT_ALLUVIUM_ENDPOINT}. */
   endpoint?: string | URL;
   /** Bearer token, when the service requires one. */
@@ -144,6 +159,7 @@ export interface AlluviumBootstrapDatabaseOptions extends AlluviumBootstrapOptio
 }
 
 export interface AlluviumBootstrapResult {
+  profiles?: ProfileStats;
   elapsedMs: number;
   /** Position live ingestion resumes from: a timestamp cursor. */
   handoff: SourcePosition;
@@ -170,6 +186,7 @@ async function runAlluviumBootstrap(
       : undefined;
   const started = performance.now();
   const result = await loadAlluviumExport(db, contrail.config, {
+    profiles: opts.profiles,
     endpoint: opts.endpoint,
     token: opts.token,
     source,
@@ -183,6 +200,7 @@ async function runAlluviumBootstrap(
     onProgress: opts.onProgress,
   });
   return {
+    ...(result.profiles ? { profiles: result.profiles } : {}),
     elapsedMs: Math.round(performance.now() - started),
     handoff: result.handoff,
     liveCursor: result.liveCursor,

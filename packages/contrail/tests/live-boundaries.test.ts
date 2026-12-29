@@ -160,8 +160,8 @@ describe.each(["scheduled", "persistent"] as const)("ordered account evidence, %
     await consume(mode, traced, config, events);
     expect(await getLastCursor(db)).toBe(508);
     expect(await hidden()).toBe(true);
-    // Only the scheduled run gave the initial post an identity placeholder.
-    expect({ writes, dirty, lookups }).toEqual({ writes: 501, dirty: 2, lookups: mode === "scheduled" ? 3 : 4 });
+    // Both writers give the initial post an identity placeholder.
+    expect({ writes, dirty, lookups }).toEqual({ writes: 501, dirty: 2, lookups: 3 });
   });
 
   it("preserves first-service lowering and the subsequent release for every split", async () => {

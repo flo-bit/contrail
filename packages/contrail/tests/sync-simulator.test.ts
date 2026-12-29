@@ -27,6 +27,7 @@ import {
 
 // No network and no real backoff: identity refresh is a remote lookup, and
 // reconnect delays would only slow the simulated clock.
+vi.mock("../src/core/profile-backfill", () => ({ drainActorWork: vi.fn() }));
 vi.mock("../src/core/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/core/identity")>()),
   refreshStaleIdentities: vi.fn().mockResolvedValue(undefined),

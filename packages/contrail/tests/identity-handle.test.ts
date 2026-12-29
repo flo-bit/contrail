@@ -90,6 +90,20 @@ describe("getPDS heals a PDS-but-no-handle row", () => {
     expect((await readIdentity(DID))?.handle).toBeNull();
   });
 
+  it.each(["partial", "failed"])("shares a %s lookup and throttles a missing handle, but not a migration", async kind => {
+    await seedIdentity(DID, null, PDS, Date.now());
+    if (kind === "partial") slingshotReturns({ did: DID, pds: PDS });
+    else fetchSpy.mockRejectedValue(new Error("unavailable"));
+    const read = () => getPDS(DID, db, NO_DIRECTORY);
+    expect(await Promise.all([read(), read(), read()])).toEqual([PDS, PDS, PDS]);
+    for (let i = 0; i < 10; i++) expect(await read()).toBe(PDS);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await db.prepare("UPDATE identities SET pds = NULL WHERE did = ?").bind(DID).run();
+    slingshotReturns({ did: DID, pds: "https://new.test" });
+    expect(await read()).toBe("https://new.test");
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("does NOT re-resolve a complete row (PDS + handle)", async () => {
     await seedIdentity(DID, "bob.test", PDS, Date.now());
 

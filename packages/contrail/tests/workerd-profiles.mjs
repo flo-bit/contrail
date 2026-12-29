@@ -2,6 +2,8 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
+import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -23,6 +25,21 @@ const stateDir = await mkdtemp(
 const port = await availablePort();
 const inspectorPort = await availablePort();
 const origin = `http://127.0.0.1:${port}`;
+const requests = [];
+const pds = createHttpServer((req, res) => {
+  const url = new URL(req.url, "http://localhost");
+  requests.push(url.pathname);
+  if (url.searchParams.get("repo") === "did:plc:redirect") {
+    res.writeHead(302, { Location: "/must-not-follow" });
+    return res.end("redirect");
+  }
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify({ cid: "read-through", value: { displayName: "Local PDS" } }));
+});
+await new Promise((ready, reject) => {
+  pds.once("error", reject);
+  pds.listen(0, "127.0.0.1", ready);
+});
 let output = "";
 const child = spawn(
   resolve(root, "node_modules/.bin/wrangler"),
@@ -36,6 +53,8 @@ const child = spawn(
     String(inspectorPort),
     "--persist-to",
     stateDir,
+    "--var",
+    `TEST_PDS:http://127.0.0.1:${pds.address().port}`,
   ],
   {
     cwd: root,
@@ -74,6 +93,7 @@ try {
     throw new Error(
       `Profile smoke failed (${response.status}): ${await response.text()}`,
     );
+  assert.deepEqual(requests, Array(2).fill("/xrpc/com.atproto.repo.getRecord"));
   console.log(
     "workerd profile reads passed:",
     JSON.stringify(await response.json()),
@@ -83,6 +103,7 @@ try {
   console.error(output.slice(-20_000));
   process.exitCode = 1;
 } finally {
+  pds.close();
   if (child.exitCode === null) {
     child.kill("SIGTERM");
     await Promise.race([

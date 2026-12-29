@@ -257,7 +257,8 @@ describe.skipIf(TEST_POSTGRES)("scheduled ingest under a backlog: cost and progr
     const singleRead = await catchUp({ maxCandidates: 2_000 }, 4_000, "new authors", false);
     expect(normal.cycles).toBe(1);
     expect(singleRead.cycles).toBe(3);
-    expect(singleRead.roundTrips).toBeLessThanOrEqual(373);
+    // Includes bounded global identity lookups and one due-work read per cycle.
+    expect(singleRead.roundTrips).toBeLessThanOrEqual(385);
     expect(normal.roundTrips).toBeLessThan(singleRead.roundTrips);
   }, 120_000);
 

@@ -24,7 +24,7 @@ import {
   resolveHydrates,
   resolveReferences,
 } from "./hydrate";
-import { collectDids, resolveProfiles } from "./profiles";
+import { collectDids, indexedAuthorProfiles } from "./profiles";
 import { resolveActor } from "../identity";
 import type { FormattedRecord } from "./helpers";
 import { capitalize, fieldToParam, formatRecord, parseIntParam } from "./helpers";
@@ -237,7 +237,7 @@ export async function runPipeline(
   });
   const allDids = collectDids(rows, hydrates, refs);
   const profileMap = wantProfiles
-    ? await resolveProfiles(db, config, allDids)
+    ? await indexedAuthorProfiles(db, config, allDids)
     : undefined;
 
   let labelersApplied: string[] | undefined;
@@ -393,7 +393,7 @@ export function registerCollectionRoutes(
         const allDids = collectDids([row], hydrates, refs);
         const profileMap =
           params.get("profiles") === "true"
-            ? await resolveProfiles(resolvedDb, config, allDids)
+            ? await indexedAuthorProfiles(resolvedDb, config, allDids)
             : undefined;
 
         let labelersApplied: string[] | undefined;
