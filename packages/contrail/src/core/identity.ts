@@ -1,14 +1,10 @@
 import type { Did } from "@atcute/lexicons";
-import type { ContrailConfig, Database, Logger, Statement } from "./types";
+import type { ContrailConfig, Database, Statement } from "./types";
 import { isDid, isHandle } from "@atcute/lexicons/syntax";
 import { resolveIdentityOnce } from "./client";
 import { saveIdentity } from "./identity-store";
 
 const STALE_MS = 24 * 60 * 60 * 1000; // 24 hours
-const HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS = 2_000;
-/** After a did:plc lookup times out, hydration in this process answers from
- * stored handles for this long, so a slow resolver cannot hold every read. */
-export const HYDRATION_REFRESH_PAUSE_MS = 60_000;
 
 export interface Identity {
   did: string;
@@ -33,8 +29,9 @@ async function fetchAndSave(
   config?: ContrailConfig,
   signal?: AbortSignal,
 ): Promise<Identity> {
-  const { identity: resolved, at } = await resolveIdentityOnce(identifier, config, signal);
+  const { identity: resolved, at, primed } = await resolveIdentityOnce(identifier, config, signal);
   const observed = cached ? cached.attempted_at ?? cached.resolved_at : null;
+  if (primed && cached && observed !== null && at < observed) return cached;
   await saveIdentity(db, identifier, resolved, at, observed, config);
   return {
     did: identifier,
@@ -98,80 +95,8 @@ export async function resolveIdentities(
   return map;
 }
 
-let hydrationRefreshPausedUntil = 0;
-
-/** @internal */
-export function __resetIdentityRefreshForTests(): void {
-  hydrationRefreshPausedUntil = 0;
-}
-
-/** Whether hydration is answering from stored handles after a timeout. */
-export function hydrationRefreshPaused(): boolean {
-  return Date.now() < hydrationRefreshPausedUntil;
-}
-
-/** Whether a stored identity is older than the refresh interval (24 hours). */
-export function identityStale(resolvedAt: number): boolean {
-  return isStale(resolvedAt);
-}
-
-/** Settle with `promise`, or reject once `signal` aborts, whichever is first.
- * A configured resolver may ignore the signal; the read does not wait on it. */
-function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    if (signal.aborted) return onAbort();
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-async function refreshIdentity(
-  db: Database,
-  did: string,
-  observed: number,
-  config?: ContrailConfig,
-): Promise<void> {
-  const signal = AbortSignal.timeout(HYDRATION_IDENTITY_REFRESH_TIMEOUT_MS);
-  let lookup: Awaited<ReturnType<typeof resolveIdentityOnce>> | undefined;
-  try {
-    lookup = await untilAborted(resolveIdentityOnce(did, config, signal), signal);
-  } catch (error) {
-    if (!signal.aborted) throw error;
-    // A did:plc lookup that times out means the resolver or PLC is slow, so
-    // stop waiting on it for a while. A did:web host is one account's problem.
-    if (did.startsWith("did:plc:")) {
-      hydrationRefreshPausedUntil = Date.now() + HYDRATION_REFRESH_PAUSE_MS;
-    }
-  }
-  await saveIdentity(db, did, lookup?.identity, lookup?.at ?? Date.now(), observed, config);
-}
-
-/**
- * Re-resolve stored identities whose handle may be out of date, in parallel,
- * each bounded by a short timeout. Profile hydration uses this so a handle
- * change reaches readers even when the account writes nothing that is indexed.
- */
-export async function refreshIdentities(
-  db: Database,
-  stale: Array<[string, number]>,
-  config?: ContrailConfig,
-): Promise<void> {
-  if (hydrationRefreshPaused()) return;
-  await Promise.allSettled(
-    stale.filter(([did]) => isDid(did)).map(([did, at]) => refreshIdentity(db, did, at, config)),
-  );
-}
-
+/** Public routing only, never ownership proof. Unknown, stale or ambiguous
+ * mappings need a fresh handle lookup, not just a DID's last claim. */
 export async function resolveActor(
   db: Database,
   actor: string,
@@ -180,13 +105,11 @@ export async function resolveActor(
   if (isDid(actor)) return actor;
   if (!isHandle(actor)) return null;
 
-  // Look up handle in identities table
-  const cached = await db
-    .prepare("SELECT did, resolved_at FROM identities WHERE handle = ? ORDER BY resolved_at DESC LIMIT 1")
-    .bind(actor)
-    .first<{ did: string; resolved_at: number }>();
-
-  if (cached && !isStale(cached.resolved_at)) return cached.did;
+  const { results } = await db
+    .prepare("SELECT did FROM identities WHERE handle = ? AND resolved_at > ? LIMIT 2")
+    .bind(actor, Date.now() - STALE_MS)
+    .all<{ did: string }>();
+  if (results.length === 1) return results[0]!.did;
 
   // Resolve via slingshot
   const { identity: resolved, at } = await resolveIdentityOnce(actor, config);
@@ -201,20 +124,22 @@ export async function resolveActor(
 /**
  * Apply a handle change from a Jetstream `#identity` event.
  *
- * UPDATE-only — does not create a row for unknown DIDs (we'd lack PDS, and
- * partial rows confuse the rest of the pipeline). PDS column is left
- * untouched; it gets refreshed lazily via `getPDS` / next slingshot resolve.
+ * UPDATE only. Even an unchanged handle can signal a PDS migration. Advance
+ * the CAS clock even for two observations in the same millisecond.
  */
 export function applyIdentityEventStatement(
   db: Database,
   did: string,
-  handle: string,
+  handle: string | null,
   updatedAt = Date.now(),
+  guard: { sql: string; args: (string | number)[] } = { sql: "", args: [] },
 ): Statement {
   return db
-    .prepare(`UPDATE identities SET handle = ?, resolved_at = ?, attempted_at = ?,
-      pds_resolved_at = COALESCE(pds_resolved_at, resolved_at) WHERE did = ?`)
-    .bind(handle, updatedAt, updatedAt, did);
+    .prepare(`UPDATE identities SET handle = ?, resolved_at = ?,
+      attempted_at = CASE WHEN COALESCE(attempted_at, resolved_at) >= ?
+        THEN COALESCE(attempted_at, resolved_at) + 1 ELSE ? END,
+      pds = NULL, pds_resolved_at = NULL WHERE did = ? ${guard.sql}`)
+    .bind(handle, handle ? updatedAt : 0, updatedAt, updatedAt, did, ...guard.args);
 }
 
 export async function applyIdentityEvent(
@@ -252,8 +177,7 @@ export interface IdentityLookups {
 /** Look up the identities among `dids` that are missing or stale, one after the
  * other. With `lookups`, a few at a time: each is limited in time, and none
  * starts after the deadline or once one was cut off. For a lookup that is
- * skipped or cut off nothing is saved, so the author's next record or profile
- * read looks again. */
+ * skipped or cut off nothing is saved, so the author's next record can retry. */
 export async function refreshStaleIdentities(
   db: Database,
   dids: string[],

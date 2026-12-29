@@ -1,7 +1,10 @@
 import { encode } from "@atcute/cbor";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDb, makeEvent, TEST_CONFIG } from "./helpers";
+import { labelsBackfillDatabase } from "../src/workers/backfill";
+import { runLabelBackfillQueue } from "../src/core/moderation-sync";
 import {
+  hydrateLabels,
   ingestRecords,
   initSchema,
   queryRecords,
@@ -46,11 +49,10 @@ function policy(values: string[]) {
   });
 }
 
-async function setup() {
+async function setup(config = policy(["!hide"])) {
   LabelSocket.instances = [];
   vi.stubGlobal("WebSocket", LabelSocket);
   const db = createTestDb();
-  const config = policy(["!hide"]);
   await initSchema(db, config);
   await ingestRecords(db, [makeEvent()], config);
   await db.prepare("INSERT INTO labeler_cursors (did, cursor, endpoint, resolved_at) VALUES (?, 10, ?, ?)")
@@ -74,6 +76,283 @@ afterEach(() => {
 });
 
 describe("scheduled label ingestion", () => {
+  it("one-off backfill ignores moving live-only cursors and moderator sources, even with history enabled elsewhere", async () => {
+    const config = resolveConfig({ ...policy(["!hide"]),
+      moderation: { moderators: ["did:plc:mod"], reports: false },
+      labels: { sources: [{ did: src, endpoint: "https://labels.example", subjects: "known", scope: "accounts", backfill: false }] },
+    });
+    const { db } = await setup(config);
+    expect(await labelsBackfillDatabase({ db, config, cycleTimeoutMs: 10 })).toEqual({ cycles: 0, ran: false });
+    expect(LabelSocket.instances).toHaveLength(0);
+    expect(await db.prepare("SELECT completed FROM label_backfill_queue").first()).toEqual({ completed: 0 });
+    const mixed = resolveConfig({ ...config, labels: { sources: [...config.labels!.sources,
+      { did: "did:plc:historic", endpoint: "https://history.example" }] } });
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) {
+        super(url);
+        void db.prepare("UPDATE labeler_cursors SET cursor = cursor + 1 WHERE did = ?").bind(src).run().then(() => this.close());
+      }
+    });
+    const result = await labelsBackfillDatabase({ db, config: mixed, cycleTimeoutMs: 1000,
+      onCycle: ({ cycle }) => { if (cycle > 3) throw new Error("busy stream stalled backfill"); } });
+    expect(result).toEqual({ cycles: 2, ran: true });
+    expect(await cursor(db)).toBe(12);
+    expect(LabelSocket.instances.map((ws) => new URL(ws.url).hostname)).toEqual(["history.example", "history.example"]);
+  });
+
+  it("anchors before CLI checks, applies intervening retractions and resumes without another lookup", async () => {
+    const config = policy(["!hide"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    await db.prepare("DELETE FROM labeler_cursors").run();
+    // Even a previous quiet live attempt must not trigger a replay from zero.
+    await db.prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, ?)")
+      .bind(`labeler_live_since:${src}`, String(Date.now())).run();
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) {
+        super(url);
+        queueMicrotask(() => {
+          if (!new URL(url).searchParams.has("cursor")) this.frame({ seq: 100, labels: [] });
+          else this.frame({ seq: 101, labels: [{ ...label, neg: true, cts: "2026-01-01T00:00:00.001Z" }] });
+          this.close();
+        });
+      }
+    });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      expect(await cursor(db)).toBe(100);
+      expect(new URL(String(input)).searchParams.getAll("uriPatterns")).toEqual([did]);
+      return Response.json({ labels: [label] });
+    });
+    for (let i = 0; i < 2; i++) {
+      const result = await labelsBackfillDatabase({ db, config, accounts: true });
+      expect(result.accounts).toEqual([{ source: src, checked: 1, hidden: 0, pending: 0, failed: 0, seeded: true, stream: true, complete: true }]);
+      expect(result.ran).toBe(false);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(LabelSocket.instances.map(ws => new URL(ws.url).searchParams.get("cursor"))).toEqual([null, "100", "101"]);
+    expect(await cursor(db)).toBe(101);
+  });
+
+  it.each(["quiet", "error", "outdated"])("does not certify a %s CLI anchor or consume cron's quiet replay", async probe => {
+    const config = policy(["!hide"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    await db.prepare("DELETE FROM labeler_cursors").run();
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) {
+        super(url);
+        queueMicrotask(() => {
+          if (LabelSocket.instances.length === 1 && probe === "error") this.dispatchEvent(new Event("error"));
+          if (LabelSocket.instances.length === 1 && probe === "outdated") this.frame({ name: "OutdatedCursor" }, "#info");
+          if (new URL(url).searchParams.get("cursor") === "0") this.frame({ seq: 50, labels: [] });
+          this.close();
+        });
+      }
+    });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }));
+    expect((await labelsBackfillDatabase({ db, config, accounts: true })).accounts?.[0])
+      .toMatchObject({ checked: 0, pending: 1, stream: false, complete: false });
+    expect(fetch).not.toHaveBeenCalled();
+    await runLabelIngestCycle(db, config, 1000);
+    await runLabelIngestCycle(db, config, 1000);
+    expect(LabelSocket.instances.map(ws => new URL(ws.url).searchParams.get("cursor"))).toEqual([null, null, "0"]);
+    expect(await cursor(db)).toBe(50);
+    expect((await labelsBackfillDatabase({ db, config, accounts: true })).accounts?.[0]?.complete).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a failing source without starving another labeler's seed or lookups", async () => {
+    const config = policy(["!hide"]);
+    const other = "did:plc:healthy";
+    const source = config.labels!.sources[0]!;
+    Object.assign(source, { subjects: "known", scope: "accounts", backfill: false });
+    config.labels!.sources.push({ ...source, did: other });
+    const { db } = await setup(config);
+    await db.prepare("INSERT INTO labeler_cursors (did, cursor) VALUES (?, 9)").bind(other).run();
+    for (let n = 0; n < 12; n++) await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 0)")
+      .bind(`did:plc:known${n}`).run();
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) { super(url); this.close(); }
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => Response.json({ labels: [] }, {
+      status: new URL(String(input)).searchParams.get("sources") === src ? 503 : 200,
+    }));
+    const result = await labelsBackfillDatabase({ db, config, accounts: true });
+    expect(result.accounts?.[0]?.complete).toBe(false);
+    // The second worker may already have started one more lookup.
+    expect([8, 9]).toContain(result.accounts?.[0]?.failed);
+    expect(result.accounts?.[1]).toMatchObject({ checked: 13, pending: 0, seeded: true, complete: true });
+  });
+
+  it("fails a rejected handoff and rechecks completed accounts after rejoining the tip", async () => {
+    const config = policy(["!hide"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ labels: [label] }))
+      .mockImplementation(async () => Response.json({ labels: [{ ...label, neg: true }] }));
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) {
+        super(url);
+        queueMicrotask(() => {
+          const cursor = new URL(url).searchParams.get("cursor");
+          if (cursor === "10") this.frame({ name: "OutdatedCursor" }, "#info");
+          else if (!cursor) this.frame({ seq: 100, labels: [] });
+          else this.frame({ seq: 101, labels: [label] }); // stale assertion tied with the retraction
+          this.close();
+        });
+      }
+    });
+    const run = async () => (await labelsBackfillDatabase({ db, config, accounts: true })).accounts?.[0];
+    expect(await run()).toMatchObject({ checked: 1, hidden: 1, complete: false, stream: false });
+    expect(await cursor(db)).toBe(0);
+    expect(await run()).toMatchObject({ checked: 1, hidden: 0, complete: true, stream: true });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await cursor(db)).toBe(101);
+  });
+
+  it("limits continuously moving historical streams", async () => {
+    const { db, config } = await setup();
+    vi.stubGlobal("WebSocket", class extends LabelSocket {
+      constructor(url: string) {
+        super(url);
+        queueMicrotask(() => { this.frame({ seq: 10 + LabelSocket.instances.length, labels: [] }); this.close(); });
+      }
+    });
+    expect(await labelsBackfillDatabase({ db, config, cycleTimeoutMs: 1000 }))
+      .toEqual({ cycles: 10, ran: true, limited: true });
+  });
+
+  it.each(["failed", "interrupted", "outdated"])("rejoins live after a %s start and rechecks known authors", async (failure) => {
+    const config = policy(["!hide"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    await db.prepare("UPDATE label_backfill_queue SET completed = 1").run();
+    if (failure !== "outdated") await db.prepare("UPDATE labeler_cursors SET cursor = 0").run();
+    if (failure === "interrupted") {
+      await db.prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, 'connecting')").bind(`labeler_live_since:${src}`).run();
+    } else {
+      const first = runLabelIngestCycle(db, config, 1000);
+      const ws = await socket();
+      if (failure === "failed") ws.dispatchEvent(new Event("error"));
+      else ws.frame({ name: "OutdatedCursor" }, "#info");
+      await first;
+      expect(await cursor(db)).toBe(0);
+    }
+    LabelSocket.instances = [];
+    const retry = runLabelIngestCycle(db, config, 1000);
+    const live = await socket();
+    expect(new URL(live.url).searchParams.has("cursor")).toBe(false);
+    live.frame({ seq: 23, labels: [{ ...label, uri: makeEvent().uri }] });
+    live.close();
+    await retry;
+    expect(await cursor(db)).toBe(23);
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ labels: [label] }));
+    await runLabelBackfillQueue(db, config);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(0);
+  });
+
+  it("retries live when the deadline expires before the socket opens", async () => {
+    const config = policy(["!hide"]);
+    config.labels!.sources[0]!.backfill = false;
+    const { db } = await setup(config);
+    await db.prepare("UPDATE labeler_cursors SET cursor = 0").run();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    const first = runLabelIngestCycle(db, config, 1000);
+    const connecting = await socket();
+    Object.defineProperty(connecting, "readyState", { get: () => connecting.closed ? 3 : 0 });
+    await vi.advanceTimersByTimeAsync(1000);
+    await first;
+    expect(connecting.closed).toBe(true);
+    LabelSocket.instances = [];
+    const retry = runLabelIngestCycle(db, config, 1000);
+    const live = await socket();
+    expect(new URL(live.url).searchParams.has("cursor")).toBe(false);
+    live.close();
+    await retry;
+  });
+
+  it("preserves a newer worker's replay cutoff when a stale socket reports OutdatedCursor", async () => {
+    const config = policy(["!hide"]);
+    config.labels!.sources[0]!.backfill = false;
+    const { db } = await setup(config);
+    const since = String(Date.now());
+    const key = `labeler_live_since:${src}`;
+    await db.prepare("INSERT INTO _contrail_meta (key, value) VALUES (?, ?)").bind(key, since).run();
+    const stale = runLabelIngestCycle(db, config, 5000);
+    const lagging = await socket();
+    const newer = runLabelIngestCycle(db, config, 5000);
+    await vi.waitFor(() => expect(LabelSocket.instances).toHaveLength(2));
+    const current = LabelSocket.instances[1]!;
+    current.frame({ seq: 11, labels: [] });
+    current.close();
+    await newer;
+    lagging.frame({ name: "OutdatedCursor" }, "#info");
+    await stale;
+    expect(await cursor(db)).toBe(11);
+    expect(await db.prepare("SELECT value FROM _contrail_meta WHERE key = ?").bind(key).first()).toEqual({ value: since });
+    LabelSocket.instances = [];
+    const next = runLabelIngestCycle(db, config, 1000);
+    const resumed = await socket();
+    expect(new URL(resumed.url).searchParams.get("cursor")).toBe("11");
+    resumed.frame({ seq: 12, labels: [{ ...label, cts: new Date(Number(since) - 3_600_000).toISOString() }] });
+    resumed.close();
+    await next;
+    expect(await cursor(db)).toBe(12);
+    expect(await db.prepare("SELECT uri FROM labels").first()).toBeNull();
+  });
+
+  it("does not keep replaying zero when a quiet replay is rejected", async () => {
+    const config = policy(["!hide"]);
+    config.labels!.sources[0]!.backfill = false;
+    const { db } = await setup(config);
+    await db.prepare("UPDATE labeler_cursors SET cursor = 0").run();
+    for (const expected of [null, "0", null, null]) {
+      LabelSocket.instances = [];
+      const work = runLabelIngestCycle(db, config, 1000);
+      const ws = await socket();
+      expect(new URL(ws.url).searchParams.get("cursor")).toBe(expected);
+      if (expected === "0") ws.frame({ name: "OutdatedCursor" }, "#info");
+      ws.close();
+      await work;
+    }
+  });
+
+  it("advances record-only frames without lookups and enforces known authors without identities", async () => {
+    const config = policy(["!takedown", "!warn"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    expect(await db.prepare("SELECT did FROM identities").first()).toBeNull();
+    const record = { ...label, uri: makeEvent().uri, val: "!takedown" };
+    const account = { ...record, uri: did, cts: new Date().toISOString() };
+    const cycle = async (seq: number, labels: object[]) => {
+      LabelSocket.instances = [];
+      const work = runLabelIngestCycle(db, config, 1_000);
+      const ws = await socket();
+      ws.frame({ seq, labels });
+      ws.close();
+      await work;
+      expect(await cursor(db)).toBe(seq);
+    };
+    const prepare = vi.spyOn(db, "prepare");
+    await cycle(11, [{ ...record, cts: account.cts, neg: true }]);
+    expect(prepare.mock.calls.map(([sql]) => sql).join(" ")).not.toMatch(/FROM (identities|records_event|labels)\b/i);
+    await cycle(12, [account, { ...account, uri: "did:plc:unknown" }, { ...account, uri: record.uri }]);
+    expect((await db.prepare("SELECT uri FROM labels").all()).results).toEqual([{ uri: did }]);
+    expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(0);
+    await cycle(13, [
+      { ...account, neg: true, cts: new Date(Date.now() + 1000).toISOString() },
+      { ...account, val: "!warn" },
+    ]);
+    expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(1);
+    expect((await hydrateLabels(db, [did], [src]))[did]?.map((l) => l.val)).toEqual(["!warn"]);
+    await ingestRecords(db, [makeEvent({ operation: "delete", time_us: Date.now() * 1000 + 1 })], config);
+    expect(await db.prepare("SELECT did FROM records_event").first()).toBeNull();
+    await cycle(14, [{ ...account, val: "!warn", neg: true, cts: new Date(Date.now() + 2000).toISOString() }]);
+    expect(await hydrateLabels(db, [did], [src])).toEqual({});
+  });
+
   it("pumps every external source each cycle and resumes cursor-only checkpoints", async () => {
     const { db, config: initial } = await setup();
     const second = "did:plc:second";

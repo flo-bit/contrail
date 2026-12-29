@@ -85,6 +85,11 @@ describe("networkOverrides — appview entry points thread config", () => {
   it("jetstream ingest cycle refreshes identities via the override slingshot", async () => {
     const db = await createTestDbWithSchema();
 
+    fetchSpy.mockImplementation(async (input) => {
+      const did = new URL(String(input)).searchParams.get("identifier");
+      return did ? Response.json({ did, handle: "user.test", pds: "https://pds.allowed.test" })
+        : Response.json({ error: "RecordNotFound" }, { status: 400 });
+    });
     await runIngestCycle(db, overrideConfig(), 1_000);
 
     // refreshStaleIdentities resolved the ingested DID; before the fix it was

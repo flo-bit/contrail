@@ -5,23 +5,14 @@ import type {
   ProfileConfig,
 } from "../types";
 import { recordsTableName, normalizeProfileConfig } from "../types";
-import {
-  hydrationRefreshPaused,
-  identityStale,
-  refreshIdentities,
-  resolveIdentities,
-} from "../identity";
+import { resolveIdentities } from "../identity";
 import { getPDS } from "../client";
 import { cachedRepositoryDecision, excludesByPds, pdsExcluded } from "../exclusion";
 import { createIngestEvent, ingestRecords, recordTimeUs } from "../ingest";
 import type { Did } from "@atcute/lexicons";
-import { batchedInQuery, formatRecord } from "./helpers";
+import { formatRecord } from "./helpers";
 import type { SelfLabel } from "../labels";
-import { visibleRecordSql, hiddenSubjects } from "../moderation";
-
-/** Most stale identities one profile hydration re-resolves before it answers.
- * The rest keep their stored handle until a later read. */
-export const MAX_HYDRATION_IDENTITY_REFRESHES = 10;
+import { visibleRecordSql } from "../moderation";
 
 export interface ProfileEntry {
   did: string;
@@ -77,52 +68,27 @@ export function collectDids(
   return [...dids];
 }
 
-/** Profile-URI hides are distinct from account hides. Include unpinned hides
- * even without a cached record, and match CID pins only to the indexed version.
- * Used before read-through so hidden profiles are not treated as cache misses. */
-export async function hiddenProfileUris(
-  db: Database,
-  config: ContrailConfig,
-  dids: string[],
-): Promise<Set<string>> {
-  const profiles = (config.profiles ?? []).map(normalizeProfileConfig);
-  const uris = profiles.flatMap((p) =>
-    dids.map((did) => `at://${did}/${p.collection}/${p.rkey ?? "self"}`),
-  );
-  const hidden = await hiddenSubjects(db, uris);
-  for (const pc of profiles) {
-    const rows = await batchedInQuery<{ uri: string }>(
-      db,
-      `SELECT uri FROM ${recordsTableName(pc.shortName ?? pc.collection)} r
-       WHERE uri IN (__IN__) AND NOT (${visibleRecordSql("r")})`,
-      [],
-      dids.map((did) => `at://${did}/${pc.collection}/${pc.rkey ?? "self"}`),
-    );
-    for (const row of rows) hidden.add(row.uri);
-  }
-  return hidden;
-}
-
 const PROFILE_READ_BATCH_SIZE = 50;
 
 interface IndexedProfileRow extends Omit<RecordRow, "collection"> {
   indexed_uri: string | null;
   identity_did: string | null;
-  identity_attempted_at: number | null;
   repository_pds?: string | null;
   handle: string | null;
   hidden: number;
   miss_until: string | null;
+  version_uri?: string | null;
 }
 
 /** Read profiles, handles, negative-cache entries and current visibility in one
  * statement per chunk/collection. Two bindings per DID keep each statement
  * within D1's 100-parameter limit. No network work happens in this helper. */
-async function readIndexedProfiles(
+export async function readIndexedProfiles(
   db: Database,
   profileConfigs: ProfileConfig[],
   dids: string[],
   config?: ContrailConfig,
+  backfill = false,
 ) {
   // Read-through must respect durable exclusions even in a cold process.
   // As in findExcludedRepositories, repo_hosts wins ties. The table exists
@@ -130,8 +96,6 @@ async function readIndexedProfiles(
   const checkHosts = config && excludesByPds(config);
   const result: Record<string, ProfileEntry[]> = {};
   const missingIdentities = new Set<string>();
-  // Stored identities older than the refresh interval.
-  const staleIdentities = new Map<string, number>();
   const missingProfiles: Array<{ did: string; profile: ProfileConfig }> = [];
   const handles = new Map<string, string | null>();
   const visibleDids = new Set<string>();
@@ -150,16 +114,18 @@ async function readIndexedProfiles(
          candidates AS (
            SELECT requested.did, requested.uri, r.uri AS indexed_uri,
                   r.rkey, r.cid, r.record, r.time_us, r.indexed_at,
-                  i.did AS identity_did, COALESCE(i.attempted_at, i.resolved_at) AS identity_attempted_at,
+                  i.did AS identity_did,
                   ${checkHosts ? `CASE WHEN i.pds IS NOT NULL AND
                     (h.did IS NULL OR COALESCE(i.pds_resolved_at, i.resolved_at) > h.resolved_at)
                     THEN i.pds ELSE h.pds END AS repository_pds,` : ""}
+                  ${backfill ? "v.uri AS version_uri," : ""}
                   i.handle, m.value AS miss_until
            FROM requested
            LEFT JOIN ${table} r ON r.uri = requested.uri
            LEFT JOIN identities i ON i.did = requested.did
+           ${backfill ? "LEFT JOIN record_versions v ON v.uri = requested.uri" : ""}
            ${checkHosts ? "LEFT JOIN repo_hosts h ON h.did = requested.did" : ""}
-           LEFT JOIN _contrail_meta m ON m.key = 'profile-miss:' || requested.uri
+           LEFT JOIN _contrail_meta m ON m.key = '${backfill ? "profile-absent" : "profile-miss"}:' || requested.uri
          )
          SELECT p.*, CASE WHEN ${visibleRecordSql("p")} THEN 0 ELSE 1 END AS hidden
          FROM candidates p`,
@@ -181,18 +147,13 @@ async function readIndexedProfiles(
         handles.set(row.did, row.handle);
         const excluded = config && (pdsExcluded(config, row.repository_pds) ||
           cachedRepositoryDecision(config, row.did) === "excluded");
-        if (!excluded) {
-          if (!row.identity_did) missingIdentities.add(row.did);
-          else if (row.identity_attempted_at != null && identityStale(row.identity_attempted_at)) {
-            staleIdentities.set(row.did, row.identity_attempted_at);
-          }
-        }
+        if (!excluded && !row.identity_did) missingIdentities.add(row.did);
         if (row.indexed_uri) {
           (result[row.did] ??= []).push({
             ...formatProfile({ ...row, collection }),
             handle: row.handle,
           });
-        } else if (!excluded && !(Number(row.miss_until) > now)) {
+        } else if (!excluded && !row.version_uri && !(Number(row.miss_until) > now)) {
           missingProfiles.push({ did: row.did, profile });
         }
       }
@@ -209,12 +170,15 @@ async function readIndexedProfiles(
   return {
     result,
     missingIdentities: [...missingIdentities],
-    // In request order (row order differs by database), so the callers'
-    // first DIDs, such as record authors, are refreshed first.
-    staleIdentities: dids.filter((did) => staleIdentities.has(did))
-      .map((did): [string, number] => [did, staleIdentities.get(did)!]),
     missingProfiles,
   };
+}
+
+/** Authors already appear in the public record response. Preserve the DID-only
+ * fallback for label attachment even if neither name nor profile is known. */
+export async function indexedAuthorProfiles(db: Database, config: ContrailConfig, dids: string[]) {
+  const profiles = (config.profiles ?? []).map(normalizeProfileConfig);
+  return (await readIndexedProfiles(db, profiles, dids)).result;
 }
 
 export interface ResolveProfilesOptions {
@@ -247,31 +211,8 @@ export async function resolveProfiles(
       ),
     );
   }
-  // Ingest re-resolves a day-old identity only when its account writes a
-  // record, so an account that writes nothing indexed keeps a stale handle
-  // unless a read refreshes it. Re-resolve a few per read; the rest keep
-  // their stored handle until a later one.
-  const staleIdentities = hydrationRefreshPaused()
-    ? []
-    : indexed.staleIdentities.slice(0, MAX_HYDRATION_IDENTITY_REFRESHES);
-  if (
-    !indexed.missingIdentities.length &&
-    !staleIdentities.length &&
-    !indexed.missingProfiles.length
-  ) {
-    return indexed.result;
-  }
-
-  // Only missing or stale identities need resolution; fresh indexed handles
-  // and live negative-cache entries stay on the fast path.
-  await Promise.all([
-    indexed.missingIdentities.length
-      ? resolveIdentities(db, indexed.missingIdentities, config)
-      : undefined,
-    staleIdentities.length
-      ? refreshIdentities(db, staleIdentities, config)
-      : undefined,
-  ]);
+  if (!indexed.missingIdentities.length && !indexed.missingProfiles.length) return indexed.result;
+  if (indexed.missingIdentities.length) await resolveIdentities(db, indexed.missingIdentities, config);
   // Never fetch (or remember a miss for) an excluded repository's profile.
   const missingProfiles = indexed.missingProfiles.filter(
     ({ did }) => cachedRepositoryDecision(config, did) !== "excluded",
@@ -304,8 +245,10 @@ async function fetchMissingProfiles(
       const { collection, rkey: configRkey } = profile;
       const rkey = configRkey ?? "self";
       const uri = `at://${did}/${collection}/${rkey}`;
-      const miss = (duration = 3_600_000) => {
-        misses.push({ key: missKey(uri), until: Date.now() + duration });
+      const miss = (absent = false) => {
+        const until = Date.now() + (absent ? 86_400_000 : 3_600_000);
+        misses.push({ key: missKey(uri), until });
+        if (absent) misses.push({ key: `profile-absent:${uri}`, until });
         return null;
       };
       try {
@@ -315,51 +258,8 @@ async function fetchMissingProfiles(
           return cachedRepositoryDecision(config, did) === "excluded" ? null : miss();
         }
 
-        const url = new URL("/xrpc/com.atproto.repo.getRecord", pds);
-        url.searchParams.set("repo", did);
-        url.searchParams.set("collection", collection);
-        url.searchParams.set("rkey", rkey);
-
-        const response = await fetch(url.toString(), {
-          signal: AbortSignal.timeout(3_000),
-        });
-        if (!response.ok) {
-          // Only authoritative absence gets a day-long cache. Transient server
-          // errors, auth failures and unavailable accounts retry within an hour.
-          const failure = (await response.json().catch(() => null)) as {
-            error?: string;
-          } | null;
-          return miss(
-            failure?.error === "RecordNotFound" ? 86_400_000 : 3_600_000,
-          );
-        }
-        const data = (await response.json()) as {
-          uri?: string;
-          value?: unknown;
-          cid?: string;
-        };
-        if (!data.value || !data.cid || (data.uri && data.uri !== uri)) {
-          return miss();
-        }
-
-        const nowUs = Date.now() * 1000;
-        return createIngestEvent({
-          uri,
-          did,
-          collection,
-          rkey,
-          operation: "create",
-          cid: data.cid,
-          value: data.value,
-          timeUs: recordTimeUs(data.value, collection, config, nowUs),
-          indexedAt: nowUs,
-          source: {
-            id: "pds-profile",
-            time_us: nowUs,
-            revision: null,
-            cursor: null,
-          },
-        });
+        const result = await requestProfile(config, did, profile, pds, AbortSignal.timeout(3_000));
+        return result === "missing" ? miss(true) : result;
       } catch {
         return miss();
       }
@@ -380,4 +280,59 @@ async function fetchMissingProfiles(
   const events = fetched.filter((event) => event !== null);
   if (events.length === 0) return;
   await ingestRecords(db, events, config);
+}
+
+/** Bound the decoded body even for chunked or compressed PDS responses. */
+async function profileJson(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing profile response body");
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 1024 * 1024) {
+        reader.cancel().catch(() => {});
+        throw new Error("Profile response exceeds 1 MiB");
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(text + decoder.decode()) as { error?: string; uri?: string; value?: unknown; cid?: string };
+}
+
+/** A getRecord response has no ordered revision. It can only fill a gap,
+ * never outrank a Jetstream observation (including a catch-up delete). */
+export async function requestProfile(
+  config: ContrailConfig, did: string, profile: ProfileConfig, pds: string, signal: AbortSignal,
+) {
+  const { collection, rkey = "self" } = profile;
+  const uri = `at://${did}/${collection}/${rkey}`;
+  const url = new URL("/xrpc/com.atproto.repo.getRecord", pds);
+  url.search = new URLSearchParams({ repo: did, collection, rkey }).toString();
+  // workerd does not support redirect: "error" on all compatibility dates.
+  // Never follow a PDS redirect to a host we have not checked.
+  const response = await fetch(url.toString(), { signal, redirect: "manual" });
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 404) {
+      const failure = await profileJson(response).catch(() => null);
+      if (failure?.error === "RecordNotFound") return "missing" as const;
+    } else await response.body?.cancel();
+    throw new Error(`Profile lookup failed (${response.status})`);
+  }
+  const data = await profileJson(response);
+  if (!data?.value || typeof data.cid !== "string" || !data.cid || (data.uri && data.uri !== uri)) {
+    throw new Error("Invalid profile response");
+  }
+  const nowUs = Date.now() * 1000;
+  return createIngestEvent({
+    uri, did, collection, rkey, operation: "create", cid: data.cid, value: data.value,
+    timeUs: recordTimeUs(data.value, collection, config, nowUs), indexedAt: nowUs,
+    source: { id: "pds-profile", time_us: 0, revision: null, cursor: null },
+  });
 }

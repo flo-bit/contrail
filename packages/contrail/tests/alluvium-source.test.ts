@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { runLabelBackfillQueue } from "../src/core/moderation-sync";
 import {
   ALLUVIUM_BOOTSTRAP_META_KEY,
   DEFAULT_ALLUVIUM_REWIND_US,
@@ -25,7 +26,7 @@ import {
   rebuildDerivedProjections,
   saveJetstreamCursor,
 } from "../src/core/db/records";
-import { bootstrapAlluviumDatabase } from "../src/workers/backfill";
+import { bootstrapAlluviumDatabase, labelsBackfillDatabase } from "../src/workers/backfill";
 
 const EVENT = "community.lexicon.calendar.event";
 const RSVP = "community.lexicon.calendar.rsvp";
@@ -161,6 +162,160 @@ const ROWS: Row[] = [
 ];
 
 describe("Alluvium export bootstrap", () => {
+  it("queues imported authors without rescanning fresh collections, but checks existing actor evidence", async () => {
+    const resolved = resolveConfig({ ...config(), labels: { sources: [{
+      did: "did:plc:labels", endpoint: "https://labels.example", scope: "accounts", subjects: "known", backfill: false,
+    }] } });
+    const db = await freshDb(resolved);
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES ('did:plc:identity', 0)").run();
+    await db.prepare("INSERT INTO backfills (did, collection, completed) VALUES ('did:plc:relay', ?, 1)").bind(EVENT).run();
+    await loadAlluviumExport(db, resolved, {
+      endpoint: ENDPOINT, source: SOURCE, fetch: service({ rows: ROWS }).fetchImpl, now: () => NOW_MS,
+    });
+    expect((await db.prepare("SELECT did FROM label_backfill_queue").all()).results).toEqual([{ did: DID }]);
+    const sql = vi.spyOn(db, "prepare");
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }));
+    try {
+      for (let i = 0; i < 5; i++) await runLabelBackfillQueue(db, resolved);
+      expect(sql.mock.calls.filter(([s]) => /WITH RECURSIVE authors/.test(s))).toHaveLength(2);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect((await db.prepare("SELECT did FROM label_backfill_queue WHERE completed = 1 ORDER BY did").all()).results)
+        .toEqual([{ did: DID }, { did: "did:plc:identity" }, { did: "did:plc:relay" }]);
+    } finally {
+      fetch.mockRestore();
+      sql.mockRestore();
+    }
+  });
+
+  it("drains profile enrichment before handoff and leaves the pinned catch-up cursor intact", async () => {
+    const resolved = resolveConfig({ namespace: "ex", collections: { event: { collection: EVENT } } });
+    const db = await freshDb(resolved);
+    const { fetchImpl } = service({ rows: ROWS });
+    const requests: string[] = [];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(String(input));
+      requests.push(url.pathname);
+      if (url.searchParams.has("identifier")) return Response.json({ did: DID, handle: "author.test", pds: "https://pds.example" });
+      return Response.json({ cid: "profile", value: { $type: "app.bsky.actor.profile", displayName: "Name" } });
+    });
+    try {
+      const result = await loadAlluviumExport(db, resolved, {
+        endpoint: ENDPOINT, fetch: fetchImpl, now: () => NOW_MS, profiles: true, transport: { batchSize: 1 },
+      });
+      expect(requests).toHaveLength(2);
+      expect(result.liveCursor).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      expect(await db.prepare("SELECT did FROM records_profile").first()).toEqual({ did: DID });
+      expect(await db.prepare("SELECT source_time_us FROM record_versions WHERE cid = 'profile'").first()).toEqual({ source_time_us: 0 });
+    } finally { fetcher.mockRestore(); }
+  });
+
+  it("joins account checks and profiles, reports backoff and resumes without replaying the export", async () => {
+    const src = "did:plc:labels";
+    const resolved = resolveConfig({ namespace: "ex", collections: { event: { collection: EVENT } },
+      labels: { sources: [{ did: src, endpoint: "https://labels.example", enforce: true,
+        scope: "accounts", subjects: "known", backfill: false }] } });
+    const db = await freshDb(resolved);
+    await db.prepare("INSERT INTO labeler_cursors (did, cursor) VALUES (?, 42)").bind(src).run();
+    const { fetchImpl, requests } = service({ rows: ROWS });
+    const statements = vi.spyOn(db, "prepare");
+    let attempts = 0;
+    vi.stubGlobal("WebSocket", class extends EventTarget {
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("close"))); }
+      close() {}
+    });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(String(input));
+      if (url.searchParams.has("identifier")) return Response.json({ did: DID, handle: "author.test", pds: "https://pds.example" });
+      if (url.searchParams.has("uriPatterns")) {
+        if (++attempts === 1) return new Response(null, { status: 429 });
+        return Response.json({ labels: [{ src, uri: DID, val: "!hide", cts: "2026-01-01T00:00:00Z" }] });
+      }
+      return Response.json({ cid: "profile", value: { $type: "app.bsky.actor.profile", displayName: "Name" } });
+    });
+    try {
+      const options = { endpoint: ENDPOINT, fetch: fetchImpl, now: () => NOW_MS, profiles: true, accounts: true,
+        transport: { batchSize: 1 }, deferIndexes: true };
+      const first = await loadAlluviumExport(db, resolved, options);
+      expect(first.profiles?.fetched).toBe(1);
+      const offer = statements.mock.calls.find(([sql]) => sql.includes("FROM label_backfill_queue") && sql.includes("AND did IN"))![0];
+      const plan = await db.prepare(`EXPLAIN QUERY PLAN ${offer}`).bind(Date.now(), src, DID, 40).all<{ detail: string }>();
+      expect(plan.results.some(r => r.detail.includes("(src=? AND did=?)"))).toBe(true);
+      expect(first.accounts?.[0]).toMatchObject({ checked: 0, pending: 1, failed: 1, complete: false });
+      expect(first.liveCursor).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      // Live catch-up replaces the timestamp with a v2 sequence. Both repair
+      // paths must still work without moving the record position.
+      const seq = 25_000_000_000;
+      await saveJetstreamCursor(db, seq);
+      const position = await getServingSourcePosition(db);
+      await db.prepare("UPDATE label_backfill_queue SET next_attempt_at = 0").run();
+      const repair = await labelsBackfillDatabase({ db, config: resolved, accounts: true });
+      expect(repair.accounts?.[0]).toMatchObject({ checked: 1, hidden: 1, complete: true });
+      expect(await getLastCursor(db)).toBe(seq);
+      expect(await getServingSourcePosition(db)).toEqual(position);
+      const retry = await loadAlluviumExport(db, resolved, options);
+      expect(retry.alreadyComplete).toBe(true);
+      expect(retry.accounts?.[0]).toMatchObject({ checked: 1, hidden: 1, pending: 0, failed: 0, complete: true });
+      expect(attempts).toBe(2);
+      expect(requests.filter(url => url.pathname === "/export")).toHaveLength(1);
+      expect(retry.liveCursor).toBe(seq);
+      expect(await getLastCursor(db)).toBe(seq);
+      expect(await getServingSourcePosition(db)).toEqual(position);
+    } finally { statements.mockRestore(); fetcher.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it.each([200, 503])("retries a failed prefetch read and reports final coverage for HTTP %s", async status => {
+    const src = "did:plc:labels";
+    const warn = vi.fn();
+    const resolved = resolveConfig({ ...config(), logger: { log() {}, warn, error() {} }, labels: { sources: [{
+      did: src, endpoint: "https://labels.example", scope: "accounts", subjects: "known", backfill: false,
+    }, { did: "did:plc:history", endpoint: "https://history.example" }] } });
+    const db = await freshDb(resolved);
+    await db.prepare("INSERT INTO labeler_cursors (did, cursor) VALUES (?, 42)").bind(src).run();
+    const prepare = db.prepare.bind(db);
+    let failed = false;
+    const statements = vi.spyOn(db, "prepare").mockImplementation(sql => {
+      if (!failed && sql.includes("FROM label_backfill_queue") && sql.includes("AND did IN")) {
+        failed = true;
+        throw new Error("transient queue read");
+      }
+      return prepare(sql);
+    });
+    vi.stubGlobal("WebSocket", class extends EventTarget {
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("close"))); }
+      close() {}
+    });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }, { status }));
+    try {
+      const result = await loadAlluviumExport(db, resolved, { endpoint: ENDPOINT, fetch: service({ rows: ROWS }).fetchImpl,
+        now: () => NOW_MS, accounts: true, transport: { batchSize: 1 } });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("transient queue read"));
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(result.accounts?.[0]).toMatchObject(status === 200
+        ? { checked: 1, pending: 0, complete: true } : { checked: 0, pending: 1, failed: 1, complete: false });
+      expect((await getAlluviumBootstrapState(db))?.phase).toBe("complete");
+      expect(await getLastCursor(db)).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      await saveJetstreamCursor(db, 25_000_000_000);
+      const historical = await labelsBackfillDatabase({ db, config: resolved, accounts: true });
+      expect(historical.cycles).toBe(2);
+      expect(historical.limited).toBeUndefined();
+      expect(await getLastCursor(db)).toBe(25_000_000_000);
+    } finally { statements.mockRestore(); fetcher.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it("reserves snapshot replay headroom before account checks", async () => {
+    const resolved = resolveConfig({ ...config(), labels: { sources: [{ did: "did:plc:labels", endpoint: "https://labels.example",
+      scope: "accounts", subjects: "known", backfill: false }] } });
+    const db = await freshDb(resolved);
+    const fetcher = vi.spyOn(globalThis, "fetch");
+    try {
+      const result = await loadAlluviumExport(db, resolved, { endpoint: ENDPOINT, fetch: service({ rows: ROWS }).fetchImpl,
+        now: () => NOW_MS, accounts: true, replayWindowUs: DEFAULT_ALLUVIUM_REWIND_US + 60_000_000 });
+      expect(result.accounts?.[0]).toMatchObject({ checked: 0, pending: 1, complete: false });
+      expect(await getLastCursor(db)).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally { fetcher.mockRestore(); }
+  });
+
   it("pins the head, loads the export in resumable batches, and hands off by time", async () => {
     const resolved = config();
     const db = await freshDb(resolved);
@@ -457,6 +612,21 @@ describe("Alluvium export bootstrap", () => {
       epoch: SOURCE.epoch,
       cursor: String(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US),
     });
+  });
+
+  it("defers optional work near expiry instead of losing a usable handoff", async () => {
+    const resolved = resolveConfig({ namespace: "ex", collections: { event: { collection: EVENT } } });
+    const db = await freshDb(resolved);
+    const { fetchImpl } = service({ rows: ROWS });
+    const result = await loadAlluviumExport(db, resolved, {
+      endpoint: ENDPOINT, fetch: fetchImpl, now: () => NOW_MS, profiles: true,
+      // Only a few minutes of replay left after the configured rewind.
+      replayWindowUs: DEFAULT_ALLUVIUM_REWIND_US + 3 * 60 * 1_000_000,
+    });
+    expect(result.profiles).toMatchObject({ deferred: true, resolved: 0, fetched: 0 });
+    expect(await getLastCursor(db)).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+    expect((await getAlluviumBootstrapState(db))?.phase).toBe("complete");
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM identities").first()).toEqual({ n: 0 });
   });
 
   it("refuses to resume a bootstrap whose replay window has passed", async () => {

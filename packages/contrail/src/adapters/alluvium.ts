@@ -2,6 +2,10 @@ import { isDid, isNsid, isRecordKey } from "@atcute/lexicons/syntax";
 import { getDialect, isPostgresDialect } from "../core/dialect";
 import { setMeta } from "../core/db/meta";
 import { sleepAbortable } from "../core/scheduling";
+import { isJetstreamTimestampCursor } from "../core/jetstream-live";
+import { accountBackfill, type AccountCoverage } from "../core/account-backfill";
+import { backfillProfiles, profilePrefetch, type ProfileStats } from "../core/profile-backfill";
+import { indexedAuthors } from "../core/moderation";
 import {
   getLastCursor,
   loadKnownActorDids,
@@ -133,6 +137,10 @@ export interface AlluviumProgress {
 }
 
 export interface LoadAlluviumExportOptions {
+  /** Check configured known-account labelers and report durable coverage. */
+  accounts?: boolean;
+  /** Enrich admitted authors before handing off to live ingestion. */
+  profiles?: boolean;
   /** Alluvium HTTP origin. Default: {@link DEFAULT_ALLUVIUM_ENDPOINT}. */
   endpoint?: string | URL;
   /** Ordered source handed off to live ingestion. Default: `config.orderedSource`
@@ -172,6 +180,8 @@ export interface LoadAlluviumExportOptions {
 }
 
 export interface LoadAlluviumExportResult {
+  accounts?: AccountCoverage[];
+  profiles?: ProfileStats;
   /** Position live ingestion resumes from: a timestamp cursor. */
   handoff: SourcePosition;
   /** The cursor live ingestion reads next. After a completed bootstrap has
@@ -786,6 +796,8 @@ export async function loadAlluviumExport(
     throw new Error(`Alluvium head is unavailable${reason}`, { cause: lastError });
   };
 
+  const enrichmentDeadline = (cursor: number) => Date.now() + Math.floor((cursor + replayWindowUs) / 1000)
+    - now() - 15 * 60_000;
   const prior = await getAlluviumBootstrapState(db);
   if (prior?.phase === "complete") {
     const handoff: SourcePosition = {
@@ -797,7 +809,12 @@ export async function loadAlluviumExport(
     if (liveCursor === null) {
       throw new Error("Alluvium bootstrap did not persist its live cursor");
     }
+    // Once live ingestion crossed the timestamp bridge, the cursor is a
+    // sequence number, not a clock. Only the account pass's own cap applies.
+    const deadline = () => isJetstreamTimestampCursor(liveCursor) ? enrichmentDeadline(liveCursor) : Infinity;
+    const accounts = options.accounts ? await accountBackfill(db, config, deadline, signal)?.finish() : undefined;
     return {
+      ...(accounts ? { accounts } : {}),
       handoff,
       liveCursor,
       resumed: true,
@@ -857,7 +874,15 @@ export async function loadAlluviumExport(
       startedAt,
       updatedAt: startedAt,
     };
-    await saveStateStatement(db, state, true).run();
+    // All record tables are empty and freshBulkLoad queues every imported
+    // author. Identities and relay backfills can still predate the snapshot.
+    const seeds = (config.labels?.sources ?? [])
+      .filter((s) => !s.records && s.scope === "accounts" && s.subjects === "known")
+      .map((s) => db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .bind(`label_account_seed:${s.did}`, JSON.stringify(["identities", "", true])));
+    if (seeds.length) await db.batch([saveStateStatement(db, state, true), ...seeds]);
+    else await saveStateStatement(db, state, true).run();
   }
 
   if (options.deferIndexes && state.phase === "loading") {
@@ -868,6 +893,15 @@ export async function loadAlluviumExport(
   const snapshotId = `alluvium:${endpoint.host}:${state.cursor}`;
   let recordsLoaded = 0;
 
+  // Never compete with a fresh-bulk write for the same URI. An interrupted
+  // run is repaired by the final pass, including a resume during rebuild.
+  // Leave the rewind plus 15 minutes for handoff and live catch-up. Translate
+  // the source clock into a local fetch deadline for each bounded page.
+  const profileDeadline = () => enrichmentDeadline(state.liveCursorUs);
+  const checks = options.accounts ? accountBackfill(db, config, profileDeadline, signal) : undefined;
+  const prefetch = options.profiles && !config.moderation &&
+    !config.profiles?.some(p => collectionSet.has(typeof p === "string" ? p : p.collection))
+    ? profilePrefetch(db, config, profileDeadline) : undefined;
   if (state.phase === "loading") {
     const knownDids =
       getDependentNsids(config).length > 0
@@ -920,6 +954,13 @@ export async function loadAlluviumExport(
       state = nextState;
       if (knownDids) {
         for (const did of result.discoveredDids) knownDids.add(did);
+      }
+      if (prefetch || checks) {
+        const authors = indexedAuthors(config, result.accepted);
+        const identities = prefetch?.offer(authors);
+        // A first identity write resets its queue generation. Check the same
+        // page after those writes rather than paying for the same DID twice.
+        if (!options.profiles || identities) checks?.offer(authors, identities);
       }
       recordsLoaded += batch.length;
       emitProgress({
@@ -1056,6 +1097,8 @@ export async function loadAlluviumExport(
         lastError = error;
         // Uncommitted records stay buffered while `after` already points past
         // them, so the next attempt continues without duplicating them.
+      } finally {
+        await Promise.all([prefetch?.drain(), checks?.join()]);
       }
     }
 
@@ -1096,6 +1139,11 @@ export async function loadAlluviumExport(
       : {},
   );
 
+  const profiles = options.profiles ? await backfillProfiles(db, config, {
+    signal, prefetched: prefetch?.stats, deadline: profileDeadline,
+  }) : undefined;
+  const accounts = await checks?.finish();
+  assertReplayable(state);
   const handoff: SourcePosition = {
     source: state.source.id,
     epoch: state.source.epoch,
@@ -1121,6 +1169,8 @@ export async function loadAlluviumExport(
     liveCursor: state.liveCursorUs,
     resumed,
     alreadyComplete: false,
+    ...(profiles ? { profiles } : {}),
+    ...(accounts ? { accounts } : {}),
     recordsLoaded,
   };
 }

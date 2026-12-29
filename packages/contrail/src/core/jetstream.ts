@@ -30,8 +30,9 @@ import {
   type IngestDropCounts,
   type IngestWarningSamples,
 } from "./ingest";
-import { applyIdentityEventStatement, refreshStaleIdentities, type IdentityLookups } from "./identity";
-import { identityPlaceholderStatements } from "./identity-store";
+import { refreshStaleIdentities, type IdentityLookups } from "./identity";
+import { drainActorWork } from "./profile-backfill";
+import { committedIdentities, identityStatements, newAuthorStatements, type IdentityUpdate } from "./actor-work";
 import { cachedRepositoryDecision, repositoryExcludedByDid } from "./exclusion";
 import { ingestDiagnosticsStatement } from "./diagnostics";
 import { sleepAbortable } from "./scheduling";
@@ -228,7 +229,7 @@ interface ScheduledIngestChunk {
   lastCursor: number | null;
   position: WitnessedPosition | null;
   /** Latest handle per actor among the identity events of this part. */
-  identityUpdates: Array<[did: string, handle: string]>;
+  identityUpdates: IdentityUpdate[];
   accountUpdates: AccountUpdate[];
   /** Commits from `excludeRepos.dids` dropped in this part. */
   excludedRepository: number;
@@ -428,7 +429,8 @@ export async function ingestEvents(
     { chunkSize: Infinity },
   );
   const { events, identityUpdates, accountUpdates } = chunks[0]!;
-  return { events, lastCursor, identityUpdates: new Map(identityUpdates), accountUpdates, stats };
+  const handles = identityUpdates.filter((entry): entry is [string, string] => entry[1] !== null);
+  return { events, lastCursor, identityUpdates: new Map(handles), accountUpdates, stats };
 }
 
 /** @internal One read for the incremental writer. */
@@ -494,7 +496,7 @@ export async function readEvents(
   // Latest handle per actor in the part being read. A handle is saved with the
   // position of its part: written ahead, a cycle that saves only some of its
   // parts would let the next one put an older handle back.
-  let identityUpdates = new Map<string, string>();
+  let identityUpdates = new Map<string, string | null>();
   // `maxIdentityUpdates` counts the actors of the whole drain.
   const identityActors = new Set<string>();
   // Only the flat public reader reports the latest update per actor. Actual
@@ -688,13 +690,19 @@ export async function readEvents(
     } else if (event.kind === "identity") {
       stats.identityObservations++;
       if (accountSourceItem(event)) return;
-      if (event.identity.handle === undefined) return;
+      if (repositoryExcludedByDid(config, event.did)) return;
+      // The public flat reader only represents handle-bearing events.
+      if (latest && event.identity.handle === undefined) return;
+      if (!latest && provisionalKnownDids && !provisionalKnownDids.has(event.did)) {
+        stats.sourceScopeFiltered++;
+        return;
+      }
       if (
         identityActors.has(event.did) ||
         identityActors.size < budget.maxIdentityUpdates
       ) {
         identityActors.add(event.did);
-        identityUpdates.set(event.did, event.identity.handle);
+        identityUpdates.set(event.did, event.identity.handle ?? null);
         stats.retainedIdentityUpdates = identityActors.size;
       } else {
         // Handle updates are best-effort and do not define record projection.
@@ -767,7 +775,8 @@ export async function readEvents(
     markAccounted(event);
     if (
       stats.retainedCandidates >= budget.maxCandidates ||
-      retainedAccounts >= budget.maxAccountUpdates
+      retainedAccounts >= budget.maxAccountUpdates ||
+      (!latest && knownActors !== undefined && identityActors.size >= budget.maxIdentityUpdates)
     ) {
       stats.stopReason = "count";
       return true;
@@ -782,6 +791,7 @@ export async function readEvents(
   // A dependent event from an unconfirmed actor waits here, with everything
   // after it so source order is kept, until one lookup resolves the window.
   const heldEvents: Ev[] = [];
+  let heldBytes = 0;
   // At most the last stamp and the last unstamped seq per held prefix.
   // Never count these towards the held window or keep profile bodies.
   const heldProofs = new Map<number, { proof?: Ev; tail?: Ev }>();
@@ -789,12 +799,12 @@ export async function readEvents(
   // Events that are dropped whoever wrote them never cost a lookup.
   const needsActorLookup = (event: Ev): boolean =>
     knownActors !== undefined &&
-    event.kind === "commit" &&
-    dependentCollections.has(event.commit.collection) &&
+    ((!latest && event.kind === "identity") || (event.kind === "commit" &&
+      dependentCollections.has(event.commit.collection) &&
+      repositoryAllowed(config, event.commit.collection, event.did))) &&
     !provisionalKnownDids!.has(event.did) &&
     !unknownActors.has(event.did) &&
     !isResumeOverlap(event) &&
-    repositoryAllowed(config, event.commit.collection, event.did) &&
     !repositoryExcludedByDid(config, event.did);
   /** Resolve and handle the held window with one lookup. A window is only
    * opened while a lookup is left in the budget, so this always may run, also
@@ -805,6 +815,7 @@ export async function readEvents(
     const actors = [...heldActors];
     heldActors.clear();
     const events = heldEvents.splice(0);
+    heldBytes = 0;
     if (actors.length > 0) {
       stats.actorLookups++;
       const known = await knownActors!(actors);
@@ -892,7 +903,11 @@ export async function readEvents(
       if (lookup || heldEvents.length > 0) {
         heldEvents.push(event);
         if (lookup) heldActors.add(event.did);
+        if (event.kind === "commit" && event.commit.operation !== "delete") {
+          heldBytes += utf8.encode(JSON.stringify(event.commit.record)).byteLength;
+        }
         if (
+          heldBytes + stats.serializedCandidateBytes >= budget.maxSerializedBytes ||
           heldActors.size >= ACTOR_LOOKUP_BATCH ||
           heldEvents.length >= MAX_HELD_EVENTS
         ) {
@@ -1133,7 +1148,6 @@ async function ingestCycle(
     position = await getLivePosition(db, services);
   }
 
-  const dependent = getDependentNsids(config).length > 0;
   const dropped = emptyDropCounts();
   // `excludeRepos.pds` decides admission, so its lookups are part of saving a
   // batch, bounded as they were: an author not decided is admitted, as one
@@ -1185,12 +1199,12 @@ async function ingestCycle(
     // A read starts after the previous one committed. Recheck membership in
     // durable storage; neither a warm isolate nor a prior provisional discovery
     // can admit a dependent event. Persistent ingestion keeps its own full set.
-    const knownDids = dependent ? new Set<string>() : undefined;
-    const knownActors = knownDids && (async (dids: string[]) => {
+    const knownDids = new Set<string>();
+    const knownActors = async (dids: string[]) => {
       const known = await lookupKnownActorDids(db, config, dids);
       for (const did of known) knownDids.add(did);
       return known;
-    });
+    };
     const drain = (session: LiveSession, drainMs: number) =>
       readEvents(
         config,
@@ -1274,12 +1288,10 @@ async function ingestCycle(
       const excluded = chunk.excludedRepository
         ? ingestDiagnosticsStatement(db, { excluded_repository: chunk.excludedRepository })
         : null;
-      // Handle changes are UPDATE-only, so those of unknown actors are no-ops.
-      const updatedAt = Date.now();
+      const identities = await identityStatements(db, config, chunk.identityUpdates, knownDids,
+        lastCursor, fence.namespace);
       const checkpoint = (removed?: ReadonlySet<string>) => [
-        ...chunk.identityUpdates.map(([did, handle]) =>
-          applyIdentityEventStatement(db, did, handle, updatedAt),
-        ),
+        ...identities,
         ...(lastCursor !== null
           ? [
               ...(excluded ? [excluded] : []),
@@ -1300,11 +1312,8 @@ async function ingestCycle(
           // undecided repository under a PDS exclusion rule.
           admittedStatements: (admitted) => {
             batchAuthors = indexedAuthors(config, admitted).filter((did) => !authors.has(did));
-            return identityPlaceholderStatements(
-              db,
-              batchAuthors.filter((did) => cachedRepositoryDecision(config, did) === "admitted"),
-              config,
-            );
+            return newAuthorStatements(db, config,
+              batchAuthors.filter((did) => cachedRepositoryDecision(config, did) === "admitted"));
           },
           checkpoint: (removed) => {
             removedAuthors = removed;
@@ -1324,12 +1333,11 @@ async function ingestCycle(
         }
         acceptedMutations += result.accepted.length;
         addDropCounts(dropped, result.dropped);
-        if (knownDids) {
-          for (const did of result.discoveredDids) knownDids.add(did);
-        }
+        for (const did of result.discoveredDids) knownDids.add(did);
       } else {
         await db.batch(checkpoint());
       }
+      committedIdentities(config, chunk.identityUpdates);
       batchesCommitted++;
       savedCandidates += chunk.events.length;
       savedIdentityUpdates += chunk.identityUpdates.length;
@@ -1361,7 +1369,12 @@ async function ingestCycle(
     position = await getLivePosition(db, services);
   }
 
-  // Enrich after saving. A later record or profile read can retry skipped authors.
+  // Enrich after saving. Deferred work is durable even across a cold start.
+  try {
+    await drainActorWork(db, config, deadline);
+  } catch (error) {
+    sample(`actor enrichment failed: ${String(error)}`);
+  }
   const lookups: IdentityLookups = { deadline, made: 0, skipped: 0, failed: 0 };
   let identityRefreshFailures = 0;
   if (authors.size > 0 && Date.now() < deadline) {

@@ -141,6 +141,7 @@ export function moderationSourcesFingerprint(config: ContrailConfig): string {
         enforce: !!s.enforce,
         values: s.values ? [...s.values].sort() : null,
         known: s.subjects === "known",
+        scope: s.scope,
       }))
       .sort((a, b) => (a.did < b.did ? -1 : a.did > b.did ? 1 : 0)),
   });
@@ -160,9 +161,9 @@ export async function syncModerationSources(
   if (storedFingerprint !== undefined) {
     (config.logger ?? console).warn(
       "[moderation] moderation/label source configuration changed on an existing database; " +
-        "existing moderation_hidden state, historical moderator actions, and known-subject " +
-        "label backfills are not retroactively rebuilt. Use a fresh database and backfill " +
-        "to apply trust changes across existing records.",
+        "new known-account sources seed existing authors, but stored labels, hidden state and " +
+        "completed backfills are not rewritten. Use a fresh database and backfill when " +
+        "changing existing trust or scope.",
     );
   }
   const sources = new Map<string, { moderator: number; enforced: number }>();
@@ -174,8 +175,17 @@ export async function syncModerationSources(
   for (const did of config.moderation?.moderators ?? []) {
     sources.set(did, { moderator: 1, enforced: 1 });
   }
+  // A re-added source must pick up authors indexed while it was absent.
+  // Use the previous (small) source table, not a scan of all metadata.
+  const accounts = (config.labels?.sources ?? [])
+    .filter((s) => !s.records && s.scope === "accounts" && s.subjects === "known")
+    .map((s) => s.did);
   await db.batch([
     ...moderationLockStatements(db),
+    db.prepare(`DELETE FROM _contrail_meta WHERE key IN (
+      SELECT 'label_account_seed:' || did FROM moderation_sources
+      ${accounts.length ? `WHERE did NOT IN (${accounts.map(() => "?").join(",")})` : ""}
+    )`).bind(...accounts),
     db.prepare("DELETE FROM moderation_sources"),
     ...[...sources].map(([did, s]) =>
       db
@@ -493,6 +503,20 @@ export function recomputeModerationStatements(
   ];
 }
 
+/** Batch per-author work for snapshot imports and existing-index adoption.
+ * Two bindings per row, at most 100 per statement on D1. */
+export function enqueueLabelAuthors(db: Database, src: string, dids: string[]): Statement[] {
+  const statements: Statement[] = [];
+  for (let i = 0; i < dids.length; i += 50) {
+    const page = dids.slice(i, i + 50);
+    statements.push(db.prepare(
+      `INSERT INTO label_backfill_queue (src, did) VALUES ${page.map(() => "(?, ?)").join(", ")}
+       ON CONFLICT(src, did) DO NOTHING`,
+    ).bind(...page.flatMap((did) => [src, did])));
+  }
+  return statements;
+}
+
 export function labelBackfillEnqueueStatements(
   db: Database,
   dids: Iterable<string>,
@@ -503,18 +527,17 @@ export function labelBackfillEnqueueStatements(
   const sources = (config?.labels?.sources ?? []).filter(
     (s) => s.subjects === "known" && !s.records,
   );
-  return [...new Set(dids)].flatMap((did) =>
+  if (!sources.length) return [];
+  const authors = [...new Set(dids)];
+  if (!identityDiscovery) return sources.flatMap((s) => enqueueLabelAuthors(db, s.did, authors));
+  return authors.flatMap((did) =>
     sources.map((s) =>
       db
         .prepare(
           `INSERT INTO label_backfill_queue (src, did) VALUES (?, ?) ON CONFLICT(src, did)
-            ${
-              identityDiscovery
-                ? `DO UPDATE SET completed = 0, cursor = NULL, retries = 0, next_attempt_at = 0,
-                  generation = label_backfill_queue.generation + 1
-              WHERE NOT EXISTS (SELECT 1 FROM identities WHERE did = excluded.did)`
-                : "DO NOTHING"
-            }`,
+            DO UPDATE SET completed = 0, cursor = NULL, retries = 0, next_attempt_at = 0,
+              generation = label_backfill_queue.generation + 1
+            WHERE NOT EXISTS (SELECT 1 FROM identities WHERE did = excluded.did)`,
         )
         .bind(s.did, did),
     ),

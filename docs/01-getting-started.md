@@ -13,6 +13,22 @@ cd my-appview
 
 Edit `contrail.config.ts` to set your XRPC `namespace` and the collections, queryable fields, relations, and search fields you want to index.
 
+For new apps, we recommend opting into Bluesky account moderation. Add this property to the config object:
+
+```ts
+labels: {
+  sources: [{
+    did: "did:plc:ar7c4by46qjdydhdevvrndac",
+    scope: "accounts",
+    subjects: "known",
+    enforce: true,
+    backfill: false,
+  }],
+},
+```
+
+Contrail automatically hides known accounts with `!takedown` or `!hide` once their labels arrive. The backfill CLI checks known accounts before cutover. Live ingestion checks new authors in the background. [Coverage and limitations](./advanced/labels.md#account-coverage).
+
 ## 2. Run locally
 
 ```bash

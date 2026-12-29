@@ -23,7 +23,8 @@ export async function saveIdentity(
     return;
   }
 
-  const attempted = Date.now();
+  // Keep the compare-and-swap token monotone even across same-ms events.
+  const attempted = Math.max(Date.now(), (observed ?? 0) + 1);
   if (observed != null) {
     // UPDATE only: neither resurrect a deleted identity nor replace a newer
     // lookup or Jetstream event that won while this request was in flight.
@@ -60,8 +61,8 @@ export async function saveIdentity(
 
 /** Rows for authors that have none, for the batch that stores their records.
  * The row is what makes an actor known to followers, labels and account
- * events. Its handle and PDS are looked up afterwards, by the cycle or by the
- * first read that needs them: the row counts as stale from the start. An
+ * events. Its handle and PDS are looked up afterwards by the cycle or by
+ * explicit enrichment: the row counts as stale from the start. An
  * existing row is left alone. */
 export function identityPlaceholderStatements(
   db: Database,

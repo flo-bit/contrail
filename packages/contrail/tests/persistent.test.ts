@@ -17,6 +17,7 @@ import {
 import { initSchema } from "../src/index";
 import { saveJetstreamCursor } from "../src/core/db/records";
 
+vi.mock("../src/core/profile-backfill", () => ({ drainActorWork: vi.fn() }));
 vi.mock("../src/core/identity", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/core/identity")>();
   return {
@@ -38,6 +39,7 @@ function mockSubscription(
     did: string;
     time_us: number;
     commit?: any;
+    identity?: { did?: string; handle?: string };
   }>,
 ): PersistentJetstreamSubscription {
   let aborted = false;
@@ -600,6 +602,24 @@ describe("runPersistent", () => {
       .bind("did:plc:someone")
       .first<{ handle: string }>();
     expect(row?.handle).toBe("newhandle.test");
+  });
+
+  it("checkpoints a known migration behind global traffic with durable resolution work", async () => {
+    const did = "did:plc:moving";
+    await db.prepare("INSERT INTO identities(did, handle, pds, resolved_at) VALUES (?, 'old.test', 'https://old.test', 1)").bind(did).run();
+    const events = Array.from({ length: 510 }, (_, i) => ({
+      kind: "identity", did: `did:plc:other${i}`, time_us: i + 1, identity: { handle: `other${i}.test` },
+    }));
+    const controller = new AbortController();
+    const subscription = mockSubscription([...events, { kind: "identity", time_us: 511, did, identity: { did } }]);
+    const running = runPersistent(db, TEST_CONFIG, {
+      batchSize: 50, flushIntervalMs: 25, signal: controller.signal, createSubscription: () => subscription,
+    });
+    try {
+      await vi.waitFor(async () => expect(await getLastCursor(db)).toBe(511));
+      expect((await db.prepare("SELECT did, handle, pds FROM identities").all()).results).toEqual([{ did, handle: null, pds: null }]);
+      expect((await db.prepare("SELECT did FROM actor_work").all()).results).toEqual([{ did }]);
+    } finally { controller.abort(); await running; }
   });
 
   it("checkpoints an identity-only v2 range", async () => {

@@ -65,7 +65,7 @@ interface Cost {
   roundTrips: number;
 }
 
-const isRead = (sql: string) => /^\s*(SELECT|EXPLAIN|PRAGMA)\b/i.test(sql) && !/pg_advisory/.test(sql);
+const isRead = (sql: string) => /^\s*(SELECT|EXPLAIN|PRAGMA|WITH fresh AS)\b/i.test(sql) && !/pg_advisory/.test(sql);
 
 /** Count every executed statement on `db` until the returned stop() is called. */
 function meter(db: Database): { cost: Cost; writes: string[]; stop(): void } {
