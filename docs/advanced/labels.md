@@ -4,6 +4,8 @@ Subscribe to AT Protocol labelers and attach labels (plus author self-labels) to
 
 ## Configure
 
+For new apps we recommend opting into Bluesky's moderation service for known accounts:
+
 ```ts
 export default {
   namespace: "com.example",
@@ -11,12 +13,11 @@ export default {
     event: { collection: "community.lexicon.calendar.event" },
   },
   labels: {
-    defaults: ["did:plc:ar7c4by46qjdydhdevvrndac"], // optional; omit to default to all sources
     sources: [
       {
         did: "did:plc:ar7c4by46qjdydhdevvrndac",
-        values: ["!takedown", "!hide", "!warn", "porn", "sexual", "nudity", "graphic-media", "spam"],
-        subjects: "known", // only backfill/store for indexed identities
+        scope: "accounts",
+        subjects: "known",
         backfill: false,   // start from now instead of replaying full labeler history
         enforce: true,     // hide !hide/!takedown in SQL regardless of caller headers
       },
@@ -25,7 +26,27 @@ export default {
 };
 ```
 
-`contrail backfill`, Worker cron ingestion, and `runPersistent()` all ingest configured labelers automatically.
+## Account coverage
+
+- `scope: "accounts"` accepts bare DID labels only. Without `scope`, Contrail accepts both account and record labels and includes `at://DID/*` in known-subject history queries. Bluesky's labeler currently rejects that wildcard.
+- `subjects: "known"` uses the same evidence as `discover: false`: identities, authors of discoverable records (even without an identity row), and ordinary repository backfills. A `repos`-only record or scoped backfill alone does not qualify.
+- `enforce: true` hides accounts and their records for active `!takedown` or `!hide` labels regardless of request headers. Other values such as `!warn` are for your UI. Use `values` to restrict the labels stored. [Account events](./moderation.md#account-lifecycle) apply separately. Public labels and account events do not reproduce every Bluesky AppView decision.
+- `backfill: false` starts the live subscription from now. It does **not** disable per-DID `queryLabels` checks. New authors, including Alluvium imports, enter a durable queue. Scheduled `contrail.ingest()` or `contrail.runPersistent()` drains it in the background. The label-only stream and one-off `contrail backfill` do not by themselves drain this queue.
+
+### Adding a new source to an existing index
+
+A new known-account source needs no manual database edits. On each moderation cycle, Contrail seeds up to 100 rows from one existing collection or actor table, then attempts up to 100 queued pages. Accounts can remain visible during this pass or while requests retry. History depends on what the labeler returns; this is not a periodic rescan.
+
+For a read-only progress check, wait for the seed marker to say `done` and check for pending rows (`completed = 0`, including retries):
+
+```sql
+SELECT value FROM _contrail_meta
+WHERE key = 'label_account_seed:did:plc:ar7c4by46qjdydhdevvrndac';
+SELECT completed, COUNT(*) FROM label_backfill_queue
+WHERE src = 'did:plc:ar7c4by46qjdydhdevvrndac' GROUP BY completed;
+```
+
+Use a fresh database and backfill **before changing an existing source's scope or trust policy**. Switching in place does not clear old record hides, reset cursors or repeat completed checks.
 
 ## Selecting labelers on requests
 

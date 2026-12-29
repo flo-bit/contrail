@@ -1,10 +1,13 @@
 import type { Did } from "@atcute/lexicons";
-import { parsePublicResourceUri } from "@atcute/lexicons/syntax";
+import { isDid, parsePublicResourceUri } from "@atcute/lexicons/syntax";
 import type { ContrailConfig, Database, IngestEvent } from "./types";
-import { recordsTableName, resolveCollectionKey } from "./types";
+import { getDiscoverableShortNames, recordsTableName, resolveCollectionKey } from "./types";
+import { getMetaValues } from "./db/meta";
+import { lookupKnownActorDids } from "./db/cursors";
 import { getPDS } from "./client";
 import {
   MODERATION_ACTION_NSID,
+  enqueueLabelAuthors,
   hasCountedRelations,
   parseModerationAction,
 } from "./moderation";
@@ -188,6 +191,46 @@ export async function reconcileModeratorActions(
   }
 }
 
+/** One keyset page per cycle for a newly added known-account source. New
+ * authors are enqueued by projection and identity writes, including while
+ * this pass runs. Never reset a pending page or a completed lookup. */
+async function seedAccountLabels(
+  db: Database,
+  config: ContrailConfig,
+  sources: string[],
+  limit: number,
+): Promise<void> {
+  const keys = sources.map((did) => `label_account_seed:${did}`);
+  const progress = await getMetaValues(db, keys);
+  const index = keys.findIndex((key) => progress.get(key) !== "done");
+  if (index < 0) return;
+  const key = keys[index]!;
+  const tables = [
+    ...getDiscoverableShortNames(config).sort().map(recordsTableName),
+    "identities",
+    "backfills",
+  ];
+  const previous = progress.get(key);
+  const [position, after]: [number, string] = previous ? JSON.parse(previous) : [0, ""];
+  const table = tables[position];
+  const rows = table ? (await db
+    .prepare(`SELECT did FROM ${table} WHERE did > ? ORDER BY did LIMIT ?`)
+    .bind(after, limit)
+    .all<{ did: string }>()).results : [];
+  const dids = new Set(rows.map((row) => row.did).filter(isDid));
+  // Exact-repo backfills alone do not confer acquisition membership.
+  const known = table === "backfills" ? await lookupKnownActorDids(db, config, dids) : dids;
+  const next = rows.length === limit
+    ? JSON.stringify([position, rows.at(-1)!.did])
+    : position + 1 < tables.length ? JSON.stringify([position + 1, ""]) : "done";
+  await db.batch([
+    ...enqueueLabelAuthors(db, sources[index]!, [...known]),
+    db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE _contrail_meta.value = ?`)
+      .bind(key, next, previous ?? null),
+  ]);
+}
+
 interface LabelBackfillRow {
   src: string;
   did: string;
@@ -211,7 +254,11 @@ export async function runLabelBackfillQueue(
       .filter((s) => s.subjects === "known" && !s.records)
       .map((s) => [s.did, s]),
   );
-  if (!sources.size) return 0;
+  if (!sources.size || maxItems <= 0 || Date.now() >= deadline) return 0;
+  const accounts = [...sources.values()].filter((s) => s.scope === "accounts");
+  if (accounts.length) {
+    await seedAccountLabels(db, config, accounts.map((s) => s.did), Math.min(maxItems, 100));
+  }
   const rows = await db
     .prepare(
       `SELECT src, did, cursor, retries, generation FROM label_backfill_queue
@@ -253,7 +300,7 @@ async function backfillOne(
     if (!state?.endpoint) throw new Error("Labeler unavailable");
     const url = new URL("/xrpc/com.atproto.label.queryLabels", state.endpoint);
     url.searchParams.append("uriPatterns", row.did);
-    url.searchParams.append("uriPatterns", `at://${row.did}/*`);
+    if (source.scope !== "accounts") url.searchParams.append("uriPatterns", `at://${row.did}/*`);
     url.searchParams.append("sources", row.src);
     url.searchParams.set("limit", "100");
     if (row.cursor) url.searchParams.set("cursor", row.cursor);

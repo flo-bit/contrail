@@ -390,7 +390,8 @@ async function pumpOneLabeler(
       const rawLabels = Array.isArray(frame.payload?.labels) ? frame.payload.labels : [];
       for (const raw of rawLabels) {
         const lab = normalizeLabel(raw, source.did);
-        if (lab && !(minCts !== null && Date.parse(lab.cts) < minCts)) buffer.push(lab);
+        if (!lab || (source.scope === "accounts" && !lab.uri.startsWith("did:"))) continue;
+        if (!(minCts !== null && Date.parse(lab.cts) < minCts)) buffer.push(lab);
       }
       if (Number.isFinite(seq) && seq > highestSeq) highestSeq = seq;
       if (buffer.length >= batchSize * MAX_BUFFERED_BATCHES) {

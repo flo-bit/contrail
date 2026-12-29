@@ -46,11 +46,10 @@ function policy(values: string[]) {
   });
 }
 
-async function setup() {
+async function setup(config = policy(["!hide"])) {
   LabelSocket.instances = [];
   vi.stubGlobal("WebSocket", LabelSocket);
   const db = createTestDb();
-  const config = policy(["!hide"]);
   await initSchema(db, config);
   await ingestRecords(db, [makeEvent()], config);
   await db.prepare("INSERT INTO labeler_cursors (did, cursor, endpoint, resolved_at) VALUES (?, 10, ?, ?)")
@@ -74,6 +73,35 @@ afterEach(() => {
 });
 
 describe("scheduled label ingestion", () => {
+  it("advances record-only frames without lookups and enforces known authors without identities", async () => {
+    const config = policy(["!takedown", "!warn"]);
+    Object.assign(config.labels!.sources[0]!, { subjects: "known", scope: "accounts", backfill: false });
+    const { db } = await setup(config);
+    expect(await db.prepare("SELECT did FROM identities").first()).toBeNull();
+    const record = { ...label, uri: makeEvent().uri, val: "!takedown" };
+    const account = { ...record, uri: did, cts: new Date().toISOString() };
+    const cycle = async (seq: number, labels: object[]) => {
+      LabelSocket.instances = [];
+      const work = runLabelIngestCycle(db, config, 1_000);
+      const ws = await socket();
+      ws.frame({ seq, labels });
+      ws.close();
+      await work;
+      expect(await cursor(db)).toBe(seq);
+    };
+    const prepare = vi.spyOn(db, "prepare");
+    await cycle(11, [{ ...record, cts: account.cts, neg: true }]);
+    expect(prepare.mock.calls.map(([sql]) => sql).join(" ")).not.toMatch(/FROM (identities|records_event|labels)\b/i);
+    await cycle(12, [account, { ...account, uri: "did:plc:unknown" }, { ...account, uri: record.uri }]);
+    expect((await db.prepare("SELECT uri FROM labels").all()).results).toEqual([{ uri: did }]);
+    expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(0);
+    await cycle(13, [
+      { ...account, neg: true, cts: new Date(Date.now() + 1000).toISOString() },
+      { ...account, val: "!warn" },
+    ]);
+    expect((await queryRecords(db, config, { collection: "event" })).records).toHaveLength(1);
+  });
+
   it("pumps every external source each cycle and resumes cursor-only checkpoints", async () => {
     const { db, config: initial } = await setup();
     const second = "did:plc:second";

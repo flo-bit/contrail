@@ -6,7 +6,8 @@ import {
   queryRecords,
   resolveConfig,
 } from "../src/index";
-import { labelBackfillEnqueueStatements } from "../src/core/moderation";
+import { labelBackfillEnqueueStatements, moderationSourcesFingerprint } from "../src/core/moderation";
+import { getMeta } from "../src/core/db/meta";
 import { runLabelBackfillQueue } from "../src/core/moderation-sync";
 import type { Database } from "../src/index";
 
@@ -65,6 +66,82 @@ async function storedLabels(db: Database) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("label backfill queue", () => {
+  it("includes scope in policy changes without invalidating existing default fingerprints", () => {
+    const config = policy(["!hide"]);
+    const original = moderationSourcesFingerprint(config);
+    expect(JSON.parse(original).sources[0]).toEqual({ did: src, enforce: true, values: ["!hide"], known: true });
+    config.labels!.sources[0]!.scope = "accounts";
+    expect(moderationSourcesFingerprint(config)).not.toBe(original);
+  });
+
+  it("seeds existing authors in bounded pages and queries only bare DIDs, including bulk imports", async () => {
+    const db = createTestDb();
+    const config = policy(["!hide"]);
+    const initial = { ...config, labels: undefined };
+    await initSchema(db, initial);
+    const event = (id: string) => makeEvent({ uri: `at://did:plc:${id}/community.lexicon.calendar.event/abc` });
+    await ingestRecords(db, [event("a"), event("b")], initial);
+    await db.prepare("INSERT INTO identities (did, resolved_at) VALUES (?, 0)").bind("did:plc:c").run();
+    const source = config.labels!.sources[0]!;
+    source.scope = "accounts";
+    source.backfill = false;
+    await initSchema(db, config);
+    const requested: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const patterns = new URL(String(input)).searchParams.getAll("uriPatterns");
+      requested.push(...patterns);
+      const uri = patterns[0]!;
+      return Response.json({ labels: [
+        { ...label, uri }, { ...label, uri: `at://${uri}/com.example.record/abc` },
+        { ...label, uri: "did:plc:unknown" },
+      ] });
+    });
+    await runLabelBackfillQueue(db, config, undefined, 1);
+    expect(requested).toEqual(["did:plc:a"]);
+    expect(await visible(db, config)).toBe(1);
+    // Same bulk projection used by Alluvium, behind the seed cursor.
+    await ingestRecords(db, [event("0")], config, { freshBulkLoad: true });
+    for (let i = 0; i < 10; i++) await runLabelBackfillQueue(db, config, undefined, 1);
+    expect(await getMeta(db, `label_account_seed:${src}`)).toBe("done");
+    expect(requested.sort()).toEqual(["did:plc:0", "did:plc:a", "did:plc:b", "did:plc:c"]);
+    expect((await db.prepare("SELECT uri FROM labels ORDER BY uri").all()).results)
+      .toEqual(requested.map((uri) => ({ uri })));
+    expect(await visible(db, config)).toBe(0);
+  });
+
+  it("does not seed an exact-repo publisher from its record or scoped backfill alone", async () => {
+    const db = createTestDb();
+    const base = policy(["!hide"]);
+    const config = resolveConfig({
+      ...base,
+      collections: {
+        ...base.collections,
+        scoped: { collection: "com.example.scoped", repos: [did] },
+      },
+    });
+    config.labels!.sources[0]!.scope = "accounts";
+    await initSchema(db, config);
+    await ingestRecords(db, [makeEvent({ uri: `at://${did}/com.example.scoped/a`, collection: "com.example.scoped" })], config);
+    await db.prepare("INSERT INTO backfills (did, collection, completed) VALUES (?, ?, 1), (?, ?, 1) ON CONFLICT DO NOTHING")
+      .bind(did, "com.example.scoped", "did:plc:ordinary", "community.lexicon.calendar.event").run();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ labels: [] }));
+    for (let i = 0; i < 6; i++) await runLabelBackfillQueue(db, config);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await queue(db)).toBeNull();
+    expect((await db.prepare("SELECT did FROM label_backfill_queue").all()).results).toEqual([{ did: "did:plc:ordinary" }]);
+  });
+
+  it("keeps record wildcard queries and record labels when scope is omitted", async () => {
+    const { db, config } = await setup(["!hide"]);
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      labels: [{ ...label, uri: makeEvent().uri }],
+    }));
+    await runLabelBackfillQueue(db, config);
+    expect(new URL(String(fetch.mock.calls[0]![0])).searchParams.getAll("uriPatterns"))
+      .toEqual([did, `at://${did}/*`]);
+    expect(await visible(db, config)).toBe(0);
+  });
+
   it("preserves a first-identity reset, including an unchanged null cursor", async () => {
     const { db, config } = await setup(["!hide"]);
     const delayed = delayedFetch();
