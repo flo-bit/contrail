@@ -2,6 +2,7 @@ import { isDid, isNsid, isRecordKey } from "@atcute/lexicons/syntax";
 import { getDialect, isPostgresDialect } from "../core/dialect";
 import { setMeta } from "../core/db/meta";
 import { sleepAbortable } from "../core/scheduling";
+import { accountBackfill, type AccountCoverage } from "../core/account-backfill";
 import { backfillProfiles, profilePrefetch, type ProfileStats } from "../core/profile-backfill";
 import { indexedAuthors } from "../core/moderation";
 import {
@@ -135,6 +136,8 @@ export interface AlluviumProgress {
 }
 
 export interface LoadAlluviumExportOptions {
+  /** Check configured known-account labelers and report durable coverage. */
+  accounts?: boolean;
   /** Enrich admitted authors before handing off to live ingestion. */
   profiles?: boolean;
   /** Alluvium HTTP origin. Default: {@link DEFAULT_ALLUVIUM_ENDPOINT}. */
@@ -176,6 +179,7 @@ export interface LoadAlluviumExportOptions {
 }
 
 export interface LoadAlluviumExportResult {
+  accounts?: AccountCoverage[];
   profiles?: ProfileStats;
   /** Position live ingestion resumes from: a timestamp cursor. */
   handoff: SourcePosition;
@@ -791,6 +795,8 @@ export async function loadAlluviumExport(
     throw new Error(`Alluvium head is unavailable${reason}`, { cause: lastError });
   };
 
+  const enrichmentDeadline = (cursor: number) => Date.now() + Math.floor((cursor + replayWindowUs) / 1000)
+    - now() - 15 * 60_000;
   const prior = await getAlluviumBootstrapState(db);
   if (prior?.phase === "complete") {
     const handoff: SourcePosition = {
@@ -802,7 +808,9 @@ export async function loadAlluviumExport(
     if (liveCursor === null) {
       throw new Error("Alluvium bootstrap did not persist its live cursor");
     }
+    const accounts = options.accounts ? await accountBackfill(db, config, () => enrichmentDeadline(liveCursor), signal)?.finish() : undefined;
     return {
+      ...(accounts ? { accounts } : {}),
       handoff,
       liveCursor,
       resumed: true,
@@ -885,8 +893,8 @@ export async function loadAlluviumExport(
   // run is repaired by the final pass, including a resume during rebuild.
   // Leave the rewind plus 15 minutes for handoff and live catch-up. Translate
   // the source clock into a local fetch deadline for each bounded page.
-  const profileDeadline = () => Date.now() + Math.floor((state.liveCursorUs + replayWindowUs) / 1000)
-    - now() - 15 * 60_000;
+  const profileDeadline = () => enrichmentDeadline(state.liveCursorUs);
+  const checks = options.accounts ? accountBackfill(db, config, profileDeadline, signal) : undefined;
   const prefetch = options.profiles && !config.moderation &&
     !config.profiles?.some(p => collectionSet.has(typeof p === "string" ? p : p.collection))
     ? profilePrefetch(db, config, profileDeadline) : undefined;
@@ -943,7 +951,13 @@ export async function loadAlluviumExport(
       if (knownDids) {
         for (const did of result.discoveredDids) knownDids.add(did);
       }
-      prefetch?.offer(indexedAuthors(config, result.accepted));
+      if (prefetch || checks) {
+        const authors = indexedAuthors(config, result.accepted);
+        const identities = prefetch?.offer(authors);
+        // A first identity write resets its queue generation. Check the same
+        // page after those writes rather than paying for the same DID twice.
+        if (!options.profiles || identities) checks?.offer(authors, identities);
+      }
       recordsLoaded += batch.length;
       emitProgress({
         phase: "loading",
@@ -1080,7 +1094,7 @@ export async function loadAlluviumExport(
         // Uncommitted records stay buffered while `after` already points past
         // them, so the next attempt continues without duplicating them.
       } finally {
-        await prefetch?.drain();
+        await Promise.all([prefetch?.drain(), checks?.join()]);
       }
     }
 
@@ -1124,6 +1138,7 @@ export async function loadAlluviumExport(
   const profiles = options.profiles ? await backfillProfiles(db, config, {
     signal, prefetched: prefetch?.stats, deadline: profileDeadline,
   }) : undefined;
+  const accounts = await checks?.finish();
   assertReplayable(state);
   const handoff: SourcePosition = {
     source: state.source.id,
@@ -1151,6 +1166,7 @@ export async function loadAlluviumExport(
     resumed,
     alreadyComplete: false,
     ...(profiles ? { profiles } : {}),
+    ...(accounts ? { accounts } : {}),
     recordsLoaded,
   };
 }

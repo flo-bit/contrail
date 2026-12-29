@@ -27,7 +27,7 @@ labels: {
 },
 ```
 
-Contrail automatically hides known accounts with `!takedown` or `!hide` once their labels arrive. Initial checks run in the background. [Coverage and limitations](./advanced/labels.md#account-coverage).
+Contrail automatically hides known accounts with `!takedown` or `!hide` once their labels arrive. The backfill CLI checks known accounts before cutover. Live ingestion checks new authors in the background. [Coverage and limitations](./advanced/labels.md#account-coverage).
 
 ## 2. Run locally
 

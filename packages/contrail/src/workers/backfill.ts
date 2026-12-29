@@ -10,6 +10,8 @@
  * the user's D1 binding, then dispose the proxy on exit.
  */
 import { Contrail } from "../contrail.js";
+import { accountBackfill, type AccountCoverage } from "../core/account-backfill.js";
+import { getLastCursor } from "../core/db/records.js";
 import { runLabelIngestCycle } from "../core/labels/subscribe.js";
 import {
   type ContrailConfig,
@@ -19,6 +21,7 @@ import {
 import type { BackfillAllOptions } from "../core/backfill.js";
 import type { BackfillStatus } from "../core/status.js";
 import {
+  DEFAULT_ALLUVIUM_REPLAY_WINDOW_US,
   DEFAULT_D1_BATCH_SIZE,
   DEFAULT_REBUILD_CHUNK_SIZE,
   loadAlluviumExport,
@@ -118,6 +121,7 @@ export async function backfillAll(
 }
 
 export interface AlluviumBootstrapOptions {
+  accounts?: boolean;
   profiles?: boolean;
   /** Alluvium HTTP origin. Default: {@link DEFAULT_ALLUVIUM_ENDPOINT}. */
   endpoint?: string | URL;
@@ -159,6 +163,7 @@ export interface AlluviumBootstrapDatabaseOptions extends AlluviumBootstrapOptio
 }
 
 export interface AlluviumBootstrapResult {
+  accounts?: AccountCoverage[];
   profiles?: ProfileStats;
   elapsedMs: number;
   /** Position live ingestion resumes from: a timestamp cursor. */
@@ -186,6 +191,7 @@ async function runAlluviumBootstrap(
       : undefined;
   const started = performance.now();
   const result = await loadAlluviumExport(db, contrail.config, {
+    accounts: opts.accounts,
     profiles: opts.profiles,
     endpoint: opts.endpoint,
     token: opts.token,
@@ -200,6 +206,7 @@ async function runAlluviumBootstrap(
     onProgress: opts.onProgress,
   });
   return {
+    ...(result.accounts ? { accounts: result.accounts } : {}),
     ...(result.profiles ? { profiles: result.profiles } : {}),
     elapsedMs: Math.round(performance.now() - started),
     handoff: result.handoff,
@@ -244,6 +251,8 @@ export async function bootstrapAlluvium(
 }
 
 export interface LabelsBackfillOptions {
+  /** Also drain known-account checks, including live-only sources. */
+  accounts?: boolean;
   /** Per-cycle subscribe timeout for historical streams. Default: 60s. */
   cycleTimeoutMs?: number;
   /** Called after each cycle with whether any cursor advanced. */
@@ -261,6 +270,8 @@ export interface LabelsBackfillDatabaseOptions extends LabelsBackfillOptions {
 }
 
 export interface LabelsBackfillAllResult {
+  accounts?: AccountCoverage[];
+  limited?: boolean;
   /** Total ingest cycles run before any labeler stopped advancing twice in a row. */
   cycles: number;
   /** Whether at least one source opted into historical stream ingestion. */
@@ -274,16 +285,29 @@ async function runLabelsBackfill(
   db: Database,
   opts: LabelsBackfillOptions,
 ): Promise<LabelsBackfillAllResult> {
-  // A busy live-only stream may never go quiet. Neither subscribe to it nor
-  // count its cursor if a concurrent scheduled worker happens to advance it.
+  let deadline = Infinity;
+  if (opts.accounts) {
+    const bootstrap = await getAlluviumBootstrapState(db);
+    if (bootstrap) {
+      if (bootstrap.phase !== "complete") throw new Error("Resume the unfinished export with --alluvium instead");
+      const cursor = await getLastCursor(db) ?? bootstrap.liveCursorUs;
+      deadline = Math.floor((cursor + DEFAULT_ALLUVIUM_REPLAY_WINDOW_US) / 1000) - 15 * 60_000;
+    }
+  }
+  const coverage = async () => {
+    const accounts = opts.accounts ? await accountBackfill(db, contrail.config, () => deadline)?.finish() : undefined;
+    return accounts ? { accounts } : {};
+  };
+  // Live-only sources have a separate bounded handoff. Their cursors must
+  // never extend historical stream replay.
   const sources = contrail.config.labels?.sources.filter((s) => !s.records && s.backfill !== false) ?? [];
-  if (!sources.length) return { cycles: 0, ran: false };
+  if (!sources.length) return { cycles: 0, ran: false, ...await coverage() };
   const historical = new Set(sources.map((s) => s.did));
   const config = { ...contrail.config, labels: { ...contrail.config.labels, sources } };
   const timeoutMs = opts.cycleTimeoutMs ?? 60_000;
   let cycles = 0;
   let stable = 0;
-  while (stable < 2) {
+  while (stable < 2 && cycles < 10 && Date.now() < deadline) {
     const before = new Map<string, number>();
     const beforeRows =
       (
@@ -293,7 +317,7 @@ async function runLabelsBackfill(
       ).results ?? [];
     for (const r of beforeRows) before.set(r.did, r.cursor);
 
-    await runLabelIngestCycle(db, config, timeoutMs);
+    await runLabelIngestCycle(db, config, Math.min(timeoutMs, deadline - Date.now()));
     cycles++;
 
     const afterRows =
@@ -312,7 +336,7 @@ async function runLabelsBackfill(
     stable = advanced ? 0 : stable + 1;
     opts.onCycle?.({ cycle: cycles, advanced });
   }
-  return { cycles, ran: true };
+  return { cycles, ran: true, ...await coverage(), ...(stable < 2 ? { limited: true } : {}) };
 }
 
 export async function labelsBackfillDatabase(

@@ -15,7 +15,7 @@ Practical guide for populating a remote Cloudflare D1 database and evolving conf
 3. **Run the remote backfill:**
 
    ```bash
-   # Recommended before production cutover: include author identities and profiles
+   # Include identities, profiles and configured known-account checks
    pnpm contrail backfill --remote --alluvium --profiles
 
    # Or PDS backfill (required for app.bsky.* or collections not on Alluvium)
@@ -29,11 +29,18 @@ Practical guide for populating a remote Cloudflare D1 database and evolving conf
    - Resuming during the rebuild phase skips re-downloading the export and continues from the last committed FTS or count chunk.
    - An unfinished Alluvium bootstrap expires after 24 hours (`replayWindowUs`); after that, start on a fresh D1 database.
 
-5. **Verify before cutover**, then stop old ingestion/cron writers, deploy the updated Worker, and confirm `/status` advances cleanly.
+5. **Verify before cutover.** A saved record cursor does not mean enrichment succeeded. Once the record bootstrap has saved its cursor, start live catch-up on the unpublished candidate. If the CLI exits nonzero, check the per-source summary and retry as needed:
+
+   ```bash
+   pnpm contrail backfill --remote --only profiles
+   pnpm contrail backfill --remote --only labels
+   ```
+
+   Neither command repeats the raw import. Profile repair can queue new checks, so run labels last. `scope: "accounts"` with `subjects: "known"` uses per-DID checks even with `backfill: false`. Wait for [account coverage](./labels.md#account-coverage) and both live streams to catch up before switching traffic. Keep cron running for live maintenance. Stop the old writers at cutover and confirm `/status` advances cleanly.
 
 ## Profile and identity repair
 
-`--profiles` is opt-in. Without it Alluvium loads just the export. On upgrade, repair an **existing** index with `pnpm contrail backfill --remote --only profiles`, or replace `--remote` with `--sqlite ./candidate.sqlite`. This does not start discovery, rerun the export or move the live cursor. Use the same config and binding as the index.
+`--profiles` is opt-in. Without it Alluvium skips profile enrichment but still checks configured known-account labels. On upgrade, repair an **existing** index with `pnpm contrail backfill --remote --only profiles`, or replace `--remote` with `--sqlite ./candidate.sqlite`. This does not start discovery, rerun the export or move the live cursor. Use the same config and binding as the index.
 
 The CLI visits visible authors of admitted discoverable records in pages of 40, not arbitrary identities, referenced DIDs or `repos` publishers. It repairs stale or incomplete identities and missing configured profile records, honoring repository exclusions and moderation. Up to two identity lookups and saves run concurrently, then up to six PDS hosts, one request per host at a time. This adds external requests and D1 cost; the export-only timings below do not include it.
 

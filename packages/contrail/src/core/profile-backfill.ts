@@ -208,6 +208,7 @@ export function profilePrefetch(db: Database, config: ContrailConfig, deadline: 
       running = enrich(db, config, dids.slice(0, PAGE).map(did => ({ did, profiles: 1 })), stats, until)
         .then(() => {}, error => config.logger?.warn(`Profile prefetch failed: ${error}`))
         .finally(() => { running = undefined; });
+      return running;
     },
     drain: () => running,
   };

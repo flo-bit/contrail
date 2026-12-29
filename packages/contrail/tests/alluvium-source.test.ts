@@ -209,6 +209,63 @@ describe("Alluvium export bootstrap", () => {
     } finally { fetcher.mockRestore(); }
   });
 
+  it("joins account checks and profiles, reports backoff and resumes without replaying the export", async () => {
+    const src = "did:plc:labels";
+    const resolved = resolveConfig({ namespace: "ex", collections: { event: { collection: EVENT } },
+      labels: { sources: [{ did: src, endpoint: "https://labels.example", enforce: true,
+        scope: "accounts", subjects: "known", backfill: false }] } });
+    const db = await freshDb(resolved);
+    await db.prepare("INSERT INTO labeler_cursors (did, cursor) VALUES (?, 42)").bind(src).run();
+    const { fetchImpl, requests } = service({ rows: ROWS });
+    const statements = vi.spyOn(db, "prepare");
+    let attempts = 0;
+    vi.stubGlobal("WebSocket", class extends EventTarget {
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("close"))); }
+      close() {}
+    });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = new URL(String(input));
+      if (url.searchParams.has("identifier")) return Response.json({ did: DID, handle: "author.test", pds: "https://pds.example" });
+      if (url.searchParams.has("uriPatterns")) {
+        if (++attempts === 1) return new Response(null, { status: 429 });
+        return Response.json({ labels: [{ src, uri: DID, val: "!hide", cts: "2026-01-01T00:00:00Z" }] });
+      }
+      return Response.json({ cid: "profile", value: { $type: "app.bsky.actor.profile", displayName: "Name" } });
+    });
+    try {
+      const options = { endpoint: ENDPOINT, fetch: fetchImpl, now: () => NOW_MS, profiles: true, accounts: true,
+        transport: { batchSize: 1 }, deferIndexes: true };
+      const first = await loadAlluviumExport(db, resolved, options);
+      expect(first.profiles?.fetched).toBe(1);
+      const offer = statements.mock.calls.find(([sql]) => sql.includes("FROM label_backfill_queue") && sql.includes("AND did IN"))![0];
+      const plan = await db.prepare(`EXPLAIN QUERY PLAN ${offer}`).bind(Date.now(), src, DID, 40).all<{ detail: string }>();
+      expect(plan.results.some(r => r.detail.includes("(src=? AND did=?)"))).toBe(true);
+      expect(first.accounts?.[0]).toMatchObject({ checked: 0, pending: 1, failed: 1, complete: false });
+      expect(first.liveCursor).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      await db.prepare("UPDATE label_backfill_queue SET next_attempt_at = 0").run();
+      const retry = await loadAlluviumExport(db, resolved, options);
+      expect(retry.alreadyComplete).toBe(true);
+      expect(retry.accounts?.[0]).toMatchObject({ checked: 1, hidden: 1, pending: 0, failed: 0, complete: true });
+      expect(attempts).toBe(2);
+      expect(requests.filter(url => url.pathname === "/export")).toHaveLength(1);
+      expect(await getLastCursor(db)).toBe(first.liveCursor);
+    } finally { statements.mockRestore(); fetcher.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it("reserves snapshot replay headroom before account checks", async () => {
+    const resolved = resolveConfig({ ...config(), labels: { sources: [{ did: "did:plc:labels", endpoint: "https://labels.example",
+      scope: "accounts", subjects: "known", backfill: false }] } });
+    const db = await freshDb(resolved);
+    const fetcher = vi.spyOn(globalThis, "fetch");
+    try {
+      const result = await loadAlluviumExport(db, resolved, { endpoint: ENDPOINT, fetch: service({ rows: ROWS }).fetchImpl,
+        now: () => NOW_MS, accounts: true, replayWindowUs: DEFAULT_ALLUVIUM_REWIND_US + 60_000_000 });
+      expect(result.accounts?.[0]).toMatchObject({ checked: 0, pending: 1, complete: false });
+      expect(await getLastCursor(db)).toBe(HEAD_US - DEFAULT_ALLUVIUM_REWIND_US);
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally { fetcher.mockRestore(); }
+  });
+
   it("pins the head, loads the export in resumable batches, and hands off by time", async () => {
     const resolved = config();
     const db = await freshDb(resolved);

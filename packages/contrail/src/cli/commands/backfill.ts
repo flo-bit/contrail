@@ -18,6 +18,7 @@ import {
   resolveValidationLexicons,
 } from "../shared.js";
 
+import type { AccountCoverage } from "../../core/account-backfill.js";
 import type { ProfileStats } from "../../core/profile-backfill.js";
 
 interface BackfillOpts {
@@ -40,6 +41,17 @@ interface BackfillOpts {
 }
 
 const VALID_ONLY = ["records", "labels", "profiles"] as const;
+
+function reportAccounts(accounts?: AccountCoverage[]) {
+  for (const row of accounts ?? []) {
+    console.log(`accounts ${row.source}: ${row.checked} checked, ${row.hidden} hidden, ${row.pending} pending (${row.failed} failed), seed/recheck ${row.seeded ? "complete" : "pending"}, live handoff ${row.stream ? "saved" : "incomplete"}`);
+    if (row.recountsPending) console.error("Visibility recounts are still pending.");
+    if (!row.complete) {
+      console.error("Account moderation incomplete. Keep the index unpublished, start live catch-up and retry backfill --only labels after backoff.");
+      process.exitCode = 1;
+    }
+  }
+}
 
 function reportProfiles(stats: ProfileStats) {
   console.log(`profiles: ${stats.authors} author visits, ${stats.resolved} resolutions, ${stats.fetched} records, ${stats.missing} absent, ${stats.failed} failed`);
@@ -73,7 +85,7 @@ export function registerBackfill(cli: CAC): void {
     )
     .option(
       "--concurrency <n>",
-      "Concurrent identity resolutions (labels are per-labeler serial)",
+      "Concurrent identity resolutions (account checks use two workers)",
       { default: 100 }
     )
     .option(
@@ -93,7 +105,7 @@ export function registerBackfill(cli: CAC): void {
     )
     .option(
       "--only <kind>",
-      "Run 'records', 'labels' or 'profiles'. Default: records and labels."
+      "Run 'records', 'labels' (including known-account checks) or 'profiles'. Default: records and labels."
     )
     .option("--profiles", "Enrich identities and missing profiles during --alluvium")
     .option(
@@ -150,7 +162,7 @@ export function registerBackfill(cli: CAC): void {
         return;
       }
       if (options.alluvium) {
-        // An export holds records only, so `--only records` changes nothing.
+        // Explicit records-only imports leave account work queued.
         if (only === "labels") {
           console.error("--alluvium loads records; it cannot be combined with --only labels");
           process.exit(1);
@@ -182,6 +194,7 @@ export function registerBackfill(cli: CAC): void {
           }
         };
         const alluvium = {
+          accounts: only !== "records",
           profiles: options.profiles,
           endpoint: options.alluviumEndpoint,
           token: options.alluviumToken ?? process.env.ALLUVIUM_TOKEN,
@@ -197,15 +210,16 @@ export function registerBackfill(cli: CAC): void {
               deferIndexes: true,
             })
           : await bootstrapAlluvium({ ...wrangler, ...alluvium });
+        reportAccounts(result.accounts);
         if (result.profiles) reportProfiles(result.profiles);
         if (result.alreadyComplete && options.profiles) console.log("Use --only profiles to enrich an existing index.");
         console.log(
           result.alreadyComplete
-            ? "alluvium: this database is already loaded; nothing to do"
+            ? "alluvium: records already loaded; skipped export"
             : `alluvium: ${result.resumed ? "resumed" : "loaded"} export in ` +
                 `${(result.elapsedMs / 1000).toFixed(1)}s; ` +
                 `live cursor=${result.liveCursor}\n` +
-                "alluvium: bootstrap complete; scheduled ingestion resumes from just before the export",
+                "alluvium: record cursor saved; start scheduled ingestion from just before the export",
         );
         return;
       }
@@ -244,13 +258,14 @@ export function registerBackfill(cli: CAC): void {
           // --only not set and labels aren't configured: skip silently.
         } else {
           const result = sqliteDb
-            ? await labelsBackfillDatabase({ config, db: sqliteDb, lexicons })
-            : await labelsBackfillAll(wrangler);
-          console.log(
-            result.ran
-              ? `labels: caught up after ${result.cycles} cycle${result.cycles === 1 ? "" : "s"}`
-              : "labels: no historical streams configured"
-          );
+            ? await labelsBackfillDatabase({ config, db: sqliteDb, lexicons, accounts: true })
+            : await labelsBackfillAll({ ...wrangler, accounts: true });
+          reportAccounts(result.accounts);
+          if (result.ran) console.log(`labels: ${result.cycles} historical stream cycles`);
+          if (result.limited) {
+            console.error("Historical label replay incomplete. Resume with backfill --only labels.");
+            process.exitCode = 1;
+          }
         }
       }
 

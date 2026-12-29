@@ -217,7 +217,23 @@ async function runOneLabelerForever(
   }
 }
 
+/** Establish a replayable live boundary before querying accounts, or consume
+ * a bounded slice after the checks. Never wait for a busy stream to go idle. */
+export async function bootstrapLabelStream(
+  db: Database, config: ContrailConfig, source: LabelerSource, timeoutMs: number, anchor: boolean,
+): Promise<boolean> {
+  if (timeoutMs <= 0) return false;
+  try {
+    return await pumpOneLabeler(db, source, getLogger(config), timeoutMs, false,
+      { anchor }, config) === true;
+  } catch (error) {
+    getLogger(config).warn(`[labels] bootstrap stream ${source.did} failed: ${error}`);
+    return false;
+  }
+}
+
 interface PumpOptions {
+  anchor?: boolean;
   signal?: AbortSignal;
   batchSize?: number;
   flushIntervalMs?: number;
@@ -238,7 +254,7 @@ async function pumpOneLabeler(
   persistent: boolean,
   pumpOpts: PumpOptions,
   config: ContrailConfig,
-): Promise<void> {
+): Promise<boolean | undefined> {
   const deadline = Date.now() + timeoutMs;
   if (Date.now() >= deadline) return;
   const state = await getLabelerState(db, source.did, source.endpoint, {
@@ -267,8 +283,17 @@ async function pumpOneLabeler(
     // must return to the live tip, not get stuck replaying an enormous log.
     if (Number(since) > 0) minCts = Number(since) - LIVE_SINCE_SKEW_MS;
     if (state.cursor === 0) {
+      // A concurrent reset invalidated the CLI's earlier boundary. Let the
+      // next pass re-anchor, rather than silently jumping over a gap.
+      if (pumpOpts.anchor === false) return false;
+      // The CLI must never replay a live-only source from zero. Old checks
+      // without a durable cursor need a fresh pass after joining the tip.
+      if (pumpOpts.anchor) minCts = null;
       quietReplay = minCts !== null;
-      recovering = since === "connecting" || since === "recover";
+      recovering = pumpOpts.anchor
+        ? !!await db.prepare(`SELECT 1 FROM label_backfill_queue WHERE src = ?
+            AND (completed = 1 OR cursor IS NOT NULL) LIMIT 1`).bind(source.did).first()
+        : since === "connecting" || since === "recover";
       if (!quietReplay) startCursor = null;
       await setMeta(db, sinceKey, recovering || quietReplay ? "recover" : "connecting");
     }
@@ -283,6 +308,7 @@ async function pumpOneLabeler(
   const buffer: IncomingLabel[] = [];
   let highestSeq = state.cursor;
   let outdated = false;
+  let closing = false;
   let failed = false;
   let flushPending: Promise<void> = Promise.resolve();
   let resolveDone!: () => void;
@@ -342,6 +368,7 @@ async function pumpOneLabeler(
   }, flushInterval);
 
   const cleanup = () => {
+    closing = true;
     clearInterval(flushTimer);
     try {
       ws.close();
@@ -387,7 +414,7 @@ async function pumpOneLabeler(
   });
 
   ws.addEventListener("message", (ev) => {
-    if (outdated || failed) return;
+    if (outdated || failed || closing) return;
     let bytes: Uint8Array;
     if (ev.data instanceof ArrayBuffer) {
       bytes = new Uint8Array(ev.data);
@@ -398,10 +425,18 @@ async function pumpOneLabeler(
       return;
     }
     const frame = decodeFrame(bytes);
-    if (!frame) return;
+    if (!frame) {
+      if (pumpOpts.anchor !== undefined) { failed = true; cleanup(); }
+      return;
+    }
 
     if (frame.t === "#labels") {
       const seq = Number(frame.payload?.seq ?? 0);
+      if (pumpOpts.anchor !== undefined && (!Number.isSafeInteger(seq) || seq <= 0 || !Array.isArray(frame.payload?.labels))) {
+        failed = true;
+        cleanup();
+        return;
+      }
       const rawLabels = Array.isArray(frame.payload?.labels) ? frame.payload.labels : [];
       for (const raw of rawLabels) {
         const lab = normalizeLabel(raw, source.did);
@@ -409,7 +444,10 @@ async function pumpOneLabeler(
         if (!(minCts !== null && Date.parse(lab.cts) < minCts)) buffer.push(lab);
       }
       if (Number.isFinite(seq) && seq > highestSeq) highestSeq = seq;
-      if (buffer.length >= batchSize * MAX_BUFFERED_BATCHES) {
+      if (pumpOpts.anchor && highestSeq > 0) {
+        cleanup();
+        flush().then(resolveDone, rejectDone);
+      } else if (buffer.length >= batchSize * MAX_BUFFERED_BATCHES) {
         // Flushes keep failing: stop reading. The cursor was not advanced past
         // unflushed labels, so the next connection replays them.
         log.error(`[labels] ${source.did} buffer limit reached; closing to retry from cursor`);
@@ -450,10 +488,11 @@ async function pumpOneLabeler(
   // Workers WebSocket doesn't always emit `open`; just await `done` directly.
   try {
     await done;
-    if (liveOnly && startCursor === null && !state.cursor && !recovering && !outdated && !failed && !pumpOpts.signal?.aborted) {
+    if (!pumpOpts.anchor && liveOnly && startCursor === null && !state.cursor && !recovering && !outdated && !failed && !pumpOpts.signal?.aborted) {
       await db.prepare("UPDATE _contrail_meta SET value = ? WHERE key = ? AND value = 'connecting'")
         .bind(String(started), sinceKey).run();
     }
+    return !outdated && !failed && (!liveOnly || state.cursor > 0);
   } finally {
     cleanup();
     if (deadlineTimer) clearTimeout(deadlineTimer);

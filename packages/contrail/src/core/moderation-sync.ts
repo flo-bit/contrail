@@ -286,12 +286,21 @@ export async function runLabelBackfillQueue(
   return (await drainLabelPage(db, config, deadline, maxItems, concurrency)).attempted;
 }
 
-async function drainLabelPage(
+export interface BootstrapBudget {
+  due: number;
+  failures: number;
+  stopped: boolean;
+  pages: Map<string, number>;
+}
+
+export async function drainLabelPage(
   db: Database,
   config: ContrailConfig,
   deadline: number,
   maxItems = 100,
   concurrency = 8,
+  budget?: BootstrapBudget,
+  authors?: string[],
 ) {
   const sources = new Map(
     (config.labels?.sources ?? [])
@@ -301,35 +310,47 @@ async function drainLabelPage(
   if (!sources.size || maxItems <= 0 || Date.now() >= deadline) return { attempted: 0, seeded: false };
   const accounts = [...sources.values()].filter((s) => s.scope === "accounts");
   const limit = Math.min(maxItems, 100);
-  const seeded = await recheckLabelGap(db, [...sources.keys()], limit) ||
-    await seedAccountLabels(db, config, accounts.map((s) => s.did), limit);
+  const seeded = !authors && (await recheckLabelGap(db, [...sources.keys()], limit) ||
+    await seedAccountLabels(db, config, accounts.map((s) => s.did), limit));
+  // Avoid sorting the entire remaining queue on every CLI page. The due
+  // index serves the final pass; import offers are bounded primary-key sets.
+  // For offered DIDs, make the completed predicate non-indexable. Otherwise
+  // SQLite prefers scanning every pending item over the (src,did) key.
+  const completed = authors ? "CAST(completed AS INTEGER)" : "completed";
+  const selection = authors ? `AND did IN (${authors.map(() => "?").join(",")})`
+    : budget ? "ORDER BY next_attempt_at" : "ORDER BY next_attempt_at, src, did";
   const rows = await db
     .prepare(
       `SELECT src, did, cursor, retries, generation FROM label_backfill_queue
-    WHERE completed = 0 AND next_attempt_at <= ? AND src IN (${[...sources].map(() => "?").join(",")})
-    ORDER BY next_attempt_at, src, did LIMIT ?`,
+    WHERE ${completed} = 0 AND next_attempt_at <= ? AND src IN (${[...sources].map(() => "?").join(",")})
+    ${selection} LIMIT ?`,
     )
-    .bind(Date.now(), ...sources.keys(), maxItems)
+    .bind(budget?.due ?? Date.now(), ...sources.keys(), ...(authors ?? []), maxItems)
     .all<LabelBackfillRow>();
   const queue = [...rows.results];
   const states = new Map<string, ReturnType<typeof getLabelerState>>();
   let attempted = 0;
   const worker = async () => {
     for (let row = queue.shift(); row; row = queue.shift()) {
-      if (Date.now() >= deadline) return;
+      if (Date.now() >= deadline || budget?.stopped) return;
       attempted++;
       const source = sources.get(row.src)!;
       const state = states.get(row.src) ?? getLabelerState(db, row.src, source.endpoint, {
         ...config.networkOverrides,
-        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+        signal: AbortSignal.timeout(Math.max(1, Math.min(budget ? 10_000 : Infinity, deadline - Date.now()))),
       });
       states.set(row.src, state);
-      await backfillOne(db, config, source, row, deadline, state);
+      const started = Date.now();
+      await backfillOne(db, config, source, row, budget ? Math.min(deadline, started + 10_000) : deadline, state, budget);
+      // Two CLI workers, at most ten starts/second each, including empty responses.
+      if (budget && Date.now() < started + 100)
+        await new Promise(resolve => setTimeout(resolve, started + 100 - Date.now()));
     }
   };
-  await Promise.all(
+  const workers = await Promise.allSettled(
     Array.from({ length: Math.min(concurrency, queue.length) }, worker),
   );
+  for (const result of workers) if (result.status === "rejected") throw result.reason;
   return { attempted, seeded };
 }
 
@@ -340,6 +361,7 @@ async function backfillOne(
   row: LabelBackfillRow,
   deadline: number,
   resolution: ReturnType<typeof getLabelerState>,
+  budget?: BootstrapBudget,
 ): Promise<void> {
   const queueGuard = "src = ? AND did = ? AND generation = ? AND completed = 0";
   const guardArgs = [row.src, row.did, row.generation];
@@ -364,6 +386,7 @@ async function backfillOne(
         const failure = await response.json().catch(() => null) as { error?: string } | null;
         resetCursor = failure?.error === "InvalidCursor";
       }
+      if (budget && response.status === 429) budget.stopped = true;
       throw new Error(`queryLabels HTTP ${response.status}`);
     }
     const data = (await response.json()) as {
@@ -377,6 +400,14 @@ async function backfillOne(
         (typeof data.cursor !== "string" || data.cursor === row.cursor))
     )
       throw new Error("Invalid queryLabels page");
+    if (budget) {
+      if (data.cursor) {
+        const key = `${row.src}\0${row.did}`;
+        const pages = (budget.pages.get(key) ?? 0) + 1;
+        if (pages >= 100) budget.stopped = true;
+        budget.pages.set(key, pages);
+      } else budget.pages.delete(`${row.src}\0${row.did}`);
+    }
     // queryLabels must not smuggle unrelated subjects through known admission.
     const labels = data.labels.filter(
       (l) =>
@@ -398,6 +429,7 @@ async function backfillOne(
       ],
     });
   } catch (error) {
+    if (budget && ++budget.failures >= 8) budget.stopped = true;
     await db
       .prepare(
         `UPDATE label_backfill_queue SET cursor = CASE WHEN CAST(? AS INTEGER) = 1 THEN NULL ELSE cursor END,

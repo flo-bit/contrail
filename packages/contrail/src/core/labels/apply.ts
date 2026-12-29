@@ -123,7 +123,8 @@ export async function applyLabels(
                cid = excluded.cid,
                neg = excluded.neg,
                exp = excluded.exp,
-               sig = excluded.sig`,
+               sig = excluded.sig
+             WHERE labels.neg = 0 OR excluded.neg = 1`,
         )
         .bind(
           l.src,
