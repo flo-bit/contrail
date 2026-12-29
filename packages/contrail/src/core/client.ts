@@ -227,11 +227,17 @@ export async function resolveIdentityOnce(
   identifier: string,
   config?: ContrailConfig,
   signal?: AbortSignal,
-): Promise<{ identity: ResolvedIdentity | undefined; at: number }> {
+): Promise<{ identity: ResolvedIdentity | undefined; at: number; primed?: boolean }> {
   const primed = takePrimedIdentity(identifier);
-  if (primed) return primed;
+  if (primed) return { ...primed, primed: true };
   const at = Date.now();
   return { identity: await resolvePDS(identifier, config, signal), at };
+}
+
+export function invalidatePds(did: string): void {
+  primedIdentities.delete(did);
+  pdsCache.delete(did);
+  pdsInflight.delete(did);
 }
 
 function takePrimedIdentity(did: string) {
@@ -263,6 +269,9 @@ export async function getPDSUnchecked(
   config?: ContrailConfig,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  // A different worker may have committed a migration. Never let a warm
+  // process (including an in-flight lookup) outrank the durable row.
+  if (db) return resolvePDSCached(did, db, config, signal);
   const mem = pdsCacheGet(did);
   if (mem) return mem;
 
@@ -286,6 +295,7 @@ async function resolvePDSCached(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   let knownPds: string | undefined;
+  let handleKnown = false;
   let observed: number | null = null;
   if (db) {
     const cached = await db
@@ -293,8 +303,9 @@ async function resolvePDSCached(
       .bind(did)
       .first<{ pds: string | null; handle: string | null; observed: number }>();
     observed = cached?.observed ?? null;
+    handleKnown = !!cached?.handle;
     if (cached?.pds) {
-      pdsCacheSet(did, cached.pds);
+      // Database-backed requests do not populate the process-only cache.
       // A cached PDS may predate a newer repo_hosts exclusion. It is not
       // fresh evidence for admission.
       // A row with both a PDS and a handle is a complete cache hit. A row with
@@ -308,14 +319,24 @@ async function resolvePDSCached(
     }
   }
 
-  const { identity: resolved, at } = await resolveIdentityOnce(did, config, signal);
+  const { identity: resolved, at, primed } = await resolveIdentityOnce(did, config, signal);
   // A partial row can itself be newer than the primed lookup. Do not
   // replace it while trying to fill a missing handle or PDS.
-  if (!resolved?.pds || (observed !== null && at < observed)) return knownPds;
+  if (!resolved?.pds || resolved.did !== did || (primed && observed !== null && at < observed)) return knownPds;
 
-  pdsCacheSet(did, resolved.pds);
-  if (db) await saveIdentity(db, did, resolved, at, observed, config);
-  else if (config) rememberRepositoryHost(config, did, resolved.pds);
+  if (db) {
+    // A PDS-only repair must not roll a Jetstream handle back while a
+    // resolver is still catching up with a migration.
+    await saveIdentity(db, did, handleKnown ? { ...resolved, handle: null } : resolved, at, observed, config);
+    // A concurrent identity event can invalidate even a successful answer.
+    if (!excludedPds(config, resolved.pds)) {
+      return (await db.prepare("SELECT pds FROM identities WHERE did = ?")
+        .bind(did).first<{ pds: string | null }>())?.pds ?? undefined;
+    }
+  } else {
+    pdsCacheSet(did, resolved.pds);
+    if (config) rememberRepositoryHost(config, did, resolved.pds);
+  }
 
   return resolved.pds;
 }

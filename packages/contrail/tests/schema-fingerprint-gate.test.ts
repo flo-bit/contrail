@@ -168,7 +168,7 @@ describe("schema fingerprint gate", () => {
     const real = createSqliteDatabase(":memory:");
     await initSchema(real, CONFIG);
     const current = (await getMeta(real, "schema_fingerprint"))!;
-    const previous = current.replace(/:backfills-pending-v1$/, "");
+    const previous = current.replace(/:backfills-pending-v1:actor-work-v1$/, "");
     expect(previous).not.toBe(current);
     await real.prepare("DROP INDEX idx_backfills_pending").run();
     await setMeta(real, "schema_fingerprint", previous);
@@ -477,7 +477,7 @@ describe("schema fingerprint gate", () => {
 
     // Simulate a pre-marker DB on the prior fast-path fingerprint (e.g. 0.31/0.32).
     const current = (await getMeta(real, "schema_fingerprint"))!;
-    const previous = current.replace(/:backfills-pending-v1$/, "");
+    const previous = current.replace(/:backfills-pending-v1:actor-work-v1$/, "");
     await setMeta(real, "schema_fingerprint", previous);
     await real
       .prepare("DELETE FROM _contrail_meta WHERE key IN (?, ?)")

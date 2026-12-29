@@ -1,8 +1,6 @@
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
 import type { ContrailConfig, Database } from "../types";
-import { normalizeProfileConfig } from "../types";
-import { backfillUser } from "../backfill";
 import { attachRecordLabels, selectAcceptedLabelers } from "../labels";
 import { resolveActor } from "../identity";
 import { decideRepository } from "../exclusion";
@@ -10,7 +8,7 @@ import { getStatusOverview, registerCursorRoute } from "./diagnostics";
 import { registerCollectionRoutes } from "./collection";
 import { registerNotifyRoute } from "./notify";
 import { registerGraphRoutes } from "./graphs";
-import { hiddenProfileUris, resolveProfiles } from "./profiles";
+import { resolveProfiles } from "./profiles";
 import { createServiceAuthGate } from "../service-auth";
 import { isAccountHidden } from "../moderation";
 import { registerModerationRoutes } from "./moderation";
@@ -191,23 +189,8 @@ export function createRouterApp(
     if (await decideRepository(db, config, did, { deadline: Date.now() + 3_000 }) === "excluded") {
       return c.json({ error: "Profile not found" }, 404);
     }
-    const profilesToLoad = (config.profiles ?? []).map(normalizeProfileConfig);
-    const hiddenUris = await hiddenProfileUris(db, config, [did]);
-    if (profilesToLoad.length && profilesToLoad.every((p) =>
-      hiddenUris.has(`at://${did}/${p.collection}/${p.rkey ?? "self"}`),
-    )) return c.json({ error: "Profile not found" }, 404);
-    for (const profile of profilesToLoad) {
-      if (hiddenUris.has(`at://${did}/${profile.collection}/${profile.rkey ?? "self"}`)) continue;
-      await backfillUser(
-        db,
-        did,
-        profile.collection,
-        Date.now() + 3_000,
-        config,
-        { maxRetries: 0, requestTimeout: 3_000 },
-      );
-    }
-
+    // Read through only missing, visible profile URIs. Never list the repo
+    // (or renew its handle) just to serve an indexed profile.
     const profileMap = await resolveProfiles(db, config, [did]);
     const profiles = profileMap[did];
     if (!profiles || profiles.length === 0) {

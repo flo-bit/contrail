@@ -884,7 +884,13 @@ export async function initSchema(
     indexes,
     fts,
   });
-  const fingerprint = `${baseFingerprint}:backfills-pending-v1`;
+  const previous = `${baseFingerprint}:backfills-pending-v1`;
+  const fingerprint = `${previous}:actor-work-v1`;
+  const createActorWork = async () => {
+    await runIdempotentDdl(db, `CREATE TABLE IF NOT EXISTS actor_work (
+      did TEXT PRIMARY KEY, profiles INTEGER NOT NULL, due BIGINT NOT NULL, generation TEXT NOT NULL)`);
+    await runIdempotentDdl(db, "CREATE INDEX IF NOT EXISTS idx_actor_work_due ON actor_work(due, did)");
+  };
   // One steady-state read covers the schema, FTS, legacy migration, and
   // moderation policy gates.
   const meta = await getMetaValues(db, [
@@ -945,7 +951,8 @@ export async function initSchema(
     for (const apply of options.extraSchemas ?? []) await apply(db);
     return;
   }
-  if (storedFingerprint === baseFingerprint) {
+  if (storedFingerprint === baseFingerprint || storedFingerprint === previous) {
+    await createActorWork();
     // Additive index upgrades must not force an otherwise-current deployment
     // through the full schema path.
     await runIdempotentDdl(db, BACKFILLS_PENDING_INDEX_DDL);
@@ -960,6 +967,7 @@ export async function initSchema(
   for (const statement of [...base, ...collections, ...indexes]) {
     await runIdempotentDdl(db, statement);
   }
+  await createActorWork();
   await retireSupersededQueryableIndexes(db, config);
   await applyRepositoryScopes();
 

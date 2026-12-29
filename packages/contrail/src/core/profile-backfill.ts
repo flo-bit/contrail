@@ -1,0 +1,176 @@
+import { isDid } from "@atcute/lexicons/syntax";
+import { resolveIdentityOnce, validateExternalUrl } from "./client";
+import { cachedRepositoryDecision, findExcludedRepositories, pdsExcluded, saveRepositoryHost } from "./exclusion";
+import { saveIdentity } from "./identity-store";
+import { ingestRecords } from "./ingest";
+import { hiddenSubjects, visibleRecordSql } from "./moderation";
+import { readIndexedProfiles, requestProfile } from "./router/profiles";
+import { collectionAcquisition, normalizeProfileConfig, recordsTableName, repositoryAllowed, type ContrailConfig, type Database, type IngestEvent } from "./types";
+
+const PAGE = 40;
+export interface ProfileStats { authors: number; resolved: number; fetched: number; missing: number; failed: number }
+const emptyStats = (): ProfileStats => ({ authors: 0, resolved: 0, fetched: 0, missing: 0, failed: 0 });
+
+interface Actor { did: string; profiles: number }
+interface Row { did: string; handle: string | null; pds: string | null; observed: number; resolved_at: number }
+
+/** A bounded page, shared by CLI repair and live work. Network fanout is
+ * capped separately from projection: one ingest transaction for the page. */
+async function enrich(db: Database, config: ContrailConfig, actors: Actor[], stats: ProfileStats, deadline = Infinity) {
+  const failed = new Set<string>();
+  const dids = actors.map(a => a.did).filter(isDid);
+  const hidden = await hiddenSubjects(db, dids);
+  const visible = dids.filter(did => !hidden.has(did));
+  const { excluded } = await findExcludedRepositories(db, config, visible, { lookup: new Set() });
+  const allowed = visible.filter(did => !excluded.has(did));
+  if (!allowed.length) return failed;
+  stats.authors += allowed.length;
+  const profiles = (config.profiles ?? []).map(normalizeProfileConfig);
+  const targets = new Set(actors.filter(a => a.profiles).map(a => a.did));
+  const indexed = await readIndexedProfiles(db, profiles, allowed.filter(did => targets.has(did)), config, true);
+  const rows = async () => {
+    const result = await db.prepare(`SELECT did, handle, pds, resolved_at, COALESCE(attempted_at, resolved_at) AS observed
+      FROM identities WHERE did IN (${allowed.map(() => "?").join(",")})`).bind(...allowed).all<Row>();
+    return new Map(result.results.map(row => [row.did, row]));
+  };
+  const timeout = () => AbortSignal.timeout(Math.max(1, Math.min(5000, deadline - Date.now())));
+  const before = await rows();
+  // Two identity workers also bound the number of concurrent D1 saves.
+  const pending = allowed.slice();
+  async function resolve() {
+    while (pending.length) {
+      const did = pending.shift()!;
+      const row = before.get(did);
+      // An explicit repair also covers a missed event before the upgrade.
+      const freshHandle = row?.handle && row.resolved_at > Date.now() - 86_400_000;
+      if (freshHandle && row.pds) continue;
+      if (Date.now() >= deadline) { failed.add(did); continue; }
+      try {
+        const { identity, at, primed } = await resolveIdentityOnce(did, config, timeout());
+        if (!identity || identity.did !== did || (primed && at < (row?.observed ?? 0))) { failed.add(did); continue; }
+        if (identity.pds && pdsExcluded(config, identity.pds)) {
+          await saveRepositoryHost(db, config, did, identity.pds);
+          excluded.add(did);
+          continue;
+        }
+        if (!identity.pds || (!freshHandle && !identity.handle)) failed.add(did);
+        // A PDS repair is not evidence against a recent Jetstream handle.
+        await saveIdentity(db, did, freshHandle ? { ...identity, handle: null } : identity,
+          at, row?.observed ?? null, config);
+        stats.resolved++;
+      } catch { failed.add(did); }
+    }
+  }
+  await Promise.all([resolve(), resolve()]);
+  // A concurrent event may have won the conditional identity write.
+  const current = await rows();
+  for (const did of allowed) {
+    const row = current.get(did);
+    if (!excluded.has(did) && (!row?.pds || !row.handle)) failed.add(did);
+  }
+  const events: IngestEvent[] = [];
+  const misses: { did: string; uri: string }[] = [];
+  const hosts = new Map<string, typeof indexed.missingProfiles>();
+  for (const item of indexed.missingProfiles) {
+    const { did } = item;
+    const pds = current.get(did)?.pds;
+    if (!pds || failed.has(did) || !repositoryAllowed(config, item.profile.collection, did) ||
+      excluded.has(did) || cachedRepositoryDecision(config, did) === "excluded" || pdsExcluded(config, pds)) continue;
+    if (!validateExternalUrl(pds, config.networkOverrides?.additionalAllowedHosts)) { failed.add(did); continue; }
+    const host = new URL(pds).hostname;
+    if (!hosts.has(host)) hosts.set(host, []);
+    hosts.get(host)!.push(item);
+  }
+  const groups = [...hosts.values()];
+  async function fetchHost() {
+    while (groups.length) {
+      const group = groups.shift()!;
+      for (const { did, profile } of group) {
+        if (Date.now() >= deadline) { failed.add(did); continue; }
+        try {
+          const event = await requestProfile(config, did, profile, current.get(did)!.pds!, timeout());
+          if (event === "missing") misses.push({ did, uri: `at://${did}/${profile.collection}/${profile.rkey ?? "self"}` });
+          else events.push(event);
+        } catch { failed.add(did); }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(groups.length, 6) }, fetchHost));
+  // Do not publish a result (even RecordNotFound) from a host invalidated
+  // during the fetch. Record races are separately guarded by ingestion.
+  const latest = events.length || misses.length ? await rows() : current;
+  const stillCurrent = ({ did }: { did: string }) => {
+    if (latest.get(did)?.pds === current.get(did)?.pds) return true;
+    failed.add(did);
+    return false;
+  };
+  const absent = misses.filter(stillCurrent);
+  if (absent.length) {
+    const until = String(Date.now() + 86_400_000);
+    await db.batch(absent.flatMap(({ uri }) => ["profile-absent:", "profile-miss:"].map(prefix =>
+      db.prepare(`INSERT INTO _contrail_meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(prefix + uri, until))));
+    stats.missing += absent.length;
+  }
+  if (events.length) {
+    const result = await ingestRecords(db, events.filter(stillCurrent), config);
+    stats.fetched += result.accepted.length;
+    if (result.dropped.invalidRecord || result.dropped.lexiconValidation || result.dropped.cidMismatch || result.dropped.cidEncoding || result.dropped.missingCid) {
+      const saved = new Set(result.accepted.map(e => e.uri));
+      for (const event of events) if (!saved.has(event.uri)) failed.add(event.did);
+    }
+  }
+  stats.failed += failed.size;
+  return failed;
+}
+
+/** Explicit repair scans admitted discoverable authors only. The index and
+ * authoritative negative entries are the resume ledger, not a cursor that
+ * could skip a failed author. Never invoked by scheduled ingestion. */
+export async function backfillProfiles(db: Database, config: ContrailConfig, signal?: AbortSignal, prefetched?: ProfileStats) {
+  const stats = { ...(prefetched ?? emptyStats()), failed: 0 };
+  for (const [key, collection] of Object.entries(config.collections)) {
+    if (collectionAcquisition(collection).mode !== "discover") continue;
+    let after = "";
+    for (;;) {
+      signal?.throwIfAborted();
+      const { results } = await db.prepare(`SELECT DISTINCT r.did, 1 AS profiles FROM ${recordsTableName(key)} r
+        WHERE r.did > ? AND ${visibleRecordSql("r")} ORDER BY r.did LIMIT ${PAGE}`).bind(after).all<Actor>();
+      if (!results.length) break;
+      await enrich(db, config, results, stats);
+      after = results.at(-1)!.did;
+      if (results.length < PAGE) break;
+    }
+  }
+  return stats;
+}
+
+/** Opportunistic lane: keep at most one page in flight while importing.
+ * The final keyset pass covers busy periods, interruptions and failures. */
+export function profilePrefetch(db: Database, config: ContrailConfig) {
+  let running: Promise<void> | undefined;
+  const stats = emptyStats();
+  return {
+    stats,
+    offer(dids: string[]) {
+      if (running || !dids.length) return;
+      running = enrich(db, config, dids.slice(0, PAGE).map(did => ({ did, profiles: 1 })), stats)
+        .then(() => {}, error => config.logger?.warn(`Profile prefetch failed: ${error}`))
+        .finally(() => { running = undefined; });
+    },
+    drain: () => running,
+  };
+}
+
+/** A small indexed queue, not a scan of all identities. Failures move to
+ * the back; never acknowledge a newer event that arrived during a lookup. */
+export async function drainActorWork(db: Database, config: ContrailConfig, deadline: number) {
+  if (Date.now() >= deadline) return;
+  const { results } = await db.prepare(`SELECT did, profiles, generation FROM actor_work
+    WHERE due <= ? ORDER BY due, did LIMIT ${PAGE}`).bind(Date.now()).all<Actor & { generation: string }>();
+  if (!results.length) return;
+  const failed = await enrich(db, config, results, emptyStats(), deadline);
+  await db.batch(results.map(({ did, generation }) => failed.has(did)
+    ? db.prepare("UPDATE actor_work SET due = ? WHERE did = ? AND generation = ?").bind(Date.now() + 300_000, did, generation)
+    : db.prepare("DELETE FROM actor_work WHERE did = ? AND generation = ?").bind(did, generation)));
+}
